@@ -1,0 +1,218 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.model-card/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "artifact": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_legacy_baseline": {
+          "type": "boolean"
+        },
+        "path": {
+          "minLength": 1,
+          "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+          "type": "string"
+        },
+        "profile": {
+          "enum": [
+            "fast",
+            "medium",
+            "accurate",
+            "accurate-research"
+          ],
+          "type": "string"
+        },
+        "sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "profile",
+        "allow_legacy_baseline"
+      ],
+      "type": "object"
+    },
+    "distribution": {
+      "enum": [
+        "public",
+        "private"
+      ],
+      "type": "string"
+    },
+    "label_set": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
+          "type": "string"
+        },
+        "labels": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "public_id": {
+          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "public_id",
+        "labels"
+      ],
+      "type": "object"
+    },
+    "model_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "provenance": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "level": {
+            "const": "declared"
+          }
+        }
+      },
+      "properties": {
+        "calibrator_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inventory": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "minLength": 1,
+              "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+              "type": "string"
+            },
+            "sha256": {
+              "maxLength": 64,
+              "minLength": 64,
+              "pattern": "^[0-9a-f]{64}$(?!\\n)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "sha256"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "level": {
+          "enum": [
+            "verified",
+            "declared",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "named": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "publisher_list": {
+          "additionalProperties": false,
+          "properties": {
+            "quote": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "url": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "url",
+            "quote"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "stages": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "all_rows_known": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_collections": {
+                "items": {
+                  "pattern": "^[a-z0-9][a-z0-9._-]*$(?!\\n)",
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "source_collections",
+              "all_rows_known"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "level",
+        "inventory",
+        "publisher_list",
+        "stages",
+        "named",
+        "calibrator_sha256"
+      ],
+      "then": {
+        "properties": {
+          "publisher_list": {
+            "type": "object"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "schema": {
+      "const": "ser.bench.model-card/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "model_id",
+    "artifact",
+    "label_set",
+    "distribution",
+    "provenance"
+  ],
+  "title": "Model card read by --model and --comparator",
+  "type": "object"
+}
