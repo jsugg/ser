@@ -2,13 +2,15 @@
 cannot be analysed gets an explicit per-file failure, its record's status.
 
 Every turn that can be analysed has its own length, so each row's record must
-carry the duration of the turn its id names.
+carry the duration of the turn its id names; and its scores, top label and frames must
+be those a direct in-process analysis of that turn's file gives.
 """
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 from tests.suites.contract._audio import noise, write_wav
@@ -21,6 +23,7 @@ from tests.suites.contract._support import (
     write_manifest,
 )
 from tests.suites.contract.conftest import Models
+from tests.suites.contract.test_u04_determinism import _scores
 from tests.suites.contract.test_u10_batch_resume import (
     BATCH_WAIT_S,
     NOT_ON_MAIN,
@@ -28,9 +31,22 @@ from tests.suites.contract.test_u10_batch_resume import (
     require_batch_command,
 )
 
+from ser.api import UtteranceAnalyzer, UtteranceRecord
+
+SCORE_TOLERANCE = 1e-6
+
+
+def _spans(record: UtteranceRecord) -> list[tuple[float, float]]:
+    assert record["frames"] is not None
+    return [(frame["start_s"], frame["end_s"]) for frame in record["frames"]]
+
 
 @pytest.mark.xfail(strict=True, raises=NotOnMain, reason=f"{NOT_ON_MAIN} is not on main")
-def test_an_archive_with_bad_rows_gives_one_row_per_turn(models: Models, tmp_path: Path) -> None:
+def test_an_archive_with_bad_rows_gives_one_row_per_turn(
+    models: Models,
+    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer],
+    tmp_path: Path,
+) -> None:
     require_batch_command()
     audio = tmp_path / "archive"
     paths = {
@@ -65,3 +81,14 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(models: Models, tmp_pat
         "turn-5": ("unreadable", None),
         "turn-6": ("ok", 0.9),
     }
+    for key, row in rows:
+        record = cast(UtteranceRecord, row)
+        if record["status"] != "ok":
+            continue
+        direct = inline_analyzers[0].analyze(paths[key])
+        assert (key, record["top_label"], _spans(record)) == (
+            key,
+            direct["top_label"],
+            _spans(direct),
+        )
+        assert _scores(record) == pytest.approx(_scores(direct), abs=SCORE_TOLERANCE), key
