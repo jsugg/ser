@@ -35,6 +35,7 @@ fixed 2, 5, 10 and 30 s clips, pooling repeats per length. This must be at most 
 slowest first result at most 20 s. U8 compares the largest whole-run sampled tree RSS in bytes
 against 1,000,000,000 bytes. A missing or non-`ok` timed result fails either check. An explicit
 `--model-path` exercises a candidate; `--stand-in` only exercises the check, not the release model.
+The JSON includes the noise mark separately from the measured budget verdict.
 
 ### Contention
 

@@ -347,10 +347,17 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         print(f"release measurement failed: {exc}", file=sys.stderr)
         result["error"] = "measurement_failed"
     result["runs"] = len(runs)
-    result["host_load"] = [r["host_load"] for r in runs if "host_load" in r]
-    ready = [r for r in runs if r["first_status"] == "ok"]
-    valid = len(ready) == args.runs and all(
-        len(r["cells"]) == len(DURATIONS_S)
+    result["host_load"] = [r["host_load"] for r in runs]
+    reasons = [
+        f"run={number}: {reason}"
+        for number, run in enumerate(runs, start=1)
+        for reason in _noise_reasons(args, run)
+    ]
+    result.update(noisy=bool(reasons), noisy_reasons=reasons)
+    with_result = [r for r in runs if r["first_status"] is not None]
+    valid = len(runs) == args.runs and all(
+        r["first_status"] == "ok"
+        and len(r["cells"]) == len(DURATIONS_S)
         and all(set(c["statuses"]) == {"ok"} for c in r["cells"])
         for r in runs
     )
@@ -371,7 +378,7 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
                     {"duration_s": duration, "p95_s": percentile(times, 95), "calls": len(times)}
                 )
         worst = max((c["p95_s"] / c["duration_s"] for c in per_clip), default=None)
-        first = max((r["cold_start_s"] for r in ready), default=None)
+        first = max((r["cold_start_s"] for r in with_result), default=None)
         result.update(
             measured=worst,
             clips=per_clip,
@@ -386,7 +393,7 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
             ),
         )
     else:
-        peak = max((r["peak_rss_bytes"] for r in ready), default=None)
+        peak = max((r["peak_rss_bytes"] for r in with_result), default=None)
         result.update(
             measured=peak,
             passed=valid and peak is not None and peak <= targets.steady_memory_bytes,
@@ -406,6 +413,15 @@ def _cell_config(
         "repeats": args.repeats,
         "warmup": args.warmup,
     }
+
+
+def _noise_reasons(args: argparse.Namespace, run: dict[str, Any]) -> tuple[str, ...]:
+    return assess_noise(
+        load_before=run["host_load"]["before"]["load_1m"],
+        other_busy_cores=run["other_busy_cores"],
+        max_load_before=args.max_load_before,
+        max_other_busy_cores=args.max_other_busy_cores,
+    ).reasons
 
 
 def _full_run(args: argparse.Namespace, model_path: Path) -> int:
@@ -444,14 +460,8 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
                 {**cfg_base, "threads": threads, "worker_nice": nice, "load_processes": processes},
                 pin=not args.no_pin,
             )
-            noise = assess_noise(
-                load_before=run["host_load"]["before"]["load_1m"],
-                other_busy_cores=run["other_busy_cores"],
-                max_load_before=args.max_load_before,
-                max_other_busy_cores=args.max_other_busy_cores,
-            )
             condition = f"threads={threads} nice={nice} load={processes} run={number}"
-            reasons += [f"{condition}: {r}" for r in noise.reasons]
+            reasons += [f"{condition}: {r}" for r in _noise_reasons(args, run)]
             non_ok += sum(
                 count
                 for cell in run["cells"]

@@ -240,6 +240,8 @@ def test_release_check_prints_one_json_verdict(
             "cold_start_s": 2.0,
             "first_status": "ok",
             "peak_rss_bytes": 1_000_000_000,
+            "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
+            "other_busy_cores": 0.25,
             "cells": [
                 {
                     "duration_s": duration,
@@ -256,6 +258,7 @@ def test_release_check_prints_one_json_verdict(
     result = json.loads(captured.out)
     assert result["check"] == gate and result["passed"] is (expected == 0)
     assert result["runs"] == 1
+    assert result["noisy"] is True and "load average" in result["noisy_reasons"][0]
     assert (result["limit"], result["measured"]) == (
         (0.5, pytest.approx(0.51)) if gate == "u7" else (1_000_000_000, 1_000_000_000)
     )
