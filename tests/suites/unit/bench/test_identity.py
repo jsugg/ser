@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.contracts import IdentityLedgerEntry, SplitLedgerEntry
 from ser._internal.bench.identity import (
@@ -21,7 +20,6 @@ from ser._internal.bench.identity import (
 )
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("sample_id", "parts"),
     [
@@ -40,7 +38,6 @@ def test_both_sample_id_forms_parse(sample_id: str, parts: SampleIdParts) -> Non
     assert parse_sample_id(sample_id) == parts
 
 
-@PENDING
 @pytest.mark.parametrize(
     "sample_id",
     [
@@ -68,7 +65,6 @@ def _row(dataset: str, sample_id: str, *nodes: str) -> IdentityLedgerEntry:
     return {"kind": "row", "dataset": dataset, "sample_id": sample_id, "nodes": list(nodes)}
 
 
-@PENDING
 def test_groups_are_components_named_by_their_smallest_node() -> None:
     entries: list[IdentityLedgerEntry] = [
         _row("synth-alpha", "synth-alpha:a.wav", "synth-alpha:speaker:s01"),
@@ -89,7 +85,6 @@ def test_groups_are_components_named_by_their_smallest_node() -> None:
     assert groups[("synth-gamma", "synth-gamma:c/0001.wav")] is None
 
 
-@PENDING
 def test_unresolved_pairs_mark_both_datasets() -> None:
     entries: list[IdentityLedgerEntry] = [
         {
@@ -109,7 +104,6 @@ def test_unresolved_pairs_mark_both_datasets() -> None:
     assert unresolved_pair_count(entries) == 1
 
 
-@PENDING
 def test_identity_ledger_lines_are_sorted_by_their_bytes() -> None:
     entries: list[IdentityLedgerEntry] = [
         _row("synth-beta", "synth-beta:x.wav", "synth-beta:speaker:k"),
@@ -125,13 +119,11 @@ def test_identity_ledger_lines_are_sorted_by_their_bytes() -> None:
     )
 
 
-@PENDING
 def test_fewer_than_three_groups_cannot_be_split() -> None:
     with pytest.raises(ValueError):
         generated_split_counts(2)
 
 
-@PENDING
 def test_groups_by_split_ignores_null_groups_and_excluded_rows() -> None:
     def entry(sample_id: str, group: str | None, split: str) -> SplitLedgerEntry:
         return {
@@ -160,7 +152,6 @@ def _line(path: bytes, bounds: bytes | None) -> bytes:
     return path.hex().encode() + b"\t" + (b"-" if bounds is None else bounds.hex().encode()) + b"\n"
 
 
-@PENDING
 def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> None:
     data = (
         _line(b"a.wav", None)
@@ -179,7 +170,6 @@ def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> Non
     assert parse_listing(b"") == ()
 
 
-@PENDING
 @pytest.mark.parametrize(
     "data",
     [
@@ -208,7 +198,6 @@ def test_a_malformed_listing_is_refused(data: bytes) -> None:
         parse_listing(data)
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("record", "sample_id"),
     [
