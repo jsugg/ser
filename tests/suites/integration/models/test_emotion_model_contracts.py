@@ -193,22 +193,9 @@ def test_training_entrypoints_train_model_builds_fast_hooks_from_canonical_owner
         "settings": settings,
         "logger": training_entrypoints.logger,
     }
-    assert isinstance(hooks.load_data, partial)
-    assert hooks.load_data.func is data_loader.load_data
     assert hooks.default_backend_id == artifact_envelope.DEFAULT_BACKEND_ID
     assert hooks.default_profile_id == artifact_envelope.DEFAULT_PROFILE_ID
-    persist_model_artifacts = hooks.persist_model_artifacts
-    assert isinstance(persist_model_artifacts, partial)
-    assert persist_model_artifacts.func is training_support.persist_model_artifacts
-    assert persist_model_artifacts.keywords["settings"] is settings
-    assert (
-        persist_model_artifacts.keywords["persist_pickle"]
-        is artifact_persistence.persist_pickle_artifact
-    )
-    assert (
-        persist_model_artifacts.keywords["persist_secure"]
-        is artifact_persistence.persist_secure_artifact
-    )
+    assert hooks.persist_fast_model is training_entrypoints._fast_training.persist_fast_model
     build_training_report = hooks.build_training_report
     assert isinstance(build_training_report, partial)
     assert build_training_report.func is training_support.build_training_report

@@ -679,8 +679,8 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
         raise AssertionError("prepare-only evaluated a classifier")
 
     def _unexpected_persistence(
-        *, model: fast_training.EmotionClassifier, artifact: dict[str, object]
-    ) -> fast_training.PersistedArtifactsLike:
+        _model: fast_training.EmotionClassifier, **_kwargs: object
+    ) -> dict[str, object]:
         raise AssertionError("prepare-only persisted a model")
 
     reports: list[dict[str, object]] = []
@@ -693,16 +693,13 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
         settings=settings,
         load_utterances=lambda: utterances,
         ensure_dataset_consents_for_training=lambda *, utterances: None,
-        load_data=lambda *, test_size: split,
         load_checked_data=lambda _utterances: data_loader.CheckedFastData(
             split, [s.sample_id for s in initial_train], [s.sample_id for s in initial_test]
         ),
         create_classifier=_create_classifier,
         evaluate_training_predictions=_unexpected_evaluation,
         build_provenance_metadata=lambda **_kwargs: {},
-        build_model_artifact=lambda **_kwargs: {},
-        extract_artifact_metadata=lambda _artifact: {},
-        persist_model_artifacts=_unexpected_persistence,
+        persist_fast_model=_unexpected_persistence,
         build_training_report=lambda **_kwargs: {},
         persist_training_report=_capture_training_report,
         default_backend_id="handcrafted",
@@ -733,14 +730,10 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
         uar = 1.0
         ser_metrics: dict[str, object] = {}
 
-    class _Persisted:
-        pickle_path = tmp_path / "model.pkl"
-        secure_path: Path | None = None
-
     captures: list[tuple[np.ndarray, list[str]]] = []
     artifacts: list[dict[str, object]] = []
 
-    def _capture_artifact(**kwargs: object) -> dict[str, object]:
+    def _capture_artifact(_model: object, **kwargs: object) -> dict[str, object]:
         artifacts.append(kwargs)
         return {}
 
@@ -760,9 +753,7 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
             ),
             evaluate_training_predictions=lambda *, y_true, y_pred: _Evaluation(),
             build_provenance_metadata=lambda **_kwargs: {},
-            build_model_artifact=_capture_artifact,
-            extract_artifact_metadata=lambda _artifact: {},
-            persist_model_artifacts=lambda **_kwargs: _Persisted(),
+            persist_fast_model=_capture_artifact,
             build_training_report=lambda **kwargs: kwargs,
         )
 

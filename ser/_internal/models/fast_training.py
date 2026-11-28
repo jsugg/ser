@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -12,9 +12,13 @@ import numpy as np
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 
+from ser import __version__
 from ser._internal.data import Utterance
 from ser._internal.data.data_loader import CheckedFastData
+from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
 from ser._internal.features.feature_extractor import fast_feature_contract
+from ser._internal.models.artifact_persistence import atomic_write_bytes
+from ser._internal.models.artifact_safe import encode_model, verify_artifact
 from ser._internal.models.dataset_splitting import (
     fast_split_digest,
     split_utterances,
@@ -22,17 +26,20 @@ from ser._internal.models.dataset_splitting import (
 )
 from ser._internal.models.training_orchestration import (
     build_training_robustness_provenance,
+    canonical_train_partition,
     current_training_state,
     prepare_until_quarantine_stable,
     publish_prepared_features,
     read_prepared_feature_payload,
+    training_meta_sample_ids,
     validate_operation_plan,
 )
 from ser._internal.models.training_readiness import TrainingMode
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser.config import AppConfig, FeatureFlags
+from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
-type DatasetSplit = tuple[np.ndarray, np.ndarray, list[str], list[str]]
 
 
 def validate_fast_feature_contract(
@@ -61,22 +68,6 @@ class TrainingEvaluationLike(Protocol):
     def ser_metrics(self) -> dict[str, object]: ...
 
 
-class PersistedArtifactsLike(Protocol):
-    """Minimal persisted-artifact contract used by fast training helpers."""
-
-    @property
-    def pickle_path(self) -> Path: ...
-
-    @property
-    def secure_path(self) -> Path | None: ...
-
-
-class LoadDataFn(Protocol):
-    """Callable contract for dataset loading with explicit test-size selector."""
-
-    def __call__(self, *, test_size: float) -> DatasetSplit | None: ...
-
-
 class EvaluateTrainingPredictionsFn(Protocol):
     """Callable contract for training evaluation from true/pred labels."""
 
@@ -94,17 +85,6 @@ class EnsureDatasetConsentsFn(Protocol):
     def __call__(self, *, utterances: list[Utterance]) -> None: ...
 
 
-class PersistModelArtifactsFn(Protocol):
-    """Callable contract for model artifact persistence."""
-
-    def __call__(
-        self,
-        *,
-        model: EmotionClassifier,
-        artifact: dict[str, object],
-    ) -> PersistedArtifactsLike: ...
-
-
 class PersistTrainingReportFn(Protocol):
     """Callable contract for training-report persistence."""
 
@@ -119,18 +99,76 @@ class FastTrainingHooks:
     settings: AppConfig
     load_utterances: Callable[[], Sequence[Utterance] | None]
     ensure_dataset_consents_for_training: EnsureDatasetConsentsFn
-    load_data: LoadDataFn
     create_classifier: Callable[[], EmotionClassifier]
     evaluate_training_predictions: EvaluateTrainingPredictionsFn
     build_provenance_metadata: Callable[..., dict[str, object]]
-    build_model_artifact: Callable[..., dict[str, object]]
-    extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]]
-    persist_model_artifacts: PersistModelArtifactsFn
+    persist_fast_model: Callable[..., dict[str, object]]
     build_training_report: Callable[..., dict[str, object]]
     persist_training_report: PersistTrainingReportFn
     default_backend_id: str
     default_profile_id: str
     load_checked_data: Callable[[Sequence[Utterance]], CheckedFastData | None] | None = None
+
+
+_DATASET_LICENCE_CLASSES: dict[str, LicenceClass] = {
+    "open": "open",
+    "share_alike": "open",
+    "noncommercial": "non-commercial",
+    "research_only": "research-only",
+    "academic_only": "academic-only",
+}
+
+
+def _training_licences(utterances: Sequence[Utterance]) -> tuple[LicenceRecord, ...]:
+    licences: dict[str, LicenceRecord] = {}
+    for sample in utterances:
+        descriptor = SUPPORTED_DATASETS.get(sample.corpus)
+        licence = sample.dataset_license_id
+        source = sample.source_url
+        policy = sample.dataset_policy_id
+        if descriptor is not None:
+            if (licence and licence.casefold() != descriptor.license_id.casefold()) or (
+                policy and policy != descriptor.policy_id
+            ):
+                raise ValueError("Fast training dataset licence conflicts with the catalogue.")
+            licence = licence or descriptor.license_id
+            source = source or descriptor.source_url
+            policy = policy or descriptor.policy_id
+        licence_class = _DATASET_LICENCE_CLASSES.get(policy or "")
+        if not (licence and source and licence_class):
+            raise ValueError(
+                "Fast training requires a licence, policy and source for each dataset."
+            )
+        record = LicenceRecord(sample.corpus, licence, licence_class, source)
+        if licences.setdefault(sample.corpus, record) != record:
+            raise ValueError("Fast training dataset licence records conflict.")
+    if not licences:
+        raise ValueError("Fast training requires dataset licence records.")
+    return tuple(licences[name] for name in sorted(licences))
+
+
+def persist_fast_model(
+    model: EmotionClassifier,
+    *,
+    path: Path,
+    model_revision: str,
+    feature_flags: FeatureFlags,
+    fit_utterances: Sequence[Utterance],
+    split_ledger_digest: str,
+) -> dict[str, object]:
+    """Write fitted fast weights and the training feature and data contract."""
+    data = encode_model(
+        model,
+        model_id=model_revision,
+        training_audio=TrainingAudioForm(CANONICAL_SAMPLE_RATE, 1, True),
+        enabled_features=tuple(name for name, enabled in asdict(feature_flags).items() if enabled),
+        datasets=_training_licences(fit_utterances),
+        split_ledger_digest=split_ledger_digest,
+        ser_version=__version__,
+    )
+    manifest = verify_artifact(data).manifest
+    atomic_write_bytes(path, data)
+    return manifest
 
 
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
@@ -161,6 +199,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         validate_fast_feature_contract(payload.metadata, settings.feature_flags)
         x_train, x_test = payload.x_train, payload.x_test
         y_train, y_test = payload.y_train, payload.y_test
+        train_ids = training_meta_sample_ids(
+            [row for row in plan.window_ledger if row.get("partition") == "train"]
+        )
     else:
         checked_loader = hooks.load_checked_data
         if checked_loader is None:
@@ -175,7 +216,12 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             hooks.logger.error("Dataset not loaded. Please load the dataset first.")
             raise RuntimeError("Dataset not loaded. Please load the dataset first.")
         (x_train, x_test, y_train, y_test), train_ids, test_ids = data
-    inventory = list(state.utterances or utterances_for_consent)
+    excluded = {record.sample_id for record in state.quarantine_records}
+    inventory = [
+        item
+        for item in (state.utterances or utterances_for_consent)
+        if item.sample_id not in excluded
+    ]
     partitions: dict[str, list[Utterance]]
     if state.readiness is not None:
         train, dev, test, _ = split_utterances_three_way(
@@ -211,13 +257,12 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         )
         return
     if plan is None and state.readiness is not None and state.utterances:
-        from ser._internal.models.training_orchestration import canonical_train_rows  # noqa: TID251
-
-        x_train, y_train = canonical_train_rows(
+        x_train, y_train, train_ids, _ = canonical_train_partition(
             settings=settings,
             x_train=np.asarray(x_train, dtype=np.float64),
             y_train=y_train,
-            train_sample_ids=train_ids,
+            train_metadata=train_ids,
+            sample_id=lambda sample_id: sample_id,
         )
     model = hooks.create_classifier()
     hooks.logger.info(msg="Dataset loaded successfully.")
@@ -240,20 +285,17 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         **provenance,
         "training_robustness": build_training_robustness_provenance(),
     }
-    artifact = hooks.build_model_artifact(
-        model=model,
-        feature_vector_size=int(x_train.shape[1]),
-        training_samples=int(x_train.shape[0]),
-        labels=y_train,
-        provenance=provenance,
+    model_path = settings.models.model_file
+    fitted_ids = set(train_ids)
+    artifact_metadata = hooks.persist_fast_model(
+        model,
+        path=model_path,
         model_revision=revision,
+        feature_flags=settings.feature_flags,
+        fit_utterances=[item for item in partitions["train"] if item.sample_id in fitted_ids],
         split_ledger_digest=split_digest,
     )
-    artifact_metadata = hooks.extract_artifact_metadata(artifact)
-    persisted_artifacts = hooks.persist_model_artifacts(model=model, artifact=artifact)
-    hooks.logger.info(msg=f"Model saved to {persisted_artifacts.pickle_path}")
-    if persisted_artifacts.secure_path is not None:
-        hooks.logger.info(msg=f"Secure model saved to {persisted_artifacts.secure_path}")
+    hooks.logger.info("Model saved (safe).")
 
     report_provenance = {
         **provenance,
@@ -267,7 +309,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         test_samples=int(x_test.shape[0]),
         feature_vector_size=int(x_train.shape[1]),
         labels=[*y_train, *y_test],
-        artifacts=persisted_artifacts,
+        artifacts=model_path,
         artifact_metadata=artifact_metadata,
         provenance=report_provenance,
         data_controls={

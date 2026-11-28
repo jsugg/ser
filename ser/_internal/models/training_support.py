@@ -32,6 +32,7 @@ from ser._internal.models.artifact_persistence import (
     persist_model_artifacts_for_settings,
     read_training_report_feature_size,
 )
+from ser._internal.models.artifact_safe import VERSION as SAFE_ARTIFACT_VERSION
 from ser._internal.models.dataset_controls import (
     build_dataset_controls_for_settings,
 )
@@ -115,7 +116,7 @@ def build_training_report(
     test_samples: int,
     feature_vector_size: int,
     labels: list[str],
-    artifacts: PersistedArtifacts,
+    artifacts: PersistedArtifacts | Path,
     artifact_metadata: dict[str, object],
     data_controls: dict[str, object] | None = None,
     provenance: dict[str, object] | None = None,
@@ -126,7 +127,9 @@ def build_training_report(
 
     return build_training_report_for_settings(
         read_settings=lambda: settings,
-        artifact_version=MODEL_ARTIFACT_VERSION,
+        artifact_version=(
+            SAFE_ARTIFACT_VERSION if isinstance(artifacts, Path) else MODEL_ARTIFACT_VERSION
+        ),
         artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
         globber=globber,
         accuracy=accuracy,
