@@ -1,0 +1,350 @@
+"""Replay from archived predictions is byte-identical and leaks no machine detail."""
+
+from __future__ import annotations
+
+import getpass
+import json
+import re
+import socket
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.suites.unit.bench import _runs
+from tests.suites.unit.bench import _synthetic_bundle as synth
+from tests.suites.unit.bench._pending import PENDING
+
+from ser._internal.bench.designation import PlanRef
+from ser._internal.bench.errors import (
+    EnvironmentMismatchError,
+    OutputExistsError,
+    RunIntegrityError,
+)
+from ser._internal.bench.render import render_markdown
+from ser._internal.bench.replay import compare_runs, replay_run, scoring_code_sha256
+from ser._internal.bench.schemas import validate
+
+TIMESTAMP = re.compile(rb"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+
+
+def _archived(
+    tmp_path: Path, spec: synth.BundleSpec, **options: Any
+) -> tuple[synth.WrittenBundle, Path]:
+    bundle = synth.write_bundle(spec, tmp_path / "bundle")
+    run_dir = tmp_path / "run"
+    _runs.write_run_dir(bundle, run_dir, **options)
+    return bundle, run_dir
+
+
+def _report(path: Path) -> dict[str, Any]:
+    return json.loads((path / "report.json").read_bytes())  # type: ignore[no-any-return]
+
+
+def _dataset(report: dict[str, Any], dataset: str) -> dict[str, Any]:
+    return next(d for d in report["datasets"] if d["id"] == dataset)
+
+
+@PENDING
+def test_two_replays_write_identical_bytes(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    first = replay_run(bundle.root, run_dir, tmp_path / "a")
+    second = replay_run(bundle.root, run_dir, tmp_path / "b")
+    a, b = _runs.tree(tmp_path / "a"), _runs.tree(tmp_path / "b")
+    assert sorted(a) == ["replay.json", "report.json", "report.md"]
+    assert a == b
+    assert first.report_sha256 == second.report_sha256 == synth.sha256_hex(a["report.json"])
+    assert a["replay.json"] == (run_dir / "replay.json").read_bytes()
+    assert a["report.md"].decode("utf-8") == render_markdown(json.loads(a["report.json"]))
+    validate("ser.bench.report/v1", json.loads(a["report.json"]))
+
+
+@PENDING
+def test_outputs_hold_no_time_host_user_or_path(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    forbidden = [
+        str(tmp_path).encode(),
+        str(Path.home()).encode(),
+        f"/{getpass.getuser()}/".encode(),
+    ]
+    host = socket.gethostname()
+    if len(host) > 3:
+        forbidden.append(host.encode())
+    for name, data in _runs.tree(tmp_path / "out").items():
+        for text in forbidden:
+            assert text not in data, name
+        assert TIMESTAMP.search(data) is None, name
+        for key in (b'"duration', b'"elapsed', b'"timing', b'"created', b'"hostname'):
+            assert key not in data, name
+
+
+@PENDING
+def test_a_changed_archive_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    archive = run_dir / "predictions" / "model.jsonl"
+    archive.write_bytes(archive.read_bytes().replace(b'"0.55"', b'"0.56"', 1))
+    with pytest.raises(RunIntegrityError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@PENDING
+def test_an_existing_output_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    (tmp_path / "out").mkdir()
+    with pytest.raises(OutputExistsError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+
+
+@PENDING
+def test_a_dataset_without_speaker_identity_reports_row_units_and_nulls(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.no_speaker_spec())
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    report = json.loads((tmp_path / "out" / "report.json").read_bytes())
+    gamma = next(d for d in report["datasets"] if d["id"] == "synth-gamma")
+    assert (gamma["role"], gamma["resampling_unit"], gamma["n_units"], gamma["n_speakers"]) == (
+        "test_only",
+        "row",
+        4,
+        None,
+    )
+    assert gamma["flags"] == ["ci_utterance_unit", "underpowered"]
+    assert gamma["results"]["majority"]["flags"] == ["majority_from_test"]
+    chance = gamma["results"]["chance"]
+    assert (
+        chance["ece"],
+        chance["confusion"],
+        chance["ece_bins"],
+        chance["n_failed"],
+        chance["coverage"],
+    ) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert chance["intervals"] == {"uar": None, "macro_f1": None, "ece": None}
+
+
+@PENDING
+def test_replay_reads_inventories_from_the_run_not_from_the_card_paths(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec(), inventories=True)
+    assert not (tmp_path / "synth-candidate.inventory.jsonl").exists()
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    report = _report(tmp_path / "out")
+    inventory = (run_dir / "inputs/model-inventory.jsonl").read_bytes()
+    assert report["model"]["training_inventory_sha256"] == synth.sha256_hex(inventory)
+    assert (tmp_path / "out" / "replay.json").read_bytes() == (run_dir / "replay.json").read_bytes()
+
+
+@PENDING
+def test_a_consistently_rehashed_archive_missing_a_row_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    archive = run_dir / "predictions" / "model.jsonl"
+    lines = archive.read_bytes().splitlines(keepends=True)
+    header = json.loads(lines[0])
+    header["rows"] -= 1
+    archive.write_bytes(synth.dumps_line(header) + b"".join(lines[1:-1]))
+    _runs.rebind(run_dir)
+    with pytest.raises(RunIntegrityError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@PENDING
+def test_an_extra_bound_file_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    (run_dir / "inputs" / "notes.txt").write_bytes(b"x\n")
+    _runs.rebind(run_dir)
+    with pytest.raises(RunIntegrityError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+
+
+@PENDING
+def test_bound_files_out_of_name_order_are_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    replay["files"].reverse()
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+    with pytest.raises(RunIntegrityError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+
+
+@PENDING
+def test_another_numpy_version_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    replay["observation_code"]["numpy_version"] = "0.0.1"
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+    with pytest.raises(EnvironmentMismatchError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+
+
+@PENDING
+def test_the_scoring_code_identity_is_the_digest_of_the_package_files() -> None:
+    assert scoring_code_sha256() == _runs.scoring_code_sha256()
+
+
+@PENDING
+def test_another_scoring_code_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    assert replay["observation_code"]["ser_version"] == _runs.CODE["ser_version"]
+    replay["scoring_code_sha256"] = "0" * 64
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+    with pytest.raises(EnvironmentMismatchError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def _reported_run(tmp_path: Path, bundle: synth.WrittenBundle, name: str) -> Path:
+    """An archived run with the report files its replay writes, as ``run`` leaves it."""
+    run_dir = tmp_path / name
+    _runs.write_run_dir(bundle, run_dir)
+    replay_run(bundle.root, run_dir, tmp_path / f"{name}-replayed")
+    for file in ("report.json", "report.md"):
+        (run_dir / file).write_bytes((tmp_path / f"{name}-replayed" / file).read_bytes())
+    return run_dir
+
+
+def _logged(tmp_path: Path, runs: list[Path]) -> tuple[_runs.PlanRepository, PlanRef]:
+    """A repository whose run log holds the line of each of ``runs`` (decision 10)."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    return repo, repo.commit_log([_runs.run_log_line(r) for r in runs], parent=repo.scoring)
+
+
+@PENDING
+def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    runs = {side: _reported_run(tmp_path, bundle, side) for side in ("a", "b")}
+    repo, log = _logged(tmp_path, list(runs.values()))
+    compare_runs(
+        bundle.root,
+        runs["a"],
+        runs["b"],
+        "reference",
+        tmp_path / "cmp",
+        run_log=log,
+        repository=repo.repository,
+    )
+    comparison = json.loads((tmp_path / "cmp" / "comparison.json").read_bytes())
+    held = _runs.blob_bytes(repo.root, log)
+    assert (
+        comparison["run_log_commit"],
+        comparison["run_log_path"],
+        comparison["run_log_sha256"],
+    ) == (log.commit, log.path, synth.sha256_hex(held))
+    expected = {}
+    for side, run_dir in runs.items():
+        bound = json.loads((run_dir / "replay.json").read_bytes())["files"]
+        for name in [f["name"] for f in bound] + ["replay.json", "report.json"]:
+            expected[f"{side}/{name}"] = synth.sha256_hex((run_dir / name).read_bytes())
+    assert [f["name"] for f in comparison["files"]] == sorted(expected)
+    assert {f["name"]: f["sha256"] for f in comparison["files"]} == expected
+
+
+@PENDING
+def test_a_comparison_of_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    run_a, run_b = (_reported_run(tmp_path, bundle, side) for side in ("a", "b"))
+    report = json.loads((run_a / "report.json").read_bytes())
+    report["acceptance"]["accepted"] = not report["acceptance"]["accepted"]
+    (run_a / "report.json").write_bytes(synth.dumps_document(report))
+    repo, log = _logged(tmp_path, [run_a, run_b])
+    with pytest.raises(RunIntegrityError):
+        compare_runs(
+            bundle.root,
+            run_a,
+            run_b,
+            "reference",
+            tmp_path / "cmp",
+            run_log=log,
+            repository=repo.repository,
+        )
+    assert not (tmp_path / "cmp").exists()
+
+
+@PENDING
+def test_a_changed_and_rebound_prediction_changes_exactly_its_cell(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay_run(bundle.root, run_dir, tmp_path / "before")
+    archive = run_dir / "predictions" / "model.jsonl"
+    lines = archive.read_bytes().splitlines(keepends=True)
+    rows = [json.loads(line) for line in lines[1:]]
+    index, row = next(
+        (i, r) for i, r in enumerate(rows) if r["dataset"] == "synth-alpha" and r["probabilities"]
+    )
+    truth = bundle.row(row["sample_id"]).label
+    scored = sorted(
+        {r.label or "" for r in _runs.scored_rows(bundle) if r.dataset == "synth-alpha"}
+    )
+    assert truth in scored and len(scored) == 2
+    old_top = min(scored, key=lambda k: (-Fraction(row["probabilities"][k]), k))
+    new_top = next(label for label in scored if label != old_top)
+    row["probabilities"] = {k: "0.55" if k == new_top else "0.15" for k in synth.SYNTH_LABELS}
+    rows[index] = row
+    archive.write_bytes(lines[0] + b"".join(synth.dumps_line(r) for r in rows))
+    _runs.rebind(run_dir)
+    replay_run(bundle.root, run_dir, tmp_path / "after")
+    before = _dataset(_report(tmp_path / "before"), "synth-alpha")["results"]["model"]["confusion"]
+    after = _dataset(_report(tmp_path / "after"), "synth-alpha")["results"]["model"]["confusion"]
+    columns = before["columns"]
+    assert after["columns"] == columns
+    changes = {
+        (b["label"], columns[j]): a["counts"][j] - b["counts"][j]
+        for b, a in zip(before["rows"], after["rows"], strict=True)
+        for j in range(len(columns))
+        if a["counts"][j] != b["counts"][j]
+    }
+    assert changes == {(truth, old_top): -1, (truth, new_top): 1}
+
+
+@PENDING
+def test_a_dataset_with_every_row_excluded_has_the_n_0_null_shape(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.too_few_groups_spec())
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    report = _report(tmp_path / "out")
+    delta = _dataset(report, "synth-delta")
+    assert "degenerate_label_set" in delta["flags"]
+    assert (delta["n_units"], delta["n_speakers"], delta["reference_labels"]) == (0, 0, [])
+    en = next(x for x in report["languages"] if x["language"] == "en")
+    assert en["required_datasets"] == ["synth-alpha"]
+    model = delta["results"]["model"]
+    assert (model["n_rows"], model["per_class"], model["confusion"], model["ece_bins"]) == (
+        0,
+        [],
+        None,
+        None,
+    )
+    for key in ("uar", "macro_f1", "accuracy", "ece", "coverage", "mean_out_of_set_mass"):
+        assert model[key] is None, key
+    assert model["intervals"] == {"uar": None, "macro_f1": None, "ece": None}
+
+
+@PENDING
+def test_a_model_with_one_scored_label_is_descriptive_only(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(
+        tmp_path, synth.clean_spec(), model_labels=["angry"], model_label_set_id="synth-1-v1"
+    )
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    report = _report(tmp_path / "out")
+    alpha = _dataset(report, "synth-alpha")
+    assert "degenerate_label_set" not in alpha["flags"]
+    assert alpha["results"]["model"]["scored_labels"] == ["angry"]
+    assert alpha["results"]["model"]["rows_label_not_in_model"] == 1
+    assert "degenerate_label_set" in alpha["results"]["model"]["flags"]
+    en = next(x for x in report["languages"] if x["language"] == "en")
+    assert en["required_datasets"] == ["synth-alpha"]
+
+
+@PENDING
+def test_majority_comes_from_train_rows_where_the_dataset_has_them(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    report = _report(tmp_path / "out")
+    assert (
+        "majority_from_test" not in _dataset(report, "synth-alpha")["results"]["majority"]["flags"]
+    )
+    assert _dataset(report, "synth-beta")["results"]["majority"]["flags"] == ["majority_from_test"]

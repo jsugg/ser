@@ -1,0 +1,12 @@
+{
+  "dataset": "toy",
+  "error": null,
+  "outcome": "returned",
+  "probabilities": {
+    "angry": "0.95",
+    "happy": "0.03",
+    "neutral": "0.02"
+  },
+  "sample_id": "synth-alpha:s01/take-1.wav",
+  "status": "ok"
+}

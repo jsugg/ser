@@ -1,0 +1,55 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.cost-evidence/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "candidates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          },
+          "model_file_bytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "p95_seconds_per_audio_second": {
+            "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{6}$",
+            "type": "string"
+          },
+          "peak_memory_bytes": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "artifact_sha256",
+          "p95_seconds_per_audio_second",
+          "peak_memory_bytes",
+          "model_file_bytes"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "machine_class": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "schema": {
+      "const": "ser.bench.cost-evidence/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "machine_class",
+    "candidates"
+  ],
+  "title": "Cost evidence (protocol 10.3)",
+  "type": "object"
+}
