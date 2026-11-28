@@ -325,6 +325,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Python
+        id: core-python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -333,7 +334,14 @@ jobs:
         run: python -m pip install --upgrade pip uv
 
       - name: Check the core install from the built wheel
-        run: ./scripts/workflows/check_core_install.sh ${{ matrix.python-version }}
+        run: ./scripts/workflows/check_core_install.sh "${{ steps.core-python.outputs.python-path }}"
+
+      # Open defect: with NumPy 2 the first spectral-contrast feature bands differ from
+      # the locked NumPy 1.26 environment, so scores drift. Remove continue-on-error
+      # once that is fixed.
+      - name: Compare scores with the locked environment (allowed to fail, NumPy 2 drift)
+        continue-on-error: true
+        run: ./scripts/workflows/check_core_install.sh --reference "${{ steps.core-python.outputs.python-path }}"
 
   required-ci:
     runs-on: ubuntu-latest

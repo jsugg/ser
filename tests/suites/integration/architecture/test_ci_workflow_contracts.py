@@ -226,13 +226,35 @@ def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Pat
     assert matrix == {"python-version": ["3.12", "3.13"]}
 
     setup_python = _step_by_name(core_install, "Set up Python")
+    assert setup_python["id"] == "core-python"
     assert _as_mapping(setup_python["with"], context="Set up Python with") == {
         "python-version": "${{ matrix.python-version }}"
     }
+    python_path = '"${{ steps.core-python.outputs.python-path }}"'
     check = _step_by_name(core_install, "Check the core install from the built wheel")
-    assert str(check["run"]).strip() == (
-        "./scripts/workflows/check_core_install.sh ${{ matrix.python-version }}"
+    assert str(check["run"]).strip() == f"./scripts/workflows/check_core_install.sh {python_path}"
+    reference = _step_by_name(
+        core_install, "Compare scores with the locked environment (allowed to fail, NumPy 2 drift)"
     )
+    assert str(reference["run"]).strip() == (
+        f"./scripts/workflows/check_core_install.sh --reference {python_path}"
+    )
+
+
+def test_only_the_reference_comparison_is_allowed_to_fail(repo_root: Path) -> None:
+    """The NumPy 2 drift allowance must not spread to the job or to other steps."""
+    allowed = []
+    for job_id, job in _jobs(_workflow(repo_root, "ci.yml")).items():
+        job_mapping = _as_mapping(job, context=f"job {job_id}")
+        if "continue-on-error" in job_mapping:
+            allowed.append(job_id)
+        for step in _steps(job_mapping) if "steps" in job_mapping else []:
+            if "continue-on-error" in step:
+                allowed.append(f"{job_id}:{step.get('name')}:{step['continue-on-error']}")
+    assert allowed == [
+        "core-install:Compare scores with the locked environment"
+        " (allowed to fail, NumPy 2 drift):true"
+    ]
 
 
 def test_ci_visibility_and_lock_controls_are_wired(repo_root: Path) -> None:
