@@ -175,14 +175,52 @@ class Write:
     paths: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Measurement:
+    """Coverage measurement in one observed process, from its probe's ``MEASURED`` line."""
+
+    pid: int
+    host: str
+    data_file: str
+
+    def owns(self, write: Write) -> bool:
+        """Whether ``write`` is the measurement's own: the creation of exactly its data
+        file's directory, or a removal or rename of the data file or of this process's
+        per-process data file, named as coverage names it."""
+        if write.event == "os.mkdir":
+            return write.paths == (os.path.dirname(self.data_file),)
+        if write.event in ("os.remove", "os.rename"):
+            return bool(write.paths) and all(map(self._is_data_file, write.paths))
+        return False
+
+    def _is_data_file(self, path: str) -> bool:
+        own = re.escape(f"{self.data_file}.{self.host}.pid{self.pid}.X")
+        return path == self.data_file or (
+            re.fullmatch(own + r"[A-Za-z0-9]{6}x(\.H[A-Za-z0-9]{10}h)?", path) is not None
+        )
+
+
+def measurement(probe_text: str, pid: int) -> Measurement | None:
+    lines = probe_lines(probe_text, "MEASURED", pid)
+    if not lines:
+        return None
+    _, _, host, data_file = lines[0].split(" ", 3)
+    return Measurement(pid, host, ast.literal_eval(data_file))
+
+
 def writes(probe_text: str, pid: int, *, kind: str = "VIOLATION") -> list[Write]:
+    """The writes and network use the probe recorded for ``pid``; when coverage
+    measurement was active in that process, without the measurement's own writes."""
+    measured = measurement(probe_text, pid)
     found: list[Write] = []
     for line in probe_lines(probe_text, kind, pid):
         _, _, ns, event, target = line.split(" ", 4)
         value = None if target == "-" else ast.literal_eval(target)
         values = value if isinstance(value, tuple) else (value,)
         paths = tuple(os.fsdecode(v) for v in values if isinstance(v, (str, bytes)))
-        found.append(Write(int(ns), event, paths))
+        write = Write(int(ns), event, paths)
+        if measured is None or not measured.owns(write):
+            found.append(write)
     return found
 
 

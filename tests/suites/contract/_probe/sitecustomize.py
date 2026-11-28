@@ -15,7 +15,11 @@ one line per observation, ``KIND PID ...``:
   (``module:name``), once per deserialisation of a legacy model of that class;
 - ``DECODE``: ``json.loads`` given the weights payload whose SHA-256 is
   ``SER_CONTRACT_COUNT_PAYLOAD``, once per deserialisation of a data-only model;
-- ``AUDIT``: an audit event of the suite's own stand-ins (``ser.contract.*``).
+- ``AUDIT``: an audit event of the suite's own stand-ins (``ser.contract.*``);
+- ``MEASURED PID HOST DATA_FILE``: coverage measurement is active in this process
+  (``coverage.Coverage.current()`` returns a started instance; ``DATA_FILE`` is its
+  ``config.data_file``, ``HOST`` the host name as coverage puts it in its file names),
+  reported once, at the first audit event after it started.
 
 With ``SER_CONTRACT_DENY_WRITES=1`` every file write is also refused with
 ``EACCES``, as on a read-only file system. The probe file is opened before the
@@ -30,6 +34,7 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import stat
 import sys
 import time
@@ -63,7 +68,20 @@ def _install(probe_path: str) -> None:
         if _DENY_WRITES:
             raise PermissionError(errno.EACCES, "denied by the contract probe", target)
 
+    measured: list[bool] = []
+
+    def report_measurement() -> None:
+        current = getattr(getattr(sys.modules["coverage"], "Coverage", None), "current", None)
+        started = current() if callable(current) else None
+        if started is not None:
+            measured.append(True)
+            host = socket.gethostname().replace(".", "_")
+            data_file = getattr(getattr(started, "config", None), "data_file", None)
+            sink.write(f"MEASURED {pid} {host} {data_file!r}\n")
+
     def audit(event: str, args: tuple[object, ...]) -> None:
+        if not measured and "coverage" in sys.modules:
+            report_measurement()
         if event == "open":
             path, mode, flags = args
             if isinstance(path, int):
