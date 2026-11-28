@@ -198,9 +198,8 @@ def test_an_absent_true_label_leaves_uar_and_k() -> None:
 def test_seed_and_interpolation_points_of_12_5() -> None:
     assert bootstrap_seed("toy") == toy.SEED
     indices = draw_indices("toy", 4)
-    expected = np.random.Generator(np.random.PCG64(toy.SEED)).integers(
-        0, 4, size=(10_000, 4), dtype=np.int64
-    )
+    rng = np.random.Generator(np.random.PCG64(toy.SEED))
+    expected = np.stack([rng.integers(0, 4, size=4, dtype=np.int64) for _ in range(10_000)])
     assert indices.dtype == np.int64
     assert np.array_equal(indices, expected)
     values = [Fraction(i) for i in range(10_000)]

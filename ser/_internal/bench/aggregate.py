@@ -19,6 +19,7 @@ from ser._internal.bench.contracts import (
     ResamplingUnit,
     SplitLedgerEntry,
 )
+from ser._internal.bench.errors import BundleError
 from ser._internal.bench.scoring import scored_labels
 
 _DESCRIPTIVE_ONLY: Final = frozenset(
@@ -59,14 +60,16 @@ def resampling_units(bundle: LoadedBundle, dataset: str) -> tuple[tuple[str, ...
     """The fixed draw population of protocol 8.3, the same for every model.
 
     One unit per speaker group (or per row without speaker identity) of every
-    ``split == "test"`` ledger row of ``dataset``, whatever its label: a unit whose rows
-    all have a null label or a label outside a model's ``K`` stays in the population.
+    ``split == "test"`` ledger row of ``dataset``. A null label in the test split is
+    invalid; a unit with labels outside a model's ``K`` stays in the population.
     Each unit is its ``sample_id`` values in code-point order; units are in code-point
     order of group id (or of ``sample_id`` for row units). Filtering by ``K`` happens
     inside each drawn unit; a resample whose drawn units hold no row of ``K`` has no
     value and makes the interval ``ci_undefined``.
     """
-    rows = _test_rows(bundle, {dataset})
+    rows = tuple(_test_rows(bundle, {dataset}))
+    if any(row["label"] is None for row in rows):
+        raise BundleError("bundle_invalid", "L8", "label_not_scored") from None
     if resampling_unit(bundle, dataset) == "row":
         return tuple((sample_id,) for sample_id in sorted(row["sample_id"] for row in rows))
     groups: defaultdict[str, list[str]] = defaultdict(list)
@@ -126,18 +129,21 @@ def required_datasets(
     )
 
 
-def language_interval_block(bundle: LoadedBundle, datasets: Sequence[str]) -> LanguageFlag | None:
-    """``ci_unavailable_shared_groups`` if a group is in two datasets' test partitions,
-    else ``ci_mixed_units`` if units mix, else ``None``."""
+def language_interval_block(
+    bundle: LoadedBundle, datasets: Sequence[str]
+) -> tuple[LanguageFlag, ...]:
+    """All reasons the language intervals are null under 8.4, in code-point order."""
+    flags: list[LanguageFlag] = []
+    if len({resampling_unit(bundle, dataset) for dataset in datasets}) > 1:
+        flags.append("ci_mixed_units")
     seen: dict[str, str] = {}
     for row in _test_rows(bundle, set(datasets)):
         group = row["speaker_group"]
         dataset = row["dataset"]
         if group is not None and seen.setdefault(group, dataset) != dataset:
-            return "ci_unavailable_shared_groups"
-    if len({resampling_unit(bundle, dataset) for dataset in datasets}) > 1:
-        return "ci_mixed_units"
-    return None
+            flags.append("ci_unavailable_shared_groups")
+            break
+    return tuple(flags)
 
 
 def mean_or_none(values: Sequence[Fraction | None]) -> Fraction | None:

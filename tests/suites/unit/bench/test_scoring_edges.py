@@ -54,6 +54,14 @@ def test_a_sum_within_the_tolerance_is_valid() -> None:
     assert score.prediction == "angry"
 
 
+def test_argmax_tie_uses_first_label_in_code_point_order() -> None:
+    observed = _row({"happy": "0.4", "angry": "0.4", "neutral": "0.2"})
+    labels = ("happy", "angry", "neutral")
+    assert score_row("angry", observed, labels, labels) == RowScore(
+        "angry", "angry", Fraction(2, 5), Fraction(0)
+    )
+
+
 def test_exact_tolerance_boundary_and_out_of_set_mass() -> None:
     score = score_row(
         "angry",
@@ -88,7 +96,8 @@ def test_a_label_the_comparator_cannot_predict_counts_as_zero() -> None:
 
 
 def test_a_status_other_than_ok_is_a_failed_row() -> None:
-    assert score_row("angry", _row(None, status="timeout"), LABELS, LABELS).prediction is None
+    observed = _row({"angry": "0.5", "happy": "0.3", "neutral": "0.2"}, status="timeout")
+    assert score_row("angry", observed, LABELS, LABELS) == RowScore("angry", None, None, None)
 
 
 def test_every_row_failed_gives_coverage_zero_and_no_ece() -> None:
