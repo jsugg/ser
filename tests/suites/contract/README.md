@@ -6,9 +6,11 @@ checks of brief T8-3. Audio is generated (tones, noise, silence, a voiced mix) a
 tiny stand-ins fitted on random vectors. No test uses real speech, a dataset or the network.
 
 Run it with `make test-contract`. It prints the measured numbers and the slowest tests. No test
-asserts a wall-clock figure that depends on how busy the machine is: the suite's own run time and
-the 20 s first call are measured, not enforced, in shared runs (the 20 s check is a release check,
-run only by the release target on reserved cores). Measured runs are listed at the end.
+in it asserts a wall-clock figure that depends on how busy the machine is: the suite's own run time
+and the 20 s first call are measured, not enforced, in shared runs. Both belong to the release run
+on reserved cores: the 20 s check is a release check, run only by the release target, and the
+whole-suite time budget is to be enforced there, not here; the release target does not enforce it
+yet. The measured time is at the end.
 
 ## Release gate
 
@@ -31,8 +33,11 @@ check and every test function found by parsing the suite's files has a passing r
 run that never reached the end of a session (`--help`, a crash, the plugin switched off) leaves no
 file and fails.
 
-So the gate fails today: the release checks are skipped outside the target or until the change
-each one names lands, and the strict xfails below are not passes. `test_release_gate.py` runs the
+So the gate fails today: `make test-release-gate` exits 2 while the three release checks below
+that wait for another brief (U1 clean install, U7 p95, U8 release default model) are pending, and
+the two strict U5 xfails under "Product defects" also block a release, because an xfail is not a
+pass; the target names each of the five. The release checks are skipped outside the target or
+until the change each one names lands. `test_release_gate.py` runs the
 plugin on suites of its own with each evasion, runs the real target from this repository's
 Makefile on a stand-in project for every route the review of round 3 found (`--help`, the plugin
 switched off, a narrowed selection, `python_functions` overridden, `--runxfail`, a plugin or an
@@ -59,7 +64,8 @@ checks the imports of every module here and of the two unit-suite helpers it reu
 
 `_safe_model.py` writes the data-only model files from ADR 0004 without SER: the framing, the
 manifest and the weights of a small perceptron fitted with scikit-learn. ADR 0004 does not give the
-width of each handcrafted feature group, so the writer holds them.
+width of each handcrafted feature group, so the writer holds them. It also writes the two policy
+extensions of ADR 0004, `confidence_floor` and `proven_language_set`, each named in `required`.
 
 `_model_files.py` is the one module that uses private code. It writes legacy pickles in SER's
 private envelope, which has no public writer, for what only a legacy file shows: refusal without
@@ -114,6 +120,11 @@ defect, so each fails loudly once the change fixing it lands and the marker must
 | `test_u05_quiet_offline.py::test_a_first_inline_analysis_writes_nothing` | an inline analyser writes the compile cache during its first analysis |
 | `test_u05_quiet_offline.py::test_with_no_writable_compile_cache_a_worker_becomes_ready` | with no writable compile cache a worker does not become ready |
 
+Each expected exception is a class of the test module, raised by the test body only after its
+own assertions (for the worker: some write was refused, and only compile cache writes were). A
+failure anywhere else, such as the shared worker's setup, is reported as an error, not as the
+expected failure.
+
 ## Notes on single lines
 
 - U4: `near_tie()` is a 0.9 s noise-to-voice mix, rebuilt from its recipe and checked by its
@@ -146,49 +157,31 @@ defect, so each fails loudly once the change fixing it lands and the marker must
 |---|---|---|---|
 | U1 | SER installs without a GPU into a clean Python 3.12 environment, and `import ser` takes under 2 s. | `test_u01_import.py` | Import: proven, wall time in a fresh interpreter with GPUs hidden, no GPU stack loaded. Clean install: release check, waits for brief T8-2. |
 | U2 | A WAV path and an in-memory array are both accepted, and 8, 16, 44.1 and 48 kHz versions of a clip give the same top label and probabilities within 0.05. | `test_u02_inputs_and_rates.py` | Proven for `fast` only. At every rate the record gives the source duration and rate, frames covering it, and the reference's top label. Also covers `str` paths, 16-bit PCM, stereo and the language hints `en`, `es`, `pt` and none. |
-| U3 | Every record validates against `ser.utterance/v1`, probabilities sum to 1 ± 1e-6, and every identity field is present. | `test_u03_record_schema.py` | Proven for `fast` only, on `ok`, `silent`, `too_short` and `unreadable` records. The schema is requested by its literal id; scored records carry the documented 3 s windows, 1 s apart, over the whole duration. |
+| U3 | Every record validates against `ser.utterance/v2`, probabilities sum to 1 ± 1e-6, and every identity field and both policy fields (`confidence_floor`, `proven_language_set_id`) are present. | `test_u03_record_schema.py`, `test_u03_reading_policy.py` | Proven for `fast` only, on `ok`, `silent`, `too_short` and `unreadable` records. Schemas are requested by their literal ids; scored records carry the documented 3 s windows, 1 s apart, over the whole duration. The v1 schema is still served, closed, and refuses every v2 record. Policy, with stand-ins declaring a floor, a proven-language set or both: `low_confidence` and `language_unproven` records with no verdict and the withheld scores summing to 1; language decides when both rules apply; a proven hint above the floor is `ok`; a failed input keeps its status; a data-only or legacy model that declares neither is `ok` under every hint with both fields `null`. |
 | U4 | The same audio twice gives the same record, timing excluded (ADR 0001, D14: across thread configurations, scores within 1e-6 and the winner rule). | `test_u04_determinism.py` | Proven for `fast` only: the same file twice, file against array, two workers with one configuration, and workers at 1, 2 and 4 threads, every pair compared, on a clear winner and on a near tie. |
 | U5 | Analysis writes nothing to stdout or stderr, creates no file, opens no network connection, and logs no content. | `test_u05_quiet_offline.py`, `test_u05_privacy.py` | Proven for `fast` only, in the caller and in the worker, in worker and inline isolation, on deadline overruns, and at worker start (compile cache only). |
 | U6 | 100 analyses with one analyser load the model once, and memory grows by less than 5%. | `test_u06_load_once.py` | Proven for `fast` only, for data-only models and legacy pickles: one deserialisation in the caller from before `load`, one in the worker at readiness, none during the calls; a fresh load reads the file once and never maps it. |
 | U7 | p95 processing time is at most 0.5 × audio length on 2 threads, and the first call returns within 20 s. | `test_u07_latency.py` | First call (status and record) and the ratio on 2 to 30 s clips: proven for `fast` on this machine. The 20 s first call: release check, run by the release target on reserved cores. p95 on the reference machine: release check, waits for brief C7-1. |
 | U8 | Peak memory of the default model is at most 1.0 GB. | `test_u08_memory.py` | Proven for `fast` workers of every feature group on this machine, and for the whole process tree from before `load`. The release default model: release check, waits for brief C7-1. |
 | U9 | Too short, silent, corrupt and missing inputs give their documented status or exception, and nothing hangs past the deadline. | `test_u09_bad_inputs.py` | Proven for `fast` only. 16 bad inputs with their `audio` fields, both duration limits, the misuse and missing-model exceptions, a read that blocks forever (floor deadline) and scoring that blocks (duration deadline), each shown to reach its stage and to return neither early nor late. |
-| U10 | A batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no missing row. | `test_u10_batch_resume.py` | Proven for `fast` only, through `ser analyze --manifest --out` (ADR 0002). Every row is validated against v1 under the `record` key; the resumed run reads no committed input; a run on a completed output changes nothing and reads no input. |
+| U10 | A batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no missing row. | `test_u10_batch_resume.py` | Proven for `fast` only, through `ser analyze --manifest --out` (ADR 0002). Every row is validated against v2 under the `record` key; the resumed run reads no committed input; a run on a completed output changes nothing and reads no input. An output of v1 records, complete or a prefix, is refused with exit 2 and left unchanged, while the same prefix in v2 resumes. |
 | U12 | Records of the same turn from two models coexist in one store, and both parse. | `test_u12_two_models.py` | Proven for `fast` only, with two data-only and two legacy stand-ins whose scores differ, and stand-ins with a fixed, distinct score per label that every record and frame must report under that label. The two models' public `model_id` values differ, each equal to its own file's. |
 | U13 | `ser models show` prints the model's licence record, and a caller can refuse a disallowed class. | `test_u13_licence_record.py` | Proven: pickle refusal without the opt-in, baseline identity, digest pinning, conversion with and without a licence record, `show` printing exactly the verified manifest, with no weights on stdout or stderr, provenance equal to the file's, refusal before load, and no class unpickled on a refusal. |
-| U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Proven for `fast` only, through the same command. Each failure is a v1 record with its status; each success carries its own turn's duration and the scores, top label and frames of a direct analysis of that turn's file. |
+| U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Proven for `fast` only, through the same command. Each failure is a v2 record with its status; each success carries its own turn's duration and the scores, top label and frames of a direct analysis of that turn's file. Known limit, pinned as it is: `ser analyze` passes no language hint, so with a model that declares a proven-language set every turn that scores is `language_unproven`; the test fails once the command has a language option or reads one from the manifest. |
 | T8-3 | Paths, file names and file contents never reach a record, a log line at any level, an exception, a warning or the output, including on failure and on a deadline overrun. | `test_u05_privacy.py`, `test_u09_bad_inputs.py::test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing` | Proven for `fast` only, in worker and inline isolation; deadline overruns in worker isolation. |
 
 ## Measured runs
 
 No test asserts the suite's own wall-clock time, and the 20 s first-call threshold runs only in
-`make test-release-gate`, which is meant for reserved cores. The figures below are from a shared
-8-core host whose cores 6 and 7 carried another job; "busy" is each chosen core's share in the
-4 s before the start, and the load average is the 1-minute figure at start and end.
+`make test-release-gate`. The whole-suite time budget is to be enforced on the reserved-core
+release run; on a shared machine the figure below is a measurement, not a limit.
 
-The previous round's review, `make test-contract` at its head and after merging `main`:
+`nice -n 5 taskset -c 0-5 make test-contract`, the suite alone (no other job of this checkout),
+on a shared 8-core host where another job kept four busy loops running:
 
-| Tree | Wall | Load average |
-|---|---|---|
-| head, four runs | 112.0, 92.3, 102.2, 87.1 s | 14.3, 17.7, 18.9, 10.5 |
-| merged, two runs | 159.0, 116.5 s | 17.8, 10.3 |
+| `uptime` at start | `uptime` at end | pytest | Wall |
+|---|---|---|---|
+| 21:23:33, load 9.25, 9.49, 8.99 | 21:26:27, load 7.50, 8.26, 8.58 | 116 passed, 4 skipped, 2 xfailed in 169.60 s | 173.5 s |
 
-In those shared runs the first call took 20.0 to 32.5 s; alone, five runs took 2.5 to 3.4 s.
-
-This round, `taskset -c 2,3 make test-contract`, alternating the merged tree with the markers
-retired ("before") and the tree that adds this section ("after"):
-
-| Run | Busy before start | Load average | pytest | Wall |
-|---|---|---|---|---|
-| before 1 | 4.5%, 4.5% | 11.4 / 13.5 | 1 failed (first call 32.7 s), 72 passed, 3 skipped, 2 xfailed in 125.3 s | 132.6 s |
-| before 2 | 2.0%, 1.7% | 11.8 / 12.1 | 73 passed, 3 skipped, 2 xfailed in 73.2 s | 76.5 s |
-| before 3 | 5.5%, 4.2% | 6.1 / 8.3 | 73 passed, 3 skipped, 2 xfailed in 74.2 s | 78.0 s |
-| before 4 | 2.0%, 3.0% | 7.1 / 10.1 | 73 passed, 3 skipped, 2 xfailed in 83.1 s | 87.1 s |
-| after 1 | 2.2%, 1.2% | 8.3 / 7.3 | 95 passed, 4 skipped, 2 xfailed in 125.7 s | 129.2 s |
-| after 2 | 23.9%, 11.5% | 9.8 / 9.0 | 95 passed, 4 skipped, 2 xfailed in 174.2 s | 178.6 s |
-
-The 77 tests both trees share took 73.8 and 82.5 s before and 88.3 s in after 1. Starting only
-the workers a stage needs, one `ser` process fewer in U13 and no help probes brought U2 from 8.0
-to 3.3 s and U13 from 7.3 to 6.7 s; the U5 tap test now pays for the workers it observes. The 24
-new tests add 37.0 s, most of it the U5 file-system trace (20.5 s), the U8 process-tree peak
-(5.4 s) and the 14 release-target routes (12 s together).
+The slowest tests were the U5 file-system trace (22.3 s), the two U10 batch tests (16.8 s and 14.1 s),
+the U5 tap test (12.2 s) and the U7 latency grid (12.0 s).
