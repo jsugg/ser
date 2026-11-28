@@ -9,11 +9,13 @@ seconds; the suite therefore shares its worker analysers:
 - ``served.background(name)``: the others, spawned after the first analyser's cold
   start is measured, loading while other tests run:
   - ``blocking-read``: observed, a legacy pickle of every feature group with a
-    one-second deadline, for the read that blocks; also the legacy branch of U8;
+    one-second deadline, for the read that blocks;
   - ``blocked-scoring``: observed, the legacy pickle whose scoring blocks
     (``_blocking.BlockingClassifier``) with a deadline of half a second per second
     of audio; also the legacy branch of U6;
   - ``default-features``: observed, a data-only model of every feature group, for U8;
+  - ``legacy-default``: a legacy pickle of every feature group in the default
+    configuration, the legacy branch of U8;
   - ``no-writable-cache``: observed with every file write refused, for U5;
   - ``one-thread``, ``four-threads`` and ``two-threads``: the primary model at
     ``max_threads`` 1, 4 and 2, for U4.
@@ -198,6 +200,7 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
                 False,
             ),
             ("no-writable-cache", models.primary.path, AnalysisConfig(), None, False, True),
+            ("legacy-default", models.legacy_default, AnalysisConfig(), None, True, False),
         ):
             with observed_spawns(watch, quiet_dir, deny_writes=deny):
                 background[name] = start_load(model, config, settings, legacy=legacy)
