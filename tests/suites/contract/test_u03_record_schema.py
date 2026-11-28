@@ -1,0 +1,72 @@
+"""U3: output validates against the `ser.utterance/v1` schema; probabilities sum to
+1 within 1e-6; all identity fields are present."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+from tests.suites.contract._support import samples_of, schema_errors
+from tests.suites.contract.conftest import Models, Served
+
+import ser
+from ser.api import UTTERANCE_SCHEMA_VERSION, UtteranceAnalyzer, UtteranceRecord
+
+SUM_TOLERANCE = 1e-6
+
+
+def _records(served: Served, tmp_path: Path) -> list[UtteranceRecord]:
+    empty = tmp_path / "empty.wav"
+    empty.touch()
+    analyzer = served.analyzer
+    return [
+        served.first_record,
+        analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000),
+        analyzer.analyze(np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000),
+        analyzer.analyze(samples_of(0.1), sample_rate_hz=16_000),
+        analyzer.analyze(empty),
+    ]
+
+
+def test_every_record_validates_and_names_its_versions_and_model(
+    served: Served, models: Models, tmp_path: Path
+) -> None:
+    records = _records(served, tmp_path)
+    identity = served.analyzer.model_manifest.identity
+    inspected = UtteranceAnalyzer.inspect_model(
+        profile="fast", model_path=models.primary, allow_legacy_baseline=True
+    )
+
+    assert [r["status"] for r in records] == ["ok", "ok", "silent", "too_short", "unreadable"]
+    assert inspected.identity == identity
+    for record in records:
+        assert schema_errors(record) == []
+        assert json.loads(json.dumps(record, allow_nan=False)) == record
+        assert record["schema_version"] == UTTERANCE_SCHEMA_VERSION
+        assert record["ser_version"] == ser.__version__
+        assert record["model_sha256"] == models.primary_sha256
+        assert record["model_id"] == identity.model_id != ""
+        assert record["label_set_id"] == identity.label_set_id != ""
+
+
+def test_ok_probabilities_sum_to_one_and_failures_carry_none(
+    served: Served, tmp_path: Path
+) -> None:
+    labels_of_model = set(served.analyzer.model_manifest.identity.labels)
+    for record in _records(served, tmp_path):
+        if record["status"] != "ok":
+            assert (record["labels"], record["top_label"], record["confidence"]) == (None,) * 3
+            assert record["frames"] is None
+            continue
+        labels, frames, top = record["labels"], record["frames"], record["top_label"]
+        assert labels is not None and frames is not None and top is not None
+        scores = labels
+        assert set(scores) == labels_of_model
+        assert math.isclose(math.fsum(scores.values()), 1.0, abs_tol=SUM_TOLERANCE)
+        assert top == min(scores, key=lambda name: (-scores[name], name))
+        assert record["confidence"] == scores[top]
+        for frame in frames:
+            assert set(frame["labels"]) == labels_of_model
+            assert math.isclose(math.fsum(frame["labels"].values()), 1.0, abs_tol=SUM_TOLERANCE)

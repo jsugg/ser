@@ -209,4 +209,5 @@ markers = [
   "process_isolation: tests covering spawned-process orchestration and contracts",
   "smoke: fast user-path smoke tests through public workflows",
   "topology_contract: topology, boundary, or architecture behavior tests",
+  "contract: consumer contract checks for utterance analysis (tests/suites/contract)",
 ]
