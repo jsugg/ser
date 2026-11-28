@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import random
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -80,7 +81,9 @@ def controlled_eval(eval_module: ModuleType, monkeypatch: pytest.MonkeyPatch) ->
 
         def analyze(self, path: Path, *, language: str) -> dict[str, str | None]:
             if path.stem == "silent":
-                return {"status": "silence", "top_label": None}
+                return {"status": "silent", "top_label": None}
+            if path.stem == "missing":
+                return {"status": "unreadable", "top_label": None}
             return {"status": "ok", "top_label": path.stem}
 
     monkeypatch.setattr(eval_module.UtteranceAnalyzer, "load", lambda **kwargs: Analyzer())
@@ -91,6 +94,16 @@ def _write_labels(tmp_path: Path, rows: str) -> Path:
     csv_path = tmp_path / "labels.csv"
     csv_path.write_text("recording,language,label,energy,pleasantness\n" + rows, encoding="utf-8")
     return csv_path
+
+
+def _read_status(path: Path) -> list[dict[str, object]]:
+    schema = json.loads(STATUS_SCHEMA_PATH.read_bytes())
+    assert not unsupported_keywords(schema)
+    status = json.loads(path.read_bytes())
+    assert not validate(status, schema)
+    languages: list[dict[str, object]] = status["languages"]
+    assert all(entry["turns"] is None or type(entry["turns"]) is int for entry in languages)
+    return languages
 
 
 def test_script_imports_only_public_ser_api() -> None:
@@ -221,7 +234,8 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
     report_text = out_path.read_text(encoding="utf-8")
     assert report_text == result.stdout
     assert "too few to conclude" in result.stdout
-    assert "unreadable rows: 2" in result.stdout.lower()
+    assert "unreadable rows: 4" in result.stdout.lower()
+    _read_status(status_path)
 
     combined = "\n".join(
         (result.stdout, result.stderr, report_text, status_path.read_text(encoding="utf-8"))
@@ -346,6 +360,8 @@ def test_identical_inputs_produce_byte_identical_output(
     assert run_2.returncode == 0, run_2.stderr
     assert run_1.stdout.encode("utf-8") == run_2.stdout.encode("utf-8")
     assert out_1.read_bytes() == out_2.read_bytes()
+    _read_status(status_1)
+    _read_status(status_2)
     assert status_1.read_bytes() == status_2.read_bytes()
 
 
@@ -355,17 +371,21 @@ def test_identical_inputs_produce_byte_identical_output(
         ("calm.wav,pt,calm\nsad.wav,es,sad\nhappy.wav,en,happy\n", {"en": 1, "es": 1, "pt": 1}),
         (
             "happy.wav,en,happy\nsilent.wav,en,sad\nhappy.wav,en,unsure\nhappy.wav,es,unsure\n",
-            {"en": 2},
+            {"en": 1, "es": 0, "pt": None},
         ),
-        ("happy.wav,en,happy\nsilent.wav,es,sad\nhappy.wav,pt,invalid\n", {"en": 1, "es": 1}),
+        (
+            "happy.wav,en,happy\nsilent.wav,es,sad\nhappy.wav,pt,invalid\n",
+            {"en": 1, "es": 0, "pt": 0},
+        ),
+        ("happy.wav,en,happy\nmissing.wav,pt,calm\n", {"en": 1, "es": None, "pt": 0}),
     ],
-    ids=("all-recorded", "unsure-only-and-absent", "no-reading-and-invalid"),
+    ids=("all-recorded", "unsure-only-and-absent", "no-reading-and-invalid", "missing-recording"),
 )
 def test_status_export_validates_against_benchmark_schema(
     tmp_path: Path,
     controlled_eval: ModuleType,
     recordings: str,
-    expected_turns: dict[str, int],
+    expected_turns: dict[str, int | None],
 ) -> None:
     csv_path = _write_labels(tmp_path, recordings)
     status_path = tmp_path / "status.json"
@@ -382,15 +402,72 @@ def test_status_export_validates_against_benchmark_schema(
         )
         == 0
     )
-    schema = json.loads(STATUS_SCHEMA_PATH.read_bytes())
-    assert not unsupported_keywords(schema)
-    status = json.loads(status_path.read_bytes())
-    assert not validate(status, schema)
-    assert status["languages"] == [
-        {"language": lang, "status": "recorded", "turns": turns}
+    assert _read_status(status_path) == [
+        {"language": lang, "status": "recorded" if turns else "not_recorded", "turns": turns}
         for lang, turns in expected_turns.items()
     ]
-    assert all(type(entry["turns"]) is int for entry in status["languages"])
+
+
+def test_wrong_audio_dir_fails_with_no_status(tmp_path: Path, stand_in_model: Path) -> None:
+    audio_dir = tmp_path / "audio"
+    for name in ("LEAK_MARKER_A.wav", "LEAK_MARKER_B.wav"):
+        write_wav(audio_dir / name, tone(1.2))
+    labels = _write_labels(tmp_path, "LEAK_MARKER_A.wav,pt,calm\nLEAK_MARKER_B.wav,pt,sad\n")
+    status = tmp_path / "status.json"
+    wrong_dir = tmp_path / "LEAK_MARKER_WRONG_DIR"
+    wrong_dir.mkdir()
+    result = _run_eval(
+        "--csv",
+        str(labels),
+        "--audio-dir",
+        str(wrong_dir),
+        "--model",
+        str(stand_in_model),
+        "--allow-legacy-baseline",
+        "--isolation",
+        "inline",
+        "--status-output",
+        str(status),
+    )
+    produced = _read_status(status) if status.exists() else None
+    assert (result.returncode, produced) == (1, None)
+    assert result.stdout == ""
+    assert (
+        result.stderr.splitlines()[-1] == "error: no recordings could be read (2 unreadable rows)."
+    )
+    assert "LEAK_MARKER" not in result.stderr
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+def test_stdout_write_failure_exits_one(tmp_path: Path, stand_in_model: Path) -> None:
+    write_wav(tmp_path / "LEAK_MARKER.wav", tone(1.2))
+    labels = _write_labels(tmp_path, "LEAK_MARKER.wav,en,calm\n")
+    status = tmp_path / "status.json"
+    with Path("/dev/full").open("wb") as stdout:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--csv",
+                str(labels),
+                "--audio-dir",
+                str(tmp_path),
+                "--model",
+                str(stand_in_model),
+                "--allow-legacy-baseline",
+                "--isolation",
+                "inline",
+                "--status-output",
+                str(status),
+            ],
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    assert result.returncode == 1, result.stderr
+    assert result.stderr.splitlines()[-1] == "error: could not write the report to stdout."
+    assert not status.exists()
 
 
 @pytest.mark.parametrize("rows", ["", "clip.wav,pt,invalid\n", "clip.wav,pt,unsure\n"])
@@ -423,7 +500,7 @@ def test_missing_audio_dir_fails_and_removes_previous_status(
     status_path = tmp_path / "status.json"
     args = ["--csv", str(csv_path), "--status-output", str(status_path)]
     assert controlled_eval.main([*args, "--audio-dir", str(tmp_path)]) == 0
-    assert status_path.is_file()
+    _read_status(status_path)
     capsys.readouterr()
     assert controlled_eval.main(args) == 1
     captured = capsys.readouterr()
@@ -447,7 +524,7 @@ def test_failed_rerun_removes_previous_status(
         str(status_path),
     ]
     assert controlled_eval.main(args) == 0
-    assert status_path.is_file()
+    _read_status(status_path)
 
     if failure == "csv":
         csv_path.write_text("invalid header\n", encoding="utf-8")
@@ -489,33 +566,69 @@ def test_status_is_atomically_published(
         "--status-output",
         str(status_path),
     ]
-    assert controlled_eval.main(args) == 0
-    capsys.readouterr()
     replace = os.replace
     staged: list[Path] = []
+    expected_failure = False
 
     def inspect_replace(src: Path, dst: Path) -> None:
+        staged.append(src)
         assert dst == status_path
         assert src.parent == dst.parent
-        assert src != dst
+        assert src.name.startswith(".own-recordings-status.")
+        assert "LEAK_MARKER" not in src.name
         assert not dst.exists()
-        assert json.loads(src.read_bytes())["languages"] == [
-            {"language": "pt", "status": "recorded", "turns": 1}
-        ]
-        staged.append(src)
-        if fail_replace:
+        assert _read_status(src)[-1] == {"language": "pt", "status": "recorded", "turns": 1}
+        if expected_failure:
             raise OSError("LEAK_MARKER_STATUS")
         replace(src, dst)
 
     monkeypatch.setattr(os, "replace", inspect_replace)
+    assert controlled_eval.main(args) == 0
+    _read_status(status_path)
+    capsys.readouterr()
+    stale = staged.pop()
+    stale.write_bytes(b'{"partial":')
+    args_invalid = [*args, "--bootstrap-samples", "0"]
+    assert controlled_eval.main(args_invalid) == 1
+    assert not stale.exists()
+    assert not status_path.exists()
+    capsys.readouterr()
+
+    expected_failure = fail_replace
     assert controlled_eval.main(args) == int(fail_replace)
     assert len(staged) == 1
     assert not staged[0].exists()
     assert status_path.exists() is not fail_replace
+    if not fail_replace:
+        _read_status(status_path)
     captured = capsys.readouterr()
     assert captured.err == (
         "error: could not write the benchmark status file.\n" if fail_replace else ""
     )
+
+
+def test_status_permissions_follow_umask(tmp_path: Path, controlled_eval: ModuleType) -> None:
+    csv_path = _write_labels(tmp_path, "calm.wav,pt,calm\n")
+    status_path = tmp_path / "status.json"
+    old_umask = os.umask(0o027)
+    try:
+        assert (
+            controlled_eval.main(
+                [
+                    "--csv",
+                    str(csv_path),
+                    "--audio-dir",
+                    str(tmp_path),
+                    "--status-output",
+                    str(status_path),
+                ]
+            )
+            == 0
+        )
+    finally:
+        os.umask(old_umask)
+    _read_status(status_path)
+    assert stat.S_IMODE(status_path.stat().st_mode) == 0o640
 
 
 def test_status_path_cannot_delete_existing_recording(
@@ -548,6 +661,7 @@ def test_status_and_report_cannot_share_a_destination(
         str(status_path),
     ]
     assert controlled_eval.main(args) == 0
+    _read_status(status_path)
     assert controlled_eval.main([*args, "--output", str(status_path)]) == 1
     assert not status_path.exists()
 
@@ -579,7 +693,7 @@ def test_mixed_report_separates_no_reading_unsure_and_scored(
     assert "Agreement: 50.0%" in report
     assert "UAR (over labels present): 33.3%" in report
     assert "No-reading share: 20.0% (1/5)" in report
-    assert "No-reading statuses: silence=1" in report
+    assert "No-reading statuses: silent=1" in report
     assert "Coarse energy agreement: 50.0% (2/4, 0 unmapped model predictions)" in report
     assert "Coarse pleasantness agreement: 100.0% (4/4, 0 unmapped model predictions)" in report
 

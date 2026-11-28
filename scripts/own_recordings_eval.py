@@ -14,12 +14,13 @@ import math
 import os
 import random
 import sys
-import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Final, Literal
+from uuid import uuid4
 
 from ser.api import (
     AnalysisConfig,
@@ -106,8 +107,9 @@ Coarse axis mapping from SER's 8 labels:
     unmapped (excluded from pleasantness agreement): neutral, surprised
 
 Benchmark status export (--status-output):
-  Lists only languages evaluated in this run. An omitted language is not recorded.
-  Turns include scored and no-reading results, but not unsure or invalid rows.
+  Lists en, es, and pt. Turns count only recordings that were read and scored.
+  A language with no scored turns is not_recorded: 0 if it had rows, null otherwise.
+  Unreadable recordings are counted separately and excluded from statistics.
   A previous export is removed before evaluation; a failed run leaves no new export.
   Use --model and --expected-sha256 to match the benchmark candidate artifact.
 """
@@ -173,11 +175,12 @@ def _parse_optional_axis(raw: str | None, allowed: frozenset[str]) -> tuple[bool
     return False, None
 
 
-def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int]:
+def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
     """Reads and validates CSV rows, counting unreadable rows without echoing them."""
     valid_labels = frozenset(SER_LABELS) | {"unsure"}
     rows: list[CsvRow] = []
     unreadable_rows = 0
+    languages_in_sheet: set[LanguageHint] = set()
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -188,9 +191,6 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int]:
             raise ValueError("missing required columns")
 
         for raw_row in reader:
-            if None in raw_row:
-                unreadable_rows += 1
-                continue
             normalized = {
                 key.strip().lower(): (value if value is not None else "")
                 for key, value in raw_row.items()
@@ -198,13 +198,16 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int]:
             }
             recording = normalized.get("recording", "").strip()
             language = _parse_language(normalized.get("language", ""))
+            if language is not None:
+                languages_in_sheet.add(language)
             label = normalized.get("label", "").strip().lower()
             energy_ok, energy = _parse_optional_axis(normalized.get("energy"), ENERGY_VALUES)
             pleasant_ok, pleasantness = _parse_optional_axis(
                 normalized.get("pleasantness"), PLEASANTNESS_VALUES
             )
             if (
-                not recording
+                None in raw_row
+                or not recording
                 or "\x00" in recording
                 or language is None
                 or label not in valid_labels
@@ -222,7 +225,7 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int]:
                     pleasantness=pleasantness,
                 )
             )
-    return rows, unreadable_rows
+    return rows, unreadable_rows, languages_in_sheet
 
 
 def _bootstrap_rate_ci(
@@ -402,16 +405,27 @@ def _format_report(
     return "\n".join(lines) + "\n"
 
 
-def _format_status(accumulators: Mapping[LanguageHint, LanguageAccumulator]) -> str:
+def _format_status(
+    accumulators: Mapping[LanguageHint, LanguageAccumulator],
+    languages_in_sheet: set[LanguageHint],
+) -> str:
     languages = []
     for language in SUPPORTED_LANGUAGES:
         acc = accumulators.get(language)
-        if acc is None:
-            continue
-        turns = len(acc.scored or ()) + acc.no_reading_rows
-        if turns:
-            languages.append({"language": language, "status": "recorded", "turns": turns})
+        turns = len(acc.scored or ()) if acc is not None else 0
+        languages.append(
+            {
+                "language": language,
+                "status": "recorded" if turns else "not_recorded",
+                "turns": turns if language in languages_in_sheet else None,
+            }
+        )
     return json.dumps({"schema": STATUS_SCHEMA, "languages": languages}) + "\n"
+
+
+def _status_temp_prefix(path: Path) -> str:
+    destination = sha256(os.fsencode(path.name)).hexdigest()
+    return f".own-recordings-status.{destination}."
 
 
 def _clear_status(path: Path | None) -> bool:
@@ -420,27 +434,33 @@ def _clear_status(path: Path | None) -> bool:
     try:
         path.lstat()
     except FileNotFoundError:
-        return True
+        pass
     except OSError:
         return False
+    else:
+        try:
+            if not path.is_file():
+                return False
+            with path.open("rb") as handle:
+                # A kit export has at most three short entries. Do not read or delete an input file.
+                previous = json.loads(handle.read(4096))
+            if not isinstance(previous, dict) or previous.get("schema") != STATUS_SCHEMA:
+                return False
+            path.unlink()
+        except (OSError, ValueError):
+            return False
     try:
-        if not path.is_file():
-            return False
-        with path.open("rb") as handle:
-            # A kit export has at most three short entries. Do not read or delete an input file.
-            previous = json.loads(handle.read(4096))
-        if not isinstance(previous, dict) or previous.get("schema") != STATUS_SCHEMA:
-            return False
-        path.unlink()
-    except (OSError, ValueError):
+        for staged in path.parent.glob(f"{_status_temp_prefix(path)}{'[0-9a-f]' * 32}.tmp"):
+            staged.unlink(missing_ok=True)
+    except OSError:
         return False
     return True
 
 
 def _write_status(path: Path, status: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(dir=path.parent)
-    staged = Path(name)
+    staged = path.with_name(f"{_status_temp_prefix(path)}{uuid4().hex}.tmp")
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(status)
@@ -558,7 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _error_exit("bootstrap-samples must be at least 1.")
 
     try:
-        rows, unreadable_rows = _load_csv(args.csv)
+        rows, unreadable_rows, languages_in_sheet = _load_csv(args.csv)
     except OSError:
         return _error_exit("could not read the input CSV.")
     except (ValueError, csv.Error):
@@ -594,17 +614,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _error_exit("analysis subsystem failed during model load.")
 
     accumulators: dict[LanguageHint, LanguageAccumulator] = {}
+    read_any = False
     with analyzer:
         model_id = analyzer.model_manifest.identity.model_id
         for row in rows:
-            acc = accumulators.setdefault(row.language, LanguageAccumulator())
-            acc.total_rows += 1
             if row.label == "unsure":
+                acc = accumulators.setdefault(row.language, LanguageAccumulator())
+                acc.total_rows += 1
                 acc.unsure_rows += 1
                 continue
             audio_path = args.audio_dir / row.recording
             record = analyzer.analyze(audio_path, language=row.language)
             status = record["status"]
+            if status == "unreadable":
+                unreadable_rows += 1
+                continue
+            acc = accumulators.setdefault(row.language, LanguageAccumulator())
+            acc.total_rows += 1
+            if (
+                status not in ("timeout", "model_error")
+                or record["audio"]["duration_s"] is not None
+            ):
+                read_any = True
             top_label = record["top_label"]
             if status != "ok" or top_label is None:
                 acc.no_reading_rows += 1
@@ -620,6 +651,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     true_pleasantness=row.pleasantness,
                 )
             )
+
+    if not read_any:
+        return _error_exit(f"no recordings could be read ({unreadable_rows} unreadable rows).")
 
     report = _format_report(
         profile=profile,
@@ -640,11 +674,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         print(report, end="", flush=True)
     except OSError:
+        if sys.stdout is sys.__stdout__:
+            # Prevent Python from retrying the failed flush at shutdown and exiting 120.
+            sys.stdout = None
         return _error_exit("could not write the report to stdout.")
 
     if args.status_output is not None:
         try:
-            _write_status(args.status_output, _format_status(accumulators))
+            _write_status(args.status_output, _format_status(accumulators, languages_in_sheet))
         except OSError:
             return _error_exit("could not write the benchmark status file.")
 
