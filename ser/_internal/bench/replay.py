@@ -112,9 +112,10 @@ def compare_runs(
     archives (``run_invalid``); the comparison reads the regenerated values only. When a run has
     a plan and ``runlog.is_late`` holds for it, every dataset and language entry
     carries the flag ``late_designation``. ``run_log_commit`` and ``run_log_path`` name
-    the log read. ``files`` bind everything else read: for each run, ``a/<name>`` or
-    ``b/<name>`` for every file of its ``replay.json`` ``files`` (cards, inventories,
-    plan, own recordings, archives), ``replay.json`` and ``report.json``; sorted by
+    the log read and ``run_log_sha256`` binds the bytes of its blob. ``files`` bind
+    everything else read: for each run, ``a/<name>`` or ``b/<name>`` for every file of
+    its ``replay.json`` ``files`` (cards, inventories, plan, own recordings, archives),
+    ``replay.json`` and ``report.json``; sorted by
     name. Datasets and languages are in code-point order.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
@@ -161,8 +162,9 @@ def select_candidates(
     code-point order in its place; ``files`` are ``<artifact_sha256>/<name in the run
     directory>`` for every file of each run's ``replay.json`` ``files``, its
     ``replay.json`` and its ``report.json``, sorted by name, while ``plan_commit``,
-    ``plan_path`` and ``plan_sha256`` name the designated plan, ``run_log_commit`` and
-    ``run_log_path`` the log read, and ``cost_evidence_sha256`` binds the cost evidence;
+    ``plan_path`` and ``plan_sha256`` name the designated plan, ``run_log_commit``,
+    ``run_log_path`` and ``run_log_sha256`` the log read and its blob's bytes, and
+    ``cost_evidence_sha256`` binds the cost evidence;
     ``tail_levels`` are the two exact fractions of ``familywise_levels(m)`` written
     ``p/q`` in lowest terms; ``tie_break`` lists the tied eligible candidates in
     ``cost_order_key`` order, empty without a tie. With ``familywise.m == 0`` no

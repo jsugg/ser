@@ -488,8 +488,10 @@ cover protocol 10.2 to 10.5, and `comparison` carries `"descriptive": true`; `se
 the run log (D10). Comparison and selection `files` bind
 every file the command reads (protocol 11, lines 581 to 583): for each run, every file its `replay.json` binds
 (cards, inventories, plan, own recordings, archives), `replay.json` and `report.json`; the selection's
-`plan_commit`, `plan_path` and `plan_sha256` name the designated plan, `run_log_commit` and `run_log_path` (selection and
-comparison) the run log read (D10), and `cost_evidence_sha256` binds the cost evidence. An own-recordings entry has an integer `turns` when
+`plan_commit`, `plan_path` and `plan_sha256` name the designated plan, and `cost_evidence_sha256` binds the cost
+evidence. Comparison and selection record the log commit, path and SHA-256 of the exact log blob
+(`run_log_commit`, `run_log_path`, `run_log_sha256`; D10). The commit and path identify the history used for
+ordering. An own-recordings entry has an integer `turns` when
 `recorded`, and an integer (zero included) or `null` when `not_recorded`.
 
 **The frozen U11 comparator and cohort** (`decision.check_plan`, `check_plan_against_run`). A plan is consistent
@@ -743,7 +745,8 @@ scores. In order:
     - each run: step 8's checks, then a log line at `H` for the attempt id and identity declared in its verified
       replay files (`runlog.line_of_run`), an id no other submitted run declares (`run_not_logged`).
 
-    `selection.json` records `plan_commit`, `plan_path`, `plan_sha256`, `run_log_commit` (`H`) and `run_log_path`.
+    `selection.json` records `plan_commit`, `plan_path`, `plan_sha256`, `run_log_commit` (`H`), `run_log_path` and
+    `run_log_sha256`, the SHA-256 of the blob `H:bench/run-log.jsonl`; `comparison.json` records the last three.
 
 **The run log**
 
@@ -818,7 +821,9 @@ working-tree copy that differs from the committed plan, designations outside the
 `test_select.py::test_a_run_whose_archived_plan_is_not_the_designated_blob_is_refused` (a plan whose bytes differ
 from the designated commit's). The run log, each against a log built commit by commit:
 `test_select.py::test_runs_logged_after_the_designation_are_admitted` (the workflow, with a run of another bundle
-before `P` and a descriptive run of the cohort after it),
+before `P` and a descriptive run of the cohort after it; it and
+`test_byte_identity.py::test_a_comparison_binds_every_file_it_reads` check the log's commit, path and SHA-256 in the
+output),
 `test_select.py::test_a_designation_after_logged_descriptive_runs_is_late`,
 `test_select.py::test_descriptive_runs_rebound_to_the_designation_are_refused`,
 `test_select.py::test_a_run_without_a_log_line_is_not_admitted`,

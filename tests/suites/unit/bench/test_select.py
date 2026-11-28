@@ -424,7 +424,12 @@ def test_runs_logged_after_the_designation_are_admitted(tmp_path: Path) -> None:
     data = (tmp_path / "sel" / "selection.json").read_bytes()
     assert digest == synth.sha256_hex(data)
     selection = json.loads(data)
-    assert (selection["run_log_commit"], selection["run_log_path"]) == (log.commit, log.path)
+    held = _runs.blob_bytes(cohort.repo.root, log)
+    assert (
+        selection["run_log_commit"],
+        selection["run_log_path"],
+        selection["run_log_sha256"],
+    ) == (log.commit, log.path, synth.sha256_hex(held))
 
 
 @PENDING

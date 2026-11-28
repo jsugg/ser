@@ -75,6 +75,12 @@ def git(root: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def blob_bytes(root: Path, ref: PlanRef) -> bytes:
+    """The bytes of the blob ``ref`` in the repository at ``root``, as Git stores them."""
+    command = ["git", "cat-file", "blob", f"{ref.commit}:{ref.path}"]
+    return subprocess.run(command, cwd=root, capture_output=True, check=True).stdout
+
+
 @dataclass(frozen=True)
 class PlanRepository:
     """A real Git repository for the workflow of decision 10.

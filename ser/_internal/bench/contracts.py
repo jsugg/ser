@@ -816,6 +816,7 @@ class Selection(TypedDict):
     plan_sha256: str
     run_log_commit: str
     run_log_path: str
+    run_log_sha256: str
     cost_evidence_sha256: str
     files: list[BoundFile]
     tail_levels: list[str]
@@ -859,6 +860,7 @@ class Comparison(TypedDict):
     plan_sha256: str | None
     run_log_commit: str
     run_log_path: str
+    run_log_sha256: str
     files: list[BoundFile]
     datasets: list[ComparisonDataset]
     languages: list[ComparisonLanguage]

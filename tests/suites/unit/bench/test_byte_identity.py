@@ -230,6 +230,12 @@ def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
         repository=repo.repository,
     )
     comparison = json.loads((tmp_path / "cmp" / "comparison.json").read_bytes())
+    held = _runs.blob_bytes(repo.root, log)
+    assert (
+        comparison["run_log_commit"],
+        comparison["run_log_path"],
+        comparison["run_log_sha256"],
+    ) == (log.commit, log.path, synth.sha256_hex(held))
     expected = {}
     for side, run_dir in runs.items():
         bound = json.loads((run_dir / "replay.json").read_bytes())["files"]
