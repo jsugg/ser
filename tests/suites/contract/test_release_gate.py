@@ -346,7 +346,11 @@ def test_the_release_target_passes_a_project_whose_every_check_ran_and_passed(
             "",
         ),
         (
-            {"test_more.py": "def test_seen():\n    pass\n\n\n" + _FAILING + "\ntest_broken.__test__ = False\n"},
+            {
+                "test_more.py": "def test_seen():\n    pass\n\n\n"
+                + _FAILING
+                + "\ntest_broken.__test__ = False\n"
+            },
             ("test-release-gate",),
             {},
             "test_more.py::test_broken has no passing result",

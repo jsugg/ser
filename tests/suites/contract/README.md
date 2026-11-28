@@ -12,25 +12,44 @@ runs are listed at the end.
 
 ## Release gate
 
-A release tag requires `make test-release-gate` to pass. It runs this suite with `--release-gate`
-(`_release_gate.py`), which fails the run unless all of these hold:
+A release tag requires `make test-release-gate` to pass. The target owns its pytest run: it drops
+every inherited `PYTEST_*` and `PYTHON*` variable, names the configuration file, the root and this
+directory itself, loads `_release_gate.py` with `-p`, and refuses `make -n`, `-t`, `-q` and `-i`.
+In that run the plugin fails the session unless all of these hold:
 
 - the run was given this directory itself, and no test was deselected (`-k`, `-m`, `--deselect`,
-  `--lf` and the like); every `test_*.py` file here was collected;
+  `--lf` and the like); every `test_*.py` file here was collected with pytest's default names,
+  and `--runxfail` is off;
 - each release check below was collected under its name with the `release_pending` marker, and
   no other test carries it;
 - every collected test ran and passed: no failure, error, skip, xfail or xpass.
 
-So the gate fails today: the release checks are skipped until the change each one names lands,
-and the strict xfails below are not passes. `test_release_gate.py` runs the gate on a suite of its
-own with each evasion (an empty, narrowed or deselected run, a renamed or removed marker, a
-deleted check, a skip, an xfail, an xpass) and requires it to fail, and pins these release checks:
+The plugin writes what it saw to a result file the target deleted before the run, tagged with a
+nonce the target drew. The target then runs `_release_gate.py` as a script in a process of its
+own, and exits 0 only if pytest exited 0, the file exists and carries the nonce, and every pinned
+check and every test function found by parsing the suite's files has a passing result there. A
+run that never reached the end of a session (`--help`, a crash, the plugin switched off) leaves no
+file and fails.
+
+So the gate fails today: the release checks are skipped outside the target or until the change
+each one names lands, and the strict xfails below are not passes. `test_release_gate.py` runs the
+plugin on suites of its own with each evasion, runs the real target from this repository's
+Makefile on a stand-in project for every route the review of round 3 found (`--help`, the plugin
+switched off, a narrowed selection, `python_functions` overridden, `--runxfail`, a plugin or an
+ini file from outside, the root or shell overridden, `make -n`, `-t`, `-i`, a test hidden from
+collection) and requires each to exit non-zero while the unmodified project exits 0, and pins
+these release checks:
 
 | Test | Waits for |
 |---|---|
 | `test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser` | the clean-install job of brief T8-2 |
+| `test_u07_latency.py::test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_cores` | nothing: it runs, and only, in the release target, which runs on reserved cores |
 | `test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length` | the p95 measurement of the performance harness, brief C7-1 |
 | `test_u08_memory.py::test_the_release_default_model_peaks_within_one_gigabyte` | the release default model's peak memory, brief C7-1 |
+
+The target cannot defend against what runs before it reads its own recipe: another `uv` or
+`python` earlier on `PATH`, a `sitecustomize` in the environment, `make -f` of another Makefile,
+`MAKEFILES` or `--eval`.
 
 ## Public surface only
 
@@ -65,13 +84,24 @@ The resumed batch of U10 runs with it too, in the `ser` process and its worker.
 The probe is a Python audit hook. It sees writes made through Python (`open`, `os.open`,
 `os.mkdir`, `os.rename` and the like, a file descriptor resolved to its file) after the
 interpreter has started. A write must be a compile cache file (`*.pyc`, `*.nbi`, `*.nbc` and
-their temporary names) in a compile cache location; any other name there fails. Native code
-writes without an audit event, so the worker's fresh cache directory is also walked after the
-calls and every file in it must be a compile cache file. Still unseen: native writes outside that
-directory (`/tmp`, the package directories), shared memory under `/dev/shm`, which
-multiprocessing uses, writes through a descriptor opened before the probe started, and
-memory-mapped writes. Each `.wav` opened for reading is named by the SHA-256 of its resolved
-path, so a relative name, a symlink or `/proc/self/root` names the same file.
+their temporary names) in a compile cache location; any other name there fails. Each `.wav`
+opened for reading is named by the SHA-256 of its resolved path, so a relative name, a symlink or
+`/proc/self/root` names the same file.
+
+Native code writes without an audit event, so U5 also runs a fresh caller under `strace -ff`
+(`_fs_trace.py`, with `--seccomp-bpf` so that the traced worker still starts in time). The trace
+records every creation, write, rename, deletion, link and directory change of every process and
+thread of the tree, from Python or native code, and finds the worker's ready message in its own
+write to the supervisor's pipe. Until that message only the numerical dependency's real cache files
+may change, judged by content: a numba index or data file that is a complete pickle, in
+`NUMBA_CACHE_DIR`, reached only by renaming its temporary file, and a `.pyc` with the
+interpreter's magic number in another package's `__pycache__`; a file that merely has the suffix
+fails. From the message on, nothing may change anywhere in the tree. This works on this machine and
+on a stock GitHub Linux runner with the `strace` package installed (`apt-get install strace`;
+`ptrace_scope` 1 allows tracing a child). Without `strace`, or off Linux, the test skips, and the
+release target fails on the skip. Its limits: what is stored through a shared memory mapping
+(only the open for writing is seen), metadata changes (`chmod`, `utime`), and POSIX semaphores in
+`/dev/shm` that are gone by the end of the run are not judged.
 
 ## Product defects
 
@@ -92,7 +122,7 @@ defect, so each fails loudly once the change fixing it lands and the marker must
   bisecting the mix weight.
 - U5: at load a worker may write the compile cache of its numerical dependencies (the
   `__pycache__` directories of installed packages other than SER, or `$XDG_CACHE_HOME/numba`);
-  every other write, and any write after the worker is ready, fails.
+  every other write, and any write after the worker's ready message, fails.
 - U6: a fresh process loading a model of several megabytes must read, by its `rchar` count, at
   least the file's size and less than 1.5 times it: the file once, not twice.
 - U7: the ratio is measured on every even length from 2 to 30 s, after the background loads of

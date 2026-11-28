@@ -14,11 +14,11 @@ which files those are. Two defects against that ruling are strict xfails: an inl
 analyser writes the compile cache during its first analysis, and a worker with no
 writable compile cache does not become ready.
 
-What the observers do not see: a write by native code is not an audit event, so the
-worker's cache directory is walked as well, but native writes elsewhere (``/tmp``,
-the package directories) are not seen; nor are writes through shared memory in
-``/dev/shm``, which the worker uses for IPC, or through a file descriptor that was
-opened before the probe started.
+A write by native code is not an audit event. So a fresh caller also runs under
+``strace`` (``_fs_trace.py``), which sees every file system change of the whole process
+tree, native ones included, and judges cache files by their content; the ready
+message is the worker's own write to its pipe. It skips where ``strace`` is missing.
+Not seen: stores through a writable shared mapping, and metadata changes.
 """
 
 from __future__ import annotations
@@ -31,9 +31,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.suites.contract import _fs_trace as fs_trace
 from tests.suites.contract._audio import write_wav
 from tests.suites.contract._support import (
     CallerWrites,
+    clean_environment,
     files_not_compile_cache,
     finish_load,
     outside_compile_cache,
@@ -119,6 +121,56 @@ def test_a_worker_writes_only_its_compile_cache_before_ready_and_nothing_after(
         assert outside_compile_cache(before, served.watch.cache_home) == [], pid
         assert [w for w in found if w.ns >= ready_ns] == [], pid
     assert files_not_compile_cache(served.watch.cache_home, served.watch.cache_home) == []
+
+
+_TRACED_HOST = """
+import sys
+import numpy as np
+from ser.api import AnalysisConfig, UtteranceAnalyzer
+# The trace slows a cold compile; how long start-up takes is U7's concern, not this one's.
+config = AnalysisConfig(worker_start_timeout_s=600.0)
+t = np.arange(16_000) / 16_000
+clip = (0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+with UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1], config=config) as analyzer:
+    print(analyzer.analyze(clip, sample_rate_hz=16_000)["status"])
+"""
+
+
+def test_the_process_tree_changes_only_the_compile_cache_before_ready_and_nothing_after(
+    models: Models, tmp_path: Path
+) -> None:
+    """A fresh caller loads the default worker and analyses once under ``strace``, which
+    sees every file system change of every process of the tree, native ones too. Until
+    the worker sends its ready message only compile cache files, judged by content,
+    may change; from that message on nothing may."""
+    if reason := fs_trace.available():
+        pytest.skip(reason)
+    quiet = tmp_path / "quiet"
+    quiet.mkdir()
+    # Both exist, as on a used machine, so a stray write succeeds and the trace must see it.
+    cache_home = tmp_path / "cache"
+    cache_home.mkdir()
+    numba_dir = tmp_path / "numba-cache"
+    env = clean_environment() | {
+        "XDG_CACHE_HOME": str(cache_home),
+        "NUMBA_CACHE_DIR": str(numba_dir),
+        "TMPDIR": str(quiet),
+    }
+    result, found = fs_trace.trace(
+        [sys.executable, "-c", _TRACED_HOST, str(models.primary.path)],
+        env=env,
+        cwd=quiet,
+        log_dir=tmp_path / "strace",
+        timeout_s=600,
+    )
+    assert (result.returncode, result.stdout) == (0, "ok\n"), result.stderr
+    assert len(found.workers) == 1, found.workers
+    assert set(found.ready) == found.workers, "no ready message from the worker was seen"
+    before = found.before_ready()
+    print(f"U5 traced tree: {len(found.processes)} processes, {len(before)} changes before ready")
+    assert fs_trace.not_compile_cache(before, numba_dir) == []
+    assert found.after_ready() == []
+    assert sorted(p.name for p in quiet.iterdir()) == []
 
 
 class CompileCacheWrittenDuringAnalysis(AssertionError):

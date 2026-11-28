@@ -211,7 +211,9 @@ def verify(result: Path, nonce: str, status: str, suite_dir: Path) -> list[str]:
     problems += [f"{nodeid} did not pass" for nodeid in collected if nodeid not in passed]
     passed_names = {f"{Path(n.split('::')[0]).name}::{n.split('::', 1)[1]}" for n in passed}
     passed_functions = {name.split("[")[0] for name in passed_names}
-    problems += [f"release check {name} did not pass" for name in RELEASE_CHECKS if name not in passed_names]
+    problems += [
+        f"release check {name} did not pass" for name in RELEASE_CHECKS if name not in passed_names
+    ]
     expected = set().union(*(_test_functions(p) for p in sorted(suite_dir.glob("test_*.py"))))
     if not expected:
         problems.append(f"no test function found in {suite_dir}")
