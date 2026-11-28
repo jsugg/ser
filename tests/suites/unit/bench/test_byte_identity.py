@@ -228,7 +228,7 @@ def test_a_comparison_of_a_run_whose_report_was_edited_is_refused(tmp_path: Path
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_a, run_b = (_reported_run(tmp_path, bundle, side) for side in ("a", "b"))
     report = json.loads((run_a / "report.json").read_bytes())
-    report["datasets"][0]["results"]["model"]["uar"] = "1.000000"
+    report["acceptance"]["accepted"] = not report["acceptance"]["accepted"]
     (run_a / "report.json").write_bytes(synth.dumps_document(report))
     with pytest.raises(RunIntegrityError):
         compare_runs(bundle.root, run_a, run_b, "reference", tmp_path / "cmp")
