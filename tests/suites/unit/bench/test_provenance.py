@@ -20,6 +20,7 @@ from ser._internal.bench.provenance import (
     legacy_fast_named,
     load_model_card,
 )
+from ser._internal.bench.schemas import validate
 from ser.runtime.contracts import ModelIdentity, ModelManifest
 
 
@@ -180,6 +181,29 @@ def test_a_stage_drawing_on_the_datasets_collection_leaves_separation_unverified
     ) == frozenset({"synth-gamma"})
 
 
+ABSENT_SAMPLE_ID = "synth-alpha:s99/take-1.wav"
+
+
+@PENDING
+@pytest.mark.parametrize("beside", [False, True], ids=["only-row", "beside-known-rows"])
+def test_an_inventory_id_absent_from_the_bundle_never_verifies_separation(
+    tmp_path: Path, beside: bool
+) -> None:
+    inventory = _alpha_train(tmp_path) if beside else []
+    inventory.append({"audio_sha256": None, "sample_id": ABSENT_SAMPLE_ID, "stage": "fit"})
+    inventory.sort(key=lambda e: synth.dumps_line(e))
+    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
+    loaded = load_model_card(
+        _runs.write_model(
+            tmp_path / "m", "synth-absent", stages=_runs.SEPARATING_STAGES, inventory=inventory
+        )
+    )
+    assessment = assess_provenance(loaded, load_bundle(written.root))
+    assert assessment.separation_unverified == frozenset({"synth-gamma"})
+    assert assessment.test_overlap == frozenset()
+    assert assessment.level == "declared"
+
+
 @PENDING
 def test_naming_a_test_speaker_node_sets_test_overlap(tmp_path: Path) -> None:
     written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
@@ -324,3 +348,26 @@ def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
             _legacy_manifest(artifact_format="safe", baseline=False), Path("fast.ser"), {}
         )
     assert caught.value.code == "comparator_invalid"
+
+
+@PENDING
+def test_a_legacy_label_set_no_bundle_set_matches_gets_a_schema_valid_alias() -> None:
+    card = derive_comparator_card(
+        _legacy_manifest(), Path("fast.pkl"), {"ser-8-v1": list(synth.REFERENCE_LABELS)}
+    )
+    digest = LEGACY_LABEL_SET.removeprefix("labels:")
+    assert card["label_set"] == {
+        "id": f"labels-{digest}-4-v1",
+        "labels": list(LEGACY_LABELS),
+        "public_id": LEGACY_LABEL_SET,
+    }
+    validate("ser.bench.model-card/v1", card)
+
+
+@PENDING
+def test_a_label_set_alias_that_is_not_the_labels_digest_is_refused(tmp_path: Path) -> None:
+    path = _legacy_card(tmp_path)
+    card = json.loads(path.read_bytes())
+    card["label_set"]["id"] = "labels-" + "0" * 64 + "-4-v1"
+    path.write_bytes(synth.dumps_document(card))
+    _expect("model_card_invalid", path)

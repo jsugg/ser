@@ -97,6 +97,12 @@ def test_no_eligible_row_has_no_metrics() -> None:
 
 @PENDING
 def test_scored_labels_drop_labels_without_test_rows_and_outside_the_model() -> None:
+    assert scored_labels(
+        ("angry", "happy", "sad"), ("angry", "happy", "sad"), ["sad", "angry"]
+    ) == (
+        "angry",
+        "sad",
+    )
     assert scored_labels(("angry", "happy", "sad"), ("angry", "sad"), ["sad", "angry"]) == (
         "angry",
         "sad",
@@ -109,6 +115,7 @@ def test_scored_labels_drop_labels_without_test_rows_and_outside_the_model() -> 
 def test_the_majority_tie_goes_to_the_first_label_in_code_point_order() -> None:
     assert majority_label({"happy": 3, "angry": 3, "neutral": 1}, LABELS) == "angry"
     assert majority_label({"neutral": 2}, LABELS) == "neutral"
+    assert majority_label({"angry": 1, "happy": 3, "neutral": 2}, LABELS) == "happy"
 
 
 @PENDING

@@ -7,9 +7,12 @@ from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.contracts import IdentityLedgerEntry, SplitLedgerEntry
 from ser._internal.bench.identity import (
+    ListingRecord,
     SampleIdParts,
     generated_split_counts,
     groups_by_split,
+    listing_sample_id,
+    parse_listing,
     parse_sample_id,
     serialise_identity_ledger,
     speaker_groups,
@@ -151,3 +154,89 @@ def test_groups_by_split_ignores_null_groups_and_excluded_rows() -> None:
         ]
     )
     assert result == {"train": frozenset({"g1"}), "dev": frozenset(), "test": frozenset({"g2"})}
+
+
+def _line(path: bytes, bounds: bytes | None) -> bytes:
+    return path.hex().encode() + b"\t" + (b"-" if bounds is None else bounds.hex().encode()) + b"\n"
+
+
+@PENDING
+def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> None:
+    data = (
+        _line(b"a.wav", None)
+        + _line(b"b.wav", b"0-8000")
+        + _line(b"b.wav", b"8000-")
+        + _line(b"b.wav", b"8000-")
+        + _line(b"b.wav", b"8000-16000")
+    )
+    assert parse_listing(data) == (
+        ListingRecord(b"a.wav", None),
+        ListingRecord(b"b.wav", b"0-8000"),
+        ListingRecord(b"b.wav", b"8000-"),
+        ListingRecord(b"b.wav", b"8000-"),
+        ListingRecord(b"b.wav", b"8000-16000"),
+    )
+    assert parse_listing(b"") == ()
+
+
+@PENDING
+@pytest.mark.parametrize(
+    "data",
+    [
+        _line(b"b.wav", None) + _line(b"a.wav", None),
+        b"612E776176\t-\n",
+        b"612e77617\t-\n",
+        b"612e776176\t-",
+        b"612e776176\n",
+        b"612e776176\t\n",
+        b"\t-\n",
+        b'["a.wav"]\n',
+    ],
+    ids=[
+        "unsorted",
+        "uppercase",
+        "odd-length",
+        "no-final-lf",
+        "no-bounds",
+        "empty-bounds",
+        "empty-path",
+        "json",
+    ],
+)
+def test_a_malformed_listing_is_refused(data: bytes) -> None:
+    with pytest.raises(ValueError):
+        parse_listing(data)
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("record", "sample_id"),
+    [
+        (ListingRecord(b"s01/a.wav", None), "synth-alpha:s01/a.wav"),
+        (ListingRecord(b"s01/a.wav", b"8000-16000"), "synth-alpha:s01/a.wav#8000-16000"),
+        (ListingRecord(b"s01/a.wav", b"16000-8000"), "synth-alpha:s01/a.wav#16000-8000"),
+        (ListingRecord(b"s01/a.wav", b"08000-16000"), None),
+        (ListingRecord(b"s01/a.wav", b"8000-"), None),
+        (ListingRecord(b"s01/a.wav", b"x-16000"), None),
+        (ListingRecord(b"s01/a.wav", b"1.5-2"), None),
+        (ListingRecord(b"s01/\xff.wav", None), None),
+        (ListingRecord(b"s01/a#1.wav", None), None),
+        (ListingRecord(b"../a.wav", None), None),
+    ],
+    ids=[
+        "whole",
+        "segment",
+        "reversed-bounds",
+        "leading-zero",
+        "open-end",
+        "not-a-number",
+        "decimal",
+        "not-utf8",
+        "hash-in-path",
+        "dot-dot",
+    ],
+)
+def test_a_record_that_cannot_be_written_has_no_path_id(
+    record: ListingRecord, sample_id: str | None
+) -> None:
+    assert listing_sample_id("synth-alpha", record) == sample_id

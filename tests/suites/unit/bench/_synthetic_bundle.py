@@ -158,11 +158,30 @@ class Row:
     raw: str | None = None
     """Raw category when it is not ``RAW_CATEGORIES[label]`` (an unmapped one)."""
     extra_nodes: tuple[str, ...] = ()
+    bounds_record: bytes | None = None
+    """The source's bound record when it cannot be written as ``<start>-<end>``: the row
+    is then ``<dataset>!<n>`` and ``decode_invalid``."""
+    source_index: int | None = None
+    """``<n>`` of a ``bounds_record`` row, set by ``bundle_files`` from the listing."""
 
     @property
     def sample_id(self) -> str:
+        if self.bounds_record is not None:
+            assert self.source_index is not None
+            return f"{self.dataset}!{self.source_index}"
         suffix = "" if self.segment is None else f"#{self.segment[0]}-{self.segment[1]}"
         return f"{self.dataset}:{self.path}{suffix}"
+
+    @property
+    def listing_line(self) -> bytes:
+        """This row's record in ``listings/<dataset>.txt``: hex path, TAB, bounds, LF."""
+        if self.bounds_record is not None:
+            bounds = self.bounds_record.hex()
+        elif self.segment is not None:
+            bounds = f"{self.segment[0]}-{self.segment[1]}".encode().hex()
+        else:
+            bounds = "-"
+        return f"{self.path.encode().hex()}\t{bounds}\n".encode()
 
     @property
     def raw_category(self) -> str | None:
@@ -435,6 +454,31 @@ def source_nodes_spec() -> BundleSpec:
     return spec
 
 
+MALFORMED_BOUNDS = (b"8000-", b"x-16000")
+
+
+def malformed_bounds_spec() -> BundleSpec:
+    """``clean_spec`` plus two ``synth-beta`` rows on the segment row's own file whose
+    bound records cannot be written: ``synth-beta!<n>``, ``decode_invalid``."""
+    spec = clean_spec()
+    spec.bundle_id = "synth-malformed-bounds-v1"
+    long_file = next(r for r in spec.rows if r.sample_id == SEGMENT_SAMPLE_ID)
+    spec.rows += [
+        Row(
+            "synth-beta",
+            long_file.path,
+            "neutral",
+            "b",
+            long_file.audio,
+            split="excluded",
+            reason="decode_invalid",
+            bounds_record=record,
+        )
+        for record in MALFORMED_BOUNDS
+    ]
+    return spec
+
+
 def three_dataset_spec() -> BundleSpec:
     """``synth-alpha`` (en) and two Spanish test-only datasets: ``es`` mixes units."""
     return BundleSpec(
@@ -585,19 +629,25 @@ def _rows_line(r: Row) -> dict[str, Any]:
 
 
 def listing(rows: Sequence[Row], dataset: str) -> bytes:
-    """``listings/<dataset>.txt``: hex of each source path's bytes, sorted, one per LF line."""
-    paths = sorted({r.path.encode() for r in rows if r.dataset == dataset})
-    return b"".join(p.hex().encode() + b"\n" for p in paths)
+    """``listings/<dataset>.txt``: one record per source row, lines sorted by their bytes.
+
+    Sets ``source_index`` of every ``bounds_record`` row to its line index.
+    """
+    lines = sorted(r.listing_line for r in rows if r.dataset == dataset)
+    for r in rows:
+        if r.dataset == dataset and r.bounds_record is not None:
+            r.source_index = lines.index(r.listing_line)
+    return b"".join(lines)
 
 
 def bundle_files(spec: BundleSpec) -> dict[str, bytes]:
     """Relative path to bytes for every file of the bundle directory."""
+    listings = {d.id: listing(spec.rows, d.id) for d in spec.datasets}
     rows = sorted(spec.rows, key=lambda r: (r.dataset, r.sample_id))
     files: dict[str, bytes] = {}
     for r in rows:
         if r.reason != "decode_invalid":
             files[f"audio/{r.dataset}/{r.path}"] = r.audio
-    listings = {d.id: listing(rows, d.id) for d in spec.datasets}
     for dataset_id, data in listings.items():
         files[f"listings/{dataset_id}.txt"] = data
     rows_file = b"".join(dumps_line(_rows_line(r)) for r in rows)

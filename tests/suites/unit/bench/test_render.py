@@ -88,3 +88,16 @@ def test_the_comparator_on_the_reference_labels_has_its_own_table() -> None:
         "|---|---|---|---|\n"
         "| en | toy | angry, happy, neutral | 0.333333 |"
     )
+
+
+@PENDING
+def test_a_backtick_in_a_report_string_renders_as_escaped_plain_text() -> None:
+    report = _report()
+    changed = copy.deepcopy(report)
+    changed["model"]["model_id"] = "toy`model|x"
+    golden = (EXAMPLES / "report.md").read_bytes().decode("utf-8").split("\n")
+    expected = [
+        line.replace("- model: toy-model,", "- model: toy\\`model\\|x,", 1) for line in golden
+    ]
+    assert expected != golden
+    assert render_markdown(changed).split("\n") == expected

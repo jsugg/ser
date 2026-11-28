@@ -14,6 +14,7 @@ from numpy.typing import NDArray
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
 import ser
+import ser._internal.bench
 from ser._internal.bench.contracts import CallOptions, CodeVersion, PredictionRow
 from ser._internal.bench.observe import Observer
 from ser._internal.bench.provenance import LoadedModelCard
@@ -34,6 +35,28 @@ CONFIGURATION_FILES = {
     "model": "predictions/model.jsonl",
 }
 FAILING_SAMPLE_ID = "synth-beta:a/clip-1.wav"
+
+
+def scoring_code_sha256() -> str:
+    """Decision 7's identity of the installed bench package, computed independently."""
+    package = Path(ser._internal.bench.__file__).parent
+    files = sorted(
+        p.relative_to(package).as_posix()
+        for p in package.rglob("*")
+        if p.is_file() and p.suffix in (".py", ".json")
+    )
+    lines = "".join(f"{synth.sha256_hex((package / f).read_bytes())} {f}\n" for f in files)
+    return synth.sha256_hex(lines.encode())
+
+
+def committed(plan: Path) -> Callable[[str, Path], bytes | None]:
+    """A ``CommittedFileReader`` in which ``plan``, as it is now, is committed at ``CODE``."""
+    data = plan.read_bytes()
+
+    def reader(commit: str, path: Path) -> bytes | None:
+        return data if (commit, path) == (CODE["commit"], plan) else None
+
+    return reader
 
 
 def model_card(
@@ -190,7 +213,8 @@ class RecordingFactory:
     """An ``ObserverFactory`` that records every open and call, then answers like ``inner``.
 
     ``refuse_rates`` makes the ``fast@native`` observer (the third opened) answer status
-    ``unreadable`` for those rates, as a public call that cannot take them would.
+    ``unreadable`` for those rates, as a public call that cannot take them would;
+    ``probe_status`` makes it answer every probe with that status instead.
     """
 
     respond: Callable[[LoadedModelCard, str, str], PredictionRow] = field(
@@ -202,6 +226,7 @@ class RecordingFactory:
         )
     )
     refuse_rates: frozenset[int] = frozenset()
+    probe_status: str | None = None
     opened: list[tuple[str, CallOptions, AppConfig]] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
 
@@ -226,12 +251,17 @@ class _Recording:
         self, dataset: str, sample_id: str, samples: NDArray[np.float32], sample_rate_hz: int
     ) -> PredictionRow:
         self.factory.calls.append(Call(self.index, dataset, sample_id, samples, sample_rate_hz))
-        if self.index == 2 and sample_rate_hz in self.factory.refuse_rates:
+        status = None
+        if self.index == 2 and dataset == "probe" and self.factory.probe_status is not None:
+            status = self.factory.probe_status
+        elif self.index == 2 and sample_rate_hz in self.factory.refuse_rates:
+            status = "unreadable"
+        if status is not None:
             return PredictionRow(
                 dataset=dataset,
                 sample_id=sample_id,
                 outcome="returned",
-                status="unreadable",
+                status=status,  # type: ignore[typeddict-item]
                 error=None,
                 probabilities=None,
             )
@@ -370,6 +400,7 @@ def replay_manifest(
         "observation_code": CODE,
         "protocol": synth.PROTOCOL,
         "schema": "ser.bench.replay-manifest/v1",
+        "scoring_code_sha256": scoring_code_sha256(),
         "split_seed": 17,
     }
     return synth.dumps_document(replay)
@@ -387,6 +418,8 @@ def rebind(run_dir: Path, bundle: synth.WrittenBundle) -> None:
         "inputs/comparator-inventory.jsonl": "comparator_inventory",
         "inputs/model-card.json": "model_card",
         "inputs/model-inventory.jsonl": "model_inventory",
+        "inputs/own-recordings.json": "own_recordings",
+        "inputs/selection-plan.json": "selection_plan",
     }
     (run_dir / "replay.json").write_bytes(replay_manifest(bundle, files, roles))
 

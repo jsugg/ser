@@ -80,8 +80,9 @@ def test_round_half_even_is_exact() -> None:
 def test_probabilities_are_lossless_repr_strings() -> None:
     value = 0.1 + 0.2
     assert format_probability(value) == "0.30000000000000004"
-    assert parse_probability(format_probability(value)) == Fraction(value)
-    assert parse_probability("0.6") * 10 == 6
+    assert parse_probability(format_probability(value)) == Fraction(30000000000000004, 10**17)
+    assert parse_probability(format_probability(value)) != Fraction(value)
+    assert parse_probability("0.6") == Fraction(3, 5)
 
 
 @PENDING

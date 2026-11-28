@@ -41,7 +41,7 @@ def test_audit_of_a_clean_bundle_prints_the_block_and_exits_0(tmp_path: Path) ->
     assert lines[0] == "ser-bench leakage-audit protocol=1 bundle=synth-clean-v1"
     assert lines[-1] == "result=PASS"
     assert len(lines) == 10
-    assert "model_provenance=not_checked" in lines
+    assert lines[8] == "model_provenance=not_checked test_overlap_datasets=null"
 
 
 @PENDING

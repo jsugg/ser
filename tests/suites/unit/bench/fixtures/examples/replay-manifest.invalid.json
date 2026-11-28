@@ -73,5 +73,6 @@
     "version": 1
   },
   "schema": "ser.bench.replay-manifest/v1",
+  "scoring_code_sha256": "b1576514461d6e4351be094e7894702057e42e907e0e0f67b189e0b271686271",
   "split_seed": 17
 }

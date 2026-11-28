@@ -494,3 +494,125 @@ def test_a_category_map_outside_the_label_set_is_refused(tmp_path: Path) -> None
         _write(tmp_path, synth.clean_spec(), _card("synth-beta", remap)).root,
         "L4",
     )
+
+
+@PENDING
+def test_a_rehashed_kept_row_with_an_unmapped_category_is_refused(tmp_path: Path) -> None:
+    def keep(lines: list[dict[str, Any]]) -> None:
+        row = next(e for e in lines if e["sample_id"] == synth.UNSCORED_SAMPLE_ID)
+        row["split"], row["reason"] = "test", "test_only_dataset"
+
+    spec = synth.no_speaker_with_excluded_row_spec()
+    _expect("bundle_invalid", _write(tmp_path, spec, _ledger(keep)).root, "L8")
+
+
+@PENDING
+def test_an_excluded_row_keeps_its_known_label(tmp_path: Path) -> None:
+    bundle = load_bundle(_write(tmp_path, synth.clean_spec()).root)
+    broken = next(e for e in bundle.split_ledger if e["sample_id"] == synth.UNDECODABLE_SAMPLE_ID)
+    assert (broken["split"], broken["reason"], broken["label"]) == (
+        "excluded",
+        "decode_invalid",
+        "sad",
+    )
+
+
+@PENDING
+def test_a_rehashed_null_label_on_an_excluded_row_with_a_known_category_is_refused(
+    tmp_path: Path,
+) -> None:
+    def drop(lines: list[dict[str, Any]]) -> None:
+        next(e for e in lines if e["sample_id"] == synth.UNDECODABLE_SAMPLE_ID)["label"] = None
+
+    _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _ledger(drop)).root, "L8")
+
+
+@PENDING
+def test_a_ledger_language_other_than_the_manifests_is_refused(tmp_path: Path) -> None:
+    def relabel(lines: list[dict[str, Any]]) -> None:
+        next(e for e in lines if e["dataset"] == "synth-beta")["language"] = "en"
+
+    _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _ledger(relabel)).root, "L8")
+
+
+@PENDING
+def test_a_ledger_decode_invalid_row_whose_manifest_row_has_audio_is_refused(
+    tmp_path: Path,
+) -> None:
+    def invalidate(lines: list[dict[str, Any]]) -> None:
+        row = next(e for e in lines if e["sample_id"] == "synth-beta:a/clip-2.wav")
+        row["split"], row["reason"], row["audio_sha256"] = "excluded", "decode_invalid", None
+
+    _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _ledger(invalidate)).root, "L8")
+
+
+def _source_rows(bundle: Any) -> list[dict[str, Any]]:
+    return [r for r in bundle.rows if "!" in r["sample_id"]]
+
+
+@PENDING
+def test_malformed_bounds_on_a_valid_shared_path_load_as_source_rows(tmp_path: Path) -> None:
+    bundle = load_bundle(_write(tmp_path, synth.malformed_bounds_spec()).root)
+    records = bundle.source_listings["synth-beta"]
+    found = []
+    for row in _source_rows(bundle):
+        record = records[int(row["sample_id"].split("!")[1])]
+        found.append((record.path, record.bounds))
+        entry = next(e for e in bundle.split_ledger if e["sample_id"] == row["sample_id"])
+        assert (entry["reason"], entry["label"], entry["audio_sha256"]) == (
+            "decode_invalid",
+            "neutral",
+            None,
+        )
+    assert sorted(found) == [(b"b/long.wav", bounds) for bounds in synth.MALFORMED_BOUNDS]
+    assert len(records) == sum(r["dataset"] == "synth-beta" for r in bundle.rows)
+    segment = synth.SEGMENT_SAMPLE_ID
+    assert row_for(bundle, "synth-beta", segment)["segment"] == {"end": 16000, "start": 8000}
+
+
+@PENDING
+def test_a_source_row_id_on_a_writable_record_is_refused(tmp_path: Path) -> None:
+    def writable(files: dict[str, bytes]) -> None:
+        old = synth.MALFORMED_BOUNDS[0].hex().encode()
+        files["listings/synth-beta.txt"] = files["listings/synth-beta.txt"].replace(
+            b"\t" + old + b"\n", b"\t" + b"8000-1".hex().encode() + b"\n"
+        )
+        synth.rehash(files)
+
+    _expect("bundle_invalid", _write(tmp_path, synth.malformed_bounds_spec(), writable).root, "L3")
+
+
+@PENDING
+def test_a_listing_record_without_a_row_is_refused(tmp_path: Path) -> None:
+    def extra(files: dict[str, bytes]) -> None:
+        lines = files["listings/synth-beta.txt"].splitlines(keepends=True)
+        lines.append(b"a/extra.wav".hex().encode() + b"\t-\n")
+        files["listings/synth-beta.txt"] = b"".join(sorted(lines))
+        synth.rehash(files)
+
+    _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), extra).root, "L3")
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("timeout_seconds", 121),
+        ("timeout_floor_s", 60.0),
+        ("timeout_per_audio_second", 2.0),
+        ("min_duration_s", 2.0),
+        ("max_duration_s", 0.5),
+    ],
+)
+def test_a_call_the_pins_do_not_allow_is_refused_at_load(
+    tmp_path: Path, field: str, value: float
+) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        if field == "timeout_seconds":
+            manifest["preprocessing"][field] = value
+        else:
+            manifest["preprocessing"]["call"]["analysis_config"][field] = value
+
+    _expect(
+        "bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root, "L2"
+    )

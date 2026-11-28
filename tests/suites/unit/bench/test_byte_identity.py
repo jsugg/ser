@@ -21,7 +21,7 @@ from ser._internal.bench.errors import (
     RunIntegrityError,
 )
 from ser._internal.bench.render import render_markdown
-from ser._internal.bench.replay import replay_run
+from ser._internal.bench.replay import compare_runs, replay_run, scoring_code_sha256
 from ser._internal.bench.schemas import validate
 
 TIMESTAMP = re.compile(rb"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
@@ -179,6 +179,60 @@ def test_another_numpy_version_is_refused(tmp_path: Path) -> None:
     (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
     with pytest.raises(EnvironmentMismatchError):
         replay_run(bundle.root, run_dir, tmp_path / "out")
+
+
+@PENDING
+def test_the_scoring_code_identity_is_the_digest_of_the_package_files() -> None:
+    assert scoring_code_sha256() == _runs.scoring_code_sha256()
+
+
+@PENDING
+def test_another_scoring_code_is_refused(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    assert replay["observation_code"]["ser_version"] == _runs.CODE["ser_version"]
+    replay["scoring_code_sha256"] = "0" * 64
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+    with pytest.raises(EnvironmentMismatchError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def _reported_run(tmp_path: Path, bundle: synth.WrittenBundle, name: str) -> Path:
+    """An archived run with the report files its replay writes, as ``run`` leaves it."""
+    run_dir = tmp_path / name
+    _runs.write_run_dir(bundle, run_dir)
+    replay_run(bundle.root, run_dir, tmp_path / f"{name}-replayed")
+    for file in ("report.json", "report.md"):
+        (run_dir / file).write_bytes((tmp_path / f"{name}-replayed" / file).read_bytes())
+    return run_dir
+
+
+@PENDING
+def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    runs = {side: _reported_run(tmp_path, bundle, side) for side in ("a", "b")}
+    compare_runs(bundle.root, runs["a"], runs["b"], "reference", tmp_path / "cmp")
+    comparison = json.loads((tmp_path / "cmp" / "comparison.json").read_bytes())
+    expected = {}
+    for side, run_dir in runs.items():
+        bound = json.loads((run_dir / "replay.json").read_bytes())["files"]
+        for name in [f["name"] for f in bound] + ["replay.json", "report.json"]:
+            expected[f"{side}/{name}"] = synth.sha256_hex((run_dir / name).read_bytes())
+    assert [f["name"] for f in comparison["files"]] == sorted(expected)
+    assert {f["name"]: f["sha256"] for f in comparison["files"]} == expected
+
+
+@PENDING
+def test_a_comparison_of_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    run_a, run_b = (_reported_run(tmp_path, bundle, side) for side in ("a", "b"))
+    report = json.loads((run_a / "report.json").read_bytes())
+    report["datasets"][0]["results"]["model"]["uar"] = "1.000000"
+    (run_a / "report.json").write_bytes(synth.dumps_document(report))
+    with pytest.raises(RunIntegrityError):
+        compare_runs(bundle.root, run_a, run_b, "reference", tmp_path / "cmp")
+    assert not (tmp_path / "cmp").exists()
 
 
 @PENDING

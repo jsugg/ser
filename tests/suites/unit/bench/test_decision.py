@@ -23,6 +23,7 @@ from ser._internal.bench.decision import (
     check_plan_against_run,
     cost_order_key,
     familywise_levels,
+    portuguese_recorded,
     portuguese_status,
     required_contrast_count,
 )
@@ -102,7 +103,7 @@ def test_a_mixed_unit_language_contributes_one_contrast_per_dataset() -> None:
     cohort = {"en": ("synth-alpha",), "es": ("synth-beta", "synth-gamma")}
     assert required_contrast_count(cohort, frozenset({"es"})) == 3
     assert required_contrast_count(cohort, frozenset()) == 2
-    assert required_contrast_count({"en": (), "es": ("synth-beta",)}, frozenset()) == 1
+    assert required_contrast_count({"en": (), "es": ("synth-beta",)}, frozenset()) == 2
 
 
 @PENDING
@@ -131,6 +132,38 @@ def test_cost_order_and_portuguese_status() -> None:
             "languages": [{"language": "pt", "status": "recorded", "turns": 12}],
         }
     ) == ("recorded", 12)
+
+
+def _own(*entries: tuple[str, str, int | None]) -> Any:
+    return {
+        "schema": "ser.bench.own-recordings/v1",
+        "languages": [
+            {"language": language, "status": status, "turns": turns}
+            for language, status, turns in entries
+        ],
+    }
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("own", "recorded"),
+    [
+        (_own(("pt", "not_recorded", 0)), True),
+        (_own(("pt", "not_recorded", None)), True),
+        (_own(("pt", "recorded", 12)), True),
+        (_own(("en", "recorded", 100), ("es", "recorded", 100)), False),
+        (None, False),
+    ],
+    ids=["not-recorded-zero", "not-recorded-null", "recorded", "no-pt-entry", "no-file"],
+)
+def test_the_portuguese_check_is_a_presence_condition(own: Any, recorded: bool) -> None:
+    assert portuguese_recorded(own) is recorded
+    entry = next(
+        (x for x in (own or {"languages": []})["languages"] if x["language"] == "pt"), None
+    )
+    assert portuguese_status(own) == (
+        (None, None) if entry is None else (entry["status"], entry["turns"])
+    )
 
 
 def _plan() -> SelectionPlan:

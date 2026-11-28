@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench.errors import PlanError, RunIntegrityError
 from ser._internal.bench.provenance import load_model_card
 from ser._internal.bench.replay import select_candidates
 from ser._internal.bench.run import RunRequest, run_benchmark
@@ -23,7 +25,12 @@ def _reference_labels(written: synth.WrittenBundle, dataset: str) -> list[str]:
     )
 
 
-def _setup(tmp_path: Path) -> tuple[synth.WrittenBundle, dict[str, Path], Path, Path, Path]:
+OWN_PT = {"language": "pt", "status": "recorded", "turns": 12}
+
+
+def _setup(
+    tmp_path: Path, pt: dict[str, Any] | None = OWN_PT
+) -> tuple[synth.WrittenBundle, dict[str, Path], Path, Path, Path]:
     written = synth.write_bundle(synth.three_dataset_spec(), tmp_path / "bundle")
     models = tmp_path / "models"
     cards = {
@@ -109,8 +116,8 @@ def _setup(tmp_path: Path) -> tuple[synth.WrittenBundle, dict[str, Path], Path, 
                 "languages": [
                     {"language": "en", "status": "recorded", "turns": 100},
                     {"language": "es", "status": "recorded", "turns": 100},
-                    {"language": "pt", "status": "recorded", "turns": 12},
-                ],
+                ]
+                + ([] if pt is None else [pt]),
                 "schema": "ser.bench.own-recordings/v1",
             }
         )
@@ -130,6 +137,7 @@ def _setup(tmp_path: Path) -> tuple[synth.WrittenBundle, dict[str, Path], Path, 
             ),
             observer_factory=_runs.RecordingFactory(respond=_runs.perfect(truth)),
             code_version_provider=lambda: _runs.CODE,
+            committed_file_reader=_runs.committed(plan_path),
         )
         runs[loaded[model_id].card["artifact"]["sha256"]] = out
     return written, runs, plan_path, cost_path, own
@@ -161,8 +169,26 @@ def test_two_tied_candidates_are_ordered_by_cost(tmp_path: Path) -> None:
         {"basis": "dataset", "id": "synth-gamma", "lower": "0.000000", "upper": "0.000000"},
     ]
     assert (selection["selected"], selection["tie_break"]) == (b, [b, a])
-    assert [f["name"] for f in selection["files"]] == sorted(f["name"] for f in selection["files"])
-    assert all(f["name"].split("/")[0] in runs for f in selection["files"])
+    names = [f["name"] for f in selection["files"]]
+    assert names == sorted(
+        f"{sha}/{name}"
+        for sha in (a, b)
+        for name in (
+            "inputs/comparator-card.json",
+            "inputs/model-card.json",
+            "inputs/model-inventory.jsonl",
+            "inputs/own-recordings.json",
+            "inputs/selection-plan.json",
+            "predictions/fast-16k.jsonl",
+            "predictions/fast-native.jsonl",
+            "predictions/model.jsonl",
+            "replay.json",
+            "report.json",
+        )
+    )
+    for f in selection["files"]:
+        sha, name = f["name"].split("/", 1)
+        assert f["sha256"] == synth.sha256_hex((runs[sha] / name).read_bytes())
 
 
 @PENDING
@@ -171,4 +197,55 @@ def test_selection_bytes_do_not_depend_on_the_order_of_runs(tmp_path: Path) -> N
     a, b = sorted(runs)
     select_candidates(written.root, plan, cost, [runs[a], runs[b]], tmp_path / "one")
     select_candidates(written.root, plan, cost, [runs[b], runs[a]], tmp_path / "two")
-    assert _runs.tree(tmp_path / "one") == _runs.tree(tmp_path / "two")
+    one, two = _runs.tree(tmp_path / "one"), _runs.tree(tmp_path / "two")
+    assert sorted(one) == sorted(two) == ["selection.json"]
+    assert one == two
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("pt", "accepted"),
+    [
+        ({"language": "pt", "status": "not_recorded", "turns": 0}, True),
+        ({"language": "pt", "status": "not_recorded", "turns": None}, True),
+        (None, False),
+    ],
+    ids=["not-recorded-zero", "not-recorded-null", "missing"],
+)
+def test_the_portuguese_entry_decides_acceptance_by_presence_only(
+    tmp_path: Path, pt: dict[str, Any] | None, accepted: bool
+) -> None:
+    _, runs, _, _, _ = _setup(tmp_path, pt)
+    for run in runs.values():
+        report = json.loads((run / "report.json").read_bytes())
+        assert report["acceptance"]["accepted"] is accepted
+        expected = (None, None) if pt is None else (pt["status"], pt["turns"])
+        own = report["acceptance"]["portuguese_own_recordings"]
+        assert (own["status"], own["turns"]) == expected
+
+
+@PENDING
+def test_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
+    written, runs, plan, cost, _ = _setup(tmp_path, None)
+    a, b = sorted(runs)
+    report = json.loads((runs[a] / "report.json").read_bytes())
+    assert report["acceptance"]["accepted"] is False
+    report["acceptance"]["accepted"] = True
+    (runs[a] / "report.json").write_bytes(synth.dumps_document(report))
+    with pytest.raises(RunIntegrityError) as caught:
+        select_candidates(written.root, plan, cost, [runs[a], runs[b]], tmp_path / "sel")
+    assert caught.value.code == "run_invalid"
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_a_run_whose_archived_plan_is_not_the_supplied_plan_is_refused(tmp_path: Path) -> None:
+    written, runs, plan, cost, _ = _setup(tmp_path)
+    a, b = sorted(runs)
+    archived = runs[a] / "inputs/selection-plan.json"
+    archived.write_bytes(archived.read_bytes() + b"\n")
+    _runs.rebind(runs[a], written)
+    with pytest.raises(PlanError) as caught:
+        select_candidates(written.root, plan, cost, [runs[a], runs[b]], tmp_path / "sel")
+    assert caught.value.code == "plan_mismatch"
+    assert not (tmp_path / "sel").exists()

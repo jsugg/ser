@@ -14,6 +14,7 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench.contracts import CodeVersion
 from ser._internal.bench.errors import (
     AudioIdentityError,
     BenchError,
@@ -260,7 +261,7 @@ def test_the_native_fallback_archive_is_used_and_flagged(tmp_path: Path) -> None
     archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
     request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
     factory = _runs.RecordingFactory(refuse_rates=frozenset({48_000}))
-    _run(request, factory)
+    _run(request, factory, native_fallback_revision="f" * 40)
     assert (request.out / "predictions/fast-native.jsonl").read_bytes() == archive.read_bytes()
     assert [c.sample_id for c in factory.calls_of(2)] == ["probe!48000"]
     report = json.loads((request.out / "report.json").read_bytes())
@@ -273,7 +274,7 @@ def test_a_fallback_archive_without_a_refused_rate_is_a_usage_error(tmp_path: Pa
     archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
     request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
     with pytest.raises(BenchError) as caught:
-        _run(request, _runs.RecordingFactory())
+        _run(request, _runs.RecordingFactory(), native_fallback_revision="f" * 40)
     assert caught.value.code == "usage"
     _nothing_written(tmp_path, request)
 
@@ -332,7 +333,154 @@ def test_a_plan_that_froze_another_comparator_is_refused_before_observing(tmp_pa
     path.write_bytes(synth.dumps_document(plan))
     factory = _runs.RecordingFactory()
     with pytest.raises(PlanError) as caught:
-        _run(replace(request, selection_plan=path), factory)
+        _run(
+            replace(request, selection_plan=path),
+            factory,
+            committed_file_reader=_runs.committed(path),
+        )
     assert caught.value.code == "plan_mismatch"
     assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+def _reference_request(tmp_path: Path) -> tuple[RunRequest, synth.WrittenBundle]:
+    request = replace(
+        _request(tmp_path, synth.clean_spec()),
+        model=_runs.write_model(
+            tmp_path / "models",
+            "synth-reference",
+            label_set_id="ser-8-v1",
+            labels=synth.REFERENCE_LABELS,
+        ),
+    )
+    return request, synth.write_bundle(synth.clean_spec(), tmp_path / "reference")
+
+
+@PENDING
+@pytest.mark.parametrize("committed", ["absent", "other-bytes", "dirty-tree"])
+def test_a_plan_not_committed_at_the_observing_commit_is_refused(
+    tmp_path: Path, committed: str
+) -> None:
+    request, written = _reference_request(tmp_path)
+    path = tmp_path / "plan.json"
+    path.write_bytes(synth.dumps_document(_plan(written, request)))
+    reader = {
+        "absent": lambda commit, file: None,
+        "other-bytes": lambda commit, file: path.read_bytes() + b"\n",
+        "dirty-tree": _runs.committed(path),
+    }[committed]
+    code: CodeVersion = {**_runs.CODE, "clean_tree": committed != "dirty-tree"}
+    factory = _runs.RecordingFactory()
+    with pytest.raises(PlanError) as caught:
+        run_benchmark(
+            replace(request, selection_plan=path),
+            observer_factory=factory,
+            code_version_provider=lambda: code,
+            committed_file_reader=reader,
+        )
+    assert caught.value.code == "plan_uncommitted"
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+@pytest.mark.parametrize("path", ["explicit", "derived"])
+def test_on_both_comparator_paths_the_plan_pins_the_comparator_card(
+    tmp_path: Path, path: str
+) -> None:
+    request, written = _reference_request(tmp_path)
+    plan = _plan(written, request)
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_bytes(synth.dumps_document(plan))
+    other = _runs.write_model(tmp_path / "other", "synth-fast", profile="fast", named=["x"])
+    assert synth.sha256_hex(other.read_bytes()) != plan["comparator"]["card_sha256"]
+    request = replace(request, selection_plan=plan_path)
+    options: dict[str, Any] = {"committed_file_reader": _runs.committed(plan_path)}
+    if path == "explicit":
+        request = replace(request, comparator=other)
+    else:
+        request = replace(request, comparator=None)
+        options["comparator_resolver"] = lambda settings: load_model_card(other)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(PlanError) as caught:
+        _run(request, factory, **options)
+    assert caught.value.code == "plan_mismatch"
+    assert factory.opened == []
+
+
+@PENDING
+@pytest.mark.parametrize("path", ["explicit", "derived"])
+def test_a_comparator_card_that_is_not_the_legacy_fast_baseline_is_refused(
+    tmp_path: Path, path: str
+) -> None:
+    request = _request(tmp_path, synth.clean_spec())
+    medium = _runs.write_model(tmp_path / "other", "synth-medium")
+    options: dict[str, Any] = {}
+    if path == "explicit":
+        request = replace(request, comparator=medium)
+    else:
+        request = replace(request, comparator=None)
+        options["comparator_resolver"] = lambda settings: load_model_card(medium)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(BenchError) as caught:
+        _run(request, factory, **options)
+    assert caught.value.code == "comparator_invalid"
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+@pytest.mark.parametrize("status", ["timeout", "too_short", "silent"])
+def test_a_probe_that_says_nothing_about_the_rate_is_not_a_refusal(
+    tmp_path: Path, status: str
+) -> None:
+    archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
+    request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
+    factory = _runs.RecordingFactory(probe_status=status)
+    with pytest.raises(BenchError) as caught:
+        _run(request, factory, native_fallback_revision="f" * 40)
+    assert caught.value.code == "native_probe_inconclusive"
+    assert [c for c in factory.calls if c.dataset != "probe"] == []
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("pin", "code"),
+    [("e" * 40, "run_invalid"), (None, "native_rate_unsupported")],
+    ids=["another-commit", "no-pin"],
+)
+def test_a_fallback_archive_is_taken_only_from_the_pinned_native_revision(
+    tmp_path: Path, pin: str | None, code: str
+) -> None:
+    archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
+    request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
+    factory = _runs.RecordingFactory(refuse_rates=frozenset({48_000}))
+    with pytest.raises(BenchError) as caught:
+        _run(request, factory, native_fallback_revision=pin)
+    assert caught.value.code == code
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+def test_a_decoded_rate_other_than_the_recorded_one_is_refused(tmp_path: Path) -> None:
+    def misrate(files: dict[str, bytes]) -> None:
+        lines = [json.loads(line) for line in files["manifest-rows.jsonl"].splitlines()]
+        for row in lines:
+            if row["sample_id"] == synth.STEREO_48K_SAMPLE_ID:
+                row["native_sample_rate_hz"] = 44_100
+        files["manifest-rows.jsonl"] = b"".join(synth.dumps_line(r) for r in lines)
+        card = json.loads(files["cards/synth-beta.json"])
+        card["native_sample_rates_hz"] = [16_000, 44_100]
+        files["cards/synth-beta.json"] = synth.dumps_document(card)
+        synth.rehash(files)
+
+    spec = synth.clean_spec()
+    spec.tamper.append(misrate)
+    request = _request(tmp_path, spec)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(AudioIdentityError) as caught:
+        _run(request, factory)
+    assert caught.value.code == "audio_identity_mismatch"
+    assert synth.STEREO_48K_SAMPLE_ID not in {c.sample_id for c in factory.calls}
     _nothing_written(tmp_path, request)
