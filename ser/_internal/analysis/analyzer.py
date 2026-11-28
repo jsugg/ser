@@ -34,7 +34,12 @@ from ser._internal.analysis.pipeline import (
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
 from ser.runtime.contracts import AnalysisConfig, AnalysisTargets, LanguageHint, ModelManifest
-from ser.runtime.schema import UTTERANCE_SCHEMA_VERSION, UtteranceFrame, UtteranceRecord
+from ser.runtime.schema import (
+    UTTERANCE_SCHEMA_VERSION,
+    UnacceptedModelOutput,
+    UtteranceFrame,
+    UtteranceRecord,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -191,20 +196,32 @@ class _LoadedSession:
     runner: _InlineSession | worker.WorkerSupervisor
 
 
-def _record(manifest: ModelManifest, outcome: PipelineOutcome) -> UtteranceRecord:
+def _record(
+    manifest: ModelManifest, outcome: PipelineOutcome, language: LanguageHint | None
+) -> UtteranceRecord:
     identity = manifest.identity
+    status = outcome.status
     labels: dict[str, float] | None = None
     name: str | None = None
     confidence: float | None = None
     frames: list[UtteranceFrame] | None = None
-    if outcome.status == "ok" and outcome.scores is not None:
-        labels = dict(outcome.scores.labels)
-        name, confidence = top_label(labels)
-        frames = [
-            {"start_s": frame.start_s, "end_s": frame.end_s, "labels": dict(frame.labels)}
-            for frame in outcome.scores.frames
-        ]
-    return {
+    unaccepted: UnacceptedModelOutput | None = None
+    if status == "ok" and outcome.scores is not None:
+        scores = dict(outcome.scores.labels)
+        best_label, best_score = top_label(scores)
+        if manifest.proven_languages is not None and language not in manifest.proven_languages:
+            status = "language_unproven"
+        elif manifest.confidence_floor is not None and best_score < manifest.confidence_floor:
+            status = "low_confidence"
+        if status == "ok":
+            labels, name, confidence = scores, best_label, best_score
+            frames = [
+                {"start_s": frame.start_s, "end_s": frame.end_s, "labels": dict(frame.labels)}
+                for frame in outcome.scores.frames
+            ]
+        else:
+            unaccepted = {"scores": scores, "confidence": best_score, "language": language}
+    record: UtteranceRecord = {
         "schema_version": UTTERANCE_SCHEMA_VERSION,
         "ser_version": __version__,
         "model_id": identity.model_id,
@@ -219,9 +236,14 @@ def _record(manifest: ModelManifest, outcome: PipelineOutcome) -> UtteranceRecor
             "duration_s": outcome.duration_s,
             "input_sample_rate_hz": outcome.input_sample_rate_hz,
         },
-        "status": outcome.status,
+        "status": status,
         "timing_ms": {"features": outcome.features_ms, "predict": outcome.predict_ms},
+        "confidence_floor": manifest.confidence_floor,
+        "proven_language_set_id": manifest.proven_language_set_id,
     }
+    if unaccepted is not None:
+        record["unaccepted_model_output"] = unaccepted
+    return record
 
 
 def _job(
@@ -431,7 +453,7 @@ class UtteranceAnalyzer:
             known_duration_s=duration,
             config=self._session.config,
         )
-        return _record(self.model_manifest, outcome)
+        return _record(self.model_manifest, outcome, job.language)
 
     def close(self) -> None:
         """Lets the call in flight finish or reach its deadline, then stops the worker.

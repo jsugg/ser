@@ -42,9 +42,32 @@ after its first published distribution.
   `SER_STRICT_QUARANTINE`.
 - `SER_DEV_SIZE` (default `0.10`) reserves a deterministic, speaker-isolated
   development partition before windowing.
+- Utterance analysis can now decline to give a reading. Two statuses,
+  `language_unproven` and `low_confidence`, are returned when the model
+  declares a proven-language set that does not include the caller's language
+  hint (or no hint is given), or declares a confidence floor that the result
+  does not reach. Language is checked before confidence. Such records carry
+  `unaccepted_model_output` (`scores`, `confidence`, `language`; typed as
+  `ser.api.UnacceptedModelOutput`) so a consumer can re-evaluate without
+  running inference again. It is not a verdict.
+- Every utterance record now carries the model's policy: `confidence_floor`
+  and `proven_language_set_id`, `null` when the model declares none.
+  `UtteranceAnalyzer.inspect_model` exposes the floor, the set identifier and
+  its languages.
+- Safe model files may declare `confidence_floor` and `proven_language_set` as
+  required manifest extensions. A reader that does not know an extension
+  refuses the file instead of ignoring the model's policy.
 
 ### Changed
 
+- **Breaking:** Utterance records are now emitted as `ser.utterance/v2`,
+  including `ok` and input-error records. A consumer that accepts only
+  `ser.utterance/v1`, by validating against the v1 schema or by comparing
+  `schema_version`, refuses every record from this version and must be updated
+  to read v2. The v1 schema is unchanged and still returned by
+  `utterance_record_json_schema("ser.utterance/v1")` for records stored
+  earlier. `ser analyze` refuses to resume an output file written with the
+  other record version.
 - **Breaking:** A plain install now provides the CPU-only `fast` core.
   Install `ser[transcript]` and put `ffmpeg` on `PATH` for transcription.
   The `medium` and `accurate` profiles need `ser[medium]`. The

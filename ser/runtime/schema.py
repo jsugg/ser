@@ -1,9 +1,7 @@
 """Versioned runtime inference schema and compatibility adapters."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, NotRequired, TypedDict
 
 from ser.domain import EmotionSegment
 
@@ -54,7 +52,9 @@ def to_legacy_emotion_segments(result: InferenceResult) -> list[EmotionSegment]:
     ]
 
 
-UTTERANCE_SCHEMA_VERSION: Final = "ser.utterance/v1"
+UTTERANCE_SCHEMA_VERSION: Final = "ser.utterance/v2"
+
+_NO_READING_STATUSES = ("low_confidence", "language_unproven")
 
 type UtteranceStatus = Literal[
     "ok",
@@ -64,6 +64,8 @@ type UtteranceStatus = Literal[
     "unreadable",
     "timeout",
     "model_error",
+    "low_confidence",
+    "language_unproven",
 ]
 
 
@@ -89,14 +91,23 @@ class UtteranceTiming(TypedDict):
     predict: int
 
 
+class UnacceptedModelOutput(TypedDict):
+    """Validated model scores withheld from the verdict."""
+
+    scores: dict[str, float]
+    confidence: float
+    language: Literal["en", "es", "pt"] | None
+
+
 class UtteranceRecord(TypedDict):
-    """One ``ser.utterance/v1`` analysis record (see docs/adr/0001-utterance-analysis.md).
+    """One ``ser.utterance/v2`` analysis record (see docs/adr/0001-utterance-analysis.md).
 
     Every status other than ``"ok"`` carries ``None`` in ``labels``, ``top_label``,
-    ``confidence`` and ``frames``.
+    ``confidence`` and ``frames``. Only the two policy rejections carry
+    ``unaccepted_model_output``.
     """
 
-    schema_version: Literal["ser.utterance/v1"]
+    schema_version: Literal["ser.utterance/v2"]
     ser_version: str
     model_id: str
     model_sha256: str
@@ -109,3 +120,6 @@ class UtteranceRecord(TypedDict):
     audio: UtteranceAudio
     status: UtteranceStatus
     timing_ms: UtteranceTiming
+    confidence_floor: float | None
+    proven_language_set_id: str | None
+    unaccepted_model_output: NotRequired[UnacceptedModelOutput]
