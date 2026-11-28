@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 import subprocess
@@ -166,8 +167,10 @@ class RavdessDatasetStrategy:
         del descriptor, labels_csv_path, audio_base_dir
         utterances = build_ravdess_manifest_jsonl(
             dataset_root=dataset_root,
-            dataset_glob_pattern=str(
-                dataset_root / settings.dataset.subfolder_prefix / settings.dataset.extension
+            dataset_glob_pattern=os.path.join(
+                glob.escape(str(dataset_root)),
+                settings.dataset.subfolder_prefix,
+                settings.dataset.extension,
             ),
             emotion_code_map=dict(settings.emotions),
             default_language=language,
