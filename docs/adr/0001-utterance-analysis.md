@@ -392,6 +392,10 @@ visible; a caller that wants leniency can map unknown hints to `None`.
 - **Changes.** Adding, removing or retyping a field requires a new `schema_version`.
 - **Reading old records.** The v1 schema is unchanged. V2 adds the model policy and two statuses;
   validate stored v1 records by passing `"ser.utterance/v1"`.
+- **Readers of v1 only.** Every record emitted from this version on declares `ser.utterance/v2`,
+  `ok` and input-error records included. None validates against the v1 schema: the version constant
+  differs and v1 is closed to the two policy fields. A consumer that accepts only v1 refuses all of
+  them, so it must accept v2 before it upgrades.
 - **`ser_version`.** This is `ser.__version__`. Its SemVer promise is that of `docs/api-stability.md`.
 - **`dimensions`.** This remains `null`; real valence and arousal need a later record version.
 - **Failure statuses.** Any status other than `ok` carries `null` for `labels`, `top_label`, `confidence`
@@ -402,6 +406,7 @@ visible; a caller that wants leniency can map unknown hints to `None`.
 - **Withheld output.** Only `language_unproven` and `low_confidence` carry `unaccepted_model_output`.
   It contains `scores` (validated, normalized utterance scores per label), `confidence` (the
   maximum of those scores) and `language` (the caller's hint, or `null`). It is not a verdict.
+  Its type is exported as `ser.api.UnacceptedModelOutput`.
   The policy fields and the recorded confidence and hint support re-evaluation with the
   identified language set, without running inference again.
 - **Timing (decision D-f).** The clock is `time.monotonic_ns`, floored to whole milliseconds.
