@@ -18,7 +18,9 @@ def _lowpassed(rng: np.random.Generator, count: int, cutoff_hz: float) -> NDArra
     return out
 
 
-def make_clip(seconds: float, *, seed: int = 0, rms_dbfs: float = -20.0) -> NDArray[np.float32]:
+def make_clip(
+    seconds: float, *, seed: int = 0, rms_dbfs: float = -20.0, pcm16: bool = False
+) -> NDArray[np.float32]:
     """Mono float32 clip at 16 kHz.
 
     The carrier is noise limited to 100-4000 Hz. The envelope combines syllable-rate
@@ -41,5 +43,10 @@ def make_clip(seconds: float, *, seed: int = 0, rms_dbfs: float = -20.0) -> NDAr
     shaped = signal * (0.1 + 0.9 * syllable) * (0.05 + 0.95 * gate)
     rms = float(np.sqrt(np.mean(np.square(shaped))))
     scaled = shaped * (10.0 ** (rms_dbfs / 20.0) / rms) if rms > 0 else shaped
+    if pcm16:
+        pcm = np.clip(np.rint(scaled * 32768), -32768, 32767).astype("<i2")
+        decoded: NDArray[np.float32] = pcm.astype(np.float32)
+        decoded /= np.float32(32768)
+        return decoded
     out: NDArray[np.float32] = np.clip(scaled, -1.0, 1.0).astype(np.float32)
     return out

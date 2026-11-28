@@ -27,6 +27,8 @@ class ThreadedPeakSampler:
         self._read = read_kib
         self._interval = interval_s
         self._peak = 0
+        self._run_peak = 0
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
@@ -38,14 +40,25 @@ class ThreadedPeakSampler:
         self._thread.join()
 
     def reset(self) -> None:
-        self._peak = self._read()
+        self._sample(reset=True)
 
     def peak_kib(self) -> int:
-        return max(self._peak, self._read())
+        return self._sample()
+
+    def run_peak_kib(self) -> int:
+        self._sample()
+        return self._run_peak
+
+    def _sample(self, *, reset: bool = False) -> int:
+        with self._lock:
+            rss = self._read()
+            self._run_peak = max(self._run_peak, rss)
+            self._peak = rss if reset else max(self._peak, rss)
+            return self._peak
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
-            self._peak = max(self._peak, self._read())
+            self._sample()
 
 
 def measure_cell(
@@ -57,11 +70,12 @@ def measure_cell(
     clock: Callable[[], float],
     sampler: PeakSampler,
     seed: int = 0,
+    pcm16: bool = False,
 ) -> dict[str, Any]:
     """Times ``repeats`` analyses of one generated clip after ``warmup`` untimed ones."""
     if repeats < 1:
         raise ValueError("repeats must be at least 1")
-    clip = make_clip(duration_s, seed=seed)
+    clip = make_clip(duration_s, seed=seed, pcm16=pcm16)
     statuses: dict[str, int] = {}
     for _ in range(warmup):
         analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ)

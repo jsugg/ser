@@ -37,26 +37,42 @@ def system_busy_cores_seconds(proc: Path = Path("/proc")) -> float:
     return (user + nice + system + irq + softirq + steal) / CLOCK_TICKS
 
 
-def _children_map(proc: Path) -> dict[int, list[int]]:
-    children: dict[int, list[int]] = {}
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            stat = (entry / "stat").read_text()
-        except OSError:
-            continue
-        ppid = int(stat[stat.rindex(")") + 2 :].split()[1])
-        children.setdefault(ppid, []).append(int(entry.name))
+def process_cpu_seconds(pid: int) -> float:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    fields = stat[stat.rindex(")") + 2 :].split()
+    return (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
+
+
+def load_snapshot() -> dict[str, object]:
+    uptime = subprocess.check_output(["uptime"], text=True).strip()
+    busiest = subprocess.check_output(
+        ["ps", "-eo", "pid,pcpu,comm", "--sort=-pcpu"], text=True
+    ).splitlines()[:9]
+    return {"load_1m": load_average(), "uptime": uptime, "busiest": busiest}
+
+
+def _children(pid: int, proc: Path) -> list[int]:
+    children: list[int] = []
+    try:
+        for thread in (proc / str(pid) / "task").iterdir():
+            try:
+                children.extend(int(c) for c in (thread / "children").read_text().split())
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+    except (FileNotFoundError, ProcessLookupError):
+        pass  # The process exited while sampling.
     return children
 
 
 def process_tree(pid: int, proc: Path = Path("/proc")) -> list[int]:
     """``pid`` and all of its live descendants."""
-    children = _children_map(proc)
     found = [pid]
+    seen = {pid}
     for current in found:
-        found.extend(children.get(current, []))
+        for child in _children(current, proc):
+            if child not in seen:
+                found.append(child)
+                seen.add(child)
     return found
 
 

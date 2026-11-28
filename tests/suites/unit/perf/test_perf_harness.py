@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from perf import report, system
+from perf import report, run, system
 from perf.clips import SAMPLE_RATE_HZ, make_clip
-from perf.measure import measure_cell
+from perf.measure import ThreadedPeakSampler, measure_cell
 from perf.stats import agreement, assess_noise, check_budget, percentile, summarise
 
 
@@ -170,7 +174,7 @@ def _document(noisy: bool) -> dict[str, Any]:
 def test_markdown_shows_the_noisy_mark_and_the_table() -> None:
     noisy = report.render_markdown(_document(True))
     assert "**NOISY**" in noisy
-    assert "| 2 | 2 | 1.000 | 1.200 | 0.500 | 0.600 | 1.00 | 100 | 120 | yes |" in noisy
+    assert "| 2 | 0 | 19 | 2 | 3 | 0 | 0/0 | 1.000 | 1.200 | n/a | 0.500 | 0.600 |" in noisy
     assert "NOISY" not in report.render_markdown(_document(False))
 
 
@@ -185,18 +189,28 @@ def test_private_paths_and_user_names_are_refused(tmp_path: Path) -> None:
 
 
 def test_tree_memory_sums_descendants(tmp_path: Path) -> None:
-    def process(pid: int, ppid: int, rss_kib: int) -> None:
+    def process(pid: int, children: str, rss_kib: int) -> None:
         directory = tmp_path / str(pid)
-        directory.mkdir()
-        (directory / "stat").write_text(f"{pid} (a b) S {ppid} 0 0\n")
+        task = directory / "task" / str(pid)
+        task.mkdir(parents=True)
+        (task / "children").write_text(children)
         (directory / "status").write_text(f"Name:\tx\nVmRSS:\t   {rss_kib} kB\n")
 
-    process(10, 1, 100)
-    process(11, 10, 200)
-    process(12, 11, 400)
-    process(20, 1, 800)
+    process(10, "11 ", 100)
+    process(11, "12 ", 200)
+    process(12, "", 400)
+    process(20, "", 800)
     assert system.tree_rss_kib(10, tmp_path) == 700
     assert system.process_tree(10, tmp_path) == [10, 11, 12]
+
+
+def test_tree_memory_follows_children_from_all_threads(tmp_path: Path) -> None:
+    for pid, tid, children, rss in [(10, 10, "", 100), (10, 13, "11 ", 100), (11, 11, "", 200)]:
+        task = tmp_path / str(pid) / "task" / str(tid)
+        task.mkdir(parents=True)
+        (task / "children").write_text(children)
+        (tmp_path / str(pid) / "status").write_text(f"VmRSS:\t{rss} kB\n")
+    assert system.tree_rss_kib(10, tmp_path) == 300
 
 
 def test_generated_clip_is_deterministic_mono_float32_at_the_requested_length() -> None:
@@ -206,3 +220,65 @@ def test_generated_clip_is_deterministic_mono_float32_at_the_requested_length() 
     assert np.array_equal(first, clip())
     assert float(np.abs(first).max()) <= 1.0
     assert not np.array_equal(first, make_clip(1.0, seed=4))
+
+
+def test_whole_run_peak_survives_clip_reset() -> None:
+    rss = iter([4096, 1024, 2048])
+    sampler = ThreadedPeakSampler(lambda: next(rss))
+    sampler.reset()
+    sampler.reset()
+    assert sampler.run_peak_kib() == 4096
+
+
+@pytest.mark.parametrize(("gate", "expected"), [("u7", 1), ("u8", 0)])
+def test_release_check_prints_one_json_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], gate: str, expected: int
+) -> None:
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert pin and cfg["threads"] == 2 and cfg["model_path"] is None
+        return {
+            "cold_start_s": 2.0,
+            "first_status": "ok",
+            "peak_rss_bytes": 1_000_000_000,
+            "cells": [
+                {
+                    "duration_s": duration,
+                    "times_s": [duration * (0.51 if duration == 10 else 0.4)],
+                    "statuses": {"ok": 1},
+                }
+                for duration in cfg["durations_s"]
+            ],
+        }
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert run.main(["--release-check", gate, "--runs", "1"]) == expected
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["check"] == gate and result["passed"] is (expected == 0)
+    assert result["runs"] == 1
+    assert (result["limit"], result["measured"]) == (
+        (0.5, pytest.approx(0.51)) if gate == "u7" else (1_000_000_000, 1_000_000_000)
+    )
+
+
+def test_aggregation_counts_missing_start_and_returned_timeouts() -> None:
+    runs = _run([1.0, 1.0])
+    runs[0]["starts"] = {"cold": {"status": "ready", "seconds": 1.2}}
+    runs[0]["cells"][0].update(p99_s=2.0, statuses={"ok": 8, "timeout": 2})
+    runs[1] = {"starts": {"cold": {"status": "timeout", "seconds": 60.0}}, "cells": []}
+    result = report.aggregate_runs(runs)
+    assert result["startup"]["cold"]["timeouts"] == 1
+    assert result["startup"]["cold"]["attempts"] == 2
+    assert result["startup"]["cold"]["ready_s"] == 1.2
+    row = result["durations"][0]
+    assert (row["runs"], row["calls"], row["timeouts"], row["p99_s"]) == (1, 10, 2, 2.0)
+
+
+def test_load_worker_exits_when_its_watchdog_is_already_expired() -> None:
+    worker = subprocess.run(
+        [sys.executable, "-m", "perf.load", str(os.getpid()), str(time.monotonic())],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert worker.returncode == 0 and worker.stdout == b""

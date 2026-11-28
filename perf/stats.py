@@ -36,6 +36,7 @@ def summarise(times_s: Sequence[float], audio_s: float) -> dict[str, float | int
         "n": len(times_s),
         "p50_s": p50,
         "p95_s": p95,
+        "p99_s": percentile(times_s, 99),
         "min_s": min(times_s),
         "max_s": max(times_s),
         "rtf_p50": p50 / audio_s,
@@ -52,7 +53,7 @@ def agreement(values: Sequence[float], tolerance: float = STABILITY_TOLERANCE) -
         return None
     median = percentile(values, 50)
     if median <= 0:
-        return False
+        return all(value == 0 for value in values)
     return (max(values) - min(values)) / median <= tolerance
 
 
