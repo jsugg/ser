@@ -37,7 +37,6 @@ from pathlib import Path
 
 import pytest
 from tests.suites.contract._audio import tone
-from tests.suites.contract._release_gate import ReleaseGate
 from tests.suites.contract._safe_model import ALL_FEATURES, SafeModel, write_safe_model
 from tests.suites.contract._support import (
     MODEL_MARKER,
@@ -60,26 +59,6 @@ from ser.api import AnalysisConfig, AppConfig, UtteranceAnalyzer, UtteranceRecor
 _CONTRACT_DIR = Path(__file__).parent
 DEADLINE_CONFIG = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.001)
 SCORING_CONFIG = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.5)
-
-
-RELEASE_CHECKS = (
-    "test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser",
-    "test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length",
-    "test_u08_memory.py::test_the_release_default_model_peaks_within_one_gigabyte",
-)
-
-
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption(
-        "--release-gate",
-        action="store_true",
-        help="fail unless the whole contract suite ran and passed (make test-release-gate)",
-    )
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    if config.getoption("--release-gate"):
-        config.pluginmanager.register(ReleaseGate(_CONTRACT_DIR, RELEASE_CHECKS), "release-gate")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

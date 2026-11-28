@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from tests.suites.contract._release_gate import RELEASE_CHECKS
 from tests.suites.contract._support import clean_environment
 
 _CONTRACT_DIR = Path(__file__).parent
@@ -201,8 +203,9 @@ def test_the_suite_pins_its_release_checks_and_a_collection_alone_fails_the_gate
             "-q",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "tests.suites.contract._release_gate",
             "--collect-only",
-            "--release-gate",
             str(_CONTRACT_DIR),
         ],
         cwd=_ROOT,
@@ -215,3 +218,170 @@ def test_the_suite_pins_its_release_checks_and_a_collection_alone_fails_the_gate
     assert result.returncode != 0, result.stdout[-2000:]
     assert len(gate_lines) == 2, result.stdout[-2000:]
     assert re.fullmatch(r"release gate: \d+ collected tests did not run to a pass", gate_lines[0])
+
+
+# ``make test-release-gate`` itself, from the repository's Makefile, on a project that
+# holds a copy of the real pyproject.toml and _release_gate.py and a suite of stand-ins
+# for the pinned release checks. ``uv`` is a shim that runs this interpreter, so no
+# environment is synced.
+_UV_SHIM = """#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != python ]; do shift; done
+shift
+exec "{python}" "$@"
+"""
+_FAILING = "def test_broken():\n    assert False\n"
+_EVIL_PLUGIN = """
+import pytest
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    report.outcome = "passed"
+    return report
+"""
+
+
+def _stand_ins() -> dict[str, str]:
+    files: dict[str, str] = {}
+    for check in RELEASE_CHECKS:
+        name, function = check.split("::")
+        files.setdefault(name, "import pytest\n")
+        files[name] += f"\n\n@pytest.mark.release_pending\ndef {function}():\n    pass\n"
+    files["test_other.py"] = "def test_ok():\n    pass\n"
+    return files
+
+
+def _project(tmp_path: Path, extra: dict[str, str] | None = None) -> Path:
+    project = tmp_path / "project"
+    suite = project / "tests" / "suites" / "contract"
+    suite.mkdir(parents=True)
+    shutil.copy(_ROOT / "pyproject.toml", project / "pyproject.toml")
+    (project / "tests" / "__init__.py").write_text("")
+    (suite / "__init__.py").write_text("")
+    shutil.copy(_CONTRACT_DIR / "_release_gate.py", suite / "_release_gate.py")
+    for name, text in {**_stand_ins(), **(extra or {})}.items():
+        (suite / name).write_text(text)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "uv"
+    shim.write_text(_UV_SHIM.format(python=sys.executable))
+    shim.chmod(0o755)
+    return project
+
+
+def _make(
+    project: Path, *make_args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    base = clean_environment()
+    for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "PYTEST_ADDOPTS"):
+        base.pop(key, None)
+    base["PATH"] = os.pathsep.join([str(project.parent / "bin"), base.get("PATH", "")])
+    return subprocess.run(
+        ["make", "-s", "-f", str(_ROOT / "Makefile"), "-C", str(project), *make_args],
+        env={**base, **(env or {})},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+_needs_make = pytest.mark.skipif(shutil.which("make") is None, reason="needs GNU make")
+
+
+@_needs_make
+def test_the_release_target_passes_a_project_whose_every_check_ran_and_passed(
+    tmp_path: Path,
+) -> None:
+    result = _make(_project(tmp_path), "test-release-gate")
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    assert "release gate: passed" in result.stdout
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    ("extra", "make_args", "env", "reason"),
+    [
+        ({"test_more.py": _FAILING}, ("test-release-gate",), {"PYTEST_ADDOPTS": "--help"}, ""),
+        (
+            {"test_more.py": _FAILING},
+            ("test-release-gate",),
+            {"PYTEST_ADDOPTS": "-p no:release-gate --collect-only"},
+            "",
+        ),
+        (
+            {"test_more.py": _FAILING},
+            ("test-release-gate",),
+            {"PYTEST_ADDOPTS": "-p no:release-gate -k test_ok"},
+            "",
+        ),
+        (
+            {"test_more.py": _FAILING},
+            ("test-release-gate",),
+            {"PYTEST_ADDOPTS": "-o python_functions=test_a* -o python_files=test_u*.py"},
+            "",
+        ),
+        (
+            {"test_more.py": "import pytest\n\n\n@pytest.mark.xfail(strict=True)\n" + _FAILING},
+            ("test-release-gate",),
+            {"PYTEST_ADDOPTS": "--runxfail"},
+            "",
+        ),
+        (
+            {"test_more.py": _FAILING, "evil_plugin.py": _EVIL_PLUGIN},
+            ("test-release-gate",),
+            {"PYTEST_PLUGINS": "evil_plugin", "PYTHONPATH": "{suite}"},
+            "",
+        ),
+        ({"test_more.py": _FAILING}, ("test-release-gate", "RELEASE_GATE_ROOT={other}"), {}, ""),
+        ({"test_more.py": _FAILING}, ("test-release-gate", "SHELL=/bin/true"), {}, ""),
+        ({"test_more.py": _FAILING}, ("-i", "test-release-gate"), {}, "-n, -t, -q or -i"),
+        ({"test_more.py": _FAILING}, ("-n", "test-release-gate"), {}, "-n, -t, -q or -i"),
+        ({"test_more.py": _FAILING}, ("-t", "test-release-gate"), {}, "-n, -t, -q or -i"),
+        ({"test_more.py": _FAILING}, ("test-release-gate",), {"MAKEFLAGS": "i"}, "-i"),
+        (
+            {"test_more.py": _FAILING, "../../../pytest.ini": "[pytest]\naddopts = --help\n"},
+            ("test-release-gate",),
+            {},
+            "",
+        ),
+        (
+            {"test_more.py": "def test_seen():\n    pass\n\n\n" + _FAILING + "\ntest_broken.__test__ = False\n"},
+            ("test-release-gate",),
+            {},
+            "test_more.py::test_broken has no passing result",
+        ),
+    ],
+    ids=[
+        "help",
+        "plugin-off-collect-only",
+        "plugin-off-narrowed",
+        "collection-names-overridden",
+        "runxfail",
+        "plugin-from-environment",
+        "root-overridden",
+        "shell-overridden",
+        "ignore-errors",
+        "dry-run",
+        "touch",
+        "ignore-errors-from-environment",
+        "ini-file-dropped-in",
+        "test-hidden-from-collection",
+    ],
+)
+def test_the_release_target_fails_every_route_round_a_failing_suite(
+    tmp_path: Path,
+    extra: dict[str, str],
+    make_args: tuple[str, ...],
+    env: dict[str, str],
+    reason: str,
+) -> None:
+    project = _project(tmp_path, extra)
+    other = _project(tmp_path / "other")
+    suite = project / "tests" / "suites" / "contract"
+    make_args = tuple(arg.format(other=other) for arg in make_args)
+    env = {key: value.format(suite=suite) for key, value in env.items()}
+    result = _make(project, *make_args, env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output[-3000:]
+    assert reason in output, output[-3000:]
