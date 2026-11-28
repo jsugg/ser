@@ -35,6 +35,23 @@ from ser._internal.utils import audio_utils
 from ser._internal.utils.audio_utils import CanonicalAudio
 
 
+@pytest.fixture(autouse=True, scope="session")
+def private_compile_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Workers started by the suite share one private, persistent compile cache.
+
+    Without it they use the user's cache, which a shared parent can make unusable, and
+    every start then compiles from scratch.
+    """
+    if os.environ.get("NUMBA_CACHE_DIR"):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(
+            "NUMBA_CACHE_DIR", str(tmp_path_factory.getbasetemp().parent / "ser-numba-cache")
+        )
+        yield
+
+
 @pytest.fixture(autouse=True)
 def close_analyzers() -> Iterator[None]:
     yield
