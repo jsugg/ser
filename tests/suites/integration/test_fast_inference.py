@@ -37,7 +37,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("reset_ambient_se
 
 _CONTRACT_REFUSAL = (
     "This fast pickle records a feature contract. Convert it with matching training provenance "
-    "using `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`."
+    "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
+    "ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to "
+    "NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser."
 )
 
 

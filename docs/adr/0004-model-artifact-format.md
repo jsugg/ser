@@ -83,10 +83,12 @@ verified manifest must declare canonical audio and enabled features. A
 configured or discovered safe model that fails verification is refused.
 Legacy skops support keeps its existing trust checks.
 
-Discovery takes the configured file, else every `ser_model*.ser` in name
-order, and logs that a discovered model is in use. A verified safe model
+Discovery takes the configured file, then every other `ser_model*.ser` in
+name order, and logs that a discovered model is in use. A verified safe model
 that this command cannot score (training audio not canonical, or unknown)
-is skipped, so it never hides a pickle that works with the opt-in. A `.ser`
+is skipped, so it never hides a scorable safe model or a pickle that works
+with the opt-in. A configured file that is not a safe model goes to the
+legacy path without discovery. A `.ser`
 file is never unpickled. With nothing else usable, the command refuses:
 
 > This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
@@ -110,9 +112,13 @@ before. The refusal does not advise conversion: conversion cannot make such a
 model canonical, and the command would skip the result. Retraining is what
 moves it to the safe format. A fast pickle that records a feature contract was
 trained on canonical audio; under the opt-in the command asks for conversion
-with matching provenance, and the converted file is scored. A site that
-configured a custom pickle file name can keep it for explicit legacy use or
-change the setting to select the new artifact.
+with matching provenance:
+
+> This fast pickle records a feature contract. Convert it with matching training provenance into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser.
+
+Written to the default name, the converted file is configured and scored.
+Conversion refuses an existing destination, and a custom file name keeps
+selecting the pickle, so those sites convert to a new name and select it.
 
 Medium, accurate and accurate-research have no safe format yet. Until they
 have one, their training writes pickles and the commands that own them load

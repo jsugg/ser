@@ -128,9 +128,10 @@ predicting or set `SER_ALLOW_LEGACY_BASELINE=true`. Python callers can set
 setting applies to `ser --file` and `infer`; `UtteranceAnalyzer.load` takes its
 own `allow_legacy_baseline` argument. Retrain with `ser --train` to move a fast
 model to the safe format. A fast pickle trained on canonical 16 kHz audio can
-instead be converted with
-`ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`; the
-command says when that applies. Medium and accurate training still write pickle
+instead be converted into the models directory with
+`ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`; the
+command says when that applies. If `SER_MODEL_FILE_NAME` is set or
+`ser_model.ser` exists, convert to a new name and set `SER_MODEL_FILE_NAME` to it. Medium and accurate training still write pickle
 files, and their prediction loads them as before, without the opt-in.
 
 After `make setup`, prefix `ser` commands with `uv run --no-sync` if the checkout's

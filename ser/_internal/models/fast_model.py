@@ -33,7 +33,9 @@ _UNSCORABLE = (
 )
 _CONTRACT_REFUSAL = (
     "This fast pickle records a feature contract. Convert it with matching training provenance "
-    "using `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`."
+    "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
+    "ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to "
+    "NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser."
 )
 
 
@@ -65,11 +67,12 @@ class CanonicalFastModel:
 type FastRuntimeModel = LoadedModel | CanonicalFastModel
 
 
-def _safe_candidates(settings: AppConfig) -> tuple[list[Path], bool]:
+def _safe_candidates(settings: AppConfig) -> list[tuple[Path, bool]]:
+    """The configured file first, then each discovered `ser_model*.ser` by name."""
     path = settings.models.model_file
-    if path.is_file():
-        return [path], False
-    return sorted(p for p in settings.models.folder.glob("ser_model*.ser") if p.is_file()), True
+    configured = [(path, False)] if path.is_file() else []
+    discovered = sorted(p for p in settings.models.folder.glob("ser_model*.ser") if p.is_file())
+    return configured + [(p, True) for p in discovered if p != path]
 
 
 def _read_canonical_fast_model(settings: AppConfig) -> tuple[CanonicalFastModel | None, bool]:
@@ -78,8 +81,8 @@ def _read_canonical_fast_model(settings: AppConfig) -> tuple[CanonicalFastModel 
     A verified safe model that this command cannot score (non-canonical or unknown
     training audio) is skipped, so it never hides a usable pickle.
     """
-    paths, discovered = _safe_candidates(settings)
-    for path in paths:
+    candidates = _safe_candidates(settings)
+    for path, discovered in candidates:
         data = read_model_file(path)
         if not SafeModelFormat().claims(data):
             if path.suffix != ".ser":
@@ -99,7 +102,7 @@ def _read_canonical_fast_model(settings: AppConfig) -> tuple[CanonicalFastModel 
                 "Using a discovered safe fast model; set SER_MODEL_FILE_NAME to choose one."
             )
         return _canonical_model(settings, manifest, opened), False
-    return None, bool(paths)
+    return None, bool(candidates)
 
 
 def _canonical_model(

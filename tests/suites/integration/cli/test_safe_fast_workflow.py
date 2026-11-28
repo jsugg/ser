@@ -22,6 +22,7 @@ from sklearn.preprocessing import StandardScaler
 
 from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
+from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_safe import encode_model
 from ser._internal.models.emotion_model import predict_emotions_detailed
@@ -36,6 +37,16 @@ _REFUSAL = (
     "SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format."
 )
 _WARNING = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
+_UNSCORABLE = (
+    "This command scores only safe fast models trained on canonical 16 kHz audio. "
+    "Retrain with `ser --train` to replace this one."
+)
+_CONVERT = (
+    "This fast pickle records a feature contract. Convert it with matching training provenance "
+    "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
+    "ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to "
+    "NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser."
+)
 
 
 def _cli(
@@ -504,3 +515,150 @@ def test_discovery_uses_the_first_scorable_safe_model_and_says_so(
         in caplog.messages
     )
     assert not any(str(folder) in message for message in caplog.messages)
+
+
+def test_discovery_looks_past_an_unscorable_configured_model(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sample = tmp_path / "sample.wav"
+    _tone(sample, rate=16_000, seconds=3.0)
+    folder = tmp_path / "models"
+    folder.mkdir()
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=folder))
+    configured = settings.models.model_file
+    configured.write_bytes(_one_hot_bytes(0, TrainingAudioForm(24_000, 1, False)))
+    (folder / "ser_model_new.ser").write_bytes(
+        _one_hot_bytes(1, TrainingAudioForm(16_000, 1, True))
+    )
+
+    with caplog.at_level(logging.INFO):
+        result = predict_emotions_detailed(str(sample), settings=settings)
+
+    assert {frame.emotion for frame in result.frames} == {"happy"}
+    assert (
+        "Using a discovered safe fast model; set SER_MODEL_FILE_NAME to choose one."
+        in caplog.messages
+    )
+    caplog.clear()
+    configured.write_bytes(_one_hot_bytes(2, TrainingAudioForm(16_000, 1, True)))
+    with caplog.at_level(logging.INFO):
+        result = predict_emotions_detailed(str(sample), settings=settings)
+    assert {frame.emotion for frame in result.frames} == {"sad"}
+    assert not any("discovered" in message for message in caplog.messages)
+
+
+def _convert(root: Path, legacy: Path, target: Path, audio: dict[str, object]) -> None:
+    provenance = root / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "datasets": [
+                    {
+                        "name": "generated",
+                        "licence": "CC0-1.0",
+                        "licence_class": "open",
+                        "source": "generated",
+                    }
+                ],
+                "training_audio": audio,
+            }
+        )
+    )
+    converted = _cli(
+        root,
+        "models",
+        "convert",
+        "--trust-pickle",
+        "--provenance",
+        str(provenance),
+        str(legacy),
+        str(target),
+    )
+    assert converted.returncode == 0, converted.stderr
+
+
+def test_native_rate_pickle_upgrade_advice_leads_to_a_working_state(
+    legacy_model: tuple[Path, Path],
+) -> None:
+    legacy, sample = legacy_model
+    root = legacy.parent.parent
+    _generated_corpus(root)
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    trusted: dict[bool, str] = {}
+    for worker in (False, True):
+        refused = _cli(root, *args, use_worker=worker)
+        assert refused.returncode == 2
+        assert _REFUSAL in refused.stderr
+        assert "convert" not in refused.stderr
+        accepted = _cli(root, *args, "--allow-legacy-baseline", use_worker=worker)
+        assert accepted.returncode == 0, accepted.stderr
+        trusted[worker] = accepted.stdout
+
+    _convert(
+        root,
+        legacy,
+        legacy.with_suffix(".ser"),
+        {"sample_rate_hz": 24_000, "channels": 1, "canonical_conversion": False},
+    )
+    assert legacy.with_suffix(".ser") == root / "models" / "ser_model.ser"
+    for worker in (False, True):
+        still_refused = _cli(root, *args, use_worker=worker)
+        assert still_refused.returncode == 2
+        assert _REFUSAL in still_refused.stderr
+        still_trusted = _cli(root, *args, "--allow-legacy-baseline", use_worker=worker)
+        assert still_trusted.returncode == 0, still_trusted.stderr
+        assert still_trusted.stdout == trusted[worker]
+
+    legacy.unlink()
+    for flags in ((), ("--allow-legacy-baseline",)):
+        unscorable = _cli(root, *args, *flags)
+        assert unscorable.returncode == 2
+        assert _UNSCORABLE in unscorable.stderr
+    retrained = _cli(root, "--train", "--preflight", "off")
+    assert retrained.returncode == 0, retrained.stderr
+    for worker in (False, True):
+        predicted = _cli(root, *args, use_worker=worker)
+        assert predicted.returncode == 0, predicted.stderr
+        assert predicted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
+
+
+@pytest.mark.parametrize("custom_name", [None, "custom.pkl"], ids=["default", "custom-setting"])
+def test_canonical_pickle_upgrade_advice_leads_to_a_working_state(
+    tmp_path: Path, custom_name: str | None
+) -> None:
+    sample = _generated_corpus(tmp_path)
+    flags = reload_settings().feature_flags
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=42)
+    model.fit(np.random.default_rng(42).normal(size=(12, 193)), ["happy", "sad"] * 6)
+    models = tmp_path / "models"
+    legacy = models / (custom_name or "ser_model.pkl")
+    models.mkdir()
+    artifact = build_model_artifact(
+        model, 193, 12, ["happy", "sad"] * 6, model_revision=fast_feature_contract(flags)
+    )
+    legacy.write_bytes(pickle.dumps(artifact))
+    setting = {"SER_MODEL_FILE_NAME": custom_name} if custom_name else {}
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    for worker in (False, True):
+        refused = _cli(tmp_path, *args, use_worker=worker, **setting)
+        assert refused.returncode == 2
+        assert _REFUSAL in refused.stderr
+        trusted = _cli(tmp_path, *args, "--allow-legacy-baseline", use_worker=worker, **setting)
+        assert trusted.returncode == 2
+        assert _CONVERT in trusted.stderr
+
+    target = models / ("NEW.ser" if custom_name else "ser_model.ser")
+    _convert(
+        tmp_path,
+        legacy,
+        target,
+        {"sample_rate_hz": 16_000, "channels": 1, "canonical_conversion": True},
+    )
+    selected = {"SER_MODEL_FILE_NAME": target.name} if custom_name else {}
+    for worker in (False, True):
+        for opt_in in ((), ("--allow-legacy-baseline",)):
+            converted = _cli(tmp_path, *args, *opt_in, use_worker=worker, **selected)
+            assert converted.returncode == 0, converted.stderr
+            assert converted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
+            assert _WARNING not in converted.stderr

@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from dataclasses import fields, replace
+from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from pathlib import Path
 
@@ -347,6 +348,17 @@ def test_training_licences_take_catalogue_defaults() -> None:
         )
 
 
+def test_training_licences_prefer_an_explicit_manifest_source_over_the_catalogue() -> None:
+    for name, descriptor in SUPPORTED_DATASETS.items():
+        source = f"https://example.org/{name}-mirror"
+        assert source != descriptor.source_url
+        assert fast_training._training_licences([_licensed(name, source_url=source)]) == (
+            LicenceRecord(
+                name, descriptor.license_id, _POLICY_CLASSES[descriptor.policy_id], source
+            ),
+        )
+
+
 @pytest.mark.parametrize(
     "record",
     [{"dataset_license_id": "CC0-1.0"}, {"dataset_policy_id": "open"}],
@@ -446,6 +458,36 @@ def test_persisted_manifest_records_the_enabled_features_and_canonical_audio(
     ) as analyzer:
         tone = (0.2 * np.sin(np.arange(16_000) * 0.1)).astype(np.float32)
         assert analyzer.analyze(tone, sample_rate_hz=16_000)["status"] == "ok"
+
+
+def test_published_creation_time_is_the_time_of_the_write(tmp_path: Path) -> None:
+    model = MLPClassifier(hidden_layer_sizes=(3,), max_iter=5, random_state=0)
+    with pytest.warns(ConvergenceWarning):
+        model.fit(np.random.default_rng(0).normal(size=(6, 193)), ["calm", "sad"] * 3)
+    path = tmp_path / "ser_model.ser"
+    before = datetime.now(UTC)
+    fast_training.persist_fast_model(
+        model,
+        path=path,
+        model_revision="revision",
+        feature_flags=FeatureFlags(),
+        fit_utterances=[
+            _licensed(
+                "generated",
+                dataset_policy_id="open",
+                dataset_license_id="CC0-1.0",
+                source_url="https://example.org/generated",
+            )
+        ],
+        split_ledger_digest="d" * 64,
+    )
+    after = datetime.now(UTC)
+
+    provenance = verify_artifact(path.read_bytes()).manifest["provenance"]
+    assert isinstance(provenance, dict)
+    created = datetime.fromisoformat(str(provenance["created_at"]))
+    assert created.utcoffset() == timedelta(0)
+    assert before <= created <= after
 
 
 def test_interrupted_publication_keeps_the_previous_model(

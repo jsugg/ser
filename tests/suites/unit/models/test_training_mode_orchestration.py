@@ -6,6 +6,7 @@ import errno
 import logging
 import threading
 import time
+import warnings
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.neural_network import MLPClassifier
 
 import ser._internal.data.data_loader as data_loader  # noqa: TID251
@@ -33,9 +35,11 @@ from ser._internal.config.schema import (  # noqa: TID251
     ModelsConfig,
     TrainingConfig,
 )
+from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS  # noqa: TID251
 from ser._internal.data.dataset_registry import DatasetRegistryEntry  # noqa: TID251
-from ser._internal.data.manifest import Utterance  # noqa: TID251
+from ser._internal.data.manifest import SplitName, Utterance  # noqa: TID251
 from ser._internal.features.feature_extractor import fast_feature_contract  # noqa: TID251
+from ser._internal.models.artifact_safe import verify_artifact  # noqa: TID251
 from ser._internal.models.medium_noise_controls import (  # noqa: TID251
     MediumNoiseControlStats,
     merge_medium_noise_stats,
@@ -1170,3 +1174,107 @@ def test_fast_training_records_the_fitted_utterances_and_effective_split(
     assert artifact["split_ledger_digest"] == dataset_splitting.fast_split_digest(
         {"train": train, "dev": dev, "test": test}
     )
+
+
+def test_published_fast_model_keeps_the_licence_of_every_fitted_corpus(tmp_path: Path) -> None:
+    settings = AppConfig(
+        emotions={"01": "calm", "02": "happy"},
+        tmp_folder=tmp_path / "tmp",
+        dataset=DatasetConfig(folder=tmp_path),
+        models=ModelsConfig(folder=tmp_path / "models", model_cache_dir=tmp_path / "cache"),
+    )
+    settings.models.folder.mkdir()
+    mirror = "https://example.org/ravdess-mirror"
+    corpora: tuple[tuple[str, SplitName, str | None, str | None, str | None], ...] = (
+        ("generated", "train", "open", "CC0-1.0", "https://example.org/generated"),
+        ("ravdess", "train", None, None, mirror),
+        ("crema-d", "dev", None, None, None),
+        ("crema-d", "test", None, None, None),
+    )
+    utterances = tuple(
+        Utterance(
+            1,
+            f"{corpus}-{split}-{index}",
+            corpus,
+            tmp_path / f"{corpus}-{split}-{index}.wav",
+            "calm" if index % 2 == 0 else "happy",
+            speaker_id=f"{corpus}:{split}:{index // 2}",
+            split=split,
+            dataset_policy_id=policy,
+            dataset_license_id=licence,
+            source_url=source,
+        )
+        for corpus, split, policy, licence, source in corpora
+        for index in range(4)
+    )
+    fitted = [item for item in utterances if item.split == "train"]
+    test = [item for item in utterances if item.split == "test"]
+    rng = np.random.default_rng(0)
+    split = (
+        rng.normal(size=(len(fitted), 193)),
+        rng.normal(size=(len(test), 193)),
+        [item.require_label() for item in fitted],
+        [item.require_label() for item in test],
+    )
+
+    class _Evaluation:
+        accuracy = macro_f1 = uar = 1.0
+        ser_metrics: dict[str, object] = {}
+
+    def _ignore_report(report: dict[str, object], path: Path) -> None:
+        return None
+
+    hooks = fast_training.FastTrainingHooks(
+        logger=orchestration.logger,
+        settings=settings,
+        load_utterances=lambda: utterances,
+        ensure_dataset_consents_for_training=lambda *, utterances: None,
+        load_checked_data=lambda _utterances: data_loader.CheckedFastData(
+            split, [s.sample_id for s in fitted], [s.sample_id for s in test]
+        ),
+        create_classifier=lambda: MLPClassifier(hidden_layer_sizes=(3,), max_iter=5),
+        evaluate_training_predictions=lambda *, y_true, y_pred: _Evaluation(),
+        build_provenance_metadata=lambda **_kwargs: {},
+        persist_fast_model=fast_training.persist_fast_model,
+        build_training_report=lambda **kwargs: kwargs,
+        persist_training_report=_ignore_report,
+        default_backend_id="handcrafted",
+        default_profile_id="fast",
+    )
+    readiness = ReadinessReport(
+        1,
+        "2026-01-01T00:00:00+00:00",
+        "fast",
+        "settings",
+        "registry",
+        "manifest",
+        "media",
+        (),
+        (),
+        effective_sample_ids=tuple(item.sample_id for item in utterances),
+    )
+    with training_operation_scope(TrainingOperation()) as state, warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        state.readiness = readiness
+        state.utterances = utterances
+        fast_training.train_fast_model(hooks=hooks)
+
+    manifest = verify_artifact(settings.models.model_file.read_bytes()).manifest
+    provenance = manifest["provenance"]
+    assert isinstance(provenance, dict)
+    ravdess = SUPPORTED_DATASETS["ravdess"]
+    assert ravdess.source_url != mirror
+    assert provenance["datasets"] == [
+        {
+            "name": "generated",
+            "licence": "CC0-1.0",
+            "licence_class": "open",
+            "source": "https://example.org/generated",
+        },
+        {
+            "name": "ravdess",
+            "licence": ravdess.license_id,
+            "licence_class": "non-commercial",
+            "source": mirror,
+        },
+    ]
