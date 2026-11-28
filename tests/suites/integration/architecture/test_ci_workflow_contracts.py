@@ -186,6 +186,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "coverage",
         "contract-gates",
         "build",
+        "core-install",
         "required-ci",
     }.issubset(set(jobs))
 
@@ -198,6 +199,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "coverage",
         "contract-gates",
         "build",
+        "core-install",
     }
     assert "always()" in str(required_ci["if"])
 
@@ -209,6 +211,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "COVERAGE_RESULT",
         "CONTRACT_GATES_RESULT",
         "BUILD_RESULT",
+        "CORE_INSTALL_RESULT",
     ):
         assert result_name in gate_script
     assert "docs_only_pull_request" in gate_script
