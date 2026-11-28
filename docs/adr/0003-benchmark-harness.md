@@ -936,3 +936,21 @@ writes the test named, which decides it.
   again on the bytes it observes, or reuses the verified bytes.
   `test_run.py::test_audio_swapped_between_passes_is_refused`: a WAV swapped when an observer opens gives
   `audio_identity_mismatch` before the changed row is observed.
+
+**Implementer follow-ups** (fifth review). Not fixed by this record; the implementing change settles each, and
+writes the tests named, which decide it.
+
+- **Run log options** (D4, D10): `--run-log` is refused like a plan reference, and `compare` reads the log it is
+  given. `test_cli.py::test_a_usage_error_prints_the_usage_then_one_error_line` gives its invalid-plan `select`
+  cases a valid `--run-log`, so that only the plan reference makes them usage errors;
+  `test_cli.py::test_compare_and_select_refuse_a_missing_or_malformed_run_log`: both commands refuse a missing or
+  malformed `--run-log` with `usage` before reading anything;
+  `test_byte_identity.py::test_a_comparison_reads_the_log_it_is_given`: two comparisons of the same runs with two
+  explicit log references, one missing a line of an input run (`run_not_logged`) and one valid and late (written,
+  `late_designation` on every entry), the second recording exactly the commit and path supplied.
+- **Adding commits off a linear log** (D10, `runlog.adding_commits`):
+  `test_select.py::test_a_line_added_in_the_designation_commit_is_late`: a cohort line committed together with the
+  plan in `P` gives `late_designation`;
+  `test_select.py::test_a_line_merged_from_a_branch_without_the_designation_is_late`: a cohort line first added on a
+  second branch and merged after `P` gives `late_designation`, and `runlog.adding_commits` names the second-parent
+  commit that added it, not the merge.
