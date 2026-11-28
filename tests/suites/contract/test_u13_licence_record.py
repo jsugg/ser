@@ -58,13 +58,19 @@ def test_an_opted_in_pickle_is_a_baseline_without_provenance(models: Models) -> 
 
 
 def test_a_file_that_does_not_match_the_expected_digest_is_refused(models: Models) -> None:
-    with pytest.raises(AnalysisModelLoadError):
-        UtteranceAnalyzer.load(
+    def load(expected_sha256: str) -> UtteranceAnalyzer:
+        return UtteranceAnalyzer.load(
             profile="fast",
             model_path=models.other,
-            expected_sha256=models.primary_sha256,
+            expected_sha256=expected_sha256,
             allow_legacy_baseline=True,
+            config=AnalysisConfig(isolation="inline"),
+            settings=models.settings,
         )
+
+    load(sha256_of(models.other)).close()
+    with pytest.raises(AnalysisModelLoadError):
+        load(models.primary_sha256)
 
 
 def _ser(*args: str) -> subprocess.CompletedProcess[str]:

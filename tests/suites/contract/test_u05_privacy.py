@@ -98,6 +98,7 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
                 model_path=models.other,
                 expected_sha256=models.primary_sha256,
                 allow_legacy_baseline=True,
+                settings=models.settings,
             ),
         ):
             with pytest.raises(AnalysisError) as raised:
