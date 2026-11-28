@@ -1,0 +1,10 @@
+{
+  "languages": [
+    {
+      "language": "pt",
+      "status": "recorded",
+      "turns": null
+    }
+  ],
+  "schema": "ser.bench.own-recordings/v1"
+}

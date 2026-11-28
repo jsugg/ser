@@ -1,0 +1,58 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.training-inventory/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "else": {
+    "properties": {
+      "audio_sha256": {
+        "type": "null"
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "sample_id": {
+        "type": "null"
+      }
+    }
+  },
+  "properties": {
+    "audio_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sample_id": {
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])[a-z0-9][a-z0-9-]*(:[^#]+(#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "stage": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "stage",
+    "sample_id",
+    "audio_sha256"
+  ],
+  "then": {
+    "properties": {
+      "audio_sha256": {
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$(?!\\n)",
+        "type": "string"
+      }
+    }
+  },
+  "title": "One line of a training inventory",
+  "type": "object"
+}

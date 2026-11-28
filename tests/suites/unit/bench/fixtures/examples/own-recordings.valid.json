@@ -1,0 +1,20 @@
+{
+  "languages": [
+    {
+      "language": "en",
+      "status": "recorded",
+      "turns": 120
+    },
+    {
+      "language": "es",
+      "status": "recorded",
+      "turns": 104
+    },
+    {
+      "language": "pt",
+      "status": "not_recorded",
+      "turns": null
+    }
+  ],
+  "schema": "ser.bench.own-recordings/v1"
+}

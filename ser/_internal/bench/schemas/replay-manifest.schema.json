@@ -1,0 +1,297 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.replay-manifest/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "attempt": {
+      "maxLength": 32,
+      "minLength": 32,
+      "pattern": "^[0-9a-f]{32}$(?!\\n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "bootstrap_resamples": {
+      "const": 10000
+    },
+    "bundle": {
+      "additionalProperties": false,
+      "properties": {
+        "dataset_cards": {
+          "additionalProperties": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9.-]*$(?!\\n)",
+          "type": "string"
+        },
+        "identity_ledger_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        },
+        "rows_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        },
+        "split_ledger_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "manifest_sha256",
+        "rows_sha256",
+        "split_ledger_sha256",
+        "identity_ledger_sha256",
+        "dataset_cards"
+      ],
+      "type": "object"
+    },
+    "environment": {
+      "additionalProperties": false,
+      "properties": {
+        "decoder": {
+          "additionalProperties": false,
+          "properties": {
+            "components": {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "name": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "version": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "components"
+          ],
+          "type": "object"
+        },
+        "platform": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "resampler": {
+          "additionalProperties": false,
+          "properties": {
+            "components": {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "name": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "version": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "components"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "decoder",
+        "resampler",
+        "platform"
+      ],
+      "type": "object"
+    },
+    "files": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "comparator_card",
+              "comparator_inventory",
+              "model_card",
+              "model_inventory",
+              "own_recordings",
+              "predictions",
+              "selection_plan"
+            ]
+          },
+          "sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "observation_code": {
+      "additionalProperties": false,
+      "properties": {
+        "clean_tree": {
+          "type": "boolean"
+        },
+        "commit": {
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "numpy_version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "python_version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "ser_version": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "clean_tree",
+        "ser_version",
+        "numpy_version",
+        "python_version"
+      ],
+      "type": "object"
+    },
+    "protocol": {
+      "additionalProperties": false,
+      "properties": {
+        "document_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        },
+        "id": {
+          "const": "ser-bench-protocol"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "document_sha256"
+      ],
+      "type": "object"
+    },
+    "schema": {
+      "const": "ser.bench.replay-manifest/v1"
+    },
+    "scoring_code_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "selection_plan": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "path"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "split_seed": {
+      "const": 17
+    }
+  },
+  "required": [
+    "schema",
+    "protocol",
+    "bundle",
+    "files",
+    "observation_code",
+    "environment",
+    "split_seed",
+    "bootstrap_resamples",
+    "scoring_code_sha256",
+    "selection_plan",
+    "attempt"
+  ],
+  "title": "Replay manifest of a run (replay.json)",
+  "type": "object"
+}

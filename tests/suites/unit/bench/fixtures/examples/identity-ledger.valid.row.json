@@ -1,0 +1,9 @@
+{
+  "dataset": "synth-alpha",
+  "kind": "row",
+  "nodes": [
+    "source:synth-alpha/s01-take-1",
+    "synth-alpha:speaker:s01"
+  ],
+  "sample_id": "synth-alpha:s01/take-1.wav"
+}

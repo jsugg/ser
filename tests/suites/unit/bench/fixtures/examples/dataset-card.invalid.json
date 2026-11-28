@@ -1,0 +1,32 @@
+{
+  "catalogue_policy": "free",
+  "category_map": {
+    "ANG": "angry",
+    "DIS": "disgust",
+    "FEA": "fearful",
+    "HAP": "happy",
+    "NEU": "neutral",
+    "SAD": "sad"
+  },
+  "dataset": "synth-alpha",
+  "licence_id": "cc-by-4.0",
+  "may_share": [],
+  "native_sample_rates_hz": [
+    48000
+  ],
+  "official_split": {
+    "evidence_url": null,
+    "exists": false,
+    "speaker_disjoint": false
+  },
+  "raw_category_source": "file name field 3 (ANG, DIS, FEA, HAP, NEU, SAD)",
+  "revision": "sha256:d1e75aca758154ee2147853c02ec6716f4a7ea0418c685978f5d4b8c7b0be25a",
+  "row_count": 30,
+  "same_identity": [],
+  "schema": "ser.bench.dataset-card/v1",
+  "source_collections": [
+    "synth-alpha-studio"
+  ],
+  "source_url": "https://example.invalid/synth-alpha",
+  "speaker_identity": true
+}
