@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -24,6 +23,7 @@ from ser._internal.bench.contracts import (
     SplitLedgerEntry,
 )
 from ser._internal.bench.errors import BundleError
+from ser._internal.bench.files import path_ok
 
 type RowKey = tuple[str, str]
 """``(dataset, sample_id)``: the sort key and identity of a row in every file."""
@@ -61,9 +61,8 @@ class SplitCounts:
 def parse_sample_id(sample_id: str) -> SampleIdParts:
     """Splits ``<dataset>:<path>[#<start>-<end>]`` or ``<dataset>!<n>``.
 
-    A ``<path>`` is NFC, relative, ``/``-separated, and has no empty, ``.`` or ``..``
-    component, no ``#``, no ``\\`` and no control character (U+0000 to U+001F, U+007F);
-    a source whose path breaks any of these gets the ``!<n>`` form. ``<n>``, ``<start>``
+    A ``<path>`` meets ``files.path_ok`` (the one lexical path rule) and has no ``#``;
+    a source whose path breaks either gets the ``!<n>`` form. ``<n>``, ``<start>``
     and ``<end>`` are decimal without leading zeros; ``start < end`` is not checked here.
 
     Raises:
@@ -91,7 +90,8 @@ def parse_listing(data: bytes) -> tuple[ListingRecord, ...]:
 
     Every line is ``<path> TAB <bounds> LF``. ``<path>`` is the lowercase hexadecimal of
     the path bytes, non-empty. ``<bounds>`` is ``-`` for a whole-file row, else the
-    lowercase hexadecimal of the source's bound record bytes, non-empty. There is one
+    lowercase hexadecimal of the source's bound record bytes, empty for an empty record
+    (whose row is ``<dataset>!<n>``). There is one
     line per source row, so a file with several segment rows has several lines. Lines
     are in ascending order of their bytes; equal lines are allowed, each a distinct
     source row. The zero-based line index is ``<n>`` of ``<dataset>!<n>``. An empty
@@ -111,7 +111,7 @@ def parse_listing(data: bytes) -> tuple[ListingRecord, ...]:
             raise ValueError("listing lines are out of order")
         previous = line
         fields = line.split(b"\t")
-        if len(fields) != 2 or not _HEX.fullmatch(fields[0]):
+        if len(fields) != 2 or not fields[0] or not _HEX.fullmatch(fields[0]):
             raise ValueError("malformed listing line")
         if fields[1] == b"-":
             bounds = None
@@ -283,12 +283,12 @@ def serialise_split_ledger(entries: Iterable[SplitLedgerEntry]) -> bytes:
 def serialise_identity_ledger(entries: Iterable[IdentityLedgerEntry]) -> bytes:
     """The identity ledger file: canonical lines sorted by their own bytes, ascending.
 
-    Within an entry, ``nodes`` and ``datasets`` are in code-point order.
+    Within an entry, ``nodes``, ``datasets`` and ``shares`` are in code-point order.
     """
     lines = []
     for entry in entries:
         copy: dict[str, object] = dict(entry)
-        for field in ("nodes", "datasets"):
+        for field in ("nodes", "datasets", "shares"):
             if field in copy:
                 copy[field] = sorted(copy[field])  # type: ignore[call-overload]
         lines.append(dumps_line(copy))
@@ -309,7 +309,7 @@ _SAMPLE_ID = re.compile(
     r"([a-z0-9][a-z0-9-]*)(?::([^#]+)(?:#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))"
 )
 _BOUNDS = re.compile(rb"(0|[1-9][0-9]*)-(0|[1-9][0-9]*)")
-_HEX = re.compile(rb"(?:[0-9a-f]{2})+")
+_HEX = re.compile(rb"(?:[0-9a-f]{2})*")
 _DATASET_NODE = re.compile(r"([a-z0-9][a-z0-9-]*):(speaker|session):(.+)")
 
 
@@ -318,11 +318,7 @@ def _is_control(char: str) -> bool:
 
 
 def _path_ok(path: str) -> bool:
-    if not unicodedata.is_normalized("NFC", path):
-        return False
-    if any(c in "#\\" or _is_control(c) for c in path):
-        return False
-    return all(part not in ("", ".", "..") for part in path.split("/"))
+    return path_ok(path) and "#" not in path
 
 
 def _invalid(message: str) -> BundleError:
