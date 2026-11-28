@@ -249,3 +249,25 @@ def test_fast_cache_separates_blas_thread_counts(tmp_path: Path) -> None:
             )
             np.testing.assert_array_equal(cached, fresh)
     assert len(list(cache.glob("*.npy"))) == 2
+
+
+def test_fast_training_calls_the_analysis_window_extractor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.analysis import fast
+
+    path = tmp_path / "tone.wav"
+    sf.write(path, np.sin(np.arange(16_000) * 0.1), 16_000)
+    sample = Utterance(1, "clip", "fixture", path, "calm", speaker_id="actor")
+    vectors = np.full((1, 193), 3.0)
+
+    def windows(audio: object, extractor: object, *, deadline_monotonic_s: float) -> object:
+        assert audio is not None and extractor is not None
+        assert deadline_monotonic_s == float("inf")
+        return fast._FastFeatures(((0.0, 1.0),), vectors, 1.0)
+
+    monkeypatch.setattr(fast, "extract_fast_windows", windows, raising=False)
+    actual = feature_extractor.fast_training_vectors(
+        sample, feature_flags=AppConfig(emotions={}).feature_flags
+    )
+    np.testing.assert_array_equal(actual, vectors)
