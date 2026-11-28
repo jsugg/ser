@@ -55,6 +55,8 @@
   "plan_commit": "c4a1f0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3",
   "plan_path": "bench/plans/selection-plan.json",
   "plan_sha256": "5b0ec9f1261f9b2c298f769369805e70e9d0143c01b867666c3d7847f56d5e1a",
+  "run_log_commit": "5e0c3a1b9f8d7e6c5b4a39281706f5e4d3c2b1a0",
+  "run_log_path": "bench/run-log.jsonl",
   "schema": "ser.bench.selection/v1",
   "selected": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
   "tail_levels": [

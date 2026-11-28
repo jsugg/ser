@@ -314,6 +314,7 @@ def _plan(
             "timeout_seconds": 120,
         },
         "familywise": {"candidate_pairs": 0, "m": 0, "required_contrasts": 2},
+        "languages": _runs.plan_languages(written),
     }
     plan.update(changes)
     return plan

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,8 @@ OWN_PT = {"language": "pt", "status": "recorded", "turns": 12}
 
 @dataclass(frozen=True)
 class Cohort:
-    """Two candidate runs made under one designated plan (decision 10)."""
+    """Two candidate runs made under one designated plan and logged after it (decision 10);
+    with ``descriptive``, runs of both candidates logged and made before the plan."""
 
     written: synth.WrittenBundle
     runs: dict[str, Path]
@@ -43,9 +44,11 @@ class Cohort:
     repo: _runs.PlanRepository
     cards: dict[str, Path]
     comparator: Path
+    log: PlanRef
+    descriptive: dict[str, Path]
 
 
-def _run_candidate(cohort: Cohort, model_id: str, plan: PlanRef, out: Path) -> Path:
+def _run_candidate(cohort: Cohort, model_id: str, plan: PlanRef | None, out: Path) -> Path:
     truth = {r.sample_id: r.label for r in cohort.written.rows if r.label is not None}
     run_benchmark(
         RunRequest(
@@ -63,18 +66,44 @@ def _run_candidate(cohort: Cohort, model_id: str, plan: PlanRef, out: Path) -> P
     return out
 
 
-def _select(cohort: Cohort, runs: list[Path], out: Path, plan: PlanRef | None = None) -> str:
+def _select(
+    cohort: Cohort,
+    runs: list[Path],
+    out: Path,
+    plan: PlanRef | None = None,
+    run_log: PlanRef | None = None,
+) -> str:
     return select_candidates(
         cohort.written.root,
         cohort.plan if plan is None else plan,
         cohort.cost,
         runs,
         out,
+        run_log=cohort.log if run_log is None else run_log,
         repository=cohort.repo.repository,
     )
 
 
-def _setup(tmp_path: Path, pt: dict[str, Any] | None = OWN_PT) -> Cohort:
+def _line(cohort: Cohort, model_id: str, plan: PlanRef | None) -> dict[str, Any]:
+    return _runs.log_line(
+        cohort.written, cohort.cards[model_id], cohort.comparator, cohort.repo.scoring, plan
+    )
+
+
+CANDIDATES = ("synth-cand-a", "synth-cand-b")
+
+
+def _setup(
+    tmp_path: Path,
+    pt: dict[str, Any] | None = OWN_PT,
+    *,
+    descriptive: bool = False,
+    logged: tuple[str, ...] = CANDIDATES,
+) -> Cohort:
+    """The workflow of decision 10 on a real repository: the run log on ``S`` holds a run
+    of another bundle; with ``descriptive``, both candidates are logged and run with no
+    plan; the plan is committed on that log; the ``logged`` candidates are logged on
+    the plan commit; then both candidates run under the plan."""
     written = synth.write_bundle(synth.three_dataset_spec(), tmp_path / "bundle")
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     models = tmp_path / "models"
@@ -87,7 +116,7 @@ def _setup(tmp_path: Path, pt: dict[str, Any] | None = OWN_PT) -> Cohort:
             inventory=_runs.separating_inventory(written),
             stages=_runs.SEPARATING_STAGES,
         )
-        for model_id in ("synth-cand-a", "synth-cand-b")
+        for model_id in CANDIDATES
     }
     comparator = _runs.write_model(models, "synth-fast", profile="fast")
     loaded = {model_id: load_model_card(path) for model_id, path in cards.items()}
@@ -153,7 +182,6 @@ def _setup(tmp_path: Path, pt: dict[str, Any] | None = OWN_PT) -> Cohort:
         ],
     }
     plan_bytes = synth.dumps_document(plan)
-    ref = repo.commit_plan(plan_bytes)
     own = tmp_path / "own.json"
     own.write_bytes(
         synth.dumps_document(
@@ -167,10 +195,29 @@ def _setup(tmp_path: Path, pt: dict[str, Any] | None = OWN_PT) -> Cohort:
             }
         )
     )
-    cohort = Cohort(written, {}, ref, plan_bytes, cost_path, own, repo, cards, comparator)
-    for model_id in cards:
-        sha = loaded[model_id].card["artifact"]["sha256"]
-        cohort.runs[sha] = _run_candidate(cohort, model_id, ref, tmp_path / "runs" / model_id)
+    unset = PlanRef("", "")
+    cohort = Cohort(
+        written, {}, unset, plan_bytes, cost_path, own, repo, cards, comparator, unset, {}
+    )
+    other = {
+        **_line(cohort, "synth-cand-a", None),
+        "bundle": {"id": "synth-other-v1", "manifest_sha256": "0" * 64},
+    }
+    base = repo.commit_log([other], parent=repo.scoring, message="a run on another bundle")
+    sha_of = {model_id: loaded[model_id].card["artifact"]["sha256"] for model_id in cards}
+    if descriptive:
+        lines = [_line(cohort, model_id, None) for model_id in CANDIDATES]
+        base = repo.commit_log(lines, parent=base.commit, message="descriptive runs")
+        for model_id in CANDIDATES:
+            out = tmp_path / "descriptive" / model_id
+            cohort.descriptive[sha_of[model_id]] = _run_candidate(cohort, model_id, None, out)
+    ref = repo.commit_plan(plan_bytes, parent=base.commit)
+    cohort = replace(cohort, plan=ref)
+    lines = [_line(cohort, model_id, ref) for model_id in logged]
+    cohort = replace(cohort, log=repo.commit_log(lines, parent=ref.commit, message="planned runs"))
+    for model_id in CANDIDATES:
+        out = tmp_path / "runs" / model_id
+        cohort.runs[sha_of[model_id]] = _run_candidate(cohort, model_id, ref, out)
     return cohort
 
 
@@ -341,4 +388,94 @@ def test_a_rebound_archive_from_another_clean_revision_is_refused(
     with pytest.raises(BenchError) as caught:
         _select(cohort, [run, cohort.runs[b]], tmp_path / "sel")
     assert caught.value.code == code
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_runs_logged_after_the_designation_are_admitted(tmp_path: Path) -> None:
+    """The workflow of decision 10, with a run on another bundle logged before the plan
+    and a descriptive run of the cohort logged after it."""
+    cohort = _setup(tmp_path)
+    log = cohort.repo.commit_log(
+        [_line(cohort, "synth-cand-a", None)], parent=cohort.log.commit, message="descriptive"
+    )
+    a, b = sorted(cohort.runs)
+    digest = _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel", run_log=log)
+    data = (tmp_path / "sel" / "selection.json").read_bytes()
+    assert digest == synth.sha256_hex(data)
+    selection = json.loads(data)
+    assert (selection["run_log_commit"], selection["run_log_path"]) == (log.commit, log.path)
+
+
+@PENDING
+def test_a_designation_after_logged_descriptive_runs_is_late(tmp_path: Path) -> None:
+    """Evasion 1 on the record: both candidates and ``fast@16k`` scored with no plan, the
+    plan designated, then only fresh runs under it submitted."""
+    cohort = _setup(tmp_path, descriptive=True)
+    a, b = sorted(cohort.runs)
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel")
+    assert caught.value.code == "late_designation"
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+@pytest.mark.parametrize("relogged", [False, True], ids=["as-logged", "logged-again"])
+def test_descriptive_runs_rebound_to_the_designation_are_refused(
+    tmp_path: Path, relogged: bool
+) -> None:
+    """Evasion 2: the runs made before the plan, rebound to it with every file
+    regenerated and no prediction changed; ``logged-again`` also logs them anew under the
+    plan, after it."""
+    cohort = _setup(tmp_path, descriptive=True)
+    for run in cohort.descriptive.values():
+        predictions = {n: (run / n).read_bytes() for n in _runs.CONFIGURATION_FILES.values()}
+        (run / "inputs/selection-plan.json").write_bytes(cohort.plan_bytes)
+        _runs.rebind(run, selection_plan={"commit": cohort.plan.commit, "path": cohort.plan.path})
+        _regenerated(cohort, run, tmp_path / f"regenerated-{run.name}")
+        assert {n: (run / n).read_bytes() for n in predictions} == predictions
+    a, b = sorted(cohort.descriptive)
+    rebound = [cohort.descriptive[a], cohort.descriptive[b]]
+    log = cohort.log
+    if relogged:
+        lines = [_runs.run_log_line(run) for run in rebound]
+        log = cohort.repo.commit_log(lines, parent=log.commit, message="rebound runs")
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, rebound, tmp_path / "sel", run_log=log)
+    assert caught.value.code == "late_designation"
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_a_run_without_a_log_line_is_not_admitted(tmp_path: Path) -> None:
+    cohort = _setup(tmp_path, logged=("synth-cand-a",))
+    a, b = sorted(cohort.runs)
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel")
+    assert caught.value.code == "run_not_logged"
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+@pytest.mark.parametrize("change", ["removed", "altered"])
+def test_a_log_whose_history_lost_or_changed_a_line_is_refused(tmp_path: Path, change: str) -> None:
+    """The descriptive lines logged before the plan, then dropped from the log, or
+    rewritten as made under the plan, in a later commit."""
+    cohort = _setup(tmp_path, descriptive=True)
+    held = _runs.git(cohort.repo.root, "show", f"{cohort.log.commit}:{cohort.log.path}")
+    lines = [json.loads(line) for line in held.splitlines()]
+    early = [_line(cohort, model_id, None) for model_id in CANDIDATES]
+    assert all(line in lines for line in early)
+    designation = {"commit": cohort.plan.commit, "path": cohort.plan.path}
+    if change == "removed":
+        lines = [line for line in lines if line not in early]
+    else:
+        lines = [
+            {**line, "selection_plan": designation} if line in early else line for line in lines
+        ]
+    log = cohort.repo.commit_log(lines, parent=cohort.log.commit, keep=False, message=change)
+    a, b = sorted(cohort.runs)
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel", run_log=log)
+    assert caught.value.code == "run_log_invalid"
     assert not (tmp_path / "sel").exists()

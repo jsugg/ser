@@ -15,6 +15,7 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import (
     EnvironmentMismatchError,
     OutputExistsError,
@@ -208,11 +209,26 @@ def _reported_run(tmp_path: Path, bundle: synth.WrittenBundle, name: str) -> Pat
     return run_dir
 
 
+def _logged(tmp_path: Path, runs: list[Path]) -> tuple[_runs.PlanRepository, PlanRef]:
+    """A repository whose run log holds the line of each of ``runs`` (decision 10)."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    return repo, repo.commit_log([_runs.run_log_line(r) for r in runs], parent=repo.scoring)
+
+
 @PENDING
 def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     runs = {side: _reported_run(tmp_path, bundle, side) for side in ("a", "b")}
-    compare_runs(bundle.root, runs["a"], runs["b"], "reference", tmp_path / "cmp")
+    repo, log = _logged(tmp_path, list(runs.values()))
+    compare_runs(
+        bundle.root,
+        runs["a"],
+        runs["b"],
+        "reference",
+        tmp_path / "cmp",
+        run_log=log,
+        repository=repo.repository,
+    )
     comparison = json.loads((tmp_path / "cmp" / "comparison.json").read_bytes())
     expected = {}
     for side, run_dir in runs.items():
@@ -230,8 +246,17 @@ def test_a_comparison_of_a_run_whose_report_was_edited_is_refused(tmp_path: Path
     report = json.loads((run_a / "report.json").read_bytes())
     report["acceptance"]["accepted"] = not report["acceptance"]["accepted"]
     (run_a / "report.json").write_bytes(synth.dumps_document(report))
+    repo, log = _logged(tmp_path, [run_a, run_b])
     with pytest.raises(RunIntegrityError):
-        compare_runs(bundle.root, run_a, run_b, "reference", tmp_path / "cmp")
+        compare_runs(
+            bundle.root,
+            run_a,
+            run_b,
+            "reference",
+            tmp_path / "cmp",
+            run_log=log,
+            repository=repo.repository,
+        )
     assert not (tmp_path / "cmp").exists()
 
 

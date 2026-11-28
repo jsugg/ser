@@ -52,5 +52,7 @@
     }
   ],
   "plan_sha256": null,
+  "run_log_commit": "5e0c3a1b9f8d7e6c5b4a39281706f5e4d3c2b1a0",
+  "run_log_path": "bench/run-log.jsonl",
   "schema": "ser.bench.comparison/v1"
 }

@@ -21,9 +21,9 @@ USAGE_TEXT = (
     " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
-    " --basis {reference,common} --out DIR\n"
+    " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
     "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
-    " --run DIR [--run DIR ...] --out DIR\n"
+    " --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR\n"
 )
 
 
@@ -254,9 +254,21 @@ def test_every_writing_command_refuses_an_existing_output_first(
 ) -> None:
     (tmp_path / "out").mkdir()
     absent = tmp_path / "absent"
+    log = f"{'0' * 40}:run-log.jsonl"
     argv = {
         "replay": ("--bundle", absent, "--run", absent),
-        "compare": ("--bundle", absent, "--run-a", absent, "--run-b", absent, "--basis", "common"),
+        "compare": (
+            "--bundle",
+            absent,
+            "--run-a",
+            absent,
+            "--run-b",
+            absent,
+            "--basis",
+            "common",
+            "--run-log",
+            log,
+        ),
         "select": (
             "--bundle",
             absent,
@@ -264,6 +276,8 @@ def test_every_writing_command_refuses_an_existing_output_first(
             f"{'0' * 40}:plan.json",
             "--cost-evidence",
             absent,
+            "--run-log",
+            log,
             "--run",
             absent,
         ),
@@ -281,6 +295,9 @@ def test_compare_prints_the_comparison_digest(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_a = _full_run(tmp_path, "a", bundle)
     run_b = _full_run(tmp_path, "b", bundle)
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    lines = [_runs.run_log_line(run) for run in (run_a, run_b)]
+    log = repo.commit_log(lines, parent=repo.scoring)
     status, out, err = _call(
         "compare",
         "--bundle",
@@ -291,8 +308,11 @@ def test_compare_prints_the_comparison_digest(tmp_path: Path) -> None:
         run_b,
         "--basis",
         "reference",
+        "--run-log",
+        f"{log.commit}:{log.path}",
         "--out",
         tmp_path / "cmp",
+        repository=repo.repository,
     )
     assert (status, err) == (0, "")
     digest = synth.sha256_hex((tmp_path / "cmp" / "comparison.json").read_bytes())
@@ -314,6 +334,7 @@ def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
     }
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     plan = repo.commit_plan(synth.dumps_document(document))
+    log = repo.commit_log([_runs.run_log_line(run_a)], parent=plan.commit)
     assert _call(
         "select",
         "--bundle",
@@ -322,6 +343,8 @@ def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
         f"{plan.commit}:{plan.path}",
         "--cost-evidence",
         cost,
+        "--run-log",
+        f"{log.commit}:{log.path}",
         "--run",
         run_a,
         "--out",

@@ -54,6 +54,7 @@ def scoring_code_sha256() -> str:
 
 
 PLAN_PATH = "bench/selection-plan.json"
+LOG_PATH = "bench/run-log.jsonl"
 
 
 def git(root: Path, *args: str) -> str:
@@ -116,6 +117,88 @@ class PlanRepository:
         git(self.root, "add", PLAN_PATH)
         git(self.root, "commit", "-q", "--no-verify", "-m", message)
         return PlanRef(git(self.root, "rev-parse", "HEAD"), PLAN_PATH)
+
+    def commit_log(
+        self,
+        lines: Sequence[Mapping[str, Any]],
+        *,
+        parent: str,
+        keep: bool = True,
+        message: str = "log",
+    ) -> PlanRef:
+        """Commits the run log at ``LOG_PATH`` on ``parent``: ``lines`` appended to the log
+        ``parent`` holds, or in place of it without ``keep``."""
+        git(self.root, "switch", "-q", "--detach", parent)
+        path = self.root / LOG_PATH
+        held = path.read_bytes() if keep and path.exists() else b""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(held + b"".join(synth.dumps_line(line) for line in lines))
+        git(self.root, "add", LOG_PATH)
+        git(self.root, "commit", "-q", "--no-verify", "--allow-empty", "-m", message)
+        return PlanRef(git(self.root, "rev-parse", "HEAD"), LOG_PATH)
+
+
+def log_line(
+    bundle: synth.WrittenBundle, model: Path, comparator: Path, commit: str, plan: PlanRef | None
+) -> dict[str, Any]:
+    """The run log line of decision 10 for a run of the cards ``model`` and ``comparator``
+    on ``bundle`` at clean ``commit`` under ``plan``, written before the run."""
+    return {
+        "bundle": {"id": bundle.manifest["bundle_id"], "manifest_sha256": bundle.manifest_sha256},
+        "code": {"clean_tree": True, "commit": commit},
+        "comparator_artifact_sha256": json.loads(comparator.read_bytes())["artifact"]["sha256"],
+        "model_artifact_sha256": json.loads(model.read_bytes())["artifact"]["sha256"],
+        "selection_plan": None if plan is None else {"commit": plan.commit, "path": plan.path},
+    }
+
+
+def run_log_line(run_dir: Path) -> dict[str, Any]:
+    """The run log line of an archived run, from its ``replay.json`` and card copies."""
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    artifact = {
+        role: json.loads((run_dir / f"inputs/{role}-card.json").read_bytes())["artifact"]["sha256"]
+        for role in ("comparator", "model")
+    }
+    code = replay["observation_code"]
+    return {
+        "bundle": {k: replay["bundle"][k] for k in ("id", "manifest_sha256")},
+        "code": {"clean_tree": code["clean_tree"], "commit": code["commit"]},
+        "comparator_artifact_sha256": artifact["comparator"],
+        "model_artifact_sha256": artifact["model"],
+        "selection_plan": replay["selection_plan"],
+    }
+
+
+def plan_languages(bundle: synth.WrittenBundle) -> list[dict[str, Any]]:
+    """``D_ℓ`` and ``K*_d`` of protocol 8.4 and 4.3 as ``bundle`` holds them: each
+    language's datasets with a train/dev/test or test-only role, and the reference labels
+    of each one's test rows. The synthetic bundles carry no dataset flag."""
+    labels = {
+        d["id"]: sorted(
+            {
+                r.label
+                for r in bundle.rows
+                if r.dataset == d["id"] and r.split == "test" and r.label in synth.REFERENCE_LABELS
+            }
+        )
+        for d in bundle.manifest["datasets"]
+        if d["role"] in ("train_dev_test", "test_only")
+    }
+    languages = []
+    for language in ("en", "es"):
+        datasets = sorted(
+            d["id"]
+            for d in bundle.manifest["datasets"]
+            if d["language"] == language and d["id"] in labels
+        )
+        languages.append(
+            {
+                "language": language,
+                "required_datasets": datasets,
+                "scored_labels": {d: labels[d] for d in datasets},
+            }
+        )
+    return languages
 
 
 def model_card(
