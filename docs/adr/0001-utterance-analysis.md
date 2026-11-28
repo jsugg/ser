@@ -431,13 +431,13 @@ to the alphabetically first label.
 
 A backend's scores, for the utterance and for each frame, must meet all of these:
 - the keys are exactly the label set;
-- every value is finite and in `[0, 1]`;
-- the values sum to 1 within 1e-6.
+- every value is finite and in `[0, 1]` within 1e-9;
+- the values, clamped into `[0, 1]`, sum to 1 within 1e-6.
 
 The frames must not leave a gap from 0 to the duration, and must not lie outside it.
 
-Anything else is `model_error`. Valid scores are divided by their sum before they are written, so every
-record satisfies the schema.
+Anything else is `model_error`. Valid scores are clamped into `[0, 1]` and divided by their sum before
+they are written, so every score in a record lies in `[0, 1]` and every record satisfies the schema.
 
 **Rule: frames**
 
@@ -462,7 +462,10 @@ scores are uncalibrated.
 
 Pooled frame scores and separately calibrated utterance scores must not compete as authorities. A plain
 duration-weighted mean would overweight audio that overlapping windows cover several times.
-Renormalising only within 1e-6 removes rounding noise without hiding a broken backend.
+Renormalising only within 1e-6 removes rounding noise without hiding a broken backend. The 1e-9 margin
+on each value is for rounding only: pooling a fully confident `fast` model over unevenly overlapping
+frames gives `1.0000000000000002` for a 5.9 s clip, and the coverage-weighted mean's rounding stays below
+1e-13 for any utterance up to the default 120 s limit.
 
 **Tests (`test_analyzer_record.py`, unless named)**
 
@@ -474,6 +477,7 @@ Renormalising only within 1e-6 removes rounding noise without hiding a broken ba
 | The backend is the authority | `test_backend_utterance_scores_are_the_authority_for_top_label` |
 | Invalid scores are `model_error`, including a value above 1 within the sum tolerance | `test_analyzer_statuses.py::test_invalid_backend_scores_are_a_model_error` |
 | Valid scores are renormalised | `test_valid_scores_are_renormalised_before_they_are_written` |
+| Rounding outside `[0, 1]` is clamped; a fully confident model scores 1 | `test_scores_outside_unit_interval_by_rounding_are_clamped`, `test_fully_confident_fast_model_scores_one` |
 
 ### D11. Statuses, exceptions and their order
 

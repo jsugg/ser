@@ -7,21 +7,25 @@ import os
 import pickle
 import subprocess
 import sys
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 import soundfile as sf
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.neural_network import MLPClassifier
 
 from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
 from ser._internal.models.artifact_envelope import build_model_artifact
+from ser._internal.models.artifact_safe import encode_model
 from ser._internal.models.emotion_model import predict_emotions_detailed
 from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
 from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
 from ser.config import reload_settings
+from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 _REFUSAL = (
     "Legacy pickle models require --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. "
@@ -314,3 +318,59 @@ def test_safe_slot_rejects_pickle_even_with_legacy_opt_in(
     monkeypatch.setattr(pickle, "load", lambda *_: pytest.fail("unpickled from the safe slot"))
     with pytest.raises(RuntimeError, match="safe model format"):
         predict_emotions_detailed(str(sample), settings=settings)
+
+
+@pytest.fixture
+def one_hot_model(tmp_path: Path) -> tuple[Path, Path]:
+    sample = tmp_path / "confident.wav"
+    _tone(sample, rate=16_000, seconds=5.9)
+    model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(np.random.default_rng(0).normal(size=(6, 193)), ["angry", "happy", "sad"] * 2)
+    model.coefs_[-1][:] = 0.0
+    model.intercepts_[-1][:] = [1000.0, 0.0, 0.0]
+    path = tmp_path / "models" / "ser_model.ser"
+    path.parent.mkdir()
+    path.write_bytes(
+        encode_model(
+            model,
+            model_id="one-hot",
+            training_audio=TrainingAudioForm(16_000, 1, True),
+            enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    return path, sample
+
+
+def test_fully_confident_model_scores_on_every_path(one_hot_model: tuple[Path, Path]) -> None:
+    path, sample = one_hot_model
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        record = analyzer.analyze(sample)
+    assert record["status"] == "ok"
+    assert record["confidence"] == 1.0
+    for worker in (False, True):
+        predicted = _cli(
+            path.parent.parent,
+            "--file",
+            str(sample),
+            "--no-transcript",
+            "--preflight",
+            "off",
+            use_worker=worker,
+        )
+        assert predicted.returncode == 0, predicted.stderr
+        assert predicted.stdout.split()[:3] == ["Time", "EmotionSpeech", "0.00s"]
+        assert "Angry" in predicted.stdout
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=path.parent))
+    predict = _build_fast_predictor(
+        model_file_name=path.name,
+        secure_model_file_name=settings.models.secure_model_file_name,
+        training_report_file_name=settings.models.training_report_file_name,
+        settings=settings,
+    )
+    assert [segment.emotion for segment in predict(str(sample))] == ["angry"]

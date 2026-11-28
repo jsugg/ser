@@ -167,6 +167,9 @@ _INVALID_SCORES: dict[str, Mapping[str, object]] = {
     "sum-low": {"labels": {"a": 0.3, "b": 0.3, "c": 0.3}},
     "sum-high": {"labels": {"a": 0.5, "b": 0.5, "c": 0.01}},
     "above-one-within-sum-tolerance": {"labels": {"a": 1.0000005, "b": 0.0, "c": 0.0}},
+    "above-one-beyond-rounding": {"labels": {"a": 1.000000002, "b": 0.0, "c": 0.0}},
+    "below-zero-beyond-rounding": {"labels": {"a": 0.5, "b": 0.500000002, "c": -0.000000002}},
+    "one-point-zero-zero-one": {"labels": {"a": 1.001, "b": 0.0, "c": 0.0}},
     "frame-gap": {"frames": "gap"},
     "frame-outside": {"frames": "outside"},
 }

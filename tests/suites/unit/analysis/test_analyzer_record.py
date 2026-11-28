@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import math
+import warnings
 from pathlib import Path
 
+import numpy as np
 import pytest
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis._contract import (
     INLINE,
     assert_valid_record,
@@ -24,7 +28,9 @@ from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 import ser
 from ser._internal.analysis.backend import BackendFrame, coverage_weighted_mean, frame_layout
 from ser._internal.analysis.pipeline import top_label
-from ser.api import UTTERANCE_SCHEMA_VERSION, UtteranceFrame
+from ser._internal.models.artifact_safe import encode_model
+from ser.api import UTTERANCE_SCHEMA_VERSION, AnalysisConfig, UtteranceFrame
+from ser.runtime.contracts import AnalysisIsolation, LicenceRecord, TrainingAudioForm
 
 # The fast backend's window and hop (ser/_internal/models/artifact_envelope.py).
 _FAST_FRAME_S = 3.0
@@ -166,6 +172,59 @@ def test_valid_scores_are_renormalised_before_they_are_written(tmp_path: Path) -
         assert math.fsum(scores.values()) == pytest.approx(1.0, abs=1e-12)
         for label, value in script["labels"].items():
             assert scores[label] == pytest.approx(value / total, rel=1e-12)
+
+
+@pytest.mark.usefixtures("scripted")
+def test_scores_outside_unit_interval_by_rounding_are_clamped(tmp_path: Path) -> None:
+    script = {
+        "labels": {"a": 1.0000000000000002, "b": 0.0, "c": -1e-17},
+        "frame_labels": {"a": 0.9999999999999999, "b": 1.1e-16, "c": -2e-16},
+    }
+    with load_artifact(write_artifact(tmp_path / "model.ser", script=script), INLINE) as analyzer:
+        record = analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert record["labels"] == {"a": 1.0, "b": 0.0, "c": 0.0}
+    assert record["confidence"] == 1.0
+    assert record["frames"] is not None
+    assert all(0.0 <= value <= 1.0 for value in record["frames"][0]["labels"].values())
+    assert record["frames"][0]["labels"]["c"] == 0.0
+    assert_valid_record(record, analyzer.model_manifest)
+
+
+def _one_hot_safe_model(path: Path, feature_size: int) -> Path:
+    model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
+    features = np.random.default_rng(0).normal(size=(6, feature_size))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(features, ["a", "b", "c"] * 2)
+    model.coefs_[-1][:] = 0.0
+    model.intercepts_[-1][:] = [1000.0, 0.0, 0.0]
+    path.write_bytes(
+        encode_model(
+            model,
+            model_id="one-hot",
+            training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+            enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("isolation", ["inline", "worker"])
+def test_fully_confident_fast_model_scores_one(
+    tmp_path: Path, fast_feature_size: int, isolation: AnalysisIsolation
+) -> None:
+    path = _one_hot_safe_model(tmp_path / "one-hot.ser", fast_feature_size)
+    with load_artifact(path, AnalysisConfig(isolation=isolation)) as analyzer:
+        record = analyzer.analyze(tone(5.9), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert record["top_label"] == "a"
+    assert record["confidence"] == 1.0
+    assert record["labels"] == {"a": 1.0, "b": 0.0, "c": 0.0}
+    assert_valid_record(record, analyzer.model_manifest)
 
 
 @pytest.mark.usefixtures("virtual_analysis_time")
