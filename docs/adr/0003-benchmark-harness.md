@@ -283,8 +283,8 @@ The group is `ser bench`, handled by `cli.run_bench_command(argv, stdout=, stder
 usage: ser bench audit --bundle DIR
        ser bench run --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR
        ser bench replay --bundle DIR --run DIR --out DIR
-       ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common} --out DIR
-       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run DIR [--run DIR ...] --out DIR
+       ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common} --run-log COMMIT:PATH --out DIR
+       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR
 ```
 
 | command | stdout on success |
@@ -384,7 +384,7 @@ command; the registration lands with the code it calls.
 
 **Rule**
 
-Fifteen JSON Schemas (draft 2020-12, restricted to `$schema`, `$id`, `title`, `type`, `const`, `enum`, `required`,
+Sixteen JSON Schemas (draft 2020-12, restricted to `$schema`, `$id`, `title`, `type`, `const`, `enum`, `required`,
 `properties`, `additionalProperties`, `minProperties`, `propertyNames`, `minLength`, `pattern`, `minimum`,
 `maximum`, `minItems`, single-schema `items`, and `if`/`then`/`else`; no `$ref`) live in
 `ser/_internal/bench/schemas/<name>.schema.json` and ship as package data. Each `$id` is
@@ -484,11 +484,12 @@ dataset carries result flag `degenerate_label_set` there and stays descriptive; 
 numpy versions, and `selection_plan`, the designated plan `{commit, path}` the run read (D10) or `null`. The report
 binds `replay.json`'s SHA-256, never the reverse. `ser.bench.selection-plan/v1`,
 `ser.bench.selection/v1`, `ser.bench.comparison/v1`, `ser.bench.cost-evidence/v1` and `ser.bench.own-recordings/v1`
-cover protocol 10.2 to 10.5, and `comparison` carries `"descriptive": true`. Comparison and selection `files` bind
+cover protocol 10.2 to 10.5, and `comparison` carries `"descriptive": true`; `ser.bench.run-log/v1` is one line of
+the run log (D10). Comparison and selection `files` bind
 every file the command reads (protocol 11, lines 581 to 583): for each run, every file its `replay.json` binds
 (cards, inventories, plan, own recordings, archives), `replay.json` and `report.json`; the selection's
-`plan_commit`, `plan_path` and `plan_sha256` name the designated plan and `cost_evidence_sha256` binds the cost
-evidence. An own-recordings entry has an integer `turns` when
+`plan_commit`, `plan_path` and `plan_sha256` name the designated plan, `run_log_commit` and `run_log_path` (selection and
+comparison) the run log read (D10), and `cost_evidence_sha256` binds the cost evidence. An own-recordings entry has an integer `turns` when
 `recorded`, and an integer (zero included) or `null` when `not_recorded`.
 
 **The frozen U11 comparator and cohort** (`decision.check_plan`, `check_plan_against_run`). A plan is consistent
@@ -584,7 +585,8 @@ writes `report.json`, `report.md` and `replay.json`, byte-identical to the run's
 same code after writing the archives. `compare` and `select` apply the same checks to each run, then regenerate its
 report and require `report.json` to equal it byte for byte (`run_invalid`) before reading any value; `select` first
 reads the plan from `--plan P:p` and requires each run's `selection_plan` to be `P:p` and its
-`inputs/selection-plan.json` that blob (`plan_mismatch`). Eligibility, acceptance and contrasts come only from
+`inputs/selection-plan.json` that blob (`plan_mismatch`); both read the run log of `--run-log` and admit a run only
+with its line in it (D10). Eligibility, acceptance and contrasts come only from
 archives whose observation identities are the plan's and from regenerated reports. Hashes alone do not suffice: an
 archive from another clean revision with the same bundle, artifact and call can be rehashed and rebound with every
 digest consistent (protocol 9, lines 506 to 514; 10.5, lines 562 to 568).
@@ -612,7 +614,7 @@ files have moved.
 | `files`, `bundle`, `provenance`, `predictions`, `report`, `audit` | read and write benchmark files | disk |
 | `preprocess` | protocol 2.1 and 2.3 | audio decoding |
 | `observe` | **the single seam that calls the analyser**, through `ser.api.UtteranceAnalyzer` only | analyser |
-| `designation` | the designated plan commit (D10) | Git objects |
+| `designation`, `runlog` | the designated plan commit and the run log (D10) | Git objects |
 | `run`, `replay` | orchestration | disk, `observe`, `designation` |
 | `cli` | argument parsing, stdout and stderr, exit status | streams |
 
@@ -642,7 +644,7 @@ Each removes `@PENDING` from the tests of its modules and turns them green; each
 | change | implements | tests turned green |
 |---|---|---|
 | (a) bundle reader, ledgers and audit | `canonical_json`, `schemas`, `files`, `identity` (with the listing format), `bundle` (with `protocol_dataset_rule`), `audit` | `test_canonical_json.py`, `test_schemas.py`, `test_files.py`, `test_identity.py`, `test_bundle_load.py`, `test_audit.py` |
-| (b) scoring, provenance, report and replay | `scoring`, `bootstrap`, `baselines`, `aggregate`, `decision`, `provenance`, `predictions`, `report`, `render`, `designation`, `replay` (`replay_run`, `compare_runs`, `select_candidates`, `scoring_code_sha256`) | `test_toy_scoring.py`, `test_scoring_edges.py`, `test_bootstrap_units.py`, `test_aggregate.py`, `test_decision.py`, `test_provenance.py`, `test_predictions.py`, `test_render.py`, `test_designation.py`, `test_byte_identity.py` |
+| (b) scoring, provenance, report and replay | `scoring`, `bootstrap`, `baselines`, `aggregate`, `decision`, `provenance`, `predictions`, `report`, `render`, `designation`, `runlog`, `replay` (`replay_run`, `compare_runs`, `select_candidates`, `scoring_code_sha256`) | `test_toy_scoring.py`, `test_scoring_edges.py`, `test_bootstrap_units.py`, `test_aggregate.py`, `test_decision.py`, `test_provenance.py`, `test_predictions.py`, `test_render.py`, `test_designation.py`, `test_byte_identity.py` |
 | (c) live run and command line | `preprocess`, `observe`, `run`, `cli`, registration of `ser bench` | `test_run.py`, `test_select.py`, `test_cli.py` |
 
 `test_audit.py` builds its `ProvenanceAssessment` directly, so (a) needs nothing of `provenance`.
@@ -650,77 +652,145 @@ Each removes `@PENDING` from the tests of its modules and turns them green; each
 `compare`/`select` cases make their runs with `run_benchmark`, hence (c). `test_cli.py::test_the_usage_text_is_pinned`
 already passes: `USAGE` is a constant.
 
-### D10. The frozen plan is a designated commit (protocol 9, lines 506 to 509; 10.5, lines 562 to 565)
+### D10. The frozen plan, the designated commit and the run log (protocol 9, lines 506 to 509; 10.5, lines 562 to 565)
 
-**Rule**
+**What the protocol asks and what the harness can establish**
 
-Protocol 9 freezes the comparator's artifact, call, code revision, `D_ℓ` and `K*_d` "in the selection plan before
-any score is computed, its own included"; 10.5 has the plan "committed" before any score. A plan cannot hold the
-id of the commit that holds it (that id is the hash of a tree containing the plan), so the commit that freezes the
-plan is not the commit that scores. The workflow, in order:
+Protocol 9: the comparator's "artifact SHA-256, call options, code revision, `D_ℓ` and `K*_d` are frozen in the
+selection plan before any score is computed, its own included". Protocol 10.5, item 1: "Before any score is
+computed, a selection plan (`ser.bench.selection-plan/v1`) is committed."
+
+| part of the rule | the harness establishes, by a named check | the harness cannot establish |
+|---|---|---|
+| the plan freezes the comparator and the cohort | the plan's bytes are the blob `P:p` (`plan_uncommitted`); every admitted run observed what those bytes name (`plan_mismatch`) | |
+| the plan exists before any score | for every run of the cohort that has a line in the run log: the commit that added the line descends from `P` (`late_designation`); a run without a line is not admitted (`run_not_logged`); no line was removed or changed in the log's history (`run_log_invalid`) | that nobody computed a score of the cohort without logging it, logged it only after `P`, or logged it on history the log reference does not reach |
+
+No check a harness runs on files it is handed proves that nobody computed a score off the record: a run directory,
+its `replay.json` and its report can all be written again after the fact (D7, evasion 2 of the fourth review). What
+the harness checks is the order of the runs on the record.
+
+**Workflow**
+
+A plan cannot hold the id of the commit that holds it, so the commit that freezes the plan is not the commit that
+scores. In order:
 
 1. **Scoring revision.** The cohort is the plan's candidates and its comparator on the plan's bundle. Its scoring
    revision `S` is one SER commit: every run of the cohort observes and scores there, with a clean tree.
-2. **Plan.** Before any run of the cohort, `fast@16k` included, the plan's author writes the plan: the bundle
-   digests, the candidates, the comparator with `code_revision` `S`, `D_ℓ` and `K*_d`, the thresholds, `M` and the
-   cost evidence's SHA-256. It names `S`, so it is written after `S` exists.
-3. **Plan commit.** The author commits the plan file at a repository path `p` in a new commit `P` that descends
-   from `S` (`git switch --detach S`, `git add p`, `git commit`). `P`'s id is a hash over `P`'s tree, which holds the
-   plan's bytes, and over its parents, which reach `S`. The plan reference is `P:p`, Git's `<commit>:<path>`, with
-   `P` written as its full 40-digit id.
-4. **Designation.** Before any run of the cohort, the author publishes `P:p` as the cohort's plan by pushing a ref
-   that points at `P` to the shared remote (for example a tag `bench-plan/<bundle id>/<name>`). A designation is
-   never moved: a changed plan is a new commit and a new designation, and runs made under the old one stay bound
-   to it.
-5. **Run.** Each run of the cohort is `ser bench run … --selection-plan P:p` from a checkout at `S`.
-   `designation.read_designated_plan` reads the plan's bytes from the object `P:p` of the repository, never from
-   a working tree or a file, and requires the run's `code.commit` to be set, its tree clean, and `code.commit` a
-   proper ancestor of `P` (`plan_uncommitted`). `check_plan_against_run` then requires
-   `comparator.code_revision == code.commit` and the rest of the run's identity (D5, `plan_mismatch`). The run
-   writes the bytes as `inputs/selection-plan.json` and records `{"commit": P, "path": p}` as `replay.json`'s
-   `selection_plan`.
-6. **Replay and compare.** For a run with a plan, `replay_run` and `compare_runs` read `selection_plan` from the
-   verified `replay.json` and require the archived plan to equal the blob `P:p`, byte for byte, with
-   `observation_code.commit` a proper ancestor of `P` (`plan_uncommitted`); then the run's identity, rebuilt from
-   its bound files, passes `check_plan_against_run` (`plan_mismatch`, D7).
-7. **Select.** `ser bench select --plan P:p` reads the plan from `P:p` (`plan_uncommitted`), and requires every
-   run's `selection_plan` to be exactly `P` and `p` and its archived plan to be that blob (`plan_mismatch`), before
-   any value of the run is read. `selection.json` records `plan_commit`, `plan_path` and `plan_sha256`.
+2. **Results branch and run log.** Results are kept in the repository the harness reads plans from
+   (`designation.GitRepository`; by default the SER repository), on one branch published to the shared remote, the
+   results branch (for example `bench/results`). The run log is one file on it, `bench/run-log.jsonl`.
+3. **Plan.** The author writes the plan: the bundle digests, the candidates, the comparator with `code_revision`
+   `S`, `D_ℓ` and `K*_d`, the thresholds, `M` and the cost evidence's SHA-256. It names `S`, so it is written after
+   `S` exists.
+4. **Plan commit.** On the results branch, with `S` in its history (`git switch bench/results`, then `git merge S`
+   if `S` is not yet an ancestor), the author adds the plan at a path `p` and commits it alone: commit `P`. Its
+   parents reach `S` and the log's history. The plan reference is `P:p`, Git's `<commit>:<path>`, with `P` written
+   as its full 40-digit id.
+5. **Designation.** The author pushes the results branch and a tag that points at `P` (for example
+   `bench-plan/<bundle id>/<name>`) to the shared remote. `P` designates the plan. A designation is never moved: a
+   changed plan is a new commit and a new designation, and runs made under the old one stay bound to it.
+6. **Logging a run.** Before every scoring run of any kind (descriptive or under a plan, of a candidate, of the
+   comparator, of any model on any bundle), the person starting it appends the run's one line to the run log on the
+   results branch, commits that change alone, pushes the branch, and only then starts the run. The line is
+   `runlog.RunLogLine`, schema `ser.bench.run-log/v1`: the bundle id and manifest SHA-256, the model's and the
+   comparator's artifact SHA-256, the SER commit and clean-tree flag the run scores at, and the designation
+   `{commit, path}` it runs under, or `null`. Nothing else: no path, host, user, date or score.
+7. **Run.** Each run of the cohort is `ser bench run … --selection-plan P:p` from a checkout at `S`.
+   `designation.read_designated_plan` reads the plan's bytes from the object `P:p`, never from a working tree or a
+   file, and requires the run's `code.commit` to be set, its tree clean, and `code.commit` a proper ancestor of `P`
+   (`plan_uncommitted`). `check_plan_against_run` then requires `comparator.code_revision == code.commit` and the
+   rest of the run's identity (D5, `plan_mismatch`). The run writes the bytes as `inputs/selection-plan.json` and
+   records `{"commit": P, "path": p}` as `replay.json`'s `selection_plan`. `run` does not read the log.
+8. **Replay.** For a run with a plan, `replay_run` reads `selection_plan` from the verified `replay.json` and
+   requires the archived plan to equal the blob `P:p`, byte for byte, with `observation_code.commit` a proper
+   ancestor of `P` (`plan_uncommitted`); then the run's identity, rebuilt from its bound files, passes
+   `check_plan_against_run` (`plan_mismatch`, D7).
+9. **Compare.** `ser bench compare … --run-log H:bench/run-log.jsonl`, `H` a commit of the published results
+   branch: the log checks of step 10, then for each run step 8's checks and its line in the log
+   (`run_not_logged`). A comparison of a run whose cohort is late is still written, as every comparison is
+   descriptive, and each of its dataset and language entries carries the flag `late_designation`.
+10. **Select.** `ser bench select --plan P:p --run-log H:bench/run-log.jsonl`, against these objects only:
+    - the plan: the blob `P:p` (`plan_uncommitted`);
+    - each run's designation: its `selection_plan` is exactly `P` and `p` and its archived plan is that blob
+      (`plan_mismatch`);
+    - the log: the blob `H:bench/run-log.jsonl` and every commit `git rev-list --parents H` lists, with the blob at
+      that path in each (`runlog.read_run_log`, `run_log_invalid`);
+    - the order: every commit that added a line of the cohort has `P` as a proper ancestor (`runlog.is_late`,
+      `late_designation`);
+    - each run: step 8's checks, then `runlog.line_of_run`, built from its verified `replay.json` and cards, is a
+      line of the log at `H` (`run_not_logged`).
 
-The harness reads Git objects only, through `designation.GitRepository` (`git cat-file` and `git merge-base
---is-ancestor`, by full commit id), never the working tree, the index, refs or dates. By default it reads the
-repository of the SER checkout that `run.code_version` reads; objects are content-addressed, so any clone that holds
-`P` gives the same answer.
+    `selection.json` records `plan_commit`, `plan_path`, `plan_sha256`, `run_log_commit` (`H`) and `run_log_path`.
 
-What is enforced, and what is only recorded:
+**The run log**
 
-- **Enforced.** Every score that condition 2 of 10.4 or selection uses comes from a run whose evidence names `P`,
-  that read the plan from `P` and observed at the plan's `S`, a proper ancestor of `P`. `P`'s id cannot be known
-  before `P` exists, so each such run, with the `fast@16k` archive it carries, was made after the plan was
-  committed. A run made under no plan or under another designation, even one with the same plan bytes, cannot enter
-  a selection that designates `P`.
-- **Only recorded.** That no other score of the cohort was computed before `P`: a run the harness is never given,
-  such as a descriptive run of a candidate or of `fast@16k` at `S` that someone read before committing the plan.
-  Commit dates are written by the committer and prove nothing, and the harness sees only the runs given to it. The
-  evidence is the designation of step 4: the shared remote's record of when the ref was pushed, read against the
-  cohort's run records. Keeping "before any score is computed" for runs outside that evidence is the plan author's
-  duty under the protocol.
+- *Line form.* Each line is the UTF-8 bytes of
+  `json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF, as protocol 5.5
+  defines its ledger lines. Unlike a ledger, the lines are in the order they were appended. The file is empty or a
+  sequence of such lines; a line that does not re-serialise to its own bytes is `run_log_invalid`.
+- *Append-only, as a reviewer checks it.* For every commit `C` that `H` reaches and every parent `C′` of `C`, the
+  log at `C′` is a byte prefix of the log at `C`; a commit whose tree has no file at the path holds the empty log.
+  So no line is removed or changed between any commit and its descendants. A reviewer checks the same with
+  `git rev-list --parents H` and `git cat-file blob <C>:bench/run-log.jsonl`.
+- *The commit that added a line.* For line `i` (zero-based), every commit `H` reaches whose log has more than `i`
+  lines while each of its parents' logs has at most `i` (`runlog.adding_commits`).
+- *A line of the cohort.* Its bundle manifest SHA-256 is the plan's, and its model artifact is a candidate or the
+  comparator, or its comparator artifact is the plan's (`runlog.cohort_lines`). Its designation does not matter: a
+  descriptive run of those artifacts on that bundle scores the cohort, `fast@16k` included.
+- *Late designation.* A cohort with a line whose adding commit does not have `P` as a proper ancestor was scored on
+  the record before `P`, in `P` itself, or on history without `P`. Selection refuses it; rebinding a run made
+  before `P` does not help, because that run's line stays in the log, added before `P`.
+
+The harness reads Git objects only, through `designation.GitRepository` (`git cat-file`, `git merge-base
+--is-ancestor` and `git rev-list --parents`, by full commit id), never the working tree, the index, refs or dates.
+Objects are content-addressed, so any clone that holds `P` and `H` gives the same answers.
+
+**Enforced**, each by the check named:
+
+- the plan a run, a replay, a comparison or a selection uses is the blob `P:p`, and the run's scoring revision is a
+  proper ancestor of `P` (`designation.read_designated_plan`, `plan_uncommitted`);
+- each admitted run observed the plan's comparator, candidate and cohort (`decision.check_plan_against_run`,
+  `plan_mismatch`), and a selection admits only runs whose files name `P:p` (`plan_mismatch`). Files naming `P`
+  were written after `P` existed; they do not show that the observations in them were made after `P`;
+- a run is admitted to a selection or a comparison only with its line in the log at `H` (`run_not_logged`);
+- the log at `H` has lost or changed no line in the history `H` reaches (`runlog.read_run_log`,
+  `run_log_invalid`);
+- every logged run of the cohort, descriptive runs included, was logged in a commit that descends from `P`
+  (`runlog.is_late`, `late_designation`).
+
+**Duties of the plan author and of whoever runs a scoring run**, which no check can verify:
+
+- not to compute any score of the cohort, `fast@16k` included, before `P` other than through a logged run, and not
+  to compute one off the record at all;
+- to log every scoring run, and to commit and push its line before the run starts: a run scored first and logged
+  after `P` looks like a run made after `P`;
+- to log on the published results branch only, and to give `select` and `compare` a commit `H` of that branch as
+  published;
+- never to rewrite the results branch. A rewritten history that nobody else holds a copy of defeats the log: the
+  checks read only the history `H` reaches. Publication is what makes it reviewable: anyone who fetched the branch
+  earlier can see that a new `H` does not descend from what they hold.
 
 **Reason**
 
 Git can show that one object was made after another (a hash over it), never that something did not happen
-earlier. Splitting the plan commit from the scoring revision makes both checkable: the plan names `S`, `P`
-descends from `S`, and every admitted run names `P`. Reading the plan from the object rather than a file leaves no
-copy to drift from the commit.
+earlier. The plan commit is split from the scoring revision so that the plan can name `S`, and the run log puts
+every run that is on the record into the same history as `P`, where ancestry orders it. Reading the plan and the
+log from objects rather than files leaves no copy to drift from the commit.
 
 **Tests**: on a real temporary repository (`_runs.PlanRepository`): `test_designation.py` (the workflow, a
 working-tree copy that differs from the committed plan, designations outside the workflow),
 `test_run.py::test_a_run_reads_its_plan_from_the_designated_commit`,
 `test_run.py::test_a_plan_not_read_from_its_designated_commit_is_refused`,
-`test_select.py::test_a_run_made_under_another_designation_is_refused` (a plan committed after a score of the
-cohort exists), `test_run.py::test_a_replayed_run_whose_plan_is_not_the_designated_blob_is_refused` and
+`test_select.py::test_a_run_made_under_another_designation_is_refused`,
+`test_run.py::test_a_replayed_run_whose_plan_is_not_the_designated_blob_is_refused` and
 `test_select.py::test_a_run_whose_archived_plan_is_not_the_designated_blob_is_refused` (a plan whose bytes differ
-from the designated commit's).
+from the designated commit's). The run log, each against a log built commit by commit:
+`test_select.py::test_runs_logged_after_the_designation_are_admitted` (the workflow, with a run of another bundle
+before `P` and a descriptive run of the cohort after it),
+`test_select.py::test_a_designation_after_logged_descriptive_runs_is_late`,
+`test_select.py::test_descriptive_runs_rebound_to_the_designation_are_refused`,
+`test_select.py::test_a_run_without_a_log_line_is_not_admitted`,
+`test_select.py::test_a_log_whose_history_lost_or_changed_a_line_is_refused`.
 
 ## Open questions
 
@@ -755,9 +825,10 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
 - **O11** (10.5, item 1: "Before any score is computed, a selection plan ... is committed"; 9, lines 506 to 509).
   Readings: no score of the cohort precedes the plan, or the plan is committed before the run that scores with it.
   The protocol asks the first. Decided by the lead and followed (D10): a designated plan commit `P`, separate from
-  the scoring revision `S` it names, published before any run of the cohort; every command that reads a plan reads
-  it from `P` and checks `S` against `P`, and every admitted run names `P`. What the harness enforces and what is
-  only recorded is stated in D10: it cannot see a score computed outside the evidence it is given.
+  the scoring revision `S` it names; every command that reads a plan reads it from `P` and checks `S` against `P`;
+  every scoring run is logged before it scores, and selection refuses a cohort with a run logged in a commit that
+  does not descend from `P` (`late_designation`). D10 lists what is enforced and what is the author's duty: no
+  check shows that a score was not computed off the record.
 - **O12** (2.1, lines 58 to 60: `<n>` is "its zero-based position ... in the dataset's pinned source listing").
   Readings: the listing lists source files, or source rows. Followed: source rows, one record each with its bound
   record, because a source-row id exists for unwritable bounds on a valid path too, and rows of one file must keep
@@ -804,3 +875,20 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
   `test_run.py::test_a_fallback_archive_is_taken_only_from_the_pinned_native_revision`.
 - **O15**: the kit's status export, in the kit's own change; this harness reads it with
   `test_decision.py::test_the_portuguese_check_is_a_presence_condition`.
+
+**Implementer follow-ups** (fourth review). Not fixed by this record; the implementing change settles each, and
+writes the test named, which decides it.
+
+- **Replacement refs** (D10): every `GitRepository` query runs with replacement refs disabled
+  (`git --no-replace-objects`), since `git replace` makes `git cat-file` return another object for the same id.
+  `test_designation.py::test_a_replacement_ref_does_not_change_what_a_commit_holds`: with `git replace P P2`
+  installed, `blob`, `is_proper_ancestor` and `history` still answer for `P`'s own tree and parents.
+- **Native fallback on replay** (D4, D7; protocol 9, lines 512 to 514): with the first non-null
+  `NATIVE_FALLBACK_REVISION`, the run binds deterministic evidence of the refused probe and replay requires it, so a
+  fallback archive cannot be rebound onto a run whose rates all passed.
+  `test_select.py::test_a_fallback_archive_rebound_onto_an_all_pass_run_is_refused`: an all-pass run's native
+  archive replaced by an otherwise valid, rehashed archive at the pin is refused.
+- **Second audio read** (D4, `run.run_benchmark` step 12; protocol 2.2, 11): the second read verifies the rate
+  again on the bytes it observes, or reuses the verified bytes.
+  `test_run.py::test_audio_swapped_between_passes_is_refused`: a WAV swapped when an observer opens gives
+  `audio_identity_mismatch` before the changed row is observed.
