@@ -61,7 +61,15 @@ def parse_plan_ref(text: str) -> PlanRef:
 def _environment() -> dict[str, str]:
     """The caller's environment without Git's own variables, which could name another
     repository, object directory, graft or shallow file, and with lazy fetching off: a
-    missing object is absent, never fetched from a promisor remote."""
+    missing object is absent, never fetched from a promisor remote.
+
+    This fixes which repository and objects are read against inherited overrides only.
+    The default global and system configuration and the repository's own still apply,
+    so a setting there, such as ``safe.bareRepository=explicit`` or a ``safe.directory``
+    policy, can still make a repository unreadable, which reads as absent. A caller that
+    relies on an object store, repository or ``safe.directory`` exception given only
+    through ``GIT_*`` variables is no longer served. It is not a sandbox against a
+    hostile Git installation or configuration."""
     environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     environment["GIT_NO_LAZY_FETCH"] = "1"
     environment["GIT_TERMINAL_PROMPT"] = "0"
@@ -105,6 +113,36 @@ class GitRepository:
             return None
         completed = _run_git(self.root, "cat-file", "blob", spec)
         return completed.stdout if completed.returncode == 0 else None
+
+    def entry(self, commit: str, path: str) -> bytes | None:
+        """Bytes of the blob at ``path`` in the tree of the commit object ``commit``, or
+        ``None`` only when that tree genuinely has no entry at ``path``.
+
+        The entry is looked up by ``git --literal-pathspecs ls-tree -z <commit> --
+        <path>``, which reads every tree on the way to ``path`` and fails on one it cannot
+        read, and its blob is then read by id.
+
+        Raises:
+            LookupError: The lookup fails, which includes a missing commit, tree or blob
+                object; the entry at ``path`` is not a blob; or its blob cannot be read.
+        """
+        if _COMMIT.fullmatch(commit) is None:
+            raise LookupError(commit)
+        listed = _run_git(self.root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path)
+        if listed.returncode != 0:
+            raise LookupError(path)
+        if not listed.stdout:
+            return None
+        header, separator, rest = listed.stdout.partition(b"\t")
+        fields = header.split(b" ")
+        if not separator or rest != os.fsencode(path) + b"\0" or len(fields) != 3:
+            raise LookupError(path)
+        if fields[1] != b"blob":
+            raise LookupError(path)
+        completed = _run_git(self.root, "cat-file", "blob", os.fsdecode(fields[2]))
+        if completed.returncode != 0:
+            raise LookupError(path)
+        return completed.stdout
 
     def is_proper_ancestor(self, ancestor: str, descendant: str) -> bool:
         """``ancestor`` differs from ``descendant`` and is a key of

@@ -257,16 +257,27 @@ def check_against_manifest(card: LoadedModelCard, manifest: ModelManifest) -> No
 
 
 def check_against_bundle(card: LoadedModelCard, bundle: LoadedBundle) -> None:
-    """A card whose ``label_set.id`` is a bundle label set has exactly those labels.
+    """``label_set.id`` is a bundle label set with exactly the card's labels, or, for
+    labels no bundle label set has, their alias ``labels-<h>-<k>-v1`` (decision 3).
 
     Raises:
         ModelCardError: ``model_card_invalid`` if ``label_set.id`` is a key of the
-            manifest's ``label_sets`` and the labels differ.
+            manifest's ``label_sets`` and the labels differ, or it is no such key and
+            either a bundle label set has the card's labels or the id is not their alias.
     """
     label_set = card.card["label_set"]
-    expected = bundle.manifest["label_sets"].get(label_set["id"])
-    if expected is not None and sorted(label_set["labels"]) != sorted(expected):
-        raise _card_invalid("label_set.id names a bundle label set with other labels")
+    labels = sorted(label_set["labels"])
+    label_sets = bundle.manifest["label_sets"]
+    expected = label_sets.get(label_set["id"])
+    if expected is not None:
+        if labels != sorted(expected):
+            raise _card_invalid("label_set.id names a bundle label set with other labels")
+        return
+    if any(sorted(held) == labels for held in label_sets.values()):
+        raise _card_invalid("label_set.id is not the bundle label set of its labels")
+    alias = f"{LEGACY_LABEL_SET_ALIAS_PREFIX}{_labels_digest(labels)}-{len(labels)}-v1"
+    if label_set["id"] != alias:
+        raise _card_invalid("label_set.id is neither a bundle label set nor its labels' alias")
 
 
 def legacy_fast_named() -> tuple[str, ...]:
@@ -355,13 +366,16 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
       ``test`` row of ``d``;
     - a ``named`` string equals ``d``, one of ``d``'s card ``source_collections``, or an
       identity node of a ``test`` row of ``d`` (``d:speaker:…``, ``d:session:…``,
-      ``source:…``), compared as exact strings.
+      ``source:…``), compared as exact strings;
+    - a stage's ``source_collections`` holds ``d`` or one of ``d``'s card
+      ``source_collections``, compared as exact strings.
 
     ``separation_unverified`` holds a test-only dataset ``d`` without speaker identity
     unless every one of these holds: the card has an inventory and none of its entries
-    is unresolved; every stage has ``all_rows_known`` true, at least one inventory entry
-    and at least one source collection; no stage lists a source collection of ``d``'s
-    card; and ``named`` holds neither ``d`` nor one of its source collections.
+    is unresolved; it lists at least one stage; every stage has ``all_rows_known`` true,
+    at least one inventory entry and at least one source collection; no stage lists a
+    source collection of ``d``'s card; and ``named`` holds neither ``d`` nor one of its
+    source collections.
     ``all_rows_known`` is a claim: with no inventory, a stage without entries, or an
     unresolved entry (a training row that is not a known row, 6.1), it proves nothing.
     External inventory entries are known rows; a stage that has only external entries
@@ -371,8 +385,14 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
     ``overlap_unverified`` holds test dataset ``d`` when the model's ``named``, stage
     source collections or inventory rows reach a dataset ``t`` that protocol section 3
     makes training-only (``bundle.protocol_dataset_rule(t).roles == {"training_only"}``,
-    or a training-only dataset of the bundle) and either ``t`` has no card in the bundle
-    or ``t``'s card lists ``d`` in ``may_share``.
+    or a training-only dataset of the bundle) and either ``t``'s card in the bundle is
+    not the card of the revision the model trained on, or that card lists ``d`` in
+    ``may_share``. The bundle's card is that card only when the training revision is the
+    one the bundle holds: ``t`` has a known row that is a row of ``t`` in the bundle (by
+    ``sample_id`` or ``audio_sha256``) and the inventory is complete as for
+    ``separation_unverified`` above. Reached by ``named``, a source collection or an
+    identity node alone, the revision is not identified, and every test dataset is
+    flagged (protocol sections 3 and 6.1).
 
     None of these stops a run (protocol 6, A6); a malformed card is refused earlier by
     ``load_model_card``.
@@ -411,7 +431,9 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
     def names(dataset: str) -> frozenset[str]:
         return frozenset({dataset}) | collections.get(dataset, frozenset())
 
-    test_overlap = {d for d in test_datasets if not named.isdisjoint(names(d))}
+    test_overlap = {
+        d for d in test_datasets if not (named | stage_collections).isdisjoint(names(d))
+    }
     for row in bundle.split_ledger:
         if row["split"] == "test" and (
             row["sample_id"] in known_ids
@@ -427,6 +449,7 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
     complete = (
         card.inventory is not None
         and not unresolved
+        and bool(stages)
         and all(
             stage["all_rows_known"] and listed[stage["name"]] > 0 and stage["source_collections"]
             for stage in stages
@@ -453,15 +476,18 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
         or not named.isdisjoint(nodes.get(row["sample_id"], frozenset()))
     }
     reached |= (named | stage_collections) - datasets.keys()
+    held_revision = {row["dataset"] for row in known_rows} | {
+        row["dataset"] for row in bundle.split_ledger if row["audio_sha256"] in known_audio
+    }
     overlap_unverified: set[str] = set()
     for t in sorted(reached):
         if not _is_training_only(t, datasets.get(t)):
             continue
         dataset_card = bundle.cards.get(t)
         shares = (
-            test_datasets
-            if dataset_card is None
-            else frozenset(share["dataset"] for share in dataset_card["may_share"])
+            frozenset(share["dataset"] for share in dataset_card["may_share"])
+            if dataset_card is not None and complete and t in held_revision
+            else test_datasets
         )
         overlap_unverified |= test_datasets & shares
     return ProvenanceAssessment(

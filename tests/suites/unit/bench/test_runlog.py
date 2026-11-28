@@ -3,6 +3,7 @@ lines of a plan's cohort and a late designation."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -10,6 +11,7 @@ import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.contracts import ReplayManifest, SelectionPlan
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import PlanError
@@ -27,6 +29,28 @@ MANIFEST = "a" * 64
 CANDIDATE = "b" * 64
 COMPARATOR = "c" * 64
 OTHER = "d" * 64
+
+
+def _loads_strict(data: bytes) -> object:
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        if len({key for key, _ in items}) != len(items):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    def constant(name: str) -> object:
+        raise ValueError(name)
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+
+
+@pytest.fixture
+def contract_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand-ins for the strict parser, the canonical line writer and the schema
+    validator, written against their documented contracts, so that the reader's own
+    checks run before those modules exist. The validator accepts every line."""
+    monkeypatch.setattr(canonical_json, "loads_strict", _loads_strict)
+    monkeypatch.setattr(canonical_json, "dumps_line", _runs.synth.dumps_line)
+    monkeypatch.setattr(schemas, "validate", lambda schema_id, instance: None)
 
 
 def _line(
@@ -119,18 +143,23 @@ def test_the_commit_adding_a_line_is_the_first_whose_log_holds_it(tmp_path: Path
     assert adding_commits(repository, second, 2) == {second.commit}
 
 
-def test_a_line_brought_in_by_a_merge_is_added_where_it_was_committed(tmp_path: Path) -> None:
-    """Two branches add a line each; the merge commit adds none of its own, so each line
-    is added on its own branch, and the second branch's line, at index 1, by its commit."""
+def test_a_line_brought_in_by_a_merge_is_added_where_it_was_committed(
+    tmp_path: Path, contract_json: None
+) -> None:
+    """Both branches append the same line, so the merge holds a log each parent's log is
+    a prefix of and adds no line of its own: the line at index 1 is added by the commit
+    of each branch."""
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     base = repo.commit_log([_line()], parent=repo.scoring)
-    left = repo.commit_log([_line()], parent=base.commit, message="left")
-    right = repo.commit_log([_line()], parent=base.commit, message="right")
+    line = _line()
+    left = repo.commit_log([line], parent=base.commit, message="left")
+    right = repo.commit_log([line], parent=base.commit, message="right")
     _runs.git(repo.root, "switch", "-q", "--detach", left.commit)
     _runs.git(
         repo.root, "merge", "-q", "--no-verify", "--no-ff", "-s", "ours", "-m", "m", right.commit
     )
     merge = PlanRef(_runs.git(repo.root, "rev-parse", "HEAD"), _runs.LOG_PATH)
+    assert len(read_run_log(repo.repository, merge)) == 2
     assert adding_commits(repo.repository, merge, 0) == {base.commit}
     assert adding_commits(repo.repository, merge, 1) == {left.commit, right.commit}
 
@@ -278,3 +307,96 @@ def test_a_log_whose_history_is_incomplete_is_refused_as_such(tmp_path: Path) ->
     with pytest.raises(PlanError) as caught:
         read_run_log(repo.repository, log)
     assert caught.value.code == "history_incomplete"
+
+
+def _object_file(repo: _runs.PlanRepository, spec: str) -> Path:
+    oid = _runs.git(repo.root, "rev-parse", spec)
+    return repo.root / ".git" / "objects" / oid[:2] / oid[2:]
+
+
+@pytest.mark.parametrize(
+    ("replacement", "unreadable"),
+    [
+        ("rewritten", "blob"),
+        ("emptied", "blob"),
+        ("rewritten", "tree"),
+        ("emptied", "tree"),
+    ],
+)
+def test_a_log_whose_earlier_version_cannot_be_read_is_refused(
+    tmp_path: Path, contract_json: None, replacement: str, unreadable: str
+) -> None:
+    """A cohort line is committed, then the plan, then the line is replaced or the log
+    emptied. Losing only the old blob, or the old ``bench`` tree, leaves the commits and
+    the tip readable but not the log the first commit holds, which is not absent."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    first = repo.commit_log([_line()], parent=repo.scoring)
+    plan = repo.commit_plan(b"{}\n", parent=first.commit)
+    lines = [_line()] if replacement == "rewritten" else []
+    log = repo.commit_log(lines, parent=plan.commit, keep=False)
+    spec = f"{first.commit}:{_runs.LOG_PATH}" if unreadable == "blob" else f"{first.commit}:bench"
+    _object_file(repo, spec).unlink()
+    for read in (
+        lambda: read_run_log(repo.repository, log),
+        lambda: adding_commits(repo.repository, log, 0),
+    ):
+        with pytest.raises(PlanError) as caught:
+            read()
+        assert caught.value.code == "run_log_invalid"
+
+
+def test_a_log_absent_from_an_earlier_tree_is_empty_there(
+    tmp_path: Path, contract_json: None
+) -> None:
+    """The commits below the first log have no ``bench`` tree at all: absent, not
+    unreadable, even when an unrelated tree of the same commit is lost."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    (repo.root / "other").mkdir()
+    (repo.root / "other" / "f").write_bytes(b"f\n")
+    _runs.git(repo.root, "add", "other")
+    _runs.git(repo.root, "commit", "-q", "--no-verify", "-m", "other")
+    base = _runs.git(repo.root, "rev-parse", "HEAD")
+    line = _line()
+    log = repo.commit_log([line], parent=base)
+    _object_file(repo, f"{base}:other").unlink()
+    assert read_run_log(repo.repository, log) == (line,)
+    assert adding_commits(repo.repository, log, 0) == {log.commit}
+
+
+def _commit_log_bytes(repo: _runs.PlanRepository, data: bytes, *, parent: str) -> str:
+    _runs.git(repo.root, "switch", "-q", "--detach", parent)
+    (repo.root / "bench").mkdir(exist_ok=True)
+    (repo.root / _runs.LOG_PATH).write_bytes(data)
+    _runs.git(repo.root, "add", _runs.LOG_PATH)
+    _runs.git(repo.root, "commit", "-q", "--no-verify", "-m", "log bytes")
+    return _runs.git(repo.root, "rev-parse", "HEAD")
+
+
+def test_an_earlier_log_without_its_final_lf_is_refused(
+    tmp_path: Path, contract_json: None
+) -> None:
+    """The cohort line is committed before the plan without its LF, and only the LF is
+    appended after the plan: the tip is valid and each log a prefix of the next, but the
+    early record was not a line, and crediting the late commit with it would hide it."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    line = _runs.synth.dumps_line(_line())
+    early = _commit_log_bytes(repo, line[:-1], parent=repo.scoring)
+    plan = repo.commit_plan(b"{}\n", parent=early)
+    log = PlanRef(_commit_log_bytes(repo, line, parent=plan.commit), _runs.LOG_PATH)
+    with pytest.raises(PlanError) as caught:
+        read_run_log(repo.repository, log)
+    assert caught.value.code == "run_log_invalid"
+
+
+def test_a_line_whose_plan_path_cannot_be_encoded_is_refused(
+    tmp_path: Path, contract_json: None
+) -> None:
+    """Valid UTF-8 on disk, valid JSON, but ``selection_plan.path`` is the escape of a
+    lone surrogate, which no canonical line can encode."""
+    marker = "path-to-replace"
+    line = {**_line(), "selection_plan": {"commit": "1" * 40, "path": marker}}
+    data = _runs.synth.dumps_line(line).replace(marker.encode(), b"\\ud800")
+    repo, log = _log_repository(tmp_path, data)
+    with pytest.raises(PlanError) as caught:
+        read_run_log(repo.repository, log)
+    assert caught.value.code == "run_log_invalid"

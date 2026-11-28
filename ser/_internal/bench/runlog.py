@@ -75,8 +75,13 @@ def line_of_run(
 
 
 def _log_at(repository: GitRepository, commit: str, path: str) -> bytes:
-    """The log as ``commit`` holds it: empty bytes when its tree has no blob at ``path``."""
-    data = repository.blob(commit, path)
+    """The log as ``commit`` holds it: empty bytes only when its tree has no entry at
+    ``path`` (``GitRepository.entry``); an entry that is not a blob, or an object on the
+    way to it that cannot be read, is ``run_log_invalid``."""
+    try:
+        data = repository.entry(commit, path)
+    except LookupError:
+        raise PlanError("run_log_invalid") from None
     return b"" if data is None else data
 
 
@@ -114,9 +119,11 @@ def _parse(data: bytes) -> tuple[RunLogLine, ...]:
         try:
             line = canonical_json.loads_strict(text)
             schemas.validate("ser.bench.run-log/v1", line)
+            canonical = canonical_json.dumps_line(line)
         except ValueError:
+            # UnicodeEncodeError, a ValueError, is how a lone surrogate escape fails.
             raise PlanError("run_log_invalid") from None
-        if canonical_json.dumps_line(line) != text + b"\n":
+        if canonical != text + b"\n":
             raise PlanError("run_log_invalid")
         parsed = cast(RunLogLine, line)
         if parsed["attempt"] in attempts:
@@ -136,8 +143,10 @@ def read_run_log(repository: GitRepository, ref: PlanRef) -> tuple[RunLogLine, .
        ``attempt``;
     3. append-only: for every commit ``C`` of ``repository.history(ref.commit)`` and
        every parent ``C'`` of ``C``, the log at ``C'`` is a byte prefix of the log at
-       ``C``. The log at a commit is the blob at ``ref.path`` in its tree, or empty
-       bytes when that tree has none.
+       ``C``, and the log at every commit of the history is empty or ends in LF. The
+       log at a commit is the blob at ``ref.path`` in its tree, or empty bytes when that
+       tree has no entry at ``ref.path``; an entry that is not a blob, or a tree or blob
+       object on the way to it that cannot be read, fails the check.
 
     Raises:
         PlanError: ``run_log_invalid`` for the first check that fails;
@@ -151,6 +160,8 @@ def read_run_log(repository: GitRepository, ref: PlanRef) -> tuple[RunLogLine, .
     history = _history(repository, ref)
     logs = {commit: _log_at(repository, commit, ref.path) for commit in history}
     for commit, parents in history.items():
+        if logs[commit] and not logs[commit].endswith(b"\n"):
+            raise PlanError("run_log_invalid")
         if any(not logs[commit].startswith(logs[parent]) for parent in parents):
             raise PlanError("run_log_invalid")
     return lines
