@@ -15,6 +15,7 @@ from typing import Literal, Never, cast
 
 import pytest
 
+from ser._internal.analysis import batch
 from ser._internal.analysis.batch import run_analyze_command
 from ser._internal.models.artifact_cli import run_models_command
 from ser.api import (
@@ -48,7 +49,7 @@ def no_model(monkeypatch: pytest.MonkeyPatch) -> None:
     def load(**kwargs: object) -> Never:
         raise AssertionError("The batch tried to load a model")
 
-    monkeypatch.setattr(UtteranceAnalyzer, "load", load)
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
 
 
 @pytest.fixture
@@ -78,7 +79,7 @@ def analyzed_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     def load(**kwargs: object) -> Iterator[StandIn]:
         yield StandIn()
 
-    monkeypatch.setattr(UtteranceAnalyzer, "load", load)
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
     return paths
 
 
@@ -317,7 +318,7 @@ def test_batch_model_load_error_exits_1(
     def load(**kwargs: object) -> Never:
         raise error("private-model-path")
 
-    monkeypatch.setattr(UtteranceAnalyzer, "load", load)
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
     out = manifest.parent / "out.jsonl"
     assert _run("--manifest", manifest, "--out", out) == 1
     stderr = capsys.readouterr().err
@@ -332,7 +333,7 @@ def _dependency_warning(message: str, category: type[Warning]) -> None:
 def _warn_during_load(
     monkeypatch: pytest.MonkeyPatch, before: Callable[[], None], *, fail: bool = False
 ) -> None:
-    loaded = cast(Callable[..., object], UtteranceAnalyzer.load)
+    loaded = cast(Callable[..., object], batch.load_reporting_legacy_notice)
 
     def load(**kwargs: object) -> object:
         before()
@@ -340,7 +341,7 @@ def _warn_during_load(
             raise AnalysisModelLoadError("private-model-path")
         return loaded(**kwargs)
 
-    monkeypatch.setattr(UtteranceAnalyzer, "load", load)
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
 
 
 def _assert_api_load_warns(model: Path) -> None:

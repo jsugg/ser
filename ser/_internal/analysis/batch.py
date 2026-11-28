@@ -1,4 +1,8 @@
-"""Batch CLI over the public utterance analyzer."""
+"""Batch CLI over the public utterance analyzer.
+
+The analyzer comes from one internal load entry, which prints the legacy model notice
+as one command line instead of raising it as a warning.
+"""
 
 from __future__ import annotations
 
@@ -18,13 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Never, cast
 
-from ser._internal.analysis.artifact import routed_legacy_notice
+from ser._internal.analysis.analyzer import load_reporting_legacy_notice
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     AnalysisConfig,
     AnalysisError,
     AnalysisModelNotConformingError,
-    UtteranceAnalyzer,
     UtteranceRecord,
 )
 from ser.config import AppConfig
@@ -320,15 +323,15 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
     skipped = counts.total()
     has_checkpoint = checkpoint is not None
     if skipped < len(rows):
-        with routed_legacy_notice(_print_notice):
-            loaded = UtteranceAnalyzer.load(
-                profile="fast",
-                model_path=args.model,
-                expected_sha256=checkpoint.model_sha256 if checkpoint is not None else None,
-                allow_legacy_baseline=args.allow_legacy_baseline,
-                config=AnalysisConfig(max_threads=args.threads),
-                settings=settings,
-            )
+        loaded = load_reporting_legacy_notice(
+            legacy_notice=_print_notice,
+            profile="fast",
+            model_path=args.model,
+            expected_sha256=checkpoint.model_sha256 if checkpoint is not None else None,
+            allow_legacy_baseline=args.allow_legacy_baseline,
+            config=AnalysisConfig(max_threads=args.threads),
+            settings=settings,
+        )
         with loaded as analyzer:
             chunk: list[bytes] = []
             for index in range(skipped, len(rows)):

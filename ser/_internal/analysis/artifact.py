@@ -7,9 +7,7 @@ import json
 import os
 import stat
 import warnings
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Protocol, cast
 
@@ -32,22 +30,6 @@ from ser.runtime.contracts import (
 LEGACY_MODEL_NOTICE: Final = (
     "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 )
-_legacy_notice_route: ContextVar[Callable[[str], None] | None] = ContextVar(
-    "_legacy_notice_route", default=None
-)
-
-
-@contextmanager
-def routed_legacy_notice(report: Callable[[str], None]) -> Iterator[None]:
-    """Sends the legacy notice of loads in this thread's context to ``report``.
-
-    Loads outside the block, or in another thread, warn as usual.
-    """
-    token = _legacy_notice_route.set(report)
-    try:
-        yield
-    finally:
-        _legacy_notice_route.reset(token)
 
 
 @dataclass(frozen=True)
@@ -214,6 +196,7 @@ def open_model(
     profile: ProfileName,
     expected_sha256: str | None,
     allow_legacy_baseline: bool,
+    legacy_notice: Callable[[str], None] | None = None,
 ) -> tuple[ModelManifest, OpenedArtifact]:
     """Identifies and verifies model bytes, in this order.
 
@@ -235,6 +218,9 @@ def open_model(
 
     ``model_sha256`` is the model's identity. A safe artifact's ``model_id`` is
     copied verbatim and is not promised unique: two different files may share it.
+
+    An opted-in legacy pickle raises ``FutureWarning`` at the public API caller's
+    line, unless this call was given ``legacy_notice``: then only that is called.
     """
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
@@ -249,11 +235,10 @@ def open_model(
             "The legacy model requires baseline opt-in."
         ) from None
     if legacy:
-        report = _legacy_notice_route.get()
-        if report is None:
+        if legacy_notice is None:
             warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=4)
         else:
-            report(LEGACY_MODEL_NOTICE)
+            legacy_notice(LEGACY_MODEL_NOTICE)
         try:
             opened = artifact_format.open(data)
         except MemoryError:
@@ -316,5 +301,4 @@ __all__ = [
     "artifact_formats",
     "open_model",
     "read_model_file",
-    "routed_legacy_notice",
 ]

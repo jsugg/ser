@@ -8,10 +8,11 @@ import os
 import time
 import weakref
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Condition
 from types import TracebackType
-from typing import Self, overload
+from typing import Self, TypeVar, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -85,6 +86,7 @@ def _open_model(
     expected_sha256: str | None,
     allow_legacy_baseline: bool,
     settings: AppConfig | None,
+    legacy_notice: Callable[[str], None] | None = None,
 ) -> tuple[ModelManifest, artifact.OpenedArtifact]:
     if model_path is None:
         model_path = (settings if settings is not None else reload_settings()).models.model_file
@@ -93,6 +95,7 @@ def _open_model(
         profile=profile,
         expected_sha256=expected_sha256,
         allow_legacy_baseline=allow_legacy_baseline,
+        legacy_notice=legacy_notice,
     )
 
 
@@ -253,6 +256,54 @@ def _job(
     return AnalysisJob(None, audio, rate, language)
 
 
+def _prepare(
+    profile: ProfileName, config: AnalysisConfig | None, settings: AppConfig | None
+) -> tuple[AnalysisConfig, backend.BackendLoader, AppConfig]:
+    config = config if config is not None else AnalysisConfig()
+    _validate_config(config)
+    loader = _loader(profile)
+    return config, loader, settings if settings is not None else reload_settings()
+
+
+_AnalyzerT = TypeVar("_AnalyzerT", bound="UtteranceAnalyzer")
+
+
+def _start(
+    cls: type[_AnalyzerT],
+    manifest: ModelManifest,
+    opened: artifact.OpenedArtifact,
+    config: AnalysisConfig,
+    loader: backend.BackendLoader,
+    settings: AppConfig,
+) -> _AnalyzerT:
+    request = backend.BackendLoadRequest(
+        manifest.artifact_format,
+        opened.payload,
+        manifest,
+        config.max_threads if config.isolation == "worker" else None,
+        feature_flags=settings.feature_flags,
+        enabled_features=opened.metadata.enabled_features,
+    )
+    worker_runner: worker.WorkerSupervisor | None = None
+    if config.isolation == "inline":
+        runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(request, loader)
+    else:
+        worker_runner = worker.WorkerSupervisor(
+            request,
+            loader,
+            worker.WorkerSettings(
+                config.max_threads, config.worker_nice, config.worker_start_timeout_s
+            ),
+        )
+        runner = worker_runner
+    analyzer = cls(_LoadedSession(manifest, config, runner))
+    if worker_runner is not None:
+        analyzer._finalizer = weakref.finalize(analyzer, worker_runner.close_nowait)
+    if opened.legacy_version_mismatch:
+        _LOGGER.warning("Legacy analysis model was saved with a different scikit-learn version.")
+    return analyzer
+
+
 class UtteranceAnalyzer:
     """Analyses single utterances with one model, loaded once.
 
@@ -290,10 +341,7 @@ class UtteranceAnalyzer:
             AnalysisModelLoadError: The file is unreadable, fails verification or
                 ``expected_sha256``, or the backend cannot start.
         """
-        config = config if config is not None else AnalysisConfig()
-        _validate_config(config)
-        loader = _loader(profile)
-        settings = settings if settings is not None else reload_settings()
+        config, loader, settings = _prepare(profile, config, settings)
         manifest, opened = _open_model(
             profile=profile,
             model_path=model_path,
@@ -301,34 +349,7 @@ class UtteranceAnalyzer:
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
         )
-        request = backend.BackendLoadRequest(
-            manifest.artifact_format,
-            opened.payload,
-            manifest,
-            config.max_threads if config.isolation == "worker" else None,
-            feature_flags=settings.feature_flags,
-            enabled_features=opened.metadata.enabled_features,
-        )
-        worker_runner: worker.WorkerSupervisor | None = None
-        if config.isolation == "inline":
-            runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(request, loader)
-        else:
-            worker_runner = worker.WorkerSupervisor(
-                request,
-                loader,
-                worker.WorkerSettings(
-                    config.max_threads, config.worker_nice, config.worker_start_timeout_s
-                ),
-            )
-            runner = worker_runner
-        analyzer = cls(_LoadedSession(manifest, config, runner))
-        if worker_runner is not None:
-            analyzer._finalizer = weakref.finalize(analyzer, worker_runner.close_nowait)
-        if opened.legacy_version_mismatch:
-            _LOGGER.warning(
-                "Legacy analysis model was saved with a different scikit-learn version."
-            )
-        return analyzer
+        return _start(cls, manifest, opened, config, loader, settings)
 
     @staticmethod
     def inspect_model(
@@ -429,4 +450,32 @@ class UtteranceAnalyzer:
         self.close()
 
 
-__all__ = ["UtteranceAnalyzer"]
+def load_reporting_legacy_notice(
+    *,
+    legacy_notice: Callable[[str], None],
+    profile: ProfileName,
+    model_path: str | os.PathLike[str] | None,
+    expected_sha256: str | None,
+    allow_legacy_baseline: bool,
+    config: AnalysisConfig | None,
+    settings: AppConfig | None,
+) -> UtteranceAnalyzer:
+    """``UtteranceAnalyzer.load``, except that this load's legacy notice goes to
+    ``legacy_notice`` instead of a ``FutureWarning``.
+
+    The callback is an argument of this call only, passed down to the opening of
+    this load's model file; every other load, nested, concurrent or later, warns.
+    """
+    config, loader, settings = _prepare(profile, config, settings)
+    manifest, opened = _open_model(
+        profile=profile,
+        model_path=model_path,
+        expected_sha256=expected_sha256,
+        allow_legacy_baseline=allow_legacy_baseline,
+        settings=settings,
+        legacy_notice=legacy_notice,
+    )
+    return _start(UtteranceAnalyzer, manifest, opened, config, loader, settings)
+
+
+__all__ = ["UtteranceAnalyzer", "load_reporting_legacy_notice"]
