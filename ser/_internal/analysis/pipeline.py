@@ -18,6 +18,12 @@ from ser.runtime.schema import UtteranceStatus
 
 _LOGGER = logging.getLogger(__name__)
 
+# ``coverage_weighted_mean`` sums about three rounded terms per second of audio and
+# divides once, so a pooled score leaves [0, 1] by at most about (terms + 2) * 2**-53:
+# under 1e-13 at the default 120 s limit, under 1e-9 up to about 3e6 s. Anything
+# further out is a backend error, not rounding.
+_ROUNDING_TOLERANCE = 1e-9
+
 
 @dataclass(frozen=True)
 class AnalysisJob:
@@ -159,21 +165,24 @@ def validated_scores(
     """Backend output as the record carries it, or ``None`` for ``model_error``.
 
     Valid: utterance and frame scores have exactly ``labels`` as keys, each is
-    finite and in ``[0, 1]``, and each set sums to 1 within 1e-6; frames are sorted,
-    lie in ``[0, duration_s]``, and leave no gap from 0 to ``duration_s``. Valid
-    score sets are returned divided by their sum.
+    finite and in ``[0, 1]`` within 1e-9 (rounding), and each set sums
+    to 1 within 1e-6 once clamped into ``[0, 1]``; frames are sorted, lie in
+    ``[0, duration_s]``, and leave no gap from 0 to ``duration_s``. Valid score sets
+    are returned clamped and divided by their sum, so every value is in ``[0, 1]``.
     """
     label_set = set(labels)
 
     def normalize(values: Mapping[str, float]) -> dict[str, float] | None:
         if values.keys() != label_set or any(
-            not (math.isfinite(value) and 0 <= value <= 1) for value in values.values()
+            not (math.isfinite(value) and -_ROUNDING_TOLERANCE <= value <= 1 + _ROUNDING_TOLERANCE)
+            for value in values.values()
         ):
             return None
-        total = math.fsum(values.values())
+        clamped = {key: min(max(value, 0.0), 1.0) for key, value in values.items()}
+        total = math.fsum(clamped.values())
         if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-6):
             return None
-        return {key: value / total for key, value in values.items()}
+        return {key: value / total for key, value in clamped.items()}
 
     utterance = normalize(scores.labels)
     if utterance is None:

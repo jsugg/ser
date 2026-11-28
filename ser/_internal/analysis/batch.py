@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Never, cast, get_args
 
-from ser._internal.analysis.analyzer import load_reporting_legacy_notice
+from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     AnalysisConfig,
