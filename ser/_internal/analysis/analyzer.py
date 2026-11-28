@@ -18,7 +18,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ser import __version__
-from ser._internal.analysis import artifact, backend, worker
+from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
@@ -106,6 +106,15 @@ class _InlineSession:
         loader: backend.BackendLoader,
         start_timeout_s: float,
     ) -> None:
+        # librosa decides per function, when its module loads, whether to cache results
+        # on disk; nested calls go through those module globals, so no uncached form
+        # can be chosen per call here.
+        if cache_policy.audio_cache_enabled(os.environ):
+            raise AnalysisUsageError(
+                "In-process analysis cannot run while LIBROSA_CACHE_DIR turns on librosa's"
+                " data cache; unset it or use worker isolation."
+            )
+        # Checked between stages only: a stage already running is not interrupted.
         deadline = time.monotonic() + start_timeout_s
         try:
             self._backend = loader(request)
@@ -114,13 +123,21 @@ class _InlineSession:
         except Exception:
             raise AnalysisModelLoadError("The analysis backend could not start.") from None
         try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
             warm_up = getattr(self._backend, "warm_up", None)
             if callable(warm_up):
                 warm_up(deadline_monotonic_s=deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
         except BaseException as error:
             self._backend.close()
             if isinstance(error, MemoryError) or not isinstance(error, Exception):
                 raise
+            if isinstance(error, TimeoutError):
+                raise AnalysisModelLoadError(
+                    "The analysis backend did not start within worker_start_timeout_s."
+                ) from None
             raise AnalysisModelLoadError("The analysis backend could not start.") from None
         self._labels = request.manifest.identity.labels
         self._condition = Condition()

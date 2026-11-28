@@ -15,7 +15,6 @@ import multiprocessing as mp
 import os
 import signal
 import sys
-import tempfile
 import time
 from collections import deque
 from collections.abc import Callable
@@ -29,6 +28,7 @@ from typing import Literal
 
 from threadpoolctl import threadpool_limits
 
+from ser._internal.analysis import cache_policy
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoader, BackendLoadRequest
 from ser._internal.analysis.errors import AnalysisClosedError, AnalysisModelLoadError
 from ser._internal.analysis.pipeline import (
@@ -62,6 +62,7 @@ class WorkerSettings:
 class WorkerEvent:
     """One message from the child about the job in flight.
 
+    ``ready``: started; ``notices`` says why a compile-cache location was not used.
     ``source``: the source duration and rate, sent as soon as the child knows them.
     ``features``: decode, conversion and extraction finished. ``outcome``: the result.
     """
@@ -73,6 +74,7 @@ class WorkerEvent:
     stage_started_ns: int | None = None
     features_ms: int = 0
     received_at: float | None = None
+    notices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,7 +137,6 @@ def _worker_main(
             "ZE_AFFINITY_MASK",
         ):
             os.environ[key] = ""
-        _place_compile_cache()
         if hasattr(os, "nice"):
             current_nice = os.nice(0)
             os.nice(max(0, settings.nice - current_nice))
@@ -143,12 +144,14 @@ def _worker_main(
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
         with threadpool_limits(limits=settings.max_threads):
+            notices = _place_compile_cache()
+            cache_policy.disable_audio_cache(os.environ)
             backend = loader(request)
             try:
                 warm_up = getattr(backend, "warm_up", None)
                 if callable(warm_up):
                     warm_up(deadline_monotonic_s=start_deadline)
-                connection.send(WorkerEvent("ready"))
+                connection.send(WorkerEvent("ready", notices=notices))
                 while (work := connection.recv()) is not None:
                     if not isinstance(work, _Work):
                         return
@@ -161,34 +164,21 @@ def _worker_main(
         connection.close()
 
 
-def _place_compile_cache() -> None:
-    """Points numba's compile cache at the first writable location, or turns it off.
+def _place_compile_cache() -> tuple[str, ...]:
+    """Keeps compiled code in a private location only, or nowhere (ADR 0001, D3).
 
-    Tried in order: the caller's ``NUMBA_CACHE_DIR``, then ``<user cache>/ser/numba``.
-    Numba reads its configuration when first imported, which in the worker is later,
-    inside the loader. With neither writable, every cache numba creates is its own
-    null cache, so nothing is written and each start compiles from scratch.
+    Tried in order: ``<NUMBA_CACHE_DIR>/ser-analysis-worker``, then
+    ``<user cache>/ser/numba``. Returns why a location was refused, for the parent to
+    log. Runs before the loader, so before the analyser's own numba code is imported.
     """
     from ser._internal.config.schema import _default_cache_root
 
-    candidates = [os.environ.get("NUMBA_CACHE_DIR", ""), str(_default_cache_root() / "numba")]
-    for candidate in filter(None, candidates):
-        try:
-            os.makedirs(candidate, exist_ok=True)
-            tempfile.TemporaryFile(dir=candidate).close()
-        except (OSError, ValueError):
-            continue
-        os.environ["NUMBA_CACHE_DIR"] = candidate
-        break
-    else:
-        os.environ.pop("NUMBA_CACHE_DIR", None)
-        from numba.core import caching
-
-        caching.Cache.__new__ = lambda cls, *args, **kwargs: caching.NullCache()
-    if "numba" in sys.modules:
-        from numba.core import config
-
-        config.reload_config()
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    placement = cache_policy.choose_compile_cache(
+        os.environ, str(_default_cache_root() / "numba"), uid=uid
+    )
+    cache_policy.install_compile_cache(placement.root)
+    return placement.warnings
 
 
 def _run_work(
@@ -334,6 +324,15 @@ class AnalysisWorker:
             self._process.close()
 
 
+_NOT_READY = "The analysis worker did not become ready."
+_OUT_OF_BUDGET = (
+    "The analysis worker did not become ready within worker_start_timeout_s. A first start"
+    " compiles the feature code: prepare the compile cache once with one worker load at"
+    " deployment into a private, persistent NUMBA_CACHE_DIR, or raise"
+    " AnalysisConfig.worker_start_timeout_s."
+)
+
+
 def start_worker(
     request: BackendLoadRequest,
     loader: BackendLoader,
@@ -367,8 +366,14 @@ def start_worker(
                 and ready.received_at < deadline
             )
             if started:
+                assert ready is not None
+                for notice in ready.notices:
+                    _LOGGER.warning(notice)
                 return worker
-            raise AnalysisModelLoadError("The analysis worker did not become ready.") from None
+            late = ready is not None and ready.received_at is not None
+            if late or time.monotonic() >= deadline:
+                raise AnalysisModelLoadError(_OUT_OF_BUDGET) from None
+            raise AnalysisModelLoadError(_NOT_READY) from None
         finally:
             if not started:
                 worker.stop(graceful=False)
@@ -460,6 +465,7 @@ class WorkerSupervisor:
         self._state: WorkerState = "starting"
         self._closing = False
         self._worker: AnalysisWorker | None = None
+        self._start_error = _NOT_READY
         self._active: _Pending | None = None
         self._queued: deque[_Pending] = deque()
         self._thread = Thread(target=self._supervise, daemon=True, name="ser-analysis-supervisor")
@@ -469,10 +475,11 @@ class WorkerSupervisor:
                 lambda: self._state != "starting", timeout=settings.start_timeout_s
             )
             if not ready or self.state != "ready":
+                message = self._start_error if ready else _OUT_OF_BUDGET
                 self._closing = True
                 self._state = "closing"
                 self._condition.notify_all()
-                raise AnalysisModelLoadError("The analysis worker did not become ready.") from None
+                raise AnalysisModelLoadError(message) from None
 
     @property
     def state(self) -> WorkerState:
@@ -566,7 +573,9 @@ class WorkerSupervisor:
         try:
             worker = start_worker(self._request, self._loader, self._settings)
             worker.notify_on_event(self._wake)
-        except Exception:
+        except Exception as error:
+            if isinstance(error, AnalysisModelLoadError):
+                self._start_error = str(error)
             if worker is not None:
                 worker.stop(graceful=False)
             if not first:
