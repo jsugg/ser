@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -900,6 +901,19 @@ def test_a_tiny_token_where_zero_is_allowed_is_refused_unless_exact(
     else:
         assert isinstance(result, BundleError), repr(result)
         assert (result.code, result.check) == ("bundle_invalid", "L2")
+
+
+def test_a_platform_without_descriptor_relative_opens_is_named_by_the_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _write(tmp_path, synth.clean_spec()).root
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    with pytest.raises(BundleError) as caught:
+        load_bundle(root)
+    assert (caught.value.code, caught.value.check) == ("bundle_unreadable", "files")
+    assert str(caught.value) == (
+        "cannot read manifest.json: platform lacks descriptor-relative opens"
+    )
 
 
 def test_a_boolean_protocol_version_is_another_protocol(tmp_path: Path) -> None:

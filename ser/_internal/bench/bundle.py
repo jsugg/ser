@@ -351,8 +351,10 @@ class _Reader:
     def __call__(self, relative: str) -> bytes:
         try:
             data = read_regular_file(self.root, relative, limit=min(self.left, MAX_FILE_BYTES))
-        except BundleError:
-            raise BundleError("bundle_unreadable", "files", f"cannot read {relative}") from None
+        except BundleError as error:
+            raise BundleError(
+                "bundle_unreadable", "files", f"cannot read {relative}: {error}"
+            ) from None
         self.left -= len(data)
         return data
 
