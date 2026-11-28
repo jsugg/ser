@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pickle
 import subprocess
@@ -427,3 +428,46 @@ def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profil
         assert "Legacy" not in predicted.stderr
         assert "FutureWarning" not in predicted.stderr
 
+
+
+def _one_hot_bytes(winner: int, audio: TrainingAudioForm) -> bytes:
+    model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(np.random.default_rng(0).normal(size=(6, 193)), ["angry", "happy", "sad"] * 2)
+    model.coefs_[-1][:] = 0.0
+    model.intercepts_[-1][:] = [1000.0 if index == winner else 0.0 for index in range(3)]
+    return encode_model(
+        model,
+        model_id=f"one-hot-{winner}",
+        training_audio=audio,
+        enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
+        datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+    )
+
+
+def test_discovery_uses_the_first_scorable_safe_model_and_says_so(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sample = tmp_path / "sample.wav"
+    _tone(sample, rate=16_000, seconds=3.0)
+    folder = tmp_path / "models"
+    folder.mkdir()
+    native = TrainingAudioForm(48_000, 1, False)
+    canonical = TrainingAudioForm(16_000, 1, True)
+    (folder / "ser_model.a.ser").write_bytes(_one_hot_bytes(0, native))
+    (folder / "ser_model.b.ser").write_bytes(_one_hot_bytes(1, canonical))
+    (folder / "ser_model.c.ser").write_bytes(_one_hot_bytes(2, canonical))
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=folder))
+    assert not settings.models.model_file.exists()
+
+    with caplog.at_level(logging.INFO):
+        result = predict_emotions_detailed(str(sample), settings=settings)
+
+    assert {frame.emotion for frame in result.frames} == {"happy"}
+    assert (
+        "Using a discovered safe fast model; set SER_MODEL_FILE_NAME to choose one."
+        in caplog.messages
+    )
+    assert not any(str(folder) in message for message in caplog.messages)

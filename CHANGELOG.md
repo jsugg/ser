@@ -47,6 +47,13 @@ after its first published distribution.
 
 - Fast training writes `ser_model.ser` with verified provenance. Fast prediction
   and the release quality gate score it with the canonical analysis backend.
+- The default fast model file (`ModelsConfig.model_file_name`,
+  `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
+  without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set
+  `SER_MODEL_FILE_NAME=ser_model.pkl` for an existing pickle.
+- A fast `training_report.json` now lists `model_artifacts` as `{"safe": ...}`
+  instead of `{"pickle": ...}`, and its `artifact_version` is the safe format's
+  version.
 - **Breaking:** Fast prediction loads a legacy fast pickle only with
   `--allow-legacy-baseline`, `SER_ALLOW_LEGACY_BASELINE=true` or
   `ModelsConfig.allow_legacy_baseline`. Medium and accurate pickles load as
