@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Evaluate a SER model locally against the owner's own labelled recordings.
+
+Outputs only aggregate counts, rates, confusion tables, and known label names.
+Never prints file names, paths, recording ids, row numbers, or raw cell text.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import random
+import sys
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal
+
+from ser.api import (
+    AnalysisConfig,
+    AnalysisError,
+    AnalysisIsolation,
+    AnalysisModelLoadError,
+    AnalysisModelNotConformingError,
+    AnalysisModelUnavailableError,
+    AnalysisUsageError,
+    LanguageHint,
+    ProfileName,
+    UtteranceAnalyzer,
+)
+
+SER_LABELS: Final[tuple[str, ...]] = (
+    "angry",
+    "calm",
+    "disgust",
+    "fearful",
+    "happy",
+    "neutral",
+    "sad",
+    "surprised",
+)
+SUPPORTED_LANGUAGES: Final[tuple[LanguageHint, ...]] = ("en", "es", "pt")
+SUPPORTED_PROFILES: Final[tuple[ProfileName, ...]] = (
+    "fast",
+    "medium",
+    "accurate",
+    "accurate-research",
+)
+REQUIRED_COLUMNS: Final[frozenset[str]] = frozenset({"recording", "language", "label"})
+ENERGY_VALUES: Final[frozenset[str]] = frozenset({"high", "low"})
+PLEASANTNESS_VALUES: Final[frozenset[str]] = frozenset({"pleasant", "unpleasant"})
+MIN_SCORED_FOR_CONCLUSION: Final[int] = 30
+DEFAULT_SEED: Final[int] = 0
+DEFAULT_BOOTSTRAP_SAMPLES: Final[int] = 2000
+
+# Visible mapping from SER's 8 labels to the two coarse axes.
+# Labels not mapped to a pole (None) are excluded from that axis's agreement check.
+ENERGY_AXIS_MAP: Final[Mapping[str, Literal["high", "low"] | None]] = {
+    "angry": "high",
+    "calm": "low",
+    "disgust": "high",
+    "fearful": "high",
+    "happy": "high",
+    "neutral": "low",
+    "sad": "low",
+    "surprised": "high",
+}
+
+PLEASANTNESS_AXIS_MAP: Final[Mapping[str, Literal["pleasant", "unpleasant"] | None]] = {
+    "angry": "unpleasant",
+    "calm": "pleasant",
+    "disgust": "unpleasant",
+    "fearful": "unpleasant",
+    "happy": "pleasant",
+    "neutral": None,
+    "sad": "unpleasant",
+    "surprised": None,
+}
+
+TEMPLATE_HELP: Final[str] = """\
+How to fill scripts/own_recordings_template.csv:
+  1. Copy scripts/own_recordings_template.csv to a private local path.
+  2. Put one recording per row: a relative filename (with --audio-dir) or a full path.
+  3. Set language to en, es, or pt.
+  4. Set label to one of: angry, calm, disgust, fearful, happy, neutral, sad, surprised.
+  5. Use label=unsure when you cannot tell; unsure rows are counted and excluded from scoring.
+  6. Optionally fill energy with high or low (leave blank to skip).
+  7. Optionally fill pleasantness with pleasant or unpleasant (leave blank to skip).
+  8. Aim for at least 30 scored rows per language (100 recommended for tighter intervals).
+  9. Run this script locally; output contains only aggregate counts, rates, and label names.
+ 10. Keep the CSV and audio on this machine; never commit them.
+
+Coarse axis mapping from SER's 8 labels:
+  energy:
+    high: angry, disgust, fearful, happy, surprised
+    low:  calm, neutral, sad
+  pleasantness:
+    pleasant:   calm, happy
+    unpleasant: angry, disgust, fearful, sad
+    unmapped (excluded from pleasantness agreement): neutral, surprised
+"""
+
+
+@dataclass(frozen=True)
+class CsvRow:
+    """One validated CSV row ready for local evaluation."""
+
+    recording: str
+    language: LanguageHint
+    label: str
+    energy: str | None
+    pleasantness: str | None
+
+
+@dataclass(frozen=True)
+class ScoredPair:
+    """One scored owner/model pair without any recording identifier."""
+
+    true_label: str
+    pred_label: str
+    true_energy: str | None
+    true_pleasantness: str | None
+
+
+@dataclass
+class LanguageAccumulator:
+    """Aggregate evaluation state for one language."""
+
+    total_rows: int = 0
+    unsure_rows: int = 0
+    no_reading_rows: int = 0
+    no_reading_statuses: Counter[str] | None = None
+    scored: list[ScoredPair] | None = None
+
+    def __post_init__(self) -> None:
+        if self.no_reading_statuses is None:
+            self.no_reading_statuses = Counter()
+        if self.scored is None:
+            self.scored = []
+
+
+def _parse_language(raw: str) -> LanguageHint | None:
+    cleaned = raw.strip().lower()
+    if cleaned == "en":
+        return "en"
+    if cleaned == "es":
+        return "es"
+    if cleaned == "pt":
+        return "pt"
+    return None
+
+
+def _parse_optional_axis(raw: str | None, allowed: frozenset[str]) -> tuple[bool, str | None]:
+    if raw is None:
+        return True, None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return True, None
+    if cleaned in allowed:
+        return True, cleaned
+    return False, None
+
+
+def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int]:
+    """Reads and validates CSV rows, counting unreadable rows without echoing them."""
+    valid_labels = frozenset(SER_LABELS) | {"unsure"}
+    rows: list[CsvRow] = []
+    unreadable_rows = 0
+
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError("missing header")
+        normalized_fields = {name.strip().lower() for name in reader.fieldnames if name is not None}
+        if not REQUIRED_COLUMNS.issubset(normalized_fields):
+            raise ValueError("missing required columns")
+
+        for raw_row in reader:
+            if None in raw_row:
+                unreadable_rows += 1
+                continue
+            normalized = {
+                key.strip().lower(): (value if value is not None else "")
+                for key, value in raw_row.items()
+                if key is not None
+            }
+            recording = normalized.get("recording", "").strip()
+            language = _parse_language(normalized.get("language", ""))
+            label = normalized.get("label", "").strip().lower()
+            energy_ok, energy = _parse_optional_axis(normalized.get("energy"), ENERGY_VALUES)
+            pleasant_ok, pleasantness = _parse_optional_axis(
+                normalized.get("pleasantness"), PLEASANTNESS_VALUES
+            )
+            if (
+                not recording
+                or "\x00" in recording
+                or language is None
+                or label not in valid_labels
+                or not energy_ok
+                or not pleasant_ok
+            ):
+                unreadable_rows += 1
+                continue
+            rows.append(
+                CsvRow(
+                    recording=recording,
+                    language=language,
+                    label=label,
+                    energy=energy,
+                    pleasantness=pleasantness,
+                )
+            )
+    return rows, unreadable_rows
+
+
+def _resolve_recording_path(recording: str, audio_dir: Path | None) -> Path:
+    candidate = Path(recording)
+    if candidate.is_absolute() or audio_dir is None:
+        return candidate
+    return audio_dir / candidate
+
+
+def _bootstrap_rate_ci(
+    matches: Sequence[bool],
+    *,
+    seed: int,
+    num_samples: int,
+) -> tuple[float, float, float]:
+    """Computes agreement rate and deterministic percentile 95% bootstrap interval."""
+    n = len(matches)
+    if n == 0:
+        return math.nan, math.nan, math.nan
+    hits = [1 if item else 0 for item in matches]
+    rate = sum(hits) / n
+    rng = random.Random(seed)
+    boot_rates: list[float] = []
+    for _ in range(num_samples):
+        total = 0
+        for _ in range(n):
+            total += hits[rng.randrange(n)]
+        boot_rates.append(total / n)
+    boot_rates.sort()
+    low_idx = int(0.025 * (num_samples - 1))
+    high_idx = int(0.975 * (num_samples - 1))
+    return rate, boot_rates[low_idx], boot_rates[high_idx]
+
+
+def _compute_uar(pairs: Sequence[ScoredPair]) -> float:
+    """Computes unweighted average recall over the owner labels present."""
+    if not pairs:
+        return math.nan
+    present_true = sorted({pair.true_label for pair in pairs})
+    recalls: list[float] = []
+    for label in present_true:
+        total = sum(1 for pair in pairs if pair.true_label == label)
+        correct = sum(1 for pair in pairs if pair.true_label == label and pair.pred_label == label)
+        recalls.append(correct / total)
+    return sum(recalls) / len(recalls)
+
+
+def _format_rate(value: float) -> str:
+    if math.isnan(value):
+        return "n/a"
+    return f"{value * 100:.1f}%"
+
+
+def _format_confusion_table(pairs: Sequence[ScoredPair]) -> list[str]:
+    """Formats a deterministic confusion table over labels present in scored rows."""
+    if not pairs:
+        return ["  Confusion table: none (0 scored rows)"]
+    labels = sorted({pair.true_label for pair in pairs} | {pair.pred_label for pair in pairs})
+    counts: Counter[tuple[str, str]] = Counter((pair.true_label, pair.pred_label) for pair in pairs)
+    col_width = max(len("true\\pred"), *(len(label) for label in labels)) + 2
+    header = (
+        "  " + "true\\pred".ljust(col_width) + "".join(label.rjust(col_width) for label in labels)
+    )
+    lines = ["  Confusion table (rows=owner, cols=model):", header]
+    for true_label in labels:
+        row_cells = "".join(
+            str(counts[(true_label, pred_label)]).rjust(col_width) for pred_label in labels
+        )
+        lines.append("  " + true_label.ljust(col_width) + row_cells)
+    return lines
+
+
+def _format_coarse_axis(
+    pairs: Sequence[ScoredPair],
+    *,
+    axis_name: str,
+    axis_map: Mapping[str, str | None],
+    true_getter: Literal["energy", "pleasantness"],
+) -> str:
+    """Computes agreement on one coarse axis where both owner and model map to a pole."""
+    compared = 0
+    matched = 0
+    unmapped_model = 0
+    for pair in pairs:
+        true_val = pair.true_energy if true_getter == "energy" else pair.true_pleasantness
+        if true_val is None:
+            continue
+        pred_val = axis_map.get(pair.pred_label)
+        if pred_val is None:
+            unmapped_model += 1
+            continue
+        compared += 1
+        if pred_val == true_val:
+            matched += 1
+    if compared == 0:
+        return f"  Coarse {axis_name} agreement: n/a (0 comparable rows, {unmapped_model} unmapped model predictions)"
+    rate = matched / compared
+    return (
+        f"  Coarse {axis_name} agreement: {_format_rate(rate)} "
+        f"({matched}/{compared}, {unmapped_model} unmapped model predictions)"
+    )
+
+
+def _format_report(
+    *,
+    profile: ProfileName,
+    model_id: str,
+    unreadable_rows: int,
+    accumulators: Mapping[LanguageHint, LanguageAccumulator],
+    seed: int,
+    bootstrap_samples: int,
+) -> str:
+    """Formats the privacy-safe evaluation report."""
+    lines = [
+        "Own-Recordings Evaluation Report",
+        f"Profile: {profile}",
+        f"Model ID: {model_id}",
+        f"Unreadable rows: {unreadable_rows}",
+    ]
+    languages_present: list[LanguageHint] = [
+        lang for lang in SUPPORTED_LANGUAGES if lang in accumulators
+    ]
+    if not languages_present:
+        lines.append("")
+        lines.append("No valid rows found.")
+        return "\n".join(lines) + "\n"
+
+    for lang_index, language in enumerate(languages_present):
+        acc = accumulators[language]
+        scored = acc.scored if acc.scored is not None else []
+        no_reading_statuses = (
+            acc.no_reading_statuses if acc.no_reading_statuses is not None else Counter()
+        )
+        evaluated = len(scored) + acc.no_reading_rows
+        no_reading_share = (acc.no_reading_rows / evaluated) if evaluated > 0 else math.nan
+
+        matches = [pair.true_label == pair.pred_label for pair in scored]
+        agreement, ci_low, ci_high = _bootstrap_rate_ci(
+            matches,
+            seed=seed + lang_index,
+            num_samples=bootstrap_samples,
+        )
+        uar = _compute_uar(scored)
+
+        lines.append("")
+        lines.append(f"Language: {language}")
+        lines.append(
+            f"  Counts: total={acc.total_rows}, scored: {len(scored)}, "
+            f"unsure: {acc.unsure_rows}, no_reading: {acc.no_reading_rows}"
+        )
+        if len(scored) < MIN_SCORED_FOR_CONCLUSION:
+            lines.append("  Notice: too few to conclude")
+        if scored:
+            lines.append(
+                f"  Agreement: {_format_rate(agreement)} "
+                f"(95% bootstrap CI: {_format_rate(ci_low)} - {_format_rate(ci_high)})"
+            )
+            lines.append(f"  UAR (over labels present): {_format_rate(uar)}")
+        else:
+            lines.append("  Agreement: n/a")
+            lines.append("  UAR (over labels present): n/a")
+        lines.append(
+            f"  No-reading share: {_format_rate(no_reading_share)} "
+            f"({acc.no_reading_rows}/{evaluated})"
+        )
+        if no_reading_statuses:
+            status_parts = ", ".join(
+                f"{status}={no_reading_statuses[status]}" for status in sorted(no_reading_statuses)
+            )
+            lines.append(f"  No-reading statuses: {status_parts}")
+        lines.append(
+            _format_coarse_axis(
+                scored,
+                axis_name="energy",
+                axis_map=ENERGY_AXIS_MAP,
+                true_getter="energy",
+            )
+        )
+        lines.append(
+            _format_coarse_axis(
+                scored,
+                axis_name="pleasantness",
+                axis_map=PLEASANTNESS_AXIS_MAP,
+                true_getter="pleasantness",
+            )
+        )
+        lines.extend(_format_confusion_table(scored))
+
+    return "\n".join(lines) + "\n"
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="own_recordings_eval.py",
+        description="Evaluate a SER model locally against private owner-labelled recordings.",
+        epilog=TEMPLATE_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--csv", required=True, type=Path, help="Path to the local labels CSV.")
+    parser.add_argument(
+        "--audio-dir",
+        type=Path,
+        default=None,
+        help="Optional base directory for relative recording paths in the CSV.",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=SUPPORTED_PROFILES,
+        default="fast",
+        help="SER profile to load (default: fast).",
+    )
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=None,
+        help="Optional explicit path to the model artifact.",
+    )
+    parser.add_argument(
+        "--expected-sha256",
+        type=str,
+        default=None,
+        help="Optional expected SHA-256 digest for the model artifact.",
+    )
+    parser.add_argument(
+        "--allow-legacy-baseline",
+        action="store_true",
+        help="Allow loading a legacy baseline model artifact.",
+    )
+    parser.add_argument(
+        "--isolation",
+        choices=("worker", "inline"),
+        default="worker",
+        help="Analysis isolation mode (default: worker).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Random seed for deterministic bootstrap intervals (default: {DEFAULT_SEED}).",
+    )
+    parser.add_argument(
+        "--bootstrap-samples",
+        type=int,
+        default=DEFAULT_BOOTSTRAP_SAMPLES,
+        help=f"Number of bootstrap resamples per language (default: {DEFAULT_BOOTSTRAP_SAMPLES}).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional path to write the aggregate report (also printed to stdout).",
+    )
+    return parser
+
+
+def _error_exit(message: str) -> int:
+    print(f"error: {message}", file=sys.stderr)
+    return 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.bootstrap_samples < 1:
+        return _error_exit("bootstrap-samples must be at least 1.")
+
+    try:
+        rows, unreadable_rows = _load_csv(args.csv)
+    except OSError:
+        return _error_exit("could not read the input CSV.")
+    except (ValueError, csv.Error):
+        return _error_exit(
+            "input CSV is unreadable or missing required columns (recording, language, label)."
+        )
+
+    profile: ProfileName = args.profile
+    isolation: AnalysisIsolation = args.isolation
+    config = AnalysisConfig(isolation=isolation)
+
+    try:
+        analyzer = UtteranceAnalyzer.load(
+            profile=profile,
+            model_path=args.model,
+            expected_sha256=args.expected_sha256,
+            allow_legacy_baseline=args.allow_legacy_baseline,
+            config=config,
+        )
+    except AnalysisModelUnavailableError:
+        return _error_exit("model file is unavailable for the requested profile.")
+    except AnalysisModelNotConformingError:
+        return _error_exit(
+            "model is a legacy baseline; pass --allow-legacy-baseline to evaluate it."
+        )
+    except AnalysisModelLoadError:
+        return _error_exit("model could not be loaded or verified.")
+    except AnalysisUsageError:
+        return _error_exit("invalid analysis configuration or profile.")
+    except AnalysisError:
+        return _error_exit("analysis subsystem failed during model load.")
+
+    accumulators: dict[LanguageHint, LanguageAccumulator] = {}
+    with analyzer:
+        model_id = analyzer.model_manifest.identity.model_id
+        for row in rows:
+            acc = accumulators.setdefault(row.language, LanguageAccumulator())
+            acc.total_rows += 1
+            if row.label == "unsure":
+                acc.unsure_rows += 1
+                continue
+            audio_path = _resolve_recording_path(row.recording, args.audio_dir)
+            record = analyzer.analyze(audio_path, language=row.language)
+            status = record["status"]
+            top_label = record["top_label"]
+            if status != "ok" or top_label is None:
+                acc.no_reading_rows += 1
+                assert acc.no_reading_statuses is not None
+                acc.no_reading_statuses[status] += 1
+                continue
+            assert acc.scored is not None
+            acc.scored.append(
+                ScoredPair(
+                    true_label=row.label,
+                    pred_label=top_label,
+                    true_energy=row.energy,
+                    true_pleasantness=row.pleasantness,
+                )
+            )
+
+    report = _format_report(
+        profile=profile,
+        model_id=model_id,
+        unreadable_rows=unreadable_rows,
+        accumulators=accumulators,
+        seed=args.seed,
+        bootstrap_samples=args.bootstrap_samples,
+    )
+
+    if args.output is not None:
+        try:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(report, encoding="utf-8")
+        except OSError:
+            return _error_exit("could not write the output report.")
+
+    sys.stdout.write(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
