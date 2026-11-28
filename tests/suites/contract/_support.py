@@ -284,12 +284,6 @@ def call_bounded[T](
     return outcome[0], times[0]
 
 
-def close_bounded(analyzer: UtteranceAnalyzer, *, limit_s: float = 10.0) -> None:
-    closer = threading.Thread(target=analyzer.close, daemon=True)
-    closer.start()
-    closer.join(limit_s)
-
-
 def peak_and_current_rss_bytes(pid: int) -> tuple[int, int]:
     """``VmHWM`` and ``VmRSS`` of one Linux process, in bytes."""
     fields: dict[str, int] = {}

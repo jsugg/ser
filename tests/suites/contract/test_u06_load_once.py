@@ -9,7 +9,8 @@ file was deleted right after ``load``, and the worker process is the same throug
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 import psutil
 import pytest
@@ -27,15 +28,20 @@ WARM_UP_CALLS = 10
 MAX_GROWTH = 0.05
 
 
-def _caller_deserialisations() -> Callable[[], int]:
-    count = [0]
+@contextmanager
+def _caller_deserialisations() -> Iterator[Callable[[], int]]:
+    """Counts them while the block runs; audit hooks cannot be removed, so it then goes idle."""
+    count, active = [0], [True]
 
     def hook(event: str, args: tuple[object, ...]) -> None:
-        if event == "pickle.find_class" and f"{args[0]}:{args[1]}" == COUNTED_CLASS:
+        if active[0] and event == "pickle.find_class" and f"{args[0]}:{args[1]}" == COUNTED_CLASS:
             count[0] += 1
 
     sys.addaudithook(hook)
-    return lambda: count[0]
+    try:
+        yield lambda: count[0]
+    finally:
+        active[0] = False
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads worker memory from Linux /proc")
@@ -44,7 +50,6 @@ def test_one_hundred_analyses_load_once_and_hold_memory(served: Served, models: 
     started_at = worker.create_time()
     samples = samples_of(0.3)
     assert not (models.model_dir / "served.pkl").exists()
-    caller_count = _caller_deserialisations()
 
     def footprint() -> int:
         caller_rss = int(psutil.Process().memory_info().rss)
@@ -53,20 +58,22 @@ def test_one_hundred_analyses_load_once_and_hold_memory(served: Served, models: 
     def worker_deserialisations() -> int:
         return len(probe_lines(served.watch.probe.read_text(), "FIND_CLASS", served.worker_pid))
 
-    records = [
-        served.analyzer.analyze(samples, sample_rate_hz=16_000) for _ in range(WARM_UP_CALLS)
-    ]
-    warm = footprint()
-    loaded = worker_deserialisations()
-    records += [
-        served.analyzer.analyze(samples, sample_rate_hz=16_000)
-        for _ in range(CALLS - WARM_UP_CALLS)
-    ]
-    grown = footprint()
+    with _caller_deserialisations() as caller_count:
+        records = [
+            served.analyzer.analyze(samples, sample_rate_hz=16_000) for _ in range(WARM_UP_CALLS)
+        ]
+        warm = footprint()
+        loaded = worker_deserialisations()
+        records += [
+            served.analyzer.analyze(samples, sample_rate_hz=16_000)
+            for _ in range(CALLS - WARM_UP_CALLS)
+        ]
+        grown = footprint()
+        in_caller = caller_count()
 
     print(f"U6 footprint after {WARM_UP_CALLS} calls {warm} B, after {CALLS} calls {grown} B")
     assert {r["status"] for r in records} == {"ok"}
     assert all(without_timing(r) == without_timing(records[0]) for r in records)
-    assert (loaded, worker_deserialisations(), caller_count()) == (1, 1, 0)
+    assert (loaded, worker_deserialisations(), in_caller) == (1, 1, 0)
     assert worker.is_running() and worker.create_time() == started_at
     assert (grown - warm) / warm < MAX_GROWTH

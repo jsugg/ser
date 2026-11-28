@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -29,10 +30,10 @@ import pytest
 from tests.suites.contract._audio import tone
 from tests.suites.contract._support import (
     MODEL_MARKER,
+    SPAWN_WAIT_S,
     CliProbe,
     PendingLoad,
     WorkerWatch,
-    close_bounded,
     finish_load,
     kill_workers,
     light_settings,
@@ -113,18 +114,19 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
     quiet_dir = read_only_directory(base / "quiet")
     copy = shutil.copyfile(models.primary, models.model_dir / "served.pkl")
     workers_before = worker_pids()
+    background: dict[str, PendingLoad] = {}
+    analyzers: list[UtteranceAnalyzer] = []
     with ExitStack() as stack:
-        stack.callback(lambda: kill_workers(worker_pids() - workers_before))
         stack.callback(quiet_dir.chmod, 0o755)
+        stack.callback(_close_all, analyzers, background, workers_before)
         started = time.monotonic()
         with observed_spawns(watch, quiet_dir):
             pending = start_load(copy, AnalysisConfig(), models.settings)
         analyzer = finish_load(pending)
-        stack.callback(close_bounded, analyzer)
+        analyzers.append(analyzer)
         first_record = analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
         cold_start_s = time.monotonic() - started
         os.remove(copy)
-        background: dict[str, PendingLoad] = {}
         for name, model in (
             ("blocking-read", models.primary),
             ("blocked-scoring", models.blocking),
@@ -134,15 +136,27 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
         for name, threads in (("one-thread", 1), ("four-threads", 4), ("two-threads", 2)):
             config = AnalysisConfig(max_threads=threads)
             background[name] = start_load(models.primary, config, models.settings)
-        for name in background:
-            stack.callback(_close_when_loaded, background[name])
         yield Served(analyzer, pending.worker_pid, watch, cold_start_s, first_record, background)
 
 
-def _close_when_loaded(pending: PendingLoad) -> None:
-    pending.thread.join(30)
-    for analyzer in pending.result:
-        close_bounded(analyzer)
+def _close_all(
+    analyzers: list[UtteranceAnalyzer], background: dict[str, PendingLoad], before: set[int]
+) -> None:
+    """Closes every analyser at once, then kills the workers still starting, all bounded.
+
+    An analyser whose worker was evicted is restarting it, and ``close`` waits for that
+    start; killing the starting worker ends the wait.
+    """
+    for pending in background.values():
+        pending.thread.join(SPAWN_WAIT_S)
+        analyzers += pending.result
+    closers = [threading.Thread(target=analyzer.close, daemon=True) for analyzer in analyzers]
+    for closer in closers:
+        closer.start()
+    kill_workers(worker_pids() - before)
+    for closer in closers:
+        closer.join(SPAWN_WAIT_S)
+    kill_workers(worker_pids() - before)
 
 
 @pytest.fixture(scope="package")
