@@ -68,18 +68,18 @@ def load_schema(schema_id: SchemaId) -> Mapping[str, object]:
 def validate(schema_id: SchemaId, instance: object) -> None:
     r"""Validates ``instance`` (a parsed document or one parsed JSON Lines record).
 
-    Patterns keep their ECMA-262 meaning: every pattern is anchored with ``^`` and ``$``,
-    and ``$`` matches only at the end of the string, so ``"synth-alpha\n"`` does not
-    match ``^[a-z0-9][a-z0-9-]*$`` (Python's ``re`` would accept it; the validator
-    compiles each ``$`` anchor as ``\Z``). The pattern-constrained token families also
+    Full-value patterns are anchored with ``^`` and ``$``; the bundle-row sample-ID
+    classifier is prefix-only. The validator compiles ``$`` anchors as ``\Z``. The
+    pattern-constrained token families also
     end ``$(?!\n)``, so that a standard Draft 2020-12 validator, whose ``$`` may match
     before a final newline, refuses one as well: SHA-256 digests, Git commit ids and
     attempt ids, each with ``minLength`` and ``maxLength`` equal to its length (64, 40,
     32); label names; dataset ids; label-set and public label-set ids; bundle ids;
     language tags; identity nodes; source collection names; and the exception class
-    name of a raised prediction row. Path patterns refuse every control character and a
-    drive prefix, and the full ``sample_id`` pattern every control character, each by
-    its own leading guard, not by that suffix. Opaque values (model ids, stage names,
+    name of a raised prediction row. The path and full sample-ID patterns use a leading
+    C0/DEL guard, not that suffix. The guard rejects C0 and DEL under Python ``re``;
+    under ECMAScript it can miss them after U+2028 or U+2029. Only the path pattern has
+    a drive-prefix guard. Opaque values (model ids, stage names,
     source-derived categories and other free text) are governed by their own field
     contracts: where a check compares them it compares them verbatim, and this rule
     neither trims nor constrains them.

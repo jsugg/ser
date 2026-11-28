@@ -393,11 +393,12 @@ runs them on every input; patterns are anchored and `$` matches only at the end 
 pattern-constrained token families end `$(?!\n)`, so that no validator lets one match a trailing newline
 (Python's `re`, which standard validators use, lets `$` match before a final newline): SHA-256 digests, Git commit
 ids and attempt ids, each with `minLength` and `maxLength` equal to its length (64, 40, 32); label names; dataset
-ids, also where a dataset card or cohort names one; label-set ids and public label-set ids (`labels:` and a
-SHA-256); bundle ids; language tags; identity nodes; source collection names; and the exception class name of a
-raised prediction row (sixth and seventh reviews); number strings, `tail_levels` and the audit text line keep a
-plain `$`. Path patterns refuse control characters and drive prefixes, and the full `sample_id` pattern refuses
-control characters, each by its own leading guard, not by that suffix. Opaque values (model ids, stage names,
+ids, also where a dataset card or cohort names one; label-set ids and public label-set ids (a label-set id or
+`labels:` followed by 64 lowercase hexadecimal digits); bundle ids; language tags; identity nodes; source collection
+names; and the exception class name of a raised prediction row (sixth and seventh reviews); number strings,
+`tail_levels` and the audit text line keep a plain `$`. The path and full sample-ID patterns use a leading C0/DEL
+guard, not that suffix. The guard rejects C0 and DEL under Python `re`; under ECMAScript it can miss them after
+U+2028 or U+2029. Only the path pattern has a drive-prefix guard. Opaque values (model ids, stage names,
 source-derived categories and other free text) are governed by their own field contracts: where a check compares
 them it compares them verbatim, and this rule neither trims nor constrains them.
 Every copy of the bundle id has the bundle's own pattern. Every object lists every key in `required`: a
@@ -986,15 +987,16 @@ writes the test named, which decides it.
   `test_designation.py::test_a_missing_parent_object_is_refused_whatever_the_commit_graph_says` stays.
 - **Repositories that fetch missing objects on demand** (D10): with a promisor remote, `git cat-file` tries to fetch
   an absent object, which could supply a missing endpoint or blob, or repair a missing ancestor probed before the
-  walk. If local presence at entry is required, every Git call runs with lazy fetching disabled
-  (`GIT_NO_LAZY_FETCH=1`), and a partial clone that already holds every required object is not refused.
+  walk. `GitRepository` requires local presence: every Git call sets `GIT_NO_LAZY_FETCH=1`. Accept a partial clone
+  that already holds every required object.
   `test_designation.py::test_a_promisor_repository_is_never_asked_for_a_missing_object`: with a promisor configured,
   no call fetches; an absent endpoint commit or plan blob reads as absent (`blob` gives `None`,
   `is_proper_ancestor` false) and an absent interior parent gives `history_incomplete`;
   `test_designation.py::test_a_partial_clone_holding_every_required_object_is_accepted`.
 - **One lexical rule for stage names** (D3, `provenance.py`): a card's `stages[].name` and the inventory's `stage`
-  are loose on both sides, so a stage name and its inventory reference ending in the same LF still join. Both sides
-  take one and the same lexical rule; source-derived categories and model ids stay verbatim.
+  are loose on both sides, so a stage name and its inventory reference ending in the same LF still join. Require a
+  nonempty string with no trailing LF in both `provenance.stages[].name` and inventory `stage`; compare without
+  trimming. Source-derived categories and model ids stay verbatim.
   `test_provenance.py::test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule`: a card whose stage
   name and inventory `stage` carry the same trailing LF is refused on both sides, and a name valid on one side is
   valid on the other.
