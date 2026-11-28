@@ -21,7 +21,12 @@ from ser._internal.data.data_loader import load_checked_fast_data
 from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
 from ser._internal.data.manifest import SplitName
 from ser._internal.features import feature_extractor
-from ser._internal.models import dataset_splitting, fast_training, fast_training_entrypoints
+from ser._internal.models import (
+    artifact_persistence,
+    dataset_splitting,
+    fast_training,
+    fast_training_entrypoints,
+)
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_persistence import persist_pickle_artifact
 from ser._internal.models.artifact_safe import verify_artifact
@@ -441,3 +446,37 @@ def test_persisted_manifest_records_the_enabled_features_and_canonical_audio(
     ) as analyzer:
         tone = (0.2 * np.sin(np.arange(16_000) * 0.1)).astype(np.float32)
         assert analyzer.analyze(tone, sample_rate_hz=16_000)["status"] == "ok"
+
+
+def test_interrupted_publication_keeps_the_previous_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = MLPClassifier(hidden_layer_sizes=(3,), max_iter=5, random_state=0)
+    with pytest.warns(ConvergenceWarning):
+        model.fit(np.random.default_rng(0).normal(size=(6, 193)), ["calm", "sad"] * 3)
+    path = tmp_path / "ser_model.ser"
+    path.write_bytes(b"previous model")
+
+    def interrupted(_source: object, _target: object) -> None:
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(artifact_persistence.os, "replace", interrupted)
+    with pytest.raises(OSError, match="interrupted"):
+        fast_training.persist_fast_model(
+            model,
+            path=path,
+            model_revision="revision",
+            feature_flags=FeatureFlags(),
+            fit_utterances=[
+                _licensed(
+                    "generated",
+                    dataset_policy_id="open",
+                    dataset_license_id="CC0-1.0",
+                    source_url="https://example.org/generated",
+                )
+            ],
+            split_ledger_digest="d" * 64,
+        )
+
+    assert path.read_bytes() == b"previous model"
+    assert [item.name for item in tmp_path.iterdir()] == ["ser_model.ser"]
