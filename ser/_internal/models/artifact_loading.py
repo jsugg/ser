@@ -240,14 +240,17 @@ def model_load_candidates(
     model_file: Path,
     candidate_factory: Callable[[Path, ArtifactFormat], ModelCandidateT],
 ) -> tuple[ModelCandidateT, ...]:
-    """Returns model artifacts in preferred load order from primary storage."""
+    """Returns model artifacts in preferred load order from primary storage.
+
+    A configured ``.ser`` file is a safe model and is never a pickle candidate.
+    """
     discovered_primary = discover_model_candidates(
         folder,
         candidate_factory=candidate_factory,
     )
     ordered: tuple[ModelCandidateT, ...] = (
         candidate_factory(secure_model_file, "skops"),
-        candidate_factory(model_file, "pickle"),
+        *(() if model_file.suffix == ".ser" else (candidate_factory(model_file, "pickle"),)),
         *discovered_primary,
     )
 

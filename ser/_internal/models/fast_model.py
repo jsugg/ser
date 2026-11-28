@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-from ser._internal.analysis.artifact import SafeModelFormat, open_model, read_model_file
+from ser._internal.analysis.artifact import (
+    OpenedArtifact,
+    SafeModelFormat,
+    open_model,
+    read_model_file,
+)
 from ser._internal.analysis.backend import BackendLoadRequest
-from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelUnavailableError
+from ser._internal.analysis.errors import (
+    AnalysisModelLoadError,
+    AnalysisModelNotConformingError,
+    AnalysisModelUnavailableError,
+)
 from ser._internal.analysis.fast import FastBackend, load_fast
 from ser._internal.analysis.legacy import LegacyModelOptInRequired
 from ser._internal.analysis.pipeline import AnalysisJob, PipelineOutcome, run_pipeline
 from ser._internal.models.artifact_envelope import LoadedModel
 from ser.config import AppConfig
-from ser.runtime.contracts import AnalysisConfig
+from ser.runtime.contracts import AnalysisConfig, ModelManifest
 
+_LOGGER = logging.getLogger(__name__)
+_UNSCORABLE = (
+    "This command scores only safe fast models trained on canonical 16 kHz audio. "
+    "Retrain with `ser --train` to replace this one."
+)
 _CONTRACT_REFUSAL = (
     "This fast pickle records a feature contract. Convert it with matching training provenance "
     "using `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`."
@@ -49,27 +65,46 @@ class CanonicalFastModel:
 type FastRuntimeModel = LoadedModel | CanonicalFastModel
 
 
-def _read_canonical_fast_model(settings: AppConfig) -> CanonicalFastModel | None:
+def _safe_candidates(settings: AppConfig) -> tuple[list[Path], bool]:
     path = settings.models.model_file
-    try:
-        data = read_model_file(path)
-    except AnalysisModelUnavailableError:
-        paths = sorted(settings.models.folder.glob("ser_model*.ser"))
-        if not paths:
-            return None
-        data = read_model_file(paths[0])
-    else:
-        if path.suffix != ".ser" and not SafeModelFormat().claims(data):
-            return None
-    if not SafeModelFormat().claims(data):
-        raise FastArtifactLoadError("The configured model does not use the safe model format.")
+    if path.is_file():
+        return [path], False
+    return sorted(p for p in settings.models.folder.glob("ser_model*.ser") if p.is_file()), True
 
-    manifest, opened = open_model(
-        data,
-        profile="fast",
-        expected_sha256=None,
-        allow_legacy_baseline=False,
-    )
+
+def _read_canonical_fast_model(settings: AppConfig) -> tuple[CanonicalFastModel | None, bool]:
+    """The first canonical safe model, and whether a safe model was skipped.
+
+    A verified safe model that this command cannot score (non-canonical or unknown
+    training audio) is skipped, so it never hides a usable pickle.
+    """
+    paths, discovered = _safe_candidates(settings)
+    for path in paths:
+        data = read_model_file(path)
+        if not SafeModelFormat().claims(data):
+            if path.suffix != ".ser":
+                return None, False
+            raise FastArtifactLoadError("The configured model does not use the safe model format.")
+        try:
+            manifest, opened = open_model(
+                data,
+                profile="fast",
+                expected_sha256=None,
+                allow_legacy_baseline=False,
+            )
+        except AnalysisModelNotConformingError:
+            continue
+        if discovered:
+            _LOGGER.info(
+                "Using a discovered safe fast model; set SER_MODEL_FILE_NAME to choose one."
+            )
+        return _canonical_model(settings, manifest, opened), False
+    return None, bool(paths)
+
+
+def _canonical_model(
+    settings: AppConfig, manifest: ModelManifest, opened: OpenedArtifact
+) -> CanonicalFastModel:
     backend = load_fast(
         BackendLoadRequest(
             manifest.artifact_format,
@@ -93,7 +128,7 @@ def load_fast_model_for_prediction(
     settings: AppConfig, *, load_legacy: Callable[[], LoadedModel]
 ) -> FastRuntimeModel:
     try:
-        canonical = _read_canonical_fast_model(settings)
+        canonical, skipped_safe = _read_canonical_fast_model(settings)
     except (AnalysisModelLoadError, AnalysisModelUnavailableError) as err:
         raise FastArtifactLoadError(str(err)) from None
     if canonical is not None:
@@ -103,6 +138,10 @@ def load_fast_model_for_prediction(
         legacy = load_legacy()
     except LegacyModelOptInRequired as err:
         raise FastArtifactLoadError(str(err)) from None
+    except FileNotFoundError:
+        if skipped_safe:
+            raise FastArtifactLoadError(_UNSCORABLE) from None
+        raise
     except ValueError as err:
         cause: BaseException | None = err
         while cause is not None:
@@ -111,6 +150,8 @@ def load_fast_model_for_prediction(
             ):
                 raise FastArtifactLoadError(_CONTRACT_REFUSAL) from None
             cause = cause.__cause__
+        if skipped_safe:
+            raise FastArtifactLoadError(_UNSCORABLE) from None
         raise
     ensure_legacy_fast_scoring(legacy)
     return legacy

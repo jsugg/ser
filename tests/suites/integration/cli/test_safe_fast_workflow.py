@@ -376,7 +376,7 @@ def test_fully_confident_model_scores_on_every_path(one_hot_model: tuple[Path, P
     assert [segment.emotion for segment in predict(str(sample))] == ["angry"]
 
 
-_ENCODER_STAND_INS = '''
+_ENCODER_STAND_INS = """
 import numpy as np
 
 
@@ -398,7 +398,7 @@ def _patch(module_name, class_name):
 
 _patch("ser._internal.repr.hf_xlsr", "XLSRBackend")
 _patch("ser._internal.repr.hf_whisper", "WhisperBackend")
-'''
+"""
 
 
 @pytest.mark.parametrize("profile", ["medium", "accurate"])
