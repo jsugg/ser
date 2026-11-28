@@ -170,37 +170,68 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
 
 - **Warm-up.** Both modes warm the backend up at `load`, before it returns. The first `analyze`
   then compiles nothing and imports nothing. In both modes `worker_start_timeout_s` bounds the
-  load plus the warm-up; inline, a warm-up that fails or overruns closes the backend, and `load`
-  raises `AnalysisModelLoadError`.
-- **Where the worker caches compiled code.** The fast backend's feature code is compiled by numba
-  on first use, and numba caches the result on disk. Before loading the backend, the worker
-  tries these locations in order and uses the first one where it can create a directory and a file:
-  1. the caller's `NUMBA_CACHE_DIR`, if set;
+  load plus the warm-up. Inline, the budget is checked after the loader and after the warm-up:
+  past it, the backend is closed and `load` raises `AnalysisModelLoadError`. In-process start
+  cannot interrupt a stage that is already running, so inline `load` can return its error late
+  by up to the length of that stage.
+- **A private compile cache or none.** The fast backend's feature code is compiled by numba on
+  first use, and numba's cache is unpickled and executed when read. The worker therefore keeps it
+  only in a directory no other user can read or replace: owned by the current user, with no group
+  or other access, not reached through a symbolic link, and every parent owned by the current
+  user or root and not writable by group or others unless sticky. Before the loader runs, the
+  worker tries in order:
+  1. `ser-analysis-worker` under the caller's `NUMBA_CACHE_DIR`, if that directory is itself
+     private (inline numba writes the caller's directory with its own layout and modes, so the
+     worker keeps apart from it);
   2. `ser/numba` under the user cache directory (`$XDG_CACHE_HOME` or `~/.cache` on Linux,
-     `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows).
+     `~/Library/Caches` on macOS).
 
-  It sets `NUMBA_CACHE_DIR` in its own environment to that location, so numba writes nowhere
-  else; in particular it never writes into the installed packages' `__pycache__`.
-- **When neither is writable**, the worker turns numba's cache off: numba has no setting for
-  this, so the worker makes every cache numba creates its `NullCache`, which neither reads nor
-  writes. The worker still becomes ready, writes nothing, and compiles everything on each start.
-- **Measured cost** (fast backend, 1 s clip, median of three on a shared 16-core Linux machine
-  with load average 15–30; measured once, not a test):
+  Missing directories are created 0700, and the worker runs with umask 077, so every file it
+  writes there is 0600 and every directory 0700. A location that is not private is not used, and
+  the parent logs one WARNING naming the setting and the reason, never the path. A location that
+  is private but not writable is skipped silently. Where ownership cannot be checked (Windows),
+  there is no cache.
+- **Only there.** In the worker the analyser replaces numba's locators: `NUMBA_CACHE_LOCATOR_CLASSES`,
+  `.numba_config.yaml` and numba's own fallbacks (the package `__pycache__`, numba's user-wide
+  directory) are ignored. Compiled code goes to the chosen location or nowhere; it never goes
+  beside the installed packages. Cached functions that already exist when the policy is installed
+  (a spawned worker first re-imports the caller's main module, which may import numba) are
+  rebound to it as well; whatever that main module does while it is imported is the caller's.
+- **When no private location is writable**, or the per-source subdirectory below the chosen one
+  is not private or not writable, the worker gives that code numba's `NullCache`, which neither
+  reads nor writes. The worker still becomes ready and compiles that code on each start.
+- **No audio-derived data on disk.** librosa can cache function results, resampled audio
+  included, in `LIBROSA_CACHE_DIR`. The worker removes that variable from its environment before
+  librosa's cache module loads, so analysis in the worker never caches results. In-process, librosa
+  decides at import which functions cache and nested calls go through those module bindings, so
+  no uncached form can be called per call; inline `load` therefore raises `AnalysisUsageError`
+  naming `LIBROSA_CACHE_DIR` while librosa's data cache is on, and changes nothing in the caller's
+  process.
+- **What a first start costs.** A first start compiles for roughly 30 CPU-seconds. A prepared
+  private cache removes most of it: prepare it once at deployment with one worker load into a
+  private, persistent `NUMBA_CACHE_DIR` (an inline load does not fill the worker's directory). A
+  read-only deployment with no writable private cache pays the compile at every worker start. At
+  low priority on a busy machine a cold start can exceed the default `worker_start_timeout_s` of
+  60 s; the error raised then says to prepare the cache or raise that setting. No measurement on
+  an idle machine exists yet.
+- **Measured on a busy machine** (fast backend, 1 s clip, three fresh interpreters each, worker
+  mode, a 16-core Linux machine shared with other work; measured once, not a test):
 
-  | Mode | Cache | `load` returns | 1st `analyze` | 10th `analyze` |
+  | Cache | Worker priority | Load (s), three starts | Worker CPU (s) | 1-min load before |
   |---|---|---|---|---|
-  | worker | empty, writable | 39 s | 0.28 s | 0.21 s |
-  | worker | filled | 6.8 s | 0.27 s | 0.28 s |
-  | worker | none writable | 33 s, on every start | 0.26 s | 0.24 s |
-  | inline | empty, writable | 41 s | 0.25 s | 0.22 s |
-  | inline | filled | 3.5 s | 0.24 s | 0.25 s |
+  | cold (empty private cache) | nice 19 | 34.7, 42.8, 48.5 | 38.5, 45.9, 50.4 | 12.5, 15.2, 17.9 |
+  | cold | caller's (nice 5) | 43.0, 48.5, 48.5 | 45.2, 50.3, 51.1 | 11.7, 15.9, 20.5 |
+  | prepared | nice 19 | 7.0, 7.7, 7.6 | 10.0, 10.9, 10.6 | 17.1, 16.9, 20.3 |
+  | prepared | caller's (nice 5) | 6.9, 7.5, 7.3 | 10.0, 10.1, 10.2 | 16.7, 17.1, 20.6 |
+  | none writable | nice 19 | 41.7, 44.7, 48.0 | 45.2, 47.5, 50.7 | 16.3, 18.4, 20.2 |
+  | none writable | caller's (nice 5) | 40.8, 44.4, 37.6 | 44.1, 47.1, 41.1 | 14.8, 17.9, 16.8 |
 
-  A start without a writable cache costs about as much as a first start with one, every time.
-  The default `worker_start_timeout_s` of 60 s covers it on this machine, with less margin when it
-  is loaded.
+  Worker CPU includes the worker's imports and model load, about 10 s with a prepared cache. The
+  first and the tenth analysis took 0.17 to 0.35 s in every row.
+
 - **Inline** uses the caller's numba settings and default cache locations, per the rule above. If
-  numba has nowhere to write there, the failure now surfaces at `load` as
-  `AnalysisModelLoadError`, not in the first `analyze`.
+  numba has nowhere to write there, the failure surfaces at `load` as `AnalysisModelLoadError`, not
+  in the first `analyze`.
 
 **Reason**
 
@@ -625,13 +656,17 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files. The one exception is numba's compile cache at `load`, in the location D3 states; `analyze`
-  writes nothing.
+  files, with two exceptions at `load`: numba's compile cache, in the private location D3 states,
+  and in worker mode the named semaphore that multiprocessing creates and removes again in shared
+  memory while the worker starts (`/dev/shm/sem.*`, mode 0600, on Linux). `analyze` writes nothing.
+  The tests observe writes made through Python (an audit hook in the caller and in the worker) and
+  list their own directories afterwards. They cannot see a native write outside those
+  directories, the shared-memory semaphore, or pages a library maps.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.
-  - A record at WARNING is written only for a worker eviction, death or failed restart. Every other
-    record is DEBUG; a healthy call writes nothing at WARNING or above.
+  - A record at WARNING is written only for a worker eviction, death or failed restart, and at worker
+    start for each compile-cache location refused as not private (D3). Every other record is DEBUG; a healthy call writes nothing at WARNING or above.
   - No record at any level, no exception message and no metric carries audio, file contents,
     caller-supplied paths or backend content (backend exception text, features, scores). This holds in
     the parent and in the worker.
@@ -656,20 +691,29 @@ restart is the one event an operator needs to see.
 
 **Tests (`test_analyzer_startup.py`)**
 
-Each case runs a fresh interpreter with its own home, working, temporary and cache directories, so
-nothing is compiled beforehand. An audit hook in that interpreter (and in the worker it spawns)
-records every write, and refuses those outside the case's allowed directories.
+One real start per mode. Each case runs a fresh interpreter with its own home, working, temporary
+and cache directories, so nothing is compiled beforehand, and sets its own start budget. An audit
+hook in that interpreter (and in the worker it spawns) records every write, and refuses those
+outside the case's allowed directories.
 
-- `test_a_worker_is_ready_when_no_cache_location_is_writable`
-- `test_a_worker_falls_back_to_the_analyser_cache_when_the_caller_cache_is_read_only`
+- `test_a_worker_writes_compiled_code_only_to_its_private_cache_and_no_audio_data`: with
+  `NUMBA_CACHE_LOCATOR_CLASSES=InTreeCacheLocator` and librosa's data cache on, at 16 and 22.05 kHz
 - `test_inline_warms_up_at_load_so_the_first_analysis_compiles_and_writes_nothing`: no compile
   event and no new import in the 1st or 10th call; no write after `load`
+- `test_inline_refuses_to_load_while_the_audio_cache_is_on`
+
+**Tests (`test_analyzer_cache_policy.py`)**
+
+No real start. Placement and privacy on temporary directories; the locator in a fresh interpreter
+compiling one small function under the same audit hook, with `NUMBA_CACHE_LOCATOR_CLASSES` set;
+the worker's start order, the timeout message and the inline budget with fake loaders and a fake
+clock.
 
 **Gaps**
 
 The audit hook sees writes made through Python only. Each startup case also lists its own
 directories at the end, which catches a write there by any means, but not one elsewhere. The
-semaphore that multiprocessing creates in `/dev/shm` is not covered.
+semaphore that multiprocessing creates in `/dev/shm` is not covered (D14, Output).
 
 Memory growth of under 5% across many calls is measured by the C7 harness, not here. The audit hook sees
 only the parent. The worker's load count, I/O, network and logs are acceptance items (below).
