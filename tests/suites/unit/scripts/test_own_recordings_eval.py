@@ -440,7 +440,6 @@ def test_wrong_audio_dir_fails_with_no_status(tmp_path: Path, stand_in_model: Pa
     assert "LEAK_MARKER" not in result.stderr
 
 
-@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
 def test_sheet_errors_and_unreadable_recordings_are_counted_apart(
     tmp_path: Path, stand_in_model: Path
 ) -> None:
@@ -475,6 +474,7 @@ def test_sheet_errors_and_unreadable_recordings_are_counted_apart(
     )
 
 
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
 def test_stdout_write_failure_exits_one(tmp_path: Path, stand_in_model: Path) -> None:
     write_wav(tmp_path / "LEAK_MARKER.wav", tone(1.2))
     labels = _write_labels(tmp_path, "LEAK_MARKER.wav,en,calm\n")
