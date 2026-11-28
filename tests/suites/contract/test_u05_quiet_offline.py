@@ -137,9 +137,9 @@ _FIRST_INLINE = """
 import sys, time
 import numpy as np
 from ser.api import AnalysisConfig, UtteranceAnalyzer
-analyzer = UtteranceAnalyzer.load(
-    profile="fast", model_path=sys.argv[1], config=AnalysisConfig(isolation="inline")
-)
+# A cold compile cache can make that first analysis outlast the default 10 s floor.
+config = AnalysisConfig(isolation="inline", timeout_floor_s=120.0)
+analyzer = UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1], config=config)
 loaded = time.monotonic_ns()
 t = np.arange(16_000) / 16_000
 record = analyzer.analyze((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sample_rate_hz=16_000)
@@ -152,7 +152,8 @@ def test_a_first_inline_analysis_writes_the_compile_cache_today(
 ) -> None:
     """Pins what happens today, a defect reported to the analyser's owner: an inline
     analyser imports the feature stack on its first analysis, not at load, so the
-    compile cache is written during that analysis."""
+    compile cache is written during that analysis, and with a cold cache that analysis
+    can outlast its own deadline."""
     probe = tmp_path / "probe.txt"
     probe.touch()
     result = subprocess.run(
