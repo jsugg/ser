@@ -26,6 +26,7 @@ from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_safe import encode_model
 from ser._internal.models.emotion_model import predict_emotions_detailed
+from ser._internal.models.fast_model import FastArtifactLoadError
 from ser._internal.repr import HandcraftedBackend
 from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
 from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
@@ -44,8 +45,12 @@ _UNSCORABLE = (
 _CONVERT = (
     "This fast pickle records a feature contract. Convert it with matching training provenance "
     "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
-    "ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to "
-    "NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser."
+)
+_CONVERT_ELSEWHERE = (
+    "This fast pickle records a feature contract. The models directory cannot be written: "
+    "convert it with matching training provenance into a writable directory you choose, "
+    "`ser models convert --trust-pickle --provenance FILE OLD.pkl DIR/converted.ser`, then set "
+    "SER_MODEL_FILE_NAME to the full path of DIR/converted.ser."
 )
 
 
@@ -490,62 +495,144 @@ def _one_hot_bytes(winner: int, audio: TrainingAudioForm) -> bytes:
     )
 
 
-def test_discovery_uses_the_first_scorable_safe_model_and_says_so(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+_NATIVE = TrainingAudioForm(48_000, 1, False)
+_CANONICAL = TrainingAudioForm(16_000, 1, True)
+
+
+def _discovered(name: str) -> str:
+    return (
+        f"Using the discovered safe fast model {name}; set SER_MODEL_FILE_NAME to choose another."
+    )
+
+
+def _choose(names: str) -> str:
+    return (
+        f"Several safe fast models could be used: {names}. "
+        "Set SER_MODEL_FILE_NAME to the file name of the one to use."
+    )
+
+
+def _discovery(tmp_path: Path, **models: tuple[int, TrainingAudioForm]) -> tuple[Path, Path]:
     sample = tmp_path / "sample.wav"
     _tone(sample, rate=16_000, seconds=3.0)
     folder = tmp_path / "models"
     folder.mkdir()
-    native = TrainingAudioForm(48_000, 1, False)
-    canonical = TrainingAudioForm(16_000, 1, True)
-    (folder / "ser_model.a.ser").write_bytes(_one_hot_bytes(0, native))
-    (folder / "ser_model.b.ser").write_bytes(_one_hot_bytes(1, canonical))
-    (folder / "ser_model.c.ser").write_bytes(_one_hot_bytes(2, canonical))
+    for name, (winner, audio) in models.items():
+        (folder / name).write_bytes(_one_hot_bytes(winner, audio))
+    return folder, sample
+
+
+def _predict(folder: Path, sample: Path, model_file_name: str | None = None) -> set[str]:
     base = reload_settings()
-    settings = replace(base, models=replace(base.models, folder=folder))
-    assert not settings.models.model_file.exists()
+    models = replace(base.models, folder=folder)
+    if model_file_name is not None:
+        models = replace(models, model_file_name=model_file_name)
+    result = predict_emotions_detailed(str(sample), settings=replace(base, models=models))
+    return {frame.emotion for frame in result.frames}
 
-    with caplog.at_level(logging.INFO):
-        result = predict_emotions_detailed(str(sample), settings=settings)
 
-    assert {frame.emotion for frame in result.frames} == {"happy"}
-    assert (
-        "Using a discovered safe fast model; set SER_MODEL_FILE_NAME to choose one."
-        in caplog.messages
+@pytest.mark.parametrize("worker", [False, True], ids=["default", "worker"])
+def test_stale_backup_never_wins_over_the_intended_model(tmp_path: Path, worker: bool) -> None:
+    folder, sample = _discovery(
+        tmp_path,
+        **{
+            "ser_model.ser": (2, _NATIVE),
+            "ser_model_backup.ser": (0, _CANONICAL),
+            "ser_model_new.ser": (1, _CANONICAL),
+        },
     )
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    refused = _cli(tmp_path, *args, use_worker=worker)
+    assert refused.returncode == 2
+    assert _choose("ser_model_backup.ser, ser_model_new.ser") in refused.stderr
+    assert str(folder) not in refused.stderr
+    assert "Angry" not in refused.stdout
+
+    chosen = _cli(tmp_path, *args, use_worker=worker, SER_MODEL_FILE_NAME="ser_model_new.ser")
+    assert chosen.returncode == 0, chosen.stderr
+    assert chosen.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+
+
+def test_a_lone_backup_is_used_and_named(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    folder, sample = _discovery(
+        tmp_path, **{"ser_model.a.ser": (0, _NATIVE), "ser_model_backup.ser": (1, _CANONICAL)}
+    )
+    with caplog.at_level(logging.INFO):
+        assert _predict(folder, sample) == {"happy"}
+    assert _discovered("ser_model_backup.ser") in caplog.messages
     assert not any(str(folder) in message for message in caplog.messages)
 
 
-def test_discovery_looks_past_an_unscorable_configured_model(
+def test_the_default_wins_over_a_newer_backup(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    sample = tmp_path / "sample.wav"
-    _tone(sample, rate=16_000, seconds=3.0)
-    folder = tmp_path / "models"
-    folder.mkdir()
-    base = reload_settings()
-    settings = replace(base, models=replace(base.models, folder=folder))
-    configured = settings.models.model_file
-    configured.write_bytes(_one_hot_bytes(0, TrainingAudioForm(24_000, 1, False)))
-    (folder / "ser_model_new.ser").write_bytes(
-        _one_hot_bytes(1, TrainingAudioForm(16_000, 1, True))
+    folder, sample = _discovery(
+        tmp_path, **{"ser_model.ser": (2, _CANONICAL), "ser_model.backup.ser": (0, _CANONICAL)}
     )
-
+    os.utime(folder / "ser_model.ser", (1_000_000_000, 1_000_000_000))
     with caplog.at_level(logging.INFO):
-        result = predict_emotions_detailed(str(sample), settings=settings)
-
-    assert {frame.emotion for frame in result.frames} == {"happy"}
-    assert (
-        "Using a discovered safe fast model; set SER_MODEL_FILE_NAME to choose one."
-        in caplog.messages
-    )
-    caplog.clear()
-    configured.write_bytes(_one_hot_bytes(2, TrainingAudioForm(16_000, 1, True)))
-    with caplog.at_level(logging.INFO):
-        result = predict_emotions_detailed(str(sample), settings=settings)
-    assert {frame.emotion for frame in result.frames} == {"sad"}
+        assert _predict(folder, sample) == {"sad"}
     assert not any("discovered" in message for message in caplog.messages)
+
+
+def test_an_explicit_name_wins_over_the_default(tmp_path: Path) -> None:
+    folder, sample = _discovery(
+        tmp_path, **{"ser_model.ser": (2, _CANONICAL), "mine.ser": (1, _CANONICAL)}
+    )
+    assert _predict(folder, sample, "mine.ser") == {"happy"}
+
+
+def test_an_unscorable_default_gives_way_only_to_a_single_candidate(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder, sample = _discovery(
+        tmp_path,
+        **{
+            "ser_model.ser": (0, TrainingAudioForm(24_000, 1, False)),
+            "ser_model_new.ser": (1, _CANONICAL),
+        },
+    )
+    with caplog.at_level(logging.INFO):
+        assert _predict(folder, sample) == {"happy"}
+    assert _discovered("ser_model_new.ser") in caplog.messages
+
+
+def test_two_unrelated_candidates_are_refused_and_listed(tmp_path: Path) -> None:
+    folder, sample = _discovery(
+        tmp_path,
+        **{
+            "ser_model.a.ser": (0, _NATIVE),
+            "ser_model.b.ser": (1, _CANONICAL),
+            "ser_model_other_run.ser": (2, _CANONICAL),
+        },
+    )
+    with pytest.raises(FastArtifactLoadError) as refused:
+        _predict(folder, sample)
+    assert str(refused.value) == _choose("ser_model.b.ser, ser_model_other_run.ser")
+    assert _predict(folder, sample, "ser_model.b.ser") == {"happy"}
+    assert _predict(folder, sample, "ser_model_other_run.ser") == {"sad"}
+
+
+def test_a_candidate_that_fails_verification_is_never_passed_over_silently(
+    tmp_path: Path,
+) -> None:
+    folder, sample = _discovery(
+        tmp_path,
+        **{"ser_model_good.ser": (1, _CANONICAL), "ser_model_partial.ser": (2, _CANONICAL)},
+    )
+    partial = folder / "ser_model_partial.ser"
+    partial.write_bytes(partial.read_bytes()[:-1])
+    with pytest.raises(FastArtifactLoadError) as refused:
+        _predict(folder, sample)
+    assert str(refused.value) == (
+        "These safe fast models cannot be verified: ser_model_partial.ser "
+        "(The safe model digest does not match.). "
+        "Set SER_MODEL_FILE_NAME to the file name of the one to use: ser_model_good.ser."
+    )
+    assert _predict(folder, sample, "ser_model_good.ser") == {"happy"}
+
+    (folder / "ser_model.ser").write_bytes(_one_hot_bytes(0, _CANONICAL))
+    assert _predict(folder, sample) == {"angry"}
 
 
 def _convert(root: Path, legacy: Path, target: Path, audio: dict[str, object]) -> None:
@@ -623,42 +710,68 @@ def test_native_rate_pickle_upgrade_advice_leads_to_a_working_state(
         assert predicted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
 
 
-@pytest.mark.parametrize("custom_name", [None, "custom.pkl"], ids=["default", "custom-setting"])
+@pytest.mark.parametrize("state", ["free", "custom-setting", "taken", "read-only"])
 def test_canonical_pickle_upgrade_advice_leads_to_a_working_state(
-    tmp_path: Path, custom_name: str | None
+    tmp_path: Path, state: str
 ) -> None:
     sample = _generated_corpus(tmp_path)
     flags = reload_settings().feature_flags
     model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=42)
     model.fit(np.random.default_rng(42).normal(size=(12, 193)), ["happy", "sad"] * 6)
     models = tmp_path / "models"
+    custom_name = "custom.pkl" if state == "custom-setting" else None
     legacy = models / (custom_name or "ser_model.pkl")
     models.mkdir()
     artifact = build_model_artifact(
         model, 193, 12, ["happy", "sad"] * 6, model_revision=fast_feature_contract(flags)
     )
     legacy.write_bytes(pickle.dumps(artifact))
+    advice, target = {
+        "free": (f"{_CONVERT}ser_model.ser`.", models / "ser_model.ser"),
+        "custom-setting": (
+            f"{_CONVERT}converted.ser`, then set SER_MODEL_FILE_NAME=converted.ser.",
+            models / "converted.ser",
+        ),
+        "taken": (
+            f"{_CONVERT}converted-2.ser`, then set SER_MODEL_FILE_NAME=converted-2.ser.",
+            models / "converted-2.ser",
+        ),
+        "read-only": (_CONVERT_ELSEWHERE, tmp_path / "writable" / "converted.ser"),
+    }[state]
+    if state == "taken":
+        (models / "ser_model.ser").write_bytes(
+            _one_hot_bytes(0, TrainingAudioForm(24_000, 1, False))
+        )
+        (models / "converted.ser").write_bytes(b"left over")
     setting = {"SER_MODEL_FILE_NAME": custom_name} if custom_name else {}
     args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
-    for worker in (False, True):
-        refused = _cli(tmp_path, *args, use_worker=worker, **setting)
-        assert refused.returncode == 2
-        assert _REFUSAL in refused.stderr
-        trusted = _cli(tmp_path, *args, "--allow-legacy-baseline", use_worker=worker, **setting)
-        assert trusted.returncode == 2
-        assert _CONVERT in trusted.stderr
+    if state == "read-only":
+        target.parent.mkdir()
+        models.chmod(0o555)
+    try:
+        for worker in (False, True):
+            refused = _cli(tmp_path, *args, use_worker=worker, **setting)
+            assert refused.returncode == 2
+            assert _REFUSAL in refused.stderr
+            trusted = _cli(tmp_path, *args, "--allow-legacy-baseline", use_worker=worker, **setting)
+            assert trusted.returncode == 2
+            assert advice in trusted.stderr
 
-    target = models / ("NEW.ser" if custom_name else "ser_model.ser")
-    _convert(
-        tmp_path,
-        legacy,
-        target,
-        {"sample_rate_hz": 16_000, "channels": 1, "canonical_conversion": True},
-    )
-    selected = {"SER_MODEL_FILE_NAME": target.name} if custom_name else {}
-    for worker in (False, True):
-        for opt_in in ((), ("--allow-legacy-baseline",)):
-            converted = _cli(tmp_path, *args, *opt_in, use_worker=worker, **selected)
-            assert converted.returncode == 0, converted.stderr
-            assert converted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
-            assert _WARNING not in converted.stderr
+        _convert(
+            tmp_path,
+            legacy,
+            target,
+            {"sample_rate_hz": 16_000, "channels": 1, "canonical_conversion": True},
+        )
+        selected = {
+            "free": {},
+            "read-only": {"SER_MODEL_FILE_NAME": str(target)},
+        }.get(state, {"SER_MODEL_FILE_NAME": target.name})
+        for worker in (False, True):
+            for opt_in in ((), ("--allow-legacy-baseline",)):
+                converted = _cli(tmp_path, *args, *opt_in, use_worker=worker, **selected)
+                assert converted.returncode == 0, converted.stderr
+                assert converted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
+                assert _WARNING not in converted.stderr
+    finally:
+        models.chmod(0o755)

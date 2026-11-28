@@ -105,7 +105,7 @@ def _load_fast_model(
     try:
         if loaded_model is not None:
             _ensure_fast_compatible_model(loaded_model, model_unavailable_error)
-            ensure_legacy_fast_scoring(loaded_model)
+            ensure_legacy_fast_scoring(loaded_model, settings)
             return loaded_model
         resolved = load_fast_model_for_prediction(
             settings,

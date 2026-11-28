@@ -38,8 +38,12 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("reset_ambient_se
 _CONTRACT_REFUSAL = (
     "This fast pickle records a feature contract. Convert it with matching training provenance "
     "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
-    "ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to "
-    "NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser."
+    "ser_model.ser`."
+)
+_CUSTOM_CONTRACT_REFUSAL = (
+    "This fast pickle records a feature contract. Convert it with matching training provenance "
+    "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
+    "converted.ser`, then set SER_MODEL_FILE_NAME=converted.ser."
 )
 
 
@@ -105,8 +109,9 @@ def test_fast_inference_returns_expected_schema(
 
 @pytest.mark.parametrize("canonical", [True, False], ids=["canonical", "legacy"])
 def test_fast_inference_checks_model_feature_contract(
-    monkeypatch: pytest.MonkeyPatch, canonical: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, canonical: bool
 ) -> None:
+    monkeypatch.setenv("SER_MODELS_DIR", str(tmp_path))
     settings = config.reload_settings()
     metadata = _fast_metadata()
     if canonical:
@@ -137,8 +142,9 @@ def test_fast_inference_checks_model_feature_contract(
 
 @pytest.mark.parametrize("canonical", [True, False], ids=["canonical", "legacy"])
 def test_isolated_worker_checks_contract_during_setup(
-    monkeypatch: pytest.MonkeyPatch, canonical: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, canonical: bool
 ) -> None:
+    monkeypatch.setenv("SER_MODELS_DIR", str(tmp_path))
     settings = config.reload_settings()
     metadata = _fast_metadata()
     if canonical:
@@ -219,7 +225,7 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
                 training_report_file_name=settings.models.training_report_file_name,
                 settings=settings,
             )
-    assert str(refused.value) == _CONTRACT_REFUSAL
+    assert str(refused.value) == _CUSTOM_CONTRACT_REFUSAL
 
 
 def test_fast_timeout_retries_up_to_configured_budget(

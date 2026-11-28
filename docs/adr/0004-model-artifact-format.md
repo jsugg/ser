@@ -83,13 +83,28 @@ verified manifest must declare canonical audio and enabled features. A
 configured or discovered safe model that fails verification is refused.
 Legacy skops support keeps its existing trust checks.
 
-Discovery takes the configured file, then every other `ser_model*.ser` in
-name order, and logs that a discovered model is in use. A verified safe model
-that this command cannot score (training audio not canonical, or unknown)
-is skipped, so it never hides a scorable safe model or a pickle that works
-with the opt-in. A configured file that is not a safe model goes to the
-legacy path without discovery. A `.ser`
-file is never unpickled. With nothing else usable, the command refuses:
+Discovery prefers, in this order, the file named by `SER_MODEL_FILE_NAME`,
+then `ser_model.ser` by its exact name, and only then other `ser_model*.ser`
+files in the models directory. A verified safe model that this command cannot
+score (training audio not canonical, or unknown) gives way to the next, so it
+never hides a scorable safe model or a pickle that works with the opt-in. The
+other candidates are never ranked by name or age, so a backup, a partial file
+or a file from another run cannot win over the named or default model. A single
+scorable candidate is used, and its file name is logged:
+
+> Using the discovered safe fast model ser_model_new.ser; set SER_MODEL_FILE_NAME to choose another.
+
+Otherwise the command refuses with exit code 2 and lists the candidates by file
+name:
+
+> Several safe fast models could be used: ser_model_a.ser, ser_model_b.ser. Set SER_MODEL_FILE_NAME to the file name of the one to use.
+
+> These safe fast models cannot be verified: ser_model_partial.ser (REASON). Set SER_MODEL_FILE_NAME to the file name of the one to use: ser_model_good.ser.
+
+With no scorable candidate the second message ends "Replace or remove them, or
+retrain with `ser --train`." A configured file that is not a safe model goes to
+the legacy path without discovery. A `.ser` file is never unpickled. With
+nothing else usable, the command refuses:
 
 > This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
 
@@ -114,11 +129,22 @@ moves it to the safe format. A fast pickle that records a feature contract was
 trained on canonical audio; under the opt-in the command asks for conversion
 with matching provenance:
 
-> This fast pickle records a feature contract. Convert it with matching training provenance into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`. If SER_MODEL_FILE_NAME is set, or ser_model.ser exists, convert to NEW.ser instead and set SER_MODEL_FILE_NAME=NEW.ser.
+The advice names a destination that works when followed, checked when the
+message is printed. With the default setting and no `ser_model.ser`:
 
-Written to the default name, the converted file is configured and scored.
-Conversion refuses an existing destination, and a custom file name keeps
-selecting the pickle, so those sites convert to a new name and select it.
+> This fast pickle records a feature contract. Convert it with matching training provenance into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`.
+
+The converted file is then configured and scored. Conversion refuses an
+existing destination, and a custom file name keeps selecting the pickle, so
+otherwise the advice names the first free `converted.ser`, `converted-2.ser`,
+... and selects it:
+
+> This fast pickle records a feature contract. Convert it with matching training provenance into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl converted.ser`, then set SER_MODEL_FILE_NAME=converted.ser.
+
+When the models directory cannot be written, the advice points elsewhere; an
+absolute `SER_MODEL_FILE_NAME` selects a file outside the models directory:
+
+> This fast pickle records a feature contract. The models directory cannot be written: convert it with matching training provenance into a writable directory you choose, `ser models convert --trust-pickle --provenance FILE OLD.pkl DIR/converted.ser`, then set SER_MODEL_FILE_NAME to the full path of DIR/converted.ser.
 
 Medium, accurate and accurate-research have no safe format yet. Until they
 have one, their training writes pickles and the commands that own them load
