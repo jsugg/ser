@@ -1,4 +1,4 @@
-"""Validator for the JSON Schema keywords the ``ser.utterance/v1`` schema uses.
+"""Validator for the JSON Schema keywords the utterance schemas use.
 
 The project has no JSON Schema library; this covers exactly the keywords in
 ``SUPPORTED_KEYWORDS`` with Draft 2020-12 semantics and refuses schemas that use any
@@ -59,8 +59,10 @@ def unsupported_keywords(schema: object) -> set[str]:
     return found
 
 
-def validate(instance: object, schema: Schema, path: str = "$") -> list[str]:
+def validate(instance: object, schema: Schema | bool, path: str = "$") -> list[str]:
     """Returns one message per violation; an empty list means valid."""
+    if isinstance(schema, bool):
+        return [] if schema else [f"{path}: not allowed"]
     errors: list[str] = []
     if "type" in schema and not _matches_type(instance, schema["type"]):
         return [f"{path}: expected type {schema['type']}, got {type(instance).__name__}"]
@@ -115,7 +117,7 @@ def _validate_object(instance: dict[str, object], schema: Schema, path: str) -> 
             errors += validate(key, cast(Schema, names), f"{path}.<name {key!r}>")
         child_path = f"{path}.{key}"
         if key in properties:
-            errors += validate(value, cast(Schema, properties[key]), child_path)
+            errors += validate(value, cast(Schema | bool, properties[key]), child_path)
         elif additional is False:
             errors.append(f"{path}: unexpected property {key!r}")
         elif isinstance(additional, Mapping):

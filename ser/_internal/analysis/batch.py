@@ -20,7 +20,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Never, cast
+from typing import BinaryIO, Never, cast, get_args
 
 from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser.api import (
@@ -29,8 +29,10 @@ from ser.api import (
     AnalysisError,
     AnalysisModelNotConformingError,
     UtteranceRecord,
+    UtteranceStatus,
 )
 from ser.config import AppConfig
+from ser.runtime.schema import _NO_READING_STATUSES
 
 _CHUNK_ROWS = 32
 _STAGING_MARKER = ".ser-batch-"
@@ -39,7 +41,7 @@ _STAGING_LENGTH = 8
 _STAGING_NAME = re.compile(
     rf"\.(.+){re.escape(_STAGING_MARKER)}[{_STAGING_ALPHABET}]{{{_STAGING_LENGTH}}}", re.DOTALL
 )
-_STATUSES = ("ok", "too_short", "too_long", "silent", "unreadable", "timeout", "model_error")
+_STATUSES = get_args(UtteranceStatus.__value__)
 
 
 class _InvalidBatch(ValueError):
@@ -168,7 +170,8 @@ def _inputs(args: _BatchArgs) -> tuple[list[_InputRow], Path]:
         raise _InvalidBatch("The output directory must exist and be a directory.")
     parent = Path(os.path.realpath(args.out.parent, strict=True))
     out = parent / args.out.name
-    if _STAGING_NAME.fullmatch(out.name) or re.fullmatch(r"\..+\.lock", out.name, re.DOTALL):
+    folded_name = out.name.lower()
+    if _STAGING_NAME.fullmatch(folded_name) or re.fullmatch(r"\..+\.lock", folded_name, re.DOTALL):
         raise _InvalidBatch("The output name is reserved.")
     if out.is_symlink() or any(
         path is not None and Path(os.path.realpath(path)) == out
@@ -211,7 +214,8 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
             record = _object(entry["record"])
             if (
                 record is None
-                or record.keys() != UtteranceRecord.__required_keys__
+                or record.keys() - UtteranceRecord.__optional_keys__
+                != UtteranceRecord.__required_keys__
                 or record["schema_version"] != UTTERANCE_SCHEMA_VERSION
             ):
                 raise _InvalidBatch("The existing output contains an invalid utterance record.")
@@ -219,6 +223,7 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
             if (
                 not isinstance(status, str)
                 or status not in _STATUSES
+                or ("unaccepted_model_output" in record) != (status in _NO_READING_STATUSES)
                 or not isinstance(sha256, str)
                 or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
                 or (digest is not None and digest != sha256)

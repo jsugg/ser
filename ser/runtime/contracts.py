@@ -150,6 +150,7 @@ class ModelManifest:
 
     ``baseline`` models (legacy pickles, or audio forms other than canonical) load
     only on explicit opt-in and carry a ``baseline:`` prefix in their ``model_id``.
+    ``None`` policy fields mean the model declares no floor or proven language set.
     """
 
     identity: ModelIdentity
@@ -157,3 +158,6 @@ class ModelManifest:
     training_audio: TrainingAudioForm | None
     provenance: ModelProvenance | None
     baseline: bool
+    confidence_floor: float | None = None
+    proven_language_set_id: str | None = None
+    proven_languages: tuple[LanguageHint, ...] | None = None
