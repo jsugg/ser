@@ -92,7 +92,8 @@ at your call: "Loading a legacy pickle analysis model is deprecated; use a safe 
 pickle was saved by another scikit-learn version, `load` also logs a `WARNING` record, "Legacy analysis
 model was saved with a different scikit-learn version."; that is a log record, not a Python warning. A
 `.ser` file emits neither. The [batch command](#stored-recordings-the-batch-command) prints the
-deprecation as a line on stderr instead.
+deprecation instead as one stderr line starting `ser analyze:`, which a `FutureWarning` filter does not
+silence; the version-mismatch record still goes to logging.
 
 ## Load once, analyse many times
 
