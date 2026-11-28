@@ -714,7 +714,7 @@ def test_predict_emotions_detailed_uses_predict_proba(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None: em.LoadedModel(
+        lambda *, settings=None, require_legacy_opt_in=False: em.LoadedModel(
             model=model,
             expected_feature_size=2,
         ),
@@ -759,7 +759,7 @@ def test_predict_emotions_detailed_falls_back_without_predict_proba(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None: em.LoadedModel(
+        lambda *, settings=None, require_legacy_opt_in=False: em.LoadedModel(
             model=model,
             expected_feature_size=2,
         ),

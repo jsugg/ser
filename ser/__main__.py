@@ -193,7 +193,7 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-legacy-baseline",
         action="store_true",
-        help="Load trusted legacy pickle models.",
+        help="Load a trusted legacy fast-profile pickle model.",
     )
     parser.add_argument(
         "--language",

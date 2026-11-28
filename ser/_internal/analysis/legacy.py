@@ -19,9 +19,9 @@ _LEGACY_WARNING = "Loading a legacy pickle analysis model is deprecated; use a s
 class LegacyModelOptInRequired(ValueError):
     def __init__(self) -> None:
         super().__init__(
-            "Legacy pickle models require --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. "
-            "For a trusted fast model, run "
-            "`ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`."
+            "Legacy fast pickle models load only with --allow-legacy-baseline or "
+            "SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe "
+            "model format."
         )
 
 

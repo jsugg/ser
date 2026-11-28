@@ -568,7 +568,7 @@ def test_predict_emotions_detailed_rejects_feature_size_mismatch(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None: (
+        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None, require_legacy_opt_in=False: (
             loaded_model
         ),
     )

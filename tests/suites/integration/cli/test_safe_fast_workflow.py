@@ -28,8 +28,8 @@ from ser.config import reload_settings
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 _REFUSAL = (
-    "Legacy pickle models require --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. "
-    "For a trusted fast model, run `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`."
+    "Legacy fast pickle models load only with --allow-legacy-baseline or "
+    "SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format."
 )
 _WARNING = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 
@@ -374,3 +374,56 @@ def test_fully_confident_model_scores_on_every_path(one_hot_model: tuple[Path, P
         settings=settings,
     )
     assert [segment.emotion for segment in predict(str(sample))] == ["angry"]
+
+
+_ENCODER_STAND_INS = '''
+import numpy as np
+
+
+def _encode_chunk(self, audio, sample_rate):
+    hop = max(1, sample_rate // 50)
+    rows = [np.log1p(np.abs(np.fft.rfft(audio[i : i + hop], n=64))[:8]) for i in range(0, audio.size, hop)]
+    return np.asarray(rows, dtype=np.float32)
+
+
+def _patch(module_name, class_name):
+    import importlib
+
+    cls = getattr(importlib.import_module(module_name), class_name)
+    cls._encode_chunk = _encode_chunk
+    cls.feature_dim = property(lambda self: 8)
+    cls.model_revision = property(lambda self: "0" * 40)
+    cls.prepare_runtime = lambda self: None
+
+
+_patch("ser._internal.repr.hf_xlsr", "XLSRBackend")
+_patch("ser._internal.repr.hf_whisper", "WhisperBackend")
+'''
+
+
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profile: str) -> None:
+    sample = _generated_corpus(tmp_path)
+    (tmp_path / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
+    offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    trained = _cli(tmp_path, "--train", "--profile", profile, "--preflight", "off", **offline)
+    assert trained.returncode == 0, trained.stderr
+    assert [path.suffix for path in (tmp_path / "models").glob("ser_model*")] == [".pkl"]
+    isolation = f"SER_{profile.upper()}_PROCESS_ISOLATION"
+    for isolated in ("true", "false"):
+        predicted = _cli(
+            tmp_path,
+            "--file",
+            str(sample),
+            "--profile",
+            profile,
+            "--no-transcript",
+            "--preflight",
+            "off",
+            **{isolation: isolated, **offline},
+        )
+        assert predicted.returncode == 0, predicted.stderr
+        assert predicted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
+        assert "Legacy" not in predicted.stderr
+        assert "FutureWarning" not in predicted.stderr
+

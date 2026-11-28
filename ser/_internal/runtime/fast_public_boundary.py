@@ -113,6 +113,7 @@ def _load_fast_model(
                 settings=settings,
                 expected_backend_id="handcrafted",
                 expected_profile="fast",
+                require_legacy_opt_in=True,
             ),
         )
         if isinstance(resolved, LoadedModel):

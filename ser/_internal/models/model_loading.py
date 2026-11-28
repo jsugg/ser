@@ -61,13 +61,20 @@ def resolve_model_for_loading_from_public_boundary(
     load_secure_model_for_settings_fn: Callable[[ModelCandidate, AppConfig], LoadedModel],
     load_pickle_model_fn: Callable[[ModelCandidate], LoadedModel],
     logger: logging.Logger,
+    require_legacy_opt_in: bool = False,
 ) -> ResolveModelFn:
-    """Builds the public-boundary model resolver from injected collaborators."""
+    """Builds the public-boundary model resolver from injected collaborators.
+
+    With ``require_legacy_opt_in`` (fast-profile loads), a pickle loads only when
+    ``settings.models.allow_legacy_baseline`` is set, with one deprecation notice.
+    """
 
     warned = False
 
     def load_trusted_pickle(candidate: ModelCandidate) -> LoadedModel:
         nonlocal warned
+        if not require_legacy_opt_in:
+            return load_pickle_model_fn(candidate)
         if not settings.models.allow_legacy_baseline:
             raise LegacyModelOptInRequired()
         if not warned:
