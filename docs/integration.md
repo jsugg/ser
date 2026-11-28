@@ -2,10 +2,12 @@
 
 This guide is for an engineer who runs the analyser in its own process beside an application, at low
 priority, and stores every reading. Each section starts with what to do. The reason comes after it.
-`tests/suites/integration/docs/test_integration_guide.py` runs every block marked `example` against a
-stand-in model, in the order the guide gives them, and fails if any of them exits with an error or is
-not run. It also fails on any block that is neither run nor the one block it skips, which says why in
-the text. Behaviour is specified in the decision records under [`docs/adr/`](adr/README.md).
+`tests/suites/integration/docs/test_integration_guide.py` follows the guide in one shell as each of the
+two readers in [Get a model](#get-a-model), from an empty directory with a stand-in model. It runs
+every block marked `example` for that reader, in the order the guide gives them, and fails if any of
+them exits with an error or is not run. It also fails on any block that is neither run nor the one
+block it skips, which says why in the text. Behaviour is specified in the decision records under
+[`docs/adr/`](adr/README.md).
 
 ## Not on main yet
 
@@ -13,10 +15,6 @@ The following items describe work that is not on `main`. Treat them as planned, 
 them until they land.
 
 1. **Numbers for running under CPU contention.** They are not yet measured. See [Running beside a busy application](#running-beside-a-busy-application).
-2. **Start-up without a writable cache, and in-process warm-up during `load`.** A change in review on
-   the branch `fix/analyzer-compile-cache` lets the worker start when no compile cache location is
-   writable, and warms the in-process analyser during `load`. Until it lands, `main` behaves as
-   [Known limits today](#known-limits-today) describes.
 
 ## Install the core
 
@@ -38,11 +36,23 @@ policy ([api-stability.md](api-stability.md)) for the full public surface. Anyth
 
 ## Get a model
 
-The package does not ship a model: obtain a trusted, compatible `.ser` model and its whole-file digest
-from your publisher, or convert your own trusted legacy envelope using its real dataset licences and
-training audio information. Keep the digest in a channel you trust, such as your deployment
-configuration. The commands in this guide read it from the environment variable
-`EXPECTED_MODEL_SHA256`.
+The package does not ship a model. There are two ways to get one, and the rest of the guide works the
+same for both once `model.ser` is in your working directory and its digest is in the environment
+variable `EXPECTED_MODEL_SHA256`. Keep the digest in a channel you trust, such as your deployment
+configuration.
+
+- **From a publisher.** You obtained a trusted, compatible `model.ser` and its whole-file digest from
+  your publisher. Put the file in your working directory, skip the conversion below and set the digest
+  (replace the placeholder with the digest you were given):
+
+<!-- example: publisher-digest -->
+```bash
+export EXPECTED_MODEL_SHA256=<publisher-digest>
+```
+
+- **By converting your own model.** You have a trusted legacy envelope, `trusted.pkl`, and know its
+  real dataset licences and training audio. Follow the rest of this section. The demonstration of a
+  legacy model in the [batch section](#stored-recordings-the-batch-command) also applies only to you.
 
 The converter accepts a trusted fast handcrafted SER legacy envelope; it is not a generic pickle
 converter. Convert only if you can verify the actual feature and audio contract. The conversion takes
@@ -64,6 +74,13 @@ describes synthetic test weights only; do not use it for another model.
 ser models convert --trust-pickle --provenance provenance.json trusted.pkl model.ser
 ser models show model.ser
 sha256sum model.ser
+```
+
+Set the digest from the file you just converted, and record it in your deployment configuration:
+
+<!-- example: convert-digest -->
+```bash
+export EXPECTED_MODEL_SHA256="$(sha256sum model.ser | cut -d ' ' -f 1)"
 ```
 
 `ser models show` prints the manifest it verified: identity, labels, training audio and each dataset's
@@ -197,8 +214,22 @@ if __name__ == "__main__":
 
 Save the Python block as `service.py`. Pass a writable output path and retained input paths. This
 example expects raw signed little-endian, headerless 16-bit mono PCM at 16,000 Hz and uses `en` for its
-sample inputs; supply the real source rate and actual hint, or `None` if unknown. With the trusted
-digest in `EXPECTED_MODEL_SHA256`, run:
+sample inputs; supply the real source rate and actual hint, or `None` if unknown.
+
+The examples analyse two sample inputs: two seconds of noise as a 16 kHz mono WAV, `a.wav`, and the
+same samples as raw PCM, `turn.pcm`. Create them, or put your own recordings under these names:
+
+<!-- example: sample-audio -->
+```bash
+python -c '
+import numpy as np, soundfile as sf
+samples = np.random.default_rng(1).uniform(-9_000, 9_000, 32_000).astype("<i2")
+samples.tofile("turn.pcm")
+sf.write("a.wav", samples, 16_000, subtype="PCM_16")
+'
+```
+
+With `EXPECTED_MODEL_SHA256` set as in [Get a model](#get-a-model), run:
 
 <!-- example: run-service -->
 ```bash
@@ -471,7 +502,8 @@ Why:
   scores a canonical 3 s, 440 Hz tone at 16 kHz. Decoding, resampling and other input shapes can still
   cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
 - **In-process mode (`AnalysisConfig(isolation="inline")`).** It has no extra process. It loads the model
-  synchronously without worker warm-up, so on `main` its first `analyze` compiles (see
+  synchronously without worker warm-up. Inline `load` does not warm the feature path. The first
+  `analyze` can compile and write cache files when the cache is cold (see
   [Known limits today](#known-limits-today)). It has no hard deadline, and it competes with your threads
   at your priority.
 
@@ -499,50 +531,61 @@ For a backlog of stored recordings, `ser analyze` runs one analyser over a list 
 output line per file, in input order. It is specified in [ADR 0002](adr/0002-batch-analysis.md).
 
 Write a manifest with one `{"id": ..., "path": ...}` line per recording, create an output directory
-that holds no input audio, and name the model explicitly. The example below lists 62 recordings, stops
-the run hard after the first 32 have been written, as a crash or a lost machine would, and then runs the
-same command again with `--summary`:
+that holds no input audio, and name the model explicitly. The example below lists 62 recordings: the
+non-silent `a.wav` from above 60 times, then one second of silence, `silent.wav`, which it creates, and
+`missing.wav`, which must not exist. It runs the command over the first 32 recordings only; the output
+is then what a run stopped after its first chunk leaves:
 
-<!-- example: batch-interrupt -->
+<!-- example: batch-first -->
 ```bash
+python -c 'import numpy as np, soundfile as sf; sf.write("silent.wav", np.zeros(16_000, np.float32), 16_000, subtype="PCM_16")'
+test ! -e missing.wav
 for i in $(seq -w 1 60); do printf '{"id": "call-%s", "path": "a.wav"}\n' "$i"; done > recordings.jsonl
 printf '{"id": "call-61", "path": "silent.wav"}\n{"id": "call-62", "path": "missing.wav"}\n' >> recordings.jsonl
 mkdir results
-ser analyze --model model.ser --manifest recordings.jsonl --out results/readings.jsonl --progress 2> progress.log &
-batch=$!
-until grep -q '^Analyzed 32/' progress.log; do kill -0 "$batch"; sleep 0.1; done
-kill -KILL "$batch"
-wait "$batch" || true
-wc -l < results/readings.jsonl
+head -n 32 recordings.jsonl > first-32.jsonl
+ser analyze --model model.ser --manifest first-32.jsonl --out results/readings.jsonl --summary
 ```
+
+It exits 0 and prints on stderr `{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`.
+Then run the same command over the full list:
 
 <!-- example: batch-resume -->
 ```bash
 ser analyze --model model.ser --manifest recordings.jsonl --out results/readings.jsonl --summary
 ```
 
-The interrupted run leaves 32 lines. The second run keeps them, analyses the other 30, exits 0 and
-prints on stderr
+The 32 rows already written are a complete prefix of the full list, so this run keeps them, analyses
+the other 30, exits 0 and prints on stderr
 `{"analyzed": 30, "read": 62, "skipped": 32, "statuses": {"ok": 60, "silent": 1, "unreadable": 1}}`.
+A run interrupted at any moment leaves the rows of the chunks it had published, a prefix of whole rows
+whose length depends on when it stopped, and running it again resumes from there in the same way.
 
 The missing file is not an error: it gets its normal `unreadable` record and counts as done. The run
 exits 0 when every row is written, whatever the statuses. It exits 2 for invalid arguments, input or
-existing output, or a held lock, and 1 for an operational failure such as a model that does not load:
+existing output, or a held lock, and 1 for an operational failure such as a model that does not load.
+A list that does not start with the rows already written exits 2:
 
-<!-- example: batch-exit-codes -->
+<!-- example: batch-changed-input -->
 ```bash
 printf '{"id": "other", "path": "a.wav"}\n' > changed.jsonl
 status=0; ser analyze --model model.ser --manifest changed.jsonl --out results/readings.jsonl || status=$?
 [ "$status" -eq 2 ]
+```
+
+It prints `ser analyze: The existing output is not an ordered input prefix.` If you converted your own
+model, you can also see how the command treats a legacy model: passing `trusted.pkl` without
+`--allow-legacy-baseline` exits 1.
+
+<!-- example: batch-legacy -->
+```bash
 status=0; ser analyze --model trusted.pkl --manifest recordings.jsonl --out results/legacy.jsonl || status=$?
 [ "$status" -eq 1 ]
 [ ! -e results/legacy.jsonl ]
 ```
 
-The first prints `ser analyze: The existing output is not an ordered input prefix.`, because
-`changed.jsonl` does not start with the rows already written. The second prints `ser analyze: model is
-not conforming; see --allow-legacy-baseline.` and writes no output, only its lock file,
-`results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
+It prints `ser analyze: model is not conforming; see --allow-legacy-baseline.` and writes no output,
+only its lock file, `results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
 
 What you must know before you run it on your own backlog:
 
@@ -553,21 +596,22 @@ What you must know before you run it on your own backlog:
 - **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v1 record>}`. The output's
   directory must exist and must not be the directory of any input file. On POSIX a new output file has
   mode `0600`.
-- **Reserved names.** Next to `results/readings.jsonl` the command keeps a lock file,
-  `results/.readings.jsonl.lock`, which stays after the run, and creates staging files named
-  `.readings.jsonl.ser-batch-` followed by eight characters. An `--out` with either form of name exits 2.
-- **A rerun keeps every row already written.** It checks that the output is a complete prefix of the
-  input, in order and with the same IDs, and analyses only the rest; it does not look at the audio of
-  rows already written, nor at their status. To retry a status, or after audio files change, write to
-  a fresh output. While work remains, the model digest in the first written record must match the model
-  you pass, or the run exits 1; a finished output is not reloaded.
+- **Reserved names.** On platforms with `fcntl`, next to `results/readings.jsonl` the command keeps a
+  lock file, `results/.readings.jsonl.lock`, which stays after the run. It creates staging files named
+  `.readings.jsonl.ser-batch-` followed by eight ASCII lowercase letters, digits or underscores. An
+  `--out` with either form of name exits 2.
+- **A rerun keeps every row already written.** Resume accepts a newline-terminated prefix of valid
+  records in input-ID order. It validates and counts existing statuses but does not retry them or
+  re-read their audio. A finished checkpoint is read and checked without loading the model. To retry a
+  status, or after audio files change, write to a fresh output. While work remains, the model digest
+  in the first written record must match the model you pass, or the run exits 1.
 - **One writer.** A second run on the same output while the first holds the lock exits 2 without
   writing. On platforms without `fcntl`, you must make sure there is only one writer yourself.
-- **Crash safety.** Rows are written in chunks of up to 32, each replacing the file atomically, so a
-  crash loses at most the chunk in progress. Keep each manifest to at most 5,000 rows; split larger
-  jobs. This is a recommendation from ADR 0002, not an enforced limit.
+- **Crash safety.** This example simulates a process crash. Each successful atomic replacement
+  publishes up to 32 more rows; after a process crash at most one chunk is recomputed. Keep each
+  manifest to at most 5,000 rows; split larger jobs. This is a recommendation from ADR 0002, not an enforced limit.
 - **The worker.** The command analyses one file at a time in the same worker mode as the API, with
-  `--threads` native threads (default 2), the worker's idle priority and its deadline of
+  a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of
   `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and
   `--summary` write to stderr; stdout stays empty.
 
@@ -587,8 +631,7 @@ package metadata and can be the same for different commits.
 
 ## Known limits today
 
-These are limits of `main` as it is. The change listed as item 2 of
-[Not on main yet](#not-on-main-yet) addresses both; until it lands, plan for them.
+These are limits of this revision.
 
 ### Start-up needs a writable cache location
 
@@ -596,17 +639,17 @@ If none of the Numba cache locations is writable, for example on a read-only ima
 become ready, and `load` raises `AnalysisModelLoadError` ("The analysis worker did not become ready.").
 In one measurement it did so after 3.0 s, well before `worker_start_timeout_s`.
 
-Meanwhile, set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, as
+Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, as
 [Start-up](#start-up-the-compile-cache-and-worker-versus-in-process) describes.
 
 ### The first in-process analysis is slow
 
-In `isolation="inline"` mode, `load` returns at once, but the first `analyze` compiles and writes the
-compile cache. In one measurement with an empty cache on a busy machine, `load` took 0.02 s, the first
+In `isolation="inline"` mode, `load` returns at once. Inline `load` does not warm the feature path.
+The first `analyze` can compile and write cache files when the cache is cold. In one measurement with an empty cache on a busy machine, `load` took 0.02 s, the first
 one-second analysis took 27.5 s and returned `timeout`, and the next two took 0.16 s each and returned
 `ok`. A cold call can finish late with `timeout`, because inline mode cannot preempt a running stage.
 
-Meanwhile, use the default worker mode. If you must run in-process, analyse a warm-up clip right after
+Use the default worker mode. If you must run in-process, analyse a warm-up clip right after
 `load`, check its status, and measure before you accept traffic. Save this as `inline.py`, then run
 `python inline.py model.ser a.wav` using a model you have already verified.
 
