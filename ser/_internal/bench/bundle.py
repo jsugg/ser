@@ -328,15 +328,23 @@ def _manifest_dataset_ids(manifest: object) -> list[str]:
     return ids
 
 
+def _read(root: Path, relative: str) -> bytes:
+    """``read_regular_file``, every refusal being ``bundle_unreadable`` at the files check."""
+    try:
+        return read_regular_file(root, relative)
+    except BundleError:
+        raise BundleError("bundle_unreadable", "files", f"cannot read {relative}") from None
+
+
 def _read_files(root: Path) -> _Files:
-    manifest_bytes = read_regular_file(root, BUNDLE_MANIFEST_FILE)
+    manifest_bytes = _read(root, BUNDLE_MANIFEST_FILE)
     manifest = _json(manifest_bytes)
-    rows_bytes = read_regular_file(root, BUNDLE_ROWS_FILE)
-    split_bytes = read_regular_file(root, SPLIT_LEDGER_FILE)
-    identity_bytes = read_regular_file(root, IDENTITY_LEDGER_FILE)
+    rows_bytes = _read(root, BUNDLE_ROWS_FILE)
+    split_bytes = _read(root, SPLIT_LEDGER_FILE)
+    identity_bytes = _read(root, IDENTITY_LEDGER_FILE)
     ids = _manifest_dataset_ids(manifest)
-    card_bytes = {d: read_regular_file(root, f"{CARDS_DIR}/{d}.json") for d in ids}
-    listing_bytes = {d: read_regular_file(root, f"{LISTINGS_DIR}/{d}.txt") for d in ids}
+    card_bytes = {d: _read(root, f"{CARDS_DIR}/{d}.json") for d in ids}
+    listing_bytes = {d: _read(root, f"{LISTINGS_DIR}/{d}.txt") for d in ids}
     return _Files(
         manifest_bytes=manifest_bytes,
         manifest=manifest,

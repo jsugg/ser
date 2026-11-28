@@ -59,7 +59,7 @@ def read_regular_file(root: Path, relative: str) -> bytes:
     segments = relative.split("/")
     if relative.startswith("/") or any(s in {"", ".", ".."} for s in segments):
         raise BundleError("bundle_invalid", "files", "path leaves the bundle")
-    path = root
+    path, mode = root, 0
     for segment in segments:
         path = path / segment
         try:
