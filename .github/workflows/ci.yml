@@ -311,6 +311,30 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  core-install:
+    needs: [changes]
+    if: needs.changes.outputs.run_full == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        run: python -m pip install --upgrade pip uv
+
+      - name: Check the core install from the built wheel
+        run: ./scripts/workflows/check_core_install.sh ${{ matrix.python-version }}
+
   required-ci:
     runs-on: ubuntu-latest
     needs:
@@ -321,6 +345,7 @@ jobs:
       - coverage
       - contract-gates
       - build
+      - core-install
     if: ${{ always() }}
 
     steps:
@@ -336,6 +361,7 @@ jobs:
           COVERAGE_RESULT: ${{ needs.coverage.result }}
           CONTRACT_GATES_RESULT: ${{ needs.contract-gates.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          CORE_INSTALL_RESULT: ${{ needs.core-install.result }}
         run: |
           set -euo pipefail
 
@@ -351,6 +377,7 @@ jobs:
             echo "| coverage | ${COVERAGE_RESULT} |"
             echo "| contract-gates | ${CONTRACT_GATES_RESULT} |"
             echo "| build | ${BUILD_RESULT} |"
+            echo "| core-install | ${CORE_INSTALL_RESULT} |"
             echo
             echo "Classifier reason: \`${CLASSIFIER_REASON:-unknown}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -380,7 +407,8 @@ jobs:
             TESTS_RESULT \
             COVERAGE_RESULT \
             CONTRACT_GATES_RESULT \
-            BUILD_RESULT; do
+            BUILD_RESULT \
+            CORE_INSTALL_RESULT; do
             if [[ "${!gate}" != "success" ]]; then
               echo "Required gate failed or skipped: ${gate}=${!gate}" >&2
               exit 1

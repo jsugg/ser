@@ -19,3 +19,15 @@ For emotion-only inference, pass `--no-transcript` or
 The Intel macOS constraints remain: the Torch-based paths use the Intel Torch
 pin and NumPy 1 on Python 3.12. On Intel Python 3.13, use the `fast` emotion
 profile and, if needed, the faster-whisper transcription backend.
+
+## CI check
+
+`scripts/workflows/check_core_install.sh` builds the wheel and installs it into a
+fresh environment with its core dependencies resolved from the package index, not
+from `uv.lock`, which pins older NumPy and Numba than a consumer gets. It writes a
+data-only stand-in model and a generated clip, runs utterance analysis inline and
+in a worker, and checks that no torch, transformers or speech-to-text module is
+imported and that the `medium` profile and `ser doctor` name `ser[medium]` and
+`ser[transcript]`. It prints the resolved NumPy, Numba, SciPy and scikit-learn
+versions. The `core-install` job runs it on Python 3.12 and 3.13 as part of
+`required-ci`.
