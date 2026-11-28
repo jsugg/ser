@@ -939,10 +939,9 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
   (`pipeline.py`: any canonicalisation `ValueError`, any backend error).
 - **O15** (10.4, line 556; brief E3-4). The own-recordings file `ser.bench.own-recordings/v1` is this harness's
   contract and stays as it is; `turns: null` is a distinct "no count reported" state for `not_recorded` only, and a
-  present `pt` entry decides presence whatever its values (O9). The kit does not emit it: the third review ran the
-  kit at its head `5a16eb5` and found text only, with integer `total`, `scored`, `unsure` and `no_reading` counts
-  per language, no status value, no null count and no JSON export. **What the kit's own change must deliver** (the
-  kit is not changed here), a separate status export beside its text report:
+  present `pt` entry decides presence whatever its values (O9). The kit emits the status file with `--status-output`
+  and counts only scored turns. When no turns were scored, it reports zero for a language with sheet rows and null for
+  an absent language. Its fields:
 
   | field | type | rule |
   |---|---|---|
