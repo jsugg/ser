@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 from tests.suites.unit.bench import _runs
 
-from ser._internal.bench import canonical_json
 from ser._internal.bench.contracts import SelectionPlan
 from ser._internal.bench.decision import (
     LanguageValues,
@@ -30,17 +29,6 @@ from ser._internal.bench.decision import (
 from ser._internal.bench.errors import PlanError
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
-
-
-@pytest.fixture(autouse=True)
-def _decimal_formatters(monkeypatch: pytest.MonkeyPatch) -> None:
-    def format_decimal(value: Fraction) -> str:
-        return format(value, ".6f")
-
-    monkeypatch.setattr(canonical_json, "format_decimal", format_decimal)
-    monkeypatch.setattr(
-        canonical_json, "round_half_even", lambda value: Fraction(format_decimal(value))
-    )
 
 
 def _values(**changes: object) -> LanguageValues:

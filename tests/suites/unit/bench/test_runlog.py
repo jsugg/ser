@@ -3,14 +3,12 @@ lines of a plan's cohort and a late designation."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from tests.suites.unit.bench import _runs
 
-from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.contracts import ReplayManifest, SelectionPlan
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import PlanError
@@ -28,28 +26,6 @@ MANIFEST = "a" * 64
 CANDIDATE = "b" * 64
 COMPARATOR = "c" * 64
 OTHER = "d" * 64
-
-
-def _loads_strict(data: bytes) -> object:
-    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
-        if len({key for key, _ in items}) != len(items):
-            raise ValueError("duplicate key")
-        return dict(items)
-
-    def constant(name: str) -> object:
-        raise ValueError(name)
-
-    return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
-
-
-@pytest.fixture
-def contract_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand-ins for the strict parser, the canonical line writer and the schema
-    validator, written against their documented contracts, so that the reader's own
-    checks run before those modules exist. The validator accepts every line."""
-    monkeypatch.setattr(canonical_json, "loads_strict", _loads_strict)
-    monkeypatch.setattr(canonical_json, "dumps_line", _runs.synth.dumps_line)
-    monkeypatch.setattr(schemas, "validate", lambda schema_id, instance: None)
 
 
 def _line(
@@ -142,9 +118,7 @@ def test_the_commit_adding_a_line_is_the_first_whose_log_holds_it(tmp_path: Path
     assert adding_commits(repository, second, 2) == {second.commit}
 
 
-def test_a_line_brought_in_by_a_merge_is_added_where_it_was_committed(
-    tmp_path: Path, contract_json: None
-) -> None:
+def test_a_line_brought_in_by_a_merge_is_added_where_it_was_committed(tmp_path: Path) -> None:
     """Both branches append the same line, so the merge holds a log each parent's log is
     a prefix of and adds no line of its own: the line at index 1 is added by the commit
     of each branch."""
@@ -318,7 +292,7 @@ def _object_file(repo: _runs.PlanRepository, spec: str) -> Path:
     ],
 )
 def test_a_log_whose_earlier_version_cannot_be_read_is_refused(
-    tmp_path: Path, contract_json: None, replacement: str, unreadable: str
+    tmp_path: Path, replacement: str, unreadable: str
 ) -> None:
     """A cohort line is committed, then the plan, then the line is replaced or the log
     emptied. Losing only the old blob, or the old ``bench`` tree, leaves the commits and
@@ -339,9 +313,7 @@ def test_a_log_whose_earlier_version_cannot_be_read_is_refused(
         assert caught.value.code == "run_log_invalid"
 
 
-def test_a_log_absent_from_an_earlier_tree_is_empty_there(
-    tmp_path: Path, contract_json: None
-) -> None:
+def test_a_log_absent_from_an_earlier_tree_is_empty_there(tmp_path: Path) -> None:
     """The commits below the first log have no ``bench`` tree at all: absent, not
     unreadable, even when an unrelated tree of the same commit is lost."""
     repo = _runs.PlanRepository.create(tmp_path / "repo")
@@ -366,9 +338,7 @@ def _commit_log_bytes(repo: _runs.PlanRepository, data: bytes, *, parent: str) -
     return _runs.git(repo.root, "rev-parse", "HEAD")
 
 
-def test_an_earlier_log_without_its_final_lf_is_refused(
-    tmp_path: Path, contract_json: None
-) -> None:
+def test_an_earlier_log_without_its_final_lf_is_refused(tmp_path: Path) -> None:
     """The cohort line is committed before the plan without its LF, and only the LF is
     appended after the plan: the tip is valid and each log a prefix of the next, but the
     early record was not a line, and crediting the late commit with it would hide it."""
@@ -382,9 +352,7 @@ def test_an_earlier_log_without_its_final_lf_is_refused(
     assert caught.value.code == "run_log_invalid"
 
 
-def test_a_line_whose_plan_path_cannot_be_encoded_is_refused(
-    tmp_path: Path, contract_json: None
-) -> None:
+def test_a_line_whose_plan_path_cannot_be_encoded_is_refused(tmp_path: Path) -> None:
     """Valid UTF-8 on disk, valid JSON, but ``selection_plan.path`` is the escape of a
     lone surrogate, which no canonical line can encode."""
     marker = "path-to-replace"

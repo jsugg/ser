@@ -6,17 +6,11 @@ from fractions import Fraction
 
 import pytest
 
-from ser._internal.bench import canonical_json
 from ser._internal.bench.baselines import chance_values, majority_label
 from ser._internal.bench.contracts import PredictionRow
 from ser._internal.bench.scoring import RowScore, compute_metrics, score_row, scored_labels, tally
 
 LABELS = ("angry", "happy", "neutral")
-
-
-@pytest.fixture(autouse=True)
-def _probability_parser(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(canonical_json, "parse_probability", Fraction)
 
 
 def _row(probabilities: dict[str, str] | None, *, status: str = "ok") -> PredictionRow:

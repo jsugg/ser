@@ -6,11 +6,8 @@ import hashlib
 from fractions import Fraction
 
 import numpy as np
-import pytest
 from tests.suites.unit.bench import _toy as toy
-from tests.suites.unit.bench._pending import PENDING
 
-from ser._internal.bench import canonical_json
 from ser._internal.bench.baselines import chance_values, majority_label, majority_rows
 from ser._internal.bench.bootstrap import (
     bootstrap_seed,
@@ -34,11 +31,6 @@ from ser._internal.bench.scoring import (
     scored_labels,
     tally,
 )
-
-
-@pytest.fixture(autouse=True)
-def _probability_parser(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(canonical_json, "parse_probability", Fraction)
 
 
 def _observations() -> list[PredictionRow]:
