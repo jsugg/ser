@@ -12,31 +12,43 @@ decision 5, fixes that order for every array of every file.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import re
+from collections.abc import Iterable
 from fractions import Fraction
+from typing import Final, cast
 
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+_SCALE: Final = 10**6
+_BOM: Final = b"\xef\xbb\xbf"
+_DECIMAL_LITERAL: Final = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 
 
 def dumps_line(obj: object) -> bytes:
     """``json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))``, UTF-8, LF."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    text = json.dumps(
+        obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return (text + "\n").encode("utf-8")
 
 
 def dumps_lines(objs: object) -> bytes:
     """Concatenation of ``dumps_line`` over an iterable already in its file's order."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return b"".join(dumps_line(obj) for obj in cast(Iterable[object], objs))
 
 
 def dumps_document(obj: object) -> bytes:
     """Sorted keys, two-space indent, ``ensure_ascii=False``, one trailing LF, UTF-8."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    text = json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+    return (text + "\n").encode("utf-8")
 
 
 def sha256_hex(data: bytes) -> str:
     """Lowercase hexadecimal SHA-256 of ``data``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return hashlib.sha256(data).hexdigest()
 
 
 def format_decimal(value: Fraction) -> str:
@@ -47,12 +59,15 @@ def format_decimal(value: Fraction) -> str:
     Examples: ``Fraction(25, 36)`` gives ``"0.694444"``, ``Fraction(1, 19)`` gives
     ``"0.052632"``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    scaled = round(value * _SCALE)
+    sign = "-" if scaled < 0 else ""
+    whole, fraction = divmod(abs(scaled), _SCALE)
+    return f"{sign}{whole}.{fraction:06d}"
 
 
 def round_half_even(value: Fraction) -> Fraction:
     """``value`` rounded half to even to six places, still exact (protocol 10.4)."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return Fraction(round(value * _SCALE), _SCALE)
 
 
 def format_probability(value: float) -> str:
@@ -61,7 +76,10 @@ def format_probability(value: float) -> str:
     Raises:
         ValueError: ``value`` is not finite (the row is archived as ``non_finite``).
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("probability is not finite")
+    return repr(number)
 
 
 def parse_probability(text: str) -> Fraction:
@@ -72,7 +90,9 @@ def parse_probability(text: str) -> Fraction:
     Raises:
         ValueError: ``text`` is not a finite decimal literal.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if _DECIMAL_LITERAL.fullmatch(text) is None:
+        raise ValueError("probability is not a finite decimal literal")
+    return Fraction(text)
 
 
 def check_probability_text(text: str) -> None:
@@ -85,7 +105,11 @@ def check_probability_text(text: str) -> None:
     Raises:
         ValueError: ``text`` is not such a repr.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if _DECIMAL_LITERAL.fullmatch(text) is None:
+        raise ValueError("probability is not a finite decimal literal")
+    number = float(text)
+    if not math.isfinite(number) or repr(number) != text:
+        raise ValueError("probability is not the canonical repr of a finite double")
 
 
 def loads_strict(data: bytes) -> JsonValue:
@@ -98,7 +122,41 @@ def loads_strict(data: bytes) -> JsonValue:
     Raises:
         ValueError: Any of the above, or malformed JSON.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if data.startswith(_BOM):
+        raise ValueError("JSON input starts with a byte order mark")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("JSON input is not valid UTF-8") from None
+    return cast(
+        JsonValue,
+        json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_refuse_constant,
+            parse_float=_finite_float,
+        ),
+    )
+
+
+def _unique_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    result: dict[str, JsonValue] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON object has a duplicate key")
+        result[key] = value
+    return result
+
+
+def _refuse_constant(name: str) -> JsonValue:
+    raise ValueError(f"JSON constant {name} is not allowed")
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("JSON number is not finite")
+    return number
 
 
 __all__ = [
