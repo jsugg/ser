@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -16,6 +17,7 @@ from ser._internal.bench.schemas import (
     schema_uri,
     validate,
 )
+from ser.runtime.schema import UtteranceStatus
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
 BY_NAME: dict[str, SchemaId] = {
@@ -44,6 +46,14 @@ def test_each_schema_loads_with_its_id_and_has_both_examples(schema_id: SchemaId
 @pytest.mark.parametrize("example", VALID, ids=lambda p: p.name)
 def test_valid_examples_validate(example: Path) -> None:
     validate(_schema_id(example), json.loads(example.read_bytes()))
+
+
+@pytest.mark.parametrize("status", get_args(UtteranceStatus.__value__))
+def test_an_archived_row_takes_every_status_the_analyser_returns(status: str) -> None:
+    row = json.loads((EXAMPLES / "predictions.valid.status.json").read_bytes())
+    if status == "ok":
+        row["probabilities"] = {"angry": "1.0"}
+    validate("ser.bench.predictions/v1", {**row, "status": status})
 
 
 @pytest.mark.parametrize("example", INVALID, ids=lambda p: p.name)
