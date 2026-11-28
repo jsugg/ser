@@ -13,11 +13,12 @@ import happens inside the function, so nothing that unpickles a model imports it
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import Sequence
 from pathlib import Path
 
 from sklearn.neural_network import MLPClassifier
-from tests.suites.contract._safe_model import LIGHT_FEATURES, dimension
+from tests.suites.contract._safe_model import LIGHT_FEATURES, dimension, fix_output
 
 
 def write_legacy_model(
@@ -26,10 +27,17 @@ def write_legacy_model(
     features: Sequence[str] = LIGHT_FEATURES,
     seed: int = 0,
     classifier_type: type[MLPClassifier] = MLPClassifier,
+    known: bool = False,
 ) -> Path:
-    """A legacy envelope like ``ser --train`` writes, for the given feature groups."""
+    """A legacy envelope like ``ser --train`` writes, for the given feature groups; with
+    ``known``, its classifier scores every input as ``_safe_model.known_scores()``."""
     from tests.suites.unit.analysis._stand_ins import write_model
 
-    return write_model(
+    written = write_model(
         path, feature_size=dimension(features), seed=seed, classifier_type=classifier_type
     )
+    if known:
+        envelope = pickle.loads(written.read_bytes())
+        fix_output(envelope["model"])
+        written.write_bytes(pickle.dumps(envelope, protocol=pickle.HIGHEST_PROTOCOL))
+    return written

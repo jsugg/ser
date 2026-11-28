@@ -2,7 +2,10 @@
 
 Each record must come from its own model: on the same clip the two stand-ins' scores
 differ, and an in-process analyser of the primary model scores like its worker.
-Checked for data-only models and for legacy pickles.
+Checked for data-only models and for legacy pickles. Each score must also carry its
+own label's name: a model whose output layer ignores the audio scores every clip and
+every frame with known scores, one per label, which a record must report under those
+labels.
 """
 
 from __future__ import annotations
@@ -10,11 +13,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from tests.suites.contract._audio import noise, write_wav
+from tests.suites.contract._safe_model import known_scores
 from tests.suites.contract._support import schema_errors, sha256_of
 from tests.suites.contract.conftest import Models, Served
 
-from ser.api import UtteranceAnalyzer, UtteranceRecord
+from ser.api import AnalysisConfig, UtteranceAnalyzer, UtteranceRecord
 
 SCORE_TOLERANCE = 1e-6
 DISTINCT_BY = 1e-3
@@ -67,3 +72,27 @@ def test_two_legacy_baselines_score_a_turn_each_with_its_own_model(
         sha256_of(models.legacy_other),
     ]
     assert _largest_gap(second, first) > DISTINCT_BY
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["data-only", "legacy"])
+def test_each_score_is_reported_under_its_own_label(
+    legacy: bool, models: Models, tmp_path: Path
+) -> None:
+    wav = write_wav(tmp_path / "turn.wav", noise(5.0, seed=7))
+    expected = known_scores()
+    with UtteranceAnalyzer.load(
+        profile="fast",
+        model_path=models.legacy_known if legacy else models.known.path,
+        allow_legacy_baseline=legacy,
+        config=AnalysisConfig(isolation="inline"),
+        settings=models.settings if legacy else None,
+    ) as analyzer:
+        record = analyzer.analyze(wav)
+
+    assert record["status"] == "ok"
+    assert record["top_label"] == max(expected, key=expected.__getitem__)
+    assert record["labels"] == pytest.approx(expected, abs=SCORE_TOLERANCE)
+    frames = record["frames"]
+    assert frames is not None and len(frames) > 1
+    for frame in frames:
+        assert frame["labels"] == pytest.approx(expected, abs=SCORE_TOLERANCE)

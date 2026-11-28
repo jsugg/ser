@@ -89,8 +89,23 @@ def _tensor(array: NDArray[np.float64]) -> dict[str, object]:
     }
 
 
-def fitted_weights(features: Sequence[str], seed: int, hidden: int = 8) -> dict[str, object]:
-    """The payload of a perceptron fitted on seeded random vectors, one class per label."""
+def known_scores() -> dict[str, float]:
+    """The scores, by label, of every clip under a model written with ``known=True``."""
+    return {label: (index + 1) / 36 for index, label in enumerate(LABELS)}
+
+
+def fix_output(classifier: MLPClassifier) -> None:
+    """Makes the classifier score every input as ``known_scores()``: its output layer
+    ignores the hidden layer, and its bias is the logarithm of those scores."""
+    classifier.coefs_[-1][:] = 0.0
+    classifier.intercepts_[-1][:] = np.log([known_scores()[label] for label in LABELS])
+
+
+def fitted_weights(
+    features: Sequence[str], seed: int, hidden: int = 8, *, known: bool = False
+) -> dict[str, object]:
+    """The payload of a perceptron fitted on seeded random vectors, one class per label;
+    with ``known``, one whose scores are ``known_scores()`` whatever the input."""
     rng = np.random.default_rng(seed)
     vectors = rng.normal(size=(4 * len(LABELS), dimension(features)))
     targets = [LABELS[index % len(LABELS)] for index in range(vectors.shape[0])]
@@ -99,6 +114,8 @@ def fitted_weights(features: Sequence[str], seed: int, hidden: int = 8) -> dict[
         warnings.simplefilter("ignore", ConvergenceWarning)
         classifier.fit(vectors, targets)
     assert tuple(classifier.classes_) == LABELS
+    if known:
+        fix_output(classifier)
     return {
         "activation": classifier.activation,
         "output": classifier.out_activation_,
@@ -120,8 +137,9 @@ def write_safe_model(
     datasets: Sequence[Mapping[str, str]] = (OPEN_DATASET,),
     training_audio: Mapping[str, object] | None = CANONICAL_AUDIO,
     hidden: int = 8,
+    known: bool = False,
 ) -> SafeModel:
-    payload = _json(fitted_weights(features, seed, hidden))
+    payload = _json(fitted_weights(features, seed, hidden, known=known))
     manifest: dict[str, object] = {
         "format_version": FORMAT_VERSION,
         "required": [],

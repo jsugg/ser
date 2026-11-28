@@ -96,9 +96,11 @@ class Models:
     primary: SafeModel
     other: SafeModel
     default_features: SafeModel
+    known: SafeModel
     legacy: Path
     legacy_other: Path
     legacy_default: Path
+    legacy_known: Path
     blocking: Path
     model_dir: Path
     settings: AppConfig
@@ -145,11 +147,13 @@ def models(tmp_path_factory: pytest.TempPathFactory) -> Models:
         default_features=write_safe_model(
             model_dir / f"{MODEL_MARKER}-default.ser", features=ALL_FEATURES
         ),
+        known=write_safe_model(model_dir / f"{MODEL_MARKER}-known.ser", known=True),
         legacy=write_legacy_model(model_dir / f"{MODEL_MARKER}.pkl"),
         legacy_other=write_legacy_model(model_dir / f"{MODEL_MARKER}-other.pkl", seed=1),
         legacy_default=write_legacy_model(
             model_dir / f"{MODEL_MARKER}-default.pkl", features=ALL_FEATURES
         ),
+        legacy_known=write_legacy_model(model_dir / f"{MODEL_MARKER}-known.pkl", known=True),
         blocking=write_legacy_model(
             model_dir / f"{MODEL_MARKER}-blocking.pkl", classifier_type=BlockingClassifier
         ),
