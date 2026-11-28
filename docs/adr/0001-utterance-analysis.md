@@ -431,8 +431,9 @@ to the alphabetically first label.
 
 A backend's scores, for the utterance and for each frame, must meet all of these:
 - the keys are exactly the label set;
-- every value is finite and in `[0, 1]` within 1e-9;
-- the values, clamped into `[0, 1]`, sum to 1 within 1e-6.
+- every value is finite and in `[0, 1]`, except that a value within 1e-9 of that range is rounding
+  and is clamped into it before the sum is checked;
+- the values sum to 1 within 1e-6.
 
 The frames must not leave a gap from 0 to the duration, and must not lie outside it.
 

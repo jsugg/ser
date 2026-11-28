@@ -161,6 +161,8 @@ def test_a_raising_backend_is_a_model_error_that_leaks_nothing(
 
 _INVALID_SCORES: dict[str, Mapping[str, object]] = {
     "nan": {"labels": {"a": float("nan"), "b": 0.5, "c": 0.5}},
+    "inf": {"labels": {"a": float("inf"), "b": 0.0, "c": 0.0}},
+    "negative-inf": {"labels": {"a": 1.0, "b": float("-inf"), "c": 0.0}},
     "negative": {"labels": {"a": -0.1, "b": 0.6, "c": 0.5}},
     "missing-label": {"labels": {"a": 0.5, "b": 0.5}},
     "extra-label": {"labels": {"a": 0.4, "b": 0.3, "c": 0.2, "d": 0.1}},

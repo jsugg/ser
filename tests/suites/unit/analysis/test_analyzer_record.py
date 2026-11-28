@@ -224,6 +224,10 @@ def test_fully_confident_fast_model_scores_one(
     assert record["top_label"] == "a"
     assert record["confidence"] == 1.0
     assert record["labels"] == {"a": 1.0, "b": 0.0, "c": 0.0}
+    assert record["frames"] is not None
+    assert all(
+        0.0 <= value <= 1.0 for frame in record["frames"] for value in frame["labels"].values()
+    )
     assert_valid_record(record, analyzer.model_manifest)
 
 

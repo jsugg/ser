@@ -94,10 +94,9 @@ after its first published distribution.
 
 ### Fixed
 
-- `UtteranceAnalyzer` no longer reports `model_error` when a fully confident
-  model's pooled score exceeds 1 by floating-point rounding (for example
-  `1.0000000000000002`). Scores within 1e-9 of `[0, 1]` are clamped; anything
-  further out is still `model_error`.
+- `UtteranceAnalyzer` no longer returns `model_error` for a fully confident
+  model whose pooled score rounds just past 1: scores within 1e-9 of `[0, 1]`
+  are clamped into it, and values further out are still rejected.
 - Unmaterialized Git LFS pointer files are now reported as a dataset integrity
   problem naming the repair steps, instead of surfacing as an opaque audio
   decode failure during feature extraction.

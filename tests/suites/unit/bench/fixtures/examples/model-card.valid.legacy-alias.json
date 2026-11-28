@@ -1,0 +1,31 @@
+{
+  "artifact": {
+    "allow_legacy_baseline": true,
+    "path": "fast.pkl",
+    "profile": "fast",
+    "sha256": "0f3c9e5a0d8e7b1f4c2a6d9e3b5f7a1c8e0d2b4f6a8c0e2d4b6f8a0c2e4d6b8f"
+  },
+  "distribution": "public",
+  "label_set": {
+    "id": "labels-5600f2f29237aa920e79f53318a2195373ff77cf8a3ae7fa056c24619566c4c0-4-v1",
+    "labels": [
+      "angry",
+      "happy",
+      "neutral",
+      "sad"
+    ],
+    "public_id": "labels:5600f2f29237aa920e79f53318a2195373ff77cf8a3ae7fa056c24619566c4c0"
+  },
+  "model_id": "baseline:fast-legacy@0f3c9e5a0d8e7b1f4c2a6d9e3b5f7a1c8e0d2b4f6a8c0e2d4b6f8a0c2e4d6b8f",
+  "provenance": {
+    "calibrator_sha256": null,
+    "inventory": null,
+    "level": "unknown",
+    "named": [
+      "synth-alpha"
+    ],
+    "publisher_list": null,
+    "stages": []
+  },
+  "schema": "ser.bench.model-card/v1"
+}

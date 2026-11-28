@@ -1,0 +1,7 @@
+{
+  "card": "synth-beta",
+  "kind": "alias",
+  "nodes": [
+    "synth-alpha:speaker:s01"
+  ]
+}
