@@ -1,19 +1,40 @@
 """U9: too short, silent, corrupt and missing inputs each give their documented status
-or exception; nothing hangs past the timeout."""
+or exception; nothing hangs past the timeout.
+
+Each deadline overrun runs on its own ready analyser, on a marked path, and shows the
+stage it reached: the worker probe saw the file opened (a read that blocks forever)
+or the stand-in's scoring entered (scoring that blocks). A watchdog bounds every call,
+so a broken deadline fails the test instead of hanging it. The same calls are checked
+for leaks of the marked paths (brief T8-3).
+"""
 
 from __future__ import annotations
 
+import logging
 import os
-import time
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from tests.suites.contract._support import samples_of, truncated_header_wav
+import soundfile as sf
+from tests.suites.contract._audio import silence, write_wav
+from tests.suites.contract._support import (
+    MARKER,
+    SCORING_AUDIT_EVENT,
+    call_bounded,
+    can_read,
+    kill_workers,
+    path_digest,
+    probe_lines,
+    samples_of,
+    truncated_header_wav,
+    wait_until,
+)
 from tests.suites.contract.conftest import DEADLINE_CONFIG, Served
-from tests.suites.unit.analysis._stand_ins import write_wav
+from tests.suites.contract.test_u05_privacy import leaks
 
 from ser.api import (
     AnalysisError,
@@ -25,6 +46,7 @@ from ser.api import (
 
 # Real-clock allowance for thread scheduling on a shared machine; the rule allows no overrun.
 SCHEDULING_SLACK_S = 0.25
+WATCHDOG_S = 5.0
 
 type Analyze = Callable[[UtteranceAnalyzer, Path], UtteranceRecord]
 type Audio = tuple[float | None, int | None]
@@ -81,6 +103,7 @@ CASES: dict[str, tuple[Analyze, str, Audio]] = {
         "silent",
         (1.0, 16_000),
     ),
+    "silent array at the 120 s limit": (_array(silence(120.0)), "silent", (120.0, 16_000)),
     "long array": (_array(np.zeros(121 * 16_000)), "too_long", (121.0, 16_000)),
     "long wav at 8 kHz": (
         _file(
@@ -112,8 +135,8 @@ CASES: dict[str, tuple[Analyze, str, Audio]] = {
 @pytest.mark.parametrize("case", list(CASES))
 def test_bad_input_gives_its_documented_status(served: Served, tmp_path: Path, case: str) -> None:
     analyze, expected, (duration_s, rate_hz) = CASES[case]
-    if case == "no read permission" and os.geteuid() == 0:
-        pytest.skip("root reads files without read permission")
+    if case == "no read permission" and can_read(_no_permission(tmp_path / "check")):
+        pytest.skip("this process reads files without read permission")
     record = analyze(served.analyzer, tmp_path)
     assert record["status"] == expected
     assert (record["audio"]["duration_s"], record["audio"]["input_sample_rate_hz"]) == (
@@ -123,6 +146,11 @@ def test_bad_input_gives_its_documented_status(served: Served, tmp_path: Path, c
     assert (record["labels"], record["top_label"], record["confidence"], record["frames"]) == (
         None,
     ) * 4
+
+
+def test_audio_at_the_shortest_accepted_length_is_scored(served: Served) -> None:
+    record = served.analyzer.analyze(samples_of(0.3), sample_rate_hz=16_000)
+    assert (record["status"], record["audio"]["duration_s"]) == ("ok", 0.3)
 
 
 def test_misuse_and_a_missing_model_raise_the_documented_family(
@@ -138,21 +166,67 @@ def test_misuse_and_a_missing_model_raise_the_documented_family(
     assert isinstance(missing.value, AnalysisError)
 
 
-def test_nothing_hangs_past_the_deadline(served: Served, tmp_path: Path) -> None:
-    """A path whose read blocks forever, then audio that takes far longer than the deadline."""
-    analyzer = served.background_analyzer("u09")
-    blocking = tmp_path / "pipe.wav"
-    os.mkfifo(blocking)
-    deadline_s = DEADLINE_CONFIG.timeout_floor_s
-    calls: dict[str, Callable[[], UtteranceRecord]] = {
-        "blocking read": lambda: analyzer.analyze(blocking),
-        "slow scoring": lambda: analyzer.analyze(samples_of(30.0), sample_rate_hz=16_000),
-    }
+def _blocking_read(folder: Path) -> tuple[Path, float | None]:
+    path = folder / f"{MARKER}-pipe.wav"
+    os.mkfifo(path)
+    return path, None
 
-    for name, call in calls.items():
-        started = time.monotonic()
-        record = call()
-        elapsed = time.monotonic() - started
-        print(f"U9 {name}: {record['status']} after {elapsed:.3f} s (deadline {deadline_s} s)")
-        assert record["status"] == "timeout", name
-        assert elapsed <= deadline_s + SCHEDULING_SLACK_S, name
+
+def _blocked_scoring(folder: Path) -> tuple[Path, float | None]:
+    path = folder / f"{MARKER}-long.wav"
+    with sf.SoundFile(str(path), "w", samplerate=16_000, channels=1, subtype="FLOAT") as wav:
+        wav.title = MARKER
+        wav.write(samples_of(4.0))
+    return path, 4.0
+
+
+SCENARIOS = {
+    "blocking read": (_blocking_read, "READ"),
+    "blocked scoring": (_blocked_scoring, "AUDIT"),
+}
+
+
+@pytest.mark.parametrize("scenario", list(SCENARIOS))
+def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
+    served: Served,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    scenario: str,
+) -> None:
+    make, witness_kind = SCENARIOS[scenario]
+    analyzer, worker_pid = served.background(scenario.replace(" ", "-"))
+    folder = tmp_path / f"{MARKER}-turns"
+    folder.mkdir()
+    path, duration_s = make(folder)
+    witness = path_digest(path) if witness_kind == "READ" else SCORING_AUDIT_EVENT
+    deadline_s = DEADLINE_CONFIG.timeout_floor_s
+    caplog.set_level(logging.DEBUG)
+    capfd.readouterr()
+    mark = served.watch.mark()
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            record, elapsed = call_bounded(
+                lambda: analyzer.analyze(path),
+                limit_s=WATCHDOG_S,
+                on_expiry=lambda: kill_workers({worker_pid}),
+            )
+    finally:
+        kill_workers({worker_pid})
+
+    worker_output, probe = served.watch.since(mark)
+    caller_output = capfd.readouterr()
+    print(f"U9 {scenario}: {record['status']} after {elapsed:.3f} s (deadline {deadline_s} s)")
+    assert [line.split()[-1] for line in probe_lines(probe, witness_kind, worker_pid)] == [witness]
+    assert record["status"] == "timeout"
+    assert elapsed <= deadline_s + SCHEDULING_SLACK_S
+    assert record["audio"]["duration_s"] == duration_s
+    assert wait_until(
+        lambda: any(
+            r.name.startswith("ser.") and r.levelno >= logging.WARNING for r in caplog.records
+        )
+    ), "the eviction was not logged"
+    assert leaks(repr(record), caplog.text, *(str(w.message) for w in caught)) == []
+    assert leaks(caller_output.out, caller_output.err, worker_output, probe) == []

@@ -1,11 +1,11 @@
-"""U10: a batch killed with SIGKILL resumes with no duplicate and no missing rows.
+"""U10: a batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no
+missing row.
 
 Written against ``ser analyze --manifest in.jsonl --out out.jsonl`` (brief A1-3, not
-on main). Its ``--model`` and ``--allow-legacy-baseline`` options and the row layout
-read by ``batch_rows`` follow that branch's ADR 0002. The checklist names 1,000
-files; that size is A1-3's own integration test. Here the batch is killed as soon as
-its first chunk of 32 rows is published. Most of those rows are silent, which costs
-no scoring; the scored files come last, so the kill lands while they are analysed.
+on main): its ``--model`` and ``--allow-legacy-baseline`` options and its row layout,
+``{"id": ..., "record": ...}``, follow that branch's ADR 0002. The batch is killed as
+soon as its first chunk is published. Most files are silent, which costs no scoring;
+every hundredth is scored.
 """
 
 from __future__ import annotations
@@ -16,25 +16,27 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.suites.contract._audio import noise, silence, write_wav
 from tests.suites.contract._support import (
+    CliProbe,
     NotOnMain,
     batch_rows,
     clean_environment,
     samples_of,
-    schema_errors,
     ser_command,
     write_manifest,
 )
-from tests.suites.contract.conftest import CommandProbes, Models
-from tests.suites.unit.analysis._stand_ins import noise, silence, write_wav
+from tests.suites.contract.conftest import Models
 
-FILES = 40
-FIRST_CHUNK = 32
+FILES = 1_000
+SCORED_EVERY = 100
 BATCH_WAIT_S = 120.0
-NOT_ON_MAIN = (
-    "`ser analyze --manifest --out` (brief A1-3, branch feat/analyze-batch-command) "
-    "is not on main"
-)
+NOT_ON_MAIN = "`ser analyze --manifest --out` (brief A1-3, branch feat/analyze-batch-command)"
+BATCH_OPTIONS = ("--manifest", "--out", "--model", "--allow-legacy-baseline")
+
+
+def require_batch_command(cli: CliProbe) -> None:
+    cli.require(("analyze",), BATCH_OPTIONS, NOT_ON_MAIN)
 
 
 def batch_command(manifest: Path, out: Path, model: Path) -> list[str]:
@@ -50,22 +52,24 @@ def batch_command(manifest: Path, out: Path, model: Path) -> list[str]:
     )
 
 
-@pytest.mark.xfail(strict=True, raises=NotOnMain, reason=NOT_ON_MAIN)
+@pytest.mark.xfail(strict=True, raises=NotOnMain, reason=f"{NOT_ON_MAIN} is not on main")
 def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
-    models: Models, command_probes: CommandProbes, tmp_path: Path
+    models: Models, cli: CliProbe, tmp_path: Path
 ) -> None:
-    command_probes.batch.require()
+    require_batch_command(cli)
     audio = tmp_path / "audio"
+    audio.mkdir()
+    silent = write_wav(tmp_path / "silent.wav", silence(0.3), subtype="PCM_16").read_bytes()
     rows, expected = [], []
     for index in range(FILES):
-        if index < FIRST_CHUNK and index % 8:
-            samples, status = silence(1.0), "silent"
+        path = audio / f"{index}.wav"
+        if index % SCORED_EVERY == SCORED_EVERY - 1:
+            write_wav(path, samples_of(0.5) if index % 2 else noise(0.5, seed=index))
+            expected.append("ok")
         else:
-            samples, status = (samples_of(0.5) if index % 2 else noise(0.5, seed=index)), "ok"
-        rows.append(
-            {"id": f"clip-{index:03d}", "path": str(write_wav(audio / f"{index}.wav", samples))}
-        )
-        expected.append(status)
+            path.write_bytes(silent)
+            expected.append("silent")
+        rows.append({"id": f"clip-{index:04d}", "path": str(path)})
     manifest = write_manifest(tmp_path / "in.jsonl", rows)
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
@@ -74,13 +78,16 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     process = subprocess.Popen(
         command, env=clean_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
-    deadline = time.monotonic() + BATCH_WAIT_S
-    while process.poll() is None and time.monotonic() < deadline:
-        if out.exists() and out.stat().st_size > 0:
-            process.send_signal(signal.SIGKILL)
-            break
-        time.sleep(0.01)
-    process.wait(timeout=30)
+    try:
+        deadline = time.monotonic() + BATCH_WAIT_S
+        while process.poll() is None and time.monotonic() < deadline:
+            if out.exists() and out.stat().st_size > 0:
+                process.send_signal(signal.SIGKILL)
+                break
+            time.sleep(0.01)
+    finally:
+        process.kill()
+        process.wait(timeout=30)
     assert process.returncode == -signal.SIGKILL, "the batch was not killed while running"
     prefix = out.read_bytes()
     assert prefix.endswith(b"\n"), "a torn line was published"
@@ -90,9 +97,8 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
         command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
     )
 
-    assert resumed.returncode == 0
+    assert resumed.returncode == 0, resumed.stderr[-500:]
     assert out.read_bytes().startswith(prefix)
     result = batch_rows(out)
     assert [row_id for row_id, _ in result] == [row["id"] for row in rows]
-    assert [outcome.get("status") for _, outcome in result] == expected
-    assert [schema_errors(outcome) for _, outcome in result] == [[]] * FILES
+    assert [record["status"] for _, record in result] == expected

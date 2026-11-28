@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from tests.suites.contract._audio import noise, write_wav
 from tests.suites.contract._support import schema_errors, sha256_of
 from tests.suites.contract.conftest import Models, Served
-from tests.suites.unit.analysis._stand_ins import noise, write_wav
 
 from ser.api import UtteranceAnalyzer
 

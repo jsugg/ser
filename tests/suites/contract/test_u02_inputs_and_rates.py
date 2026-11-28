@@ -4,15 +4,22 @@ within 0.05. Other channel counts are converted inside SER too (plan section 2.2
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.suites.contract._audio import write_wav
 from tests.suites.contract._support import samples_of, without_timing
 from tests.suites.contract.conftest import Served
-from tests.suites.unit.analysis._stand_ins import write_wav
+
+from ser.api import UtteranceRecord
 
 PROBABILITY_TOLERANCE = 0.05
+
+
+def _highest(labels: Mapping[str, float]) -> str:
+    return min(labels, key=lambda name: (-labels[name], name))
 
 
 def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Path) -> None:
@@ -39,22 +46,30 @@ def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Pat
 
 
 @pytest.mark.parametrize("source", ["array", "wav"])
-def test_every_rate_gives_the_same_scores(served: Served, tmp_path: Path, source: str) -> None:
-    def analyze(rate: int) -> dict[str, float]:
+def test_every_rate_gives_the_same_top_label_and_scores(
+    served: Served, tmp_path: Path, source: str
+) -> None:
+    def analyze(rate: int) -> UtteranceRecord:
         samples = samples_of(2.0, sample_rate_hz=rate)
         if source == "array":
             record = served.analyzer.analyze(samples, sample_rate_hz=rate)
         else:
             path = write_wav(tmp_path / f"clip-{rate}.wav", samples, sample_rate_hz=rate)
             record = served.analyzer.analyze(path)
-        assert record["status"] == "ok"
+        assert record["status"] == "ok", rate
         assert record["audio"]["input_sample_rate_hz"] == rate
-        assert record["labels"] is not None
-        return record["labels"]
+        return record
 
     reference = analyze(16_000)
-    top = max(reference, key=lambda label: reference[label])
+    reference_labels = reference["labels"]
+    assert reference_labels is not None
+    assert reference["top_label"] == _highest(reference_labels)
     for rate in (8_000, 44_100, 48_000):
-        labels = analyze(rate)
-        assert max(labels, key=lambda label: labels[label]) == top, rate
-        assert max(abs(labels[k] - reference[k]) for k in reference) <= PROBABILITY_TOLERANCE, rate
+        record = analyze(rate)
+        labels = record["labels"]
+        assert labels is not None
+        assert record["top_label"] == reference["top_label"], rate
+        assert record["top_label"] == _highest(labels), rate
+        assert max(abs(labels[k] - reference_labels[k]) for k in reference_labels) <= (
+            PROBABILITY_TOLERANCE
+        ), rate

@@ -1,18 +1,97 @@
-"""U4: the same file twice gives identical output, timing fields excluded."""
+"""U4: the same file twice gives identical output, timing fields excluded.
+
+ADR 0001 (D14, determinism): for the same input, model, SER version and thread
+configuration the record is identical apart from ``timing_ms``. Across thread
+configurations every corresponding score agrees within 1e-6 and every other field is
+identical; the top label is the same whenever the reference winner leads the
+runner-up by more than 2e-6, and inside that band each record's top label is its
+own highest score. The reference here is the one-thread worker.
+"""
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Mapping
 from pathlib import Path
 
-import pytest
+import numpy as np
+from numpy.typing import NDArray
+from tests.suites.contract._audio import mix, noise, voiced, write_wav
 from tests.suites.contract._support import without_timing
 from tests.suites.contract.conftest import Served
-from tests.suites.unit.analysis._stand_ins import noise, write_wav
 
-THREAD_DEFECT = (
-    "defect on main: scores depend on the native thread count (about 1e-8 between "
-    "max_threads=1 and 2), and an inline analyser uses the caller's thread pools"
-)
+from ser.api import UtteranceRecord
+
+SCORE_TOLERANCE = 1e-6
+WINNER_MARGIN = 2e-6
+NEAR_TIE_SHA256 = "77e5cbea9545fddc78303a050f01243f6fd4999bc5caf881ac846ad0cf5d675c"
+
+
+def near_tie() -> NDArray[np.float32]:
+    """0.9 s on which the seed-0 stand-in's two best labels differ by about 2.5e-8.
+
+    Found by bisecting a noise-to-voice mix; with this model and this machine's
+    OpenBLAS the winner changes at four threads.
+    """
+    weight = float.fromhex("0x1.e4bf286000000p-2")
+    samples = mix(noise(0.9, seed=102), voiced(0.9, seed=102), weight)
+    assert hashlib.sha256(np.ascontiguousarray(samples).tobytes()).hexdigest() == NEAR_TIE_SHA256
+    return samples
+
+
+def _scores(record: UtteranceRecord) -> dict[str, float]:
+    labels, frames = record["labels"], record["frames"]
+    assert labels is not None and frames is not None and record["confidence"] is not None
+    scores = {f"labels.{name}": value for name, value in labels.items()}
+    scores["confidence"] = record["confidence"]
+    for index, frame in enumerate(frames):
+        scores |= {f"frames[{index}].{name}": value for name, value in frame["labels"].items()}
+    return scores
+
+
+def _without_scores(record: UtteranceRecord) -> dict[str, object]:
+    rest = without_timing(record)
+    labels, frames = record["labels"], record["frames"]
+    assert labels is not None and frames is not None
+    rest.update(labels=sorted(labels), confidence=None, top_label=None)
+    rest["frames"] = [(f["start_s"], f["end_s"], sorted(f["labels"])) for f in frames]
+    return rest
+
+
+def _highest(labels: Mapping[str, float]) -> str:
+    return min(labels, key=lambda name: (-labels[name], name))
+
+
+def _lead(labels: Mapping[str, float]) -> float:
+    first, second = sorted(labels.values(), reverse=True)[:2]
+    return first - second
+
+
+def _records_by_thread_count(served: Served, wav: Path) -> dict[int, UtteranceRecord]:
+    records: dict[int, UtteranceRecord] = {}
+    for threads, analyzer in (
+        (1, served.background("one-thread")[0]),
+        (2, served.analyzer),
+        (4, served.background("four-threads")[0]),
+    ):
+        first, again = analyzer.analyze(wav), analyzer.analyze(wav)
+        assert first["status"] == "ok", threads
+        assert without_timing(first) == without_timing(again), threads
+        records[threads] = first
+    return records
+
+
+def _assert_agree_across_thread_counts(records: dict[int, UtteranceRecord]) -> None:
+    reference = records[1]
+    reference_scores = _scores(reference)
+    for threads, record in records.items():
+        assert _without_scores(record) == _without_scores(reference), threads
+        scores = _scores(record)
+        assert scores.keys() == reference_scores.keys(), threads
+        drift = max(abs(scores[key] - reference_scores[key]) for key in scores)
+        assert drift <= SCORE_TOLERANCE, (threads, drift)
+        labels = record["labels"]
+        assert labels is not None and record["top_label"] == _highest(labels), threads
 
 
 def test_the_same_file_twice_gives_the_same_record(served: Served, tmp_path: Path) -> None:
@@ -32,18 +111,33 @@ def test_another_worker_with_the_same_configuration_gives_the_same_record(
     wav = write_wav(tmp_path / "noise.wav", noise(2.0, seed=5))
 
     first = served.analyzer.analyze(wav)
-    second = served.background_analyzer("u04-two-threads").analyze(wav)
+    second = served.background("two-threads")[0].analyze(wav)
 
     assert first["status"] == "ok"
     assert without_timing(first) == without_timing(second)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=THREAD_DEFECT)
-def test_the_thread_cap_does_not_change_the_record(served: Served, tmp_path: Path) -> None:
-    wav = write_wav(tmp_path / "noise.wav", noise(2.0, seed=5))
+def test_a_clear_winner_is_the_same_at_one_two_and_four_threads(
+    served: Served, tmp_path: Path
+) -> None:
+    records = _records_by_thread_count(
+        served, write_wav(tmp_path / "clear.wav", noise(2.0, seed=5))
+    )
 
-    two_threads = served.analyzer.analyze(wav)
-    one_thread = served.background_analyzer("u04-one-thread").analyze(wav)
+    reference_labels = records[1]["labels"]
+    assert reference_labels is not None
+    assert _lead(reference_labels) > WINNER_MARGIN, "this input must have a clear winner"
+    _assert_agree_across_thread_counts(records)
+    assert {record["top_label"] for record in records.values()} == {records[1]["top_label"]}
 
-    assert two_threads["status"] == "ok"
-    assert without_timing(two_threads) == without_timing(one_thread)
+
+def test_inside_the_tie_band_each_record_names_its_own_highest_score(
+    served: Served, tmp_path: Path
+) -> None:
+    records = _records_by_thread_count(served, write_wav(tmp_path / "tie.wav", near_tie()))
+
+    reference_labels = records[1]["labels"]
+    assert reference_labels is not None
+    assert _lead(reference_labels) <= WINNER_MARGIN, "this input must lie inside the tie band"
+    _assert_agree_across_thread_counts(records)
+    print("U4 near tie: top label at 1, 2, 4 threads", [r["top_label"] for r in records.values()])

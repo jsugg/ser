@@ -15,10 +15,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.suites.contract._support import probe_log_lines, probe_violations, samples_of
+from tests.suites.contract._audio import write_wav
+from tests.suites.contract._support import probe_lines, samples_of
 from tests.suites.contract.conftest import Served
 from tests.suites.unit.analysis._contract import io_guard
-from tests.suites.unit.analysis._stand_ins import write_wav
 
 
 def test_analysis_prints_writes_and_connects_nothing(
@@ -50,10 +50,10 @@ def test_analysis_prints_writes_and_connects_nothing(
     worker_output, probe = served.watch.since(mark)
     caller_output = capfd.readouterr()
     assert statuses == ["ok", "ok", "silent", "unreadable"]
-    assert probe_log_lines(probe), "the worker probe recorded nothing"
+    assert probe_lines(probe, "LOG", served.worker_pid), "the worker probe recorded nothing"
     assert (caller_output.out, caller_output.err, worker_output) == ("", "", "")
     assert (guard.writes, guard.network) == ([], [])
-    assert probe_violations(probe) == []
+    assert probe_lines(probe, "VIOLATION", served.worker_pid) == []
     assert [str(w.message) for w in caught] == []
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
     assert warnings.filters == filters_before

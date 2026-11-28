@@ -1,5 +1,9 @@
 """U3: output validates against the `ser.utterance/v1` schema; probabilities sum to
-1 within 1e-6; all identity fields are present."""
+1 within 1e-6; all identity fields are present.
+
+The schema is requested by its published id and the version is compared with that
+literal, never with the implementation's constant.
+"""
 
 from __future__ import annotations
 
@@ -8,11 +12,11 @@ import math
 from pathlib import Path
 
 import numpy as np
-from tests.suites.contract._support import samples_of, schema_errors
+from tests.suites.contract._support import SCHEMA_V1, samples_of, schema_errors
 from tests.suites.contract.conftest import Models, Served
 
 import ser
-from ser.api import UTTERANCE_SCHEMA_VERSION, UtteranceAnalyzer, UtteranceRecord
+from ser.api import UtteranceAnalyzer, UtteranceRecord, utterance_record_json_schema
 
 SUM_TOLERANCE = 1e-6
 
@@ -30,6 +34,14 @@ def _records(served: Served, tmp_path: Path) -> list[UtteranceRecord]:
     ]
 
 
+def test_the_published_v1_schema_is_available_by_its_id() -> None:
+    schema = utterance_record_json_schema("ser.utterance/v1")
+    assert schema["title"] == "ser.utterance/v1"
+    properties = schema["properties"]
+    assert isinstance(properties, dict)
+    assert properties["schema_version"] == {"const": "ser.utterance/v1"}
+
+
 def test_every_record_validates_and_names_its_versions_and_model(
     served: Served, models: Models, tmp_path: Path
 ) -> None:
@@ -44,7 +56,7 @@ def test_every_record_validates_and_names_its_versions_and_model(
     for record in records:
         assert schema_errors(record) == []
         assert json.loads(json.dumps(record, allow_nan=False)) == record
-        assert record["schema_version"] == UTTERANCE_SCHEMA_VERSION
+        assert record["schema_version"] == SCHEMA_V1
         assert record["ser_version"] == ser.__version__
         assert record["model_sha256"] == models.primary_sha256
         assert record["model_id"] == identity.model_id != ""
