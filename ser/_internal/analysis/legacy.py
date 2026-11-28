@@ -9,11 +9,12 @@ from contextlib import contextmanager
 from threading import RLock
 from typing import TYPE_CHECKING
 
+from ser._internal.analysis.artifact import LEGACY_MODEL_NOTICE
+
 if TYPE_CHECKING:
     from ser._internal.models.artifact_envelope import LoadedModel
 
 _WARNING_LOCK = RLock()
-_LEGACY_WARNING = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 
 
 class LegacyModelOptInRequired(ValueError):
@@ -27,9 +28,9 @@ class LegacyModelOptInRequired(ValueError):
 
 def warn_legacy_pickle(*, stacklevel: int | None = None) -> None:
     if stacklevel is None:
-        warnings.warn_explicit(_LEGACY_WARNING, FutureWarning, filename="SER", lineno=1)
+        warnings.warn_explicit(LEGACY_MODEL_NOTICE, FutureWarning, filename="SER", lineno=1)
     else:
-        warnings.warn(_LEGACY_WARNING, FutureWarning, stacklevel=stacklevel + 1)
+        warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=stacklevel + 1)
 
 
 @contextmanager
