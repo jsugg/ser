@@ -1360,7 +1360,7 @@
               "model_file_name": {
                 "annotation": "str",
                 "kind": "attribute",
-                "value": "DEFAULT_FAST_MODEL_FILE_NAME"
+                "value": "'ser_model.ser'"
               },
               "modelscope_cache_root": {
                 "annotation": "Path",
@@ -3117,7 +3117,7 @@
               "model_file_name": {
                 "annotation": "str",
                 "kind": "attribute",
-                "value": "DEFAULT_FAST_MODEL_FILE_NAME"
+                "value": "'ser_model.ser'"
               },
               "modelscope_cache_root": {
                 "annotation": "Path",

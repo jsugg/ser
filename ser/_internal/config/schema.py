@@ -310,7 +310,7 @@ class ModelsConfig:
         default_factory=lambda: default_profile_model_id("accurate-research")
     )
     num_cores: int = 1
-    model_file_name: str = DEFAULT_FAST_MODEL_FILE_NAME
+    model_file_name: str = "ser_model.ser"
     secure_model_file_name: str = "ser_model.skops"
     training_report_file_name: str = "training_report.json"
     allow_legacy_baseline: bool = False
