@@ -1,0 +1,7 @@
+recording,language,label,energy,pleasantness
+clip_001.wav,en,happy,high,pleasant
+clip_002.wav,en,sad,low,unpleasant
+clip_003.wav,es,calm,low,pleasant
+clip_004.wav,es,angry,high,unpleasant
+clip_005.wav,pt,neutral,,
+clip_006.wav,pt,unsure,,

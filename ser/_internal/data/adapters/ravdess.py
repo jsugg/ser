@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import glob
 import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -153,31 +155,47 @@ def _verified_ravdess_revision(
     When ``required``, a mismatch raises instead.
     """
     root = dataset_root.expanduser()
+    unreadable: OSError | None = None
     try:
         tree: str | None = git_tree_sha1(
             {
-                Path(path).relative_to(root).as_posix(): git_blob_sha1(Path(path))
+                Path(path).relative_to(root).as_posix(): _regular_file_blob_sha1(Path(path))
                 for path in glob.glob(dataset_glob_pattern)
             }
         )
     except ValueError:
         tree = None
+    except OSError as error:
+        tree, unreadable = None, error
     if tree == RAVDESS_AUDIO_TREE_SHA1:
         return RAVDESS_DATASET_REVISION
-    mismatch = (
-        f"RAVDESS audio tree {tree} under {root} does not match Zenodo record 1188976 "
-        f"({RAVDESS_AUDIO_TREE_SHA1})"
-    )
+    if unreadable is None:
+        mismatch = f"RAVDESS audio tree {tree} under {root} does not match"
+    else:
+        mismatch = (
+            f"RAVDESS audio tree under {root} could not be read ({unreadable}) and does not match"
+        )
+    mismatch = f"{mismatch} Zenodo record 1188976 ({RAVDESS_AUDIO_TREE_SHA1})"
     if required:
         raise CurationLedgerError(
             f"{mismatch}, so the curation ledger cannot be applied; no manifest was written. "
             "Restore the Audio_Speech_Actors_01-24 WAV files (remove added ones, restore "
-            "changed ones) and rerun the build, or download a fresh copy with `ser data "
-            "download --dataset ravdess --dataset-root <new directory>`; downloading again "
-            f"into {root} keeps the files already there."
-        )
+            "missing or changed ones) and rerun the build, or download a fresh copy with "
+            "`ser data download --dataset ravdess --dataset-root <new directory>`; "
+            f"downloading again into {root} may reuse the existing extraction and leave "
+            "these files unchanged."
+        ) from unreadable
     logger.warning("%s; dataset_revision is left unset.", mismatch)
     return None
+
+
+def _regular_file_blob_sha1(path: Path) -> bytes:
+    mode = path.stat().st_mode
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+    if not stat.S_ISREG(mode):
+        raise OSError(f"Not a regular file: '{path}'")
+    return git_blob_sha1(path)
 
 
 def build_ravdess_manifest_jsonl(

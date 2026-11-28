@@ -374,12 +374,77 @@ def test_unverified_tree_message_names_a_fresh_download(tmp_path: Path, corpus: 
                 curation_ledger=ledger,
             )
 
+    if corpus == "ravdess":
+        restore = "remove added ones, restore missing or changed ones"
+        in_place = "may reuse the existing extraction and leave these files unchanged."
+    else:
+        restore = "remove added ones, restore changed ones"
+        in_place = "keeps the files already there."
     assert str(error.value).endswith(
-        f"no manifest was written. Restore the {files} WAV files (remove added ones, restore "
-        f"changed ones) and rerun the build, or download a fresh copy with `ser data download "
-        f"--dataset {corpus} --dataset-root <new directory>`; downloading again into {root} "
-        "keeps the files already there."
+        f"no manifest was written. Restore the {files} WAV files ({restore}) and rerun the "
+        f"build, or download a fresh copy with `ser data download --dataset {corpus} "
+        f"--dataset-root <new directory>`; downloading again into {root} {in_place}"
     )
+
+
+@pytest.mark.parametrize("entry", ["directory", "dangling symlink"])
+@pytest.mark.parametrize("classes", [1, 2])
+def test_ravdess_curated_build_with_a_non_regular_wav_gets_the_release_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, classes: int
+) -> None:
+    root = tmp_path / "ravdess"
+    ledger, tree = _ravdess_tree(root)
+    if classes == 1:
+        for path in root.glob("Actor_*/03-01-04-*.wav"):
+            path.unlink()
+    monkeypatch.setattr(ravdess, "RAVDESS_AUDIO_TREE_SHA1", tree)
+    odd = root / "Actor_01" / "03-01-03-01-01-03-01.wav"
+    if entry == "directory":
+        odd.mkdir()
+    else:
+        odd.symlink_to(root / "Actor_01" / "missing.wav")
+    output = tmp_path / "manifests" / "ravdess.jsonl"
+
+    with pytest.raises(CurationLedgerError, match="does not match Zenodo record 1188976") as error:
+        _build_ravdess(root, output, ledger)
+
+    assert isinstance(error.value.__cause__, OSError)
+    assert str(error.value.__cause__) in str(error.value)
+    assert str(odd) in str(error.value)
+    assert not output.exists() and not source_manifest_path(output).exists()
+
+
+@pytest.mark.parametrize("name", ["release [fresh]", "glob*root?"])
+def test_ravdess_strategy_reads_a_root_with_glob_characters_literally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    root = tmp_path / name
+    ledger, tree = _ravdess_tree(root)
+    _write_wav(tmp_path / "globXXrootY" / "Actor_01" / "03-01-04-01-01-02-01.wav", 7)
+    monkeypatch.setattr(ravdess, "RAVDESS_AUDIO_TREE_SHA1", tree)
+    monkeypatch.setattr(strategies, "load_builtin_curation_ledger", lambda: ledger)
+    monkeypatch.setattr(dp, "upsert_dataset_registry_entry", lambda **_kwargs: None)
+    manifest = tmp_path / "manifests" / "ravdess.jsonl"
+
+    dp.prepare_dataset_manifest(
+        settings=cast(
+            AppConfig,
+            SimpleNamespace(
+                dataset=SimpleNamespace(subfolder_prefix="Actor_*", extension="*.wav"),
+                emotions={"03": "happy", "04": "sad"},
+                data_loader=SimpleNamespace(max_failed_file_ratio=0.5),
+                default_language="en",
+            ),
+        ),
+        dataset_id="ravdess",
+        dataset_root=root,
+        ontology=_ontology(),
+        manifest_path=manifest,
+    )
+
+    rows = load_manifest_jsonl(source_manifest_path(manifest), ontology=_ontology(), base_dir=root)
+    assert len(rows) == 14
+    assert all(row.audio_path.parent.parent == root for row in rows)
 
 
 def test_ravdess_curated_build_without_audio_files_writes_nothing(tmp_path: Path) -> None:
