@@ -13,6 +13,8 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -24,16 +26,16 @@ from tests.suites.unit.analysis._contract import (
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 
+import ser._internal.analysis.analyzer as analyzer_module
 import ser._internal.analysis.worker as worker_module
 from ser._internal.analysis.pipeline import analysis_deadline_s
 from ser.api import AnalysisConfig, UtteranceAnalyzer, UtteranceRecord
 
-# How long a call may take before the test fails, not how long it should take. Timing to
-# the deadline is pinned with an injected clock in test_worker_gates.py.
+# How long a call may take before the test fails, not how long it should take.
 _FAILURE_BOUND_S = 30.0
 
 
-def _bounded(call: Callable[[], UtteranceRecord]) -> UtteranceRecord:
+def _started(call: Callable[[], UtteranceRecord]) -> Future[UtteranceRecord]:
     outcome: Future[UtteranceRecord] = Future()
 
     def run() -> None:
@@ -43,7 +45,34 @@ def _bounded(call: Callable[[], UtteranceRecord]) -> UtteranceRecord:
             outcome.set_exception(error)
 
     threading.Thread(target=run, daemon=True).start()
-    return outcome.result(timeout=_FAILURE_BOUND_S)
+    return outcome
+
+
+def _bounded(call: Callable[[], UtteranceRecord]) -> UtteranceRecord:
+    return _started(call).result(timeout=_FAILURE_BOUND_S)
+
+
+class _SteppedClock:
+    """Real time, or frozen and moved only by the test; never goes back."""
+
+    def __init__(self) -> None:
+        self._frozen: float | None = None
+        self._floor = 0.0
+
+    def __call__(self) -> float:
+        if self._frozen is not None:
+            return self._frozen
+        return max(time.monotonic(), self._floor)
+
+    def freeze(self) -> None:
+        self._frozen = self()
+
+    def step_to(self, at: float) -> None:
+        self._frozen = at
+
+    def thaw(self) -> None:
+        self._floor = self()
+        self._frozen = None
 
 
 def _analyse(analyzer: UtteranceAnalyzer, samples: NDArray[np.float32]) -> UtteranceRecord:
@@ -96,6 +125,23 @@ def test_both_deadline_branches_allow_work_within_them(
 def test_a_hung_backend_times_out_on_time_and_the_worker_comes_back(
     tmp_path: Path, spies: Counter[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clock = _SteppedClock()
+    supervisors: list[worker_module.WorkerSupervisor] = []
+    supervisor = worker_module.WorkerSupervisor
+
+    def supervise(*args: Any) -> worker_module.WorkerSupervisor:
+        made = supervisor(*args, clock=clock, clock_ns=lambda: round(clock() * 1_000_000_000))
+        supervisors.append(made)
+        return made
+
+    monkeypatch.setattr(worker_module, "WorkerSupervisor", supervise)
+    monkeypatch.setattr(analyzer_module, "time", SimpleNamespace(monotonic=clock))
+    # Priority is not under test; at nice 19, busy work beside the suite starves the worker.
+    config = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.5, worker_nice=0)
+    script = {"hang_if_duration_at_least_s": 0.9, "outlast_job_alarm": True}
+    analyzer = load_artifact(write_artifact(tmp_path / "model.ser", script=script), config)
+    (runner,) = supervisors
+
     released = threading.Event()
     evictions = 0
     stop = worker_module.AnalysisWorker.stop
@@ -108,17 +154,31 @@ def test_a_hung_backend_times_out_on_time_and_the_worker_comes_back(
         stop(self, graceful=graceful)
 
     monkeypatch.setattr(worker_module.AnalysisWorker, "stop", stop_once_released)
-    # Priority is not under test; at nice 19, busy work beside the suite starves the worker.
-    config = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.5, worker_nice=0)
-    path = write_artifact(tmp_path / "model.ser", script={"hang_if_duration_at_least_s": 0.9})
-    analyzer = load_artifact(path, config)
 
+    def expire_on_the_clock(
+        samples: NDArray[np.float32], placed: Callable[[], bool]
+    ) -> UtteranceRecord:
+        """Calls with the clock frozen and, once ``placed`` holds, moves it to the deadline."""
+        entry = clock()
+        outcome = _started(lambda: _analyse(analyzer, samples))
+        with runner._condition:
+            assert runner._condition.wait_for(placed, _FAILURE_BOUND_S)
+            clock.step_to(entry + 1.0)
+            runner._condition.notify_all()
+        return outcome.result(timeout=_FAILURE_BOUND_S)
+
+    clock.freeze()
     try:
-        hung = _bounded(lambda: _analyse(analyzer, tone(1.0)))
+        hung = expire_on_the_clock(tone(1.0), lambda: runner._active is not None)
+        with runner._condition:
+            assert runner._condition.wait_for(
+                lambda: runner._state == "restarting", _FAILURE_BOUND_S
+            )
         # The eviction cannot finish yet, so this call can only end at its own deadline.
-        waiting = _bounded(lambda: _analyse(analyzer, tone(0.5)))
+        waiting = expire_on_the_clock(tone(0.5), lambda: bool(runner._queued))
     finally:
         released.set()
+        clock.thaw()
     recovered = _until_settled(analyzer, tone(0.5), config)
 
     assert hung["status"] == "timeout"
