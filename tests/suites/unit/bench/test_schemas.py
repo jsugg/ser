@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.contracts import SchemaId
 from ser._internal.bench.schemas import (
@@ -31,7 +30,6 @@ VALID = sorted(EXAMPLES.glob("*.valid*.json"))
 INVALID = sorted(EXAMPLES.glob("*.invalid*.json"))
 
 
-@PENDING
 @pytest.mark.parametrize("schema_id", sorted(SCHEMA_FILES))
 def test_each_schema_loads_with_its_id_and_has_both_examples(schema_id: SchemaId) -> None:
     schema = load_schema(schema_id)
@@ -42,13 +40,11 @@ def test_each_schema_loads_with_its_id_and_has_both_examples(schema_id: SchemaId
     assert any(p.name.startswith(f"{name}.invalid") for p in INVALID)
 
 
-@PENDING
 @pytest.mark.parametrize("example", VALID, ids=lambda p: p.name)
 def test_valid_examples_validate(example: Path) -> None:
     validate(_schema_id(example), json.loads(example.read_bytes()))
 
 
-@PENDING
 @pytest.mark.parametrize("example", INVALID, ids=lambda p: p.name)
 def test_invalid_examples_are_rejected(example: Path) -> None:
     with pytest.raises(SchemaValidationError) as caught:
@@ -71,7 +67,6 @@ def _newline_pointers(value: object, pointer: str = "") -> list[str]:
 TRAILING_NEWLINE = sorted(EXAMPLES.glob("*.invalid.*-trailing-newline.json"))
 
 
-@PENDING
 @pytest.mark.parametrize("example", TRAILING_NEWLINE, ids=lambda p: p.name)
 def test_an_identifier_or_digest_with_a_trailing_newline_is_rejected(example: Path) -> None:
     """Each is a valid example with one identifier or digest followed by LF, which
