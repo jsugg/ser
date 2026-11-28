@@ -141,8 +141,7 @@ def test_a_hung_backend_times_out_on_time_and_the_worker_comes_back(
     script = {"hang_if_duration_at_least_s": 0.9, "outlast_job_alarm": True}
     analyzer = load_artifact(write_artifact(tmp_path / "model.ser", script=script), config)
     (runner,) = supervisors
-
-    released = threading.Event()
+    released, evicting = threading.Event(), threading.Event()
     evictions = 0
     stop = worker_module.AnalysisWorker.stop
 
@@ -150,32 +149,45 @@ def test_a_hung_backend_times_out_on_time_and_the_worker_comes_back(
         nonlocal evictions
         if not graceful:
             evictions += 1
+            evicting.set()
         released.wait(2 * _FAILURE_BOUND_S)
         stop(self, graceful=graceful)
 
+    admitted = threading.Event()
+    submit = worker_module.AnalysisWorker.submit
+
+    def submit_admitted(self: worker_module.AnalysisWorker, job: Any) -> None:
+        admitted.set()
+        submit(self, job)
+
+    entered = threading.Event()
+    run = runner.run
+
+    def run_entered(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        return run(*args, **kwargs)
+
     monkeypatch.setattr(worker_module.AnalysisWorker, "stop", stop_once_released)
+    monkeypatch.setattr(worker_module.AnalysisWorker, "submit", submit_admitted)
+    monkeypatch.setattr(runner, "run", run_entered)
 
     def expire_on_the_clock(
-        samples: NDArray[np.float32], placed: Callable[[], bool]
+        samples: NDArray[np.float32], placed: threading.Event
     ) -> UtteranceRecord:
-        """Calls with the clock frozen and, once ``placed`` holds, moves it to the deadline."""
+        """Calls with the clock frozen and, once ``placed`` is set, moves it to the deadline."""
         entry = clock()
+        placed.clear()
         outcome = _started(lambda: _analyse(analyzer, samples))
-        with runner._condition:
-            assert runner._condition.wait_for(placed, _FAILURE_BOUND_S)
-            clock.step_to(entry + 1.0)
-            runner._condition.notify_all()
+        assert placed.wait(_FAILURE_BOUND_S)
+        clock.step_to(entry + 1.0)
         return outcome.result(timeout=_FAILURE_BOUND_S)
 
     clock.freeze()
     try:
-        hung = expire_on_the_clock(tone(1.0), lambda: runner._active is not None)
-        with runner._condition:
-            assert runner._condition.wait_for(
-                lambda: runner._state == "restarting", _FAILURE_BOUND_S
-            )
+        hung = expire_on_the_clock(tone(1.0), admitted)
+        assert evicting.wait(_FAILURE_BOUND_S)
         # The eviction cannot finish yet, so this call can only end at its own deadline.
-        waiting = expire_on_the_clock(tone(0.5), lambda: bool(runner._queued))
+        waiting = expire_on_the_clock(tone(0.5), entered)
     finally:
         released.set()
         clock.thaw()
