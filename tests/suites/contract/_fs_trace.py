@@ -143,7 +143,8 @@ def _parse(log_dir: Path, cwd: str) -> Trace:
         if ret < 0:
             continue
         if call == "chdir":
-            cwds[pid] = _absolute(_decode(re.match(_STRING, args)[1]), cwds[pid])
+            if target := re.match(_STRING, args):
+                cwds[pid] = _absolute(_decode(target[1]), cwds[pid])
             continue
         if call == "fchdir":
             if fd := _FD.match(args):
