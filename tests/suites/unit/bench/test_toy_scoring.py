@@ -128,7 +128,6 @@ def test_model_metrics_match_12_2_and_12_3() -> None:
             )
 
 
-@PENDING
 def test_model_metrics_print_as_the_protocol_decimals() -> None:
     assert [
         format_decimal(v) for v in (toy.UAR, toy.MACRO_F1, toy.ACCURACY, toy.ECE, toy.COVERAGE)
@@ -211,7 +210,6 @@ def test_seed_and_interpolation_points_of_12_5() -> None:
     assert interval([*values[:-1], None]) is None
 
 
-@PENDING
 def test_ledger_digest_of_12_6() -> None:
     data = serialise_split_ledger(toy.ledger_entries())  # type: ignore[arg-type]
     assert data.startswith(toy.FIRST_LEDGER_LINE.encode())
@@ -219,7 +217,6 @@ def test_ledger_digest_of_12_6() -> None:
     assert hashlib.sha256(data).hexdigest() == toy.LEDGER_SHA256
 
 
-@PENDING
 def test_generated_split_of_12_6_and_5_3() -> None:
     assert generated_split_order("toy", ["S1", "S2", "S3", "S4"]) == toy.SPLIT_ORDER
     for group, digest in toy.SPLIT_HASHES.items():
