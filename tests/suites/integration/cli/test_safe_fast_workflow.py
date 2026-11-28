@@ -24,7 +24,7 @@ from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
 from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models.artifact_envelope import build_model_artifact
-from ser._internal.models.artifact_safe import encode_model
+from ser._internal.models.artifact_safe import ReadingPolicy, encode_model
 from ser._internal.models.emotion_model import predict_emotions_detailed
 from ser._internal.models.fast_model import FastArtifactLoadError
 from ser._internal.repr import HandcraftedBackend
@@ -160,6 +160,7 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
         "canonical_conversion": True,
     }
     assert set(manifest["features"]["enabled"]) == {"mfcc", "chroma", "mel", "contrast", "tonnetz"}
+    assert manifest["required"] == []
     with UtteranceAnalyzer.load(
         profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
     ) as analyzer:
@@ -594,7 +595,7 @@ def test_an_unscorable_default_gives_way_only_to_a_single_candidate(
     )
     with caplog.at_level(logging.INFO):
         assert _predict(folder, sample) == {"happy"}
-    assert _discovered("ser_model_new.ser") in caplog.messages
+    assert _passed_over("ser_model_new.ser", _UNSCORABLE) in caplog.messages
 
 
 def test_two_unrelated_candidates_are_refused_and_listed(tmp_path: Path) -> None:
@@ -709,7 +710,235 @@ def test_a_discovered_model_is_announced_in_every_mode(
     assert str(folder) not in used.stderr
 
 
-def _convert(root: Path, legacy: Path, target: Path, audio: dict[str, object]) -> None:
+def _legacy_one_hot_bytes(winner: int) -> bytes:
+    labels = ["angry", "happy", "sad"] * 2
+    model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(np.random.default_rng(0).normal(size=(6, 193)), labels)
+    model.coefs_[-1][:] = 0.0
+    model.intercepts_[-1][:] = [1000.0 if index == winner else 0.0 for index in range(3)]
+    return pickle.dumps(build_model_artifact(model, 193, len(labels), labels))
+
+
+_NAMED_PICKLE_FAILURES = {
+    "will-not-unpickle": (b"sentinel content", "The legacy pickle could not be unpickled."),
+    "truncated": (None, "The legacy pickle could not be unpickled."),
+    "wrong-content": (
+        pickle.dumps({"sentinel": "content"}),
+        "The legacy pickle does not hold a fast model artifact.",
+    ),
+    "unreadable": (b"", "The model file could not be read."),
+}
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+@pytest.mark.parametrize("way", list(_NAMED_PICKLE_FAILURES))
+def test_a_named_pickle_that_cannot_be_loaded_is_refused_with_the_opt_in(
+    tmp_path: Path, way: str, worker: bool
+) -> None:
+    content, reason = _NAMED_PICKLE_FAILURES[way]
+    folder, sample = _discovery(tmp_path)
+    (folder / "ser_model.pkl").write_bytes(_legacy_one_hot_bytes(2))
+    (folder / "ser_model_backup.pkl").write_bytes(_legacy_one_hot_bytes(0))
+    named = folder / "mine.pkl"
+    named.write_bytes(content if content is not None else _legacy_one_hot_bytes(1)[:-40])
+    if way == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads any file")
+        named.write_bytes(_legacy_one_hot_bytes(1))
+        named.chmod(0)
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    try:
+        refused = _cli(
+            tmp_path,
+            *args,
+            "--allow-legacy-baseline",
+            use_worker=worker,
+            SER_MODEL_FILE_NAME="mine.pkl",
+        )
+    finally:
+        named.chmod(0o644)
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+    assert f"mine.pkl: {reason}" in refused.stderr
+    assert str(folder) not in refused.stderr
+    assert "sentinel" not in refused.stderr
+    for other in ("Angry", "Happy", "Sad", "ser_model.pkl", "ser_model_backup.pkl"):
+        assert other not in refused.stderr
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+def test_a_named_pickle_that_loads_is_scored_with_its_notice(tmp_path: Path, worker: bool) -> None:
+    folder, sample = _discovery(tmp_path)
+    (folder / "ser_model.pkl").write_bytes(_legacy_one_hot_bytes(2))
+    (folder / "mine.pkl").write_bytes(_legacy_one_hot_bytes(1))
+    args = (
+        "--file",
+        str(sample),
+        "--no-transcript",
+        "--preflight",
+        "off",
+        "--allow-legacy-baseline",
+    )
+    used = _cli(tmp_path, *args, use_worker=worker, SER_MODEL_FILE_NAME="mine.pkl")
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+    assert used.stderr.count(_WARNING) == 1
+
+
+def test_an_unnamed_pickle_still_gives_way_to_a_loadable_one(tmp_path: Path) -> None:
+    folder, sample = _discovery(tmp_path)
+    (folder / "ser_model.pkl").write_bytes(b"sentinel content")
+    (folder / "ser_model_backup.pkl").write_bytes(_legacy_one_hot_bytes(0))
+    args = (
+        "--file",
+        str(sample),
+        "--no-transcript",
+        "--preflight",
+        "off",
+        "--allow-legacy-baseline",
+    )
+    used = _cli(tmp_path, *args)
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Angry", "3.00s", "Angry"]
+
+
+def _passed_over(name: str, reason: str) -> str:
+    return f"{_discovered(name)} ser_model.ser was not used: {reason}"
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+def test_a_passed_over_default_is_named_with_its_reason(tmp_path: Path, worker: bool) -> None:
+    folder, sample = _discovery(
+        tmp_path, **{"ser_model.ser": (2, _NATIVE), "ser_model_new.ser": (1, _CANONICAL)}
+    )
+    args = (
+        "--file",
+        str(sample),
+        "--no-transcript",
+        "--preflight",
+        "off",
+        "--log-level",
+        "WARNING",
+    )
+    used = _cli(tmp_path, *args, use_worker=worker)
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+    assert used.stderr.count(_passed_over("ser_model_new.ser", _UNSCORABLE)) == 1
+    assert str(folder) not in used.stderr
+
+
+@pytest.mark.parametrize(
+    ("way", "reason"),
+    [
+        ("fails-verification", "The safe model digest does not match."),
+        ("not-safe-format", "The configured model does not use the safe model format."),
+    ],
+)
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+def test_a_default_that_fails_verification_is_refused_not_passed_over(
+    tmp_path: Path, way: str, reason: str, worker: bool
+) -> None:
+    folder, sample = _discovery(tmp_path, **{"ser_model_new.ser": (1, _CANONICAL)})
+    default = folder / "ser_model.ser"
+    if way == "fails-verification":
+        default.write_bytes(_one_hot_bytes(2, _CANONICAL)[:-1])
+    else:
+        default.write_bytes(b"sentinel content")
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    refused = _cli(tmp_path, *args, use_worker=worker)
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+    assert f"ser_model.ser: {reason}" in refused.stderr
+    assert "ser_model_new.ser" not in refused.stderr
+    assert "sentinel" not in refused.stderr
+
+
+_POLICY = {"confidence_floor": 0.5, "proven_language_set": {"id": "en-only", "languages": ["en"]}}
+
+
+def test_a_model_declaring_reading_policy_is_selected_and_converted_unchanged(
+    tmp_path: Path,
+) -> None:
+    folder, sample = _discovery(tmp_path)
+    (folder / "ser_model_policy.ser").write_bytes(
+        encode_model(
+            pickle.loads(_one_hot_pickle_model()),
+            model_id="one-hot-policy",
+            training_audio=_CANONICAL,
+            enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+            reading_policy=ReadingPolicy(0.5, "en-only", ("en",)),
+        )
+    )
+    shown = _cli(tmp_path, "models", "show", str(folder / "ser_model_policy.ser"))
+    assert shown.returncode == 0, shown.stderr
+    assert sorted(json.loads(shown.stdout)["manifest"]["required"]) == sorted(_POLICY)
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    for worker in (False, True):
+        discovered = _cli(tmp_path, *args, use_worker=worker)
+        assert discovered.returncode == 0, discovered.stderr
+        assert discovered.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+        assert discovered.stderr.count(_discovered("ser_model_policy.ser")) == 1
+        named = _cli(tmp_path, *args, use_worker=worker, SER_MODEL_FILE_NAME="ser_model_policy.ser")
+        assert named.returncode == 0, named.stderr
+        assert named.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+
+    root = tmp_path / "convert"
+    root.mkdir()
+    sample = _generated_corpus(root)
+    models = root / "models"
+    models.mkdir()
+    flags = reload_settings().feature_flags
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=42)
+    model.fit(np.random.default_rng(42).normal(size=(12, 193)), ["happy", "sad"] * 6)
+    legacy = models / "ser_model.pkl"
+    legacy.write_bytes(
+        pickle.dumps(
+            build_model_artifact(
+                model, 193, 12, ["happy", "sad"] * 6, model_revision=fast_feature_contract(flags)
+            )
+        )
+    )
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    advised = _cli(root, *args, "--allow-legacy-baseline")
+    assert advised.returncode == 2
+    assert f"{_CONVERT}ser_model.ser`." in advised.stderr
+    _convert(
+        root,
+        legacy,
+        models / "ser_model.ser",
+        {"sample_rate_hz": 16_000, "channels": 1, "canonical_conversion": True},
+        _POLICY,
+    )
+    shown = _cli(root, "models", "show", str(models / "ser_model.ser"))
+    manifest = json.loads(shown.stdout)["manifest"]
+    assert sorted(manifest["required"]) == sorted(_POLICY)
+    for worker in (False, True):
+        converted = _cli(root, *args, use_worker=worker)
+        assert converted.returncode == 0, converted.stderr
+        assert converted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
+        assert _WARNING not in converted.stderr
+
+
+def _one_hot_pickle_model() -> bytes:
+    model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(np.random.default_rng(0).normal(size=(6, 193)), ["angry", "happy", "sad"] * 2)
+    model.coefs_[-1][:] = 0.0
+    model.intercepts_[-1][:] = [0.0, 1000.0, 0.0]
+    return pickle.dumps(model)
+
+
+def _convert(
+    root: Path,
+    legacy: Path,
+    target: Path,
+    audio: dict[str, object],
+    policy: dict[str, object] | None = None,
+) -> None:
     provenance = root / "provenance.json"
     provenance.write_text(
         json.dumps(
@@ -723,6 +952,7 @@ def _convert(root: Path, legacy: Path, target: Path, audio: dict[str, object]) -
                     }
                 ],
                 "training_audio": audio,
+                **(policy or {}),
             }
         )
     )

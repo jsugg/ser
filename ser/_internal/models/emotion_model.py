@@ -105,6 +105,7 @@ def _resolve_model_for_loading(
     settings: AppConfig,
     *,
     require_legacy_opt_in: bool = False,
+    named_model_file: bool = False,
 ) -> ResolveModelFn:
     """Builds the settings-aware model resolver for artifact loading."""
     return _model_loading_entrypoints.resolve_model_for_loading_from_public_boundary(
@@ -114,6 +115,7 @@ def _resolve_model_for_loading(
         load_pickle_model_fn=_training_support.load_pickle_model,
         logger=logger,
         require_legacy_opt_in=require_legacy_opt_in,
+        named_model_file=named_model_file,
     )
 
 
@@ -124,6 +126,7 @@ def load_model(
     expected_profile: str | None = None,
     expected_backend_model_id: str | None = None,
     require_legacy_opt_in: bool = False,
+    named_model_file: bool = False,
 ) -> LoadedModel:
     """Loads the serialized SER model from disk.
 
@@ -133,6 +136,7 @@ def load_model(
         expected_profile: Optional profile compatibility filter.
         expected_backend_model_id: Optional backend-model-id compatibility filter.
         require_legacy_opt_in: Refuse pickles unless the settings opt in (fast).
+        named_model_file: The user named the model file; load only that file.
 
     Returns:
         The loaded model plus expected feature-vector size.
@@ -146,9 +150,17 @@ def load_model(
         active_settings,
         settings_resolver=lambda: active_settings,
         resolve_model_factory=(
-            partial(_resolve_model_for_loading, require_legacy_opt_in=True)
-            if require_legacy_opt_in
-            else _resolve_model_for_loading
+            partial(
+                _resolve_model_for_loading,
+                require_legacy_opt_in=require_legacy_opt_in,
+                named_model_file=True,
+            )
+            if named_model_file
+            else (
+                partial(_resolve_model_for_loading, require_legacy_opt_in=True)
+                if require_legacy_opt_in
+                else _resolve_model_for_loading
+            )
         ),
         logger=logger,
         build_runtime_environment_plan_fn=build_runtime_environment_plan,
@@ -173,7 +185,9 @@ def predict_emotions_detailed(
         if loaded_model is not None
         else load_fast_model_for_prediction(
             active_settings,
-            load_legacy=lambda: load_model(settings=active_settings, require_legacy_opt_in=True),
+            load_legacy=lambda named: load_model(
+                settings=active_settings, require_legacy_opt_in=True, named_model_file=named
+            ),
         )
     )
     if isinstance(active_loaded_model, CanonicalFastModel):

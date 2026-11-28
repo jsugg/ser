@@ -333,10 +333,14 @@ def test_build_fast_predictor_checks_contract_and_loads_once(
     predict_calls: list[tuple[str, object | None]] = []
 
     def _fake_load_model(
-        *, settings: object | None = None, require_legacy_opt_in: bool = False
+        *,
+        settings: object | None = None,
+        require_legacy_opt_in: bool = False,
+        named_model_file: bool = False,
     ) -> object:
         del settings
         assert require_legacy_opt_in
+        assert named_model_file
         loaded_calls.append(loaded_model)
         return loaded_model
 

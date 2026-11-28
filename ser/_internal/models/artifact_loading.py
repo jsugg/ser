@@ -200,6 +200,10 @@ def report_sklearn_version_mismatch(
     )
 
 
+class LegacyPickleUnpicklingError(ValueError):
+    """The bytes of a legacy pickle could not be unpickled."""
+
+
 def load_pickle_model_artifact(
     *,
     candidate_path: Path,
@@ -211,7 +215,14 @@ def load_pickle_model_artifact(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with candidate_path.open("rb") as model_fh:
-            payload = pickle.load(model_fh)
+            try:
+                payload = pickle.load(model_fh)
+            except MemoryError:
+                raise
+            except Exception as err:
+                raise LegacyPickleUnpicklingError(
+                    "The legacy pickle could not be unpickled."
+                ) from err
     report_sklearn_version_mismatch(candidate_path, caught, logger=logger or _LOGGER)
     return deserialize_payload(payload)
 
@@ -239,11 +250,15 @@ def model_load_candidates(
     secure_model_file: Path,
     model_file: Path,
     candidate_factory: Callable[[Path, ArtifactFormat], ModelCandidateT],
+    named_model_file: bool = False,
 ) -> tuple[ModelCandidateT, ...]:
     """Returns model artifacts in preferred load order from primary storage.
 
     A configured ``.ser`` file is a safe model and is never a pickle candidate.
+    A model file the user named is the only candidate, so it never gives way.
     """
+    if named_model_file:
+        return (candidate_factory(model_file, "pickle"),)
     discovered_primary = discover_model_candidates(
         folder,
         candidate_factory=candidate_factory,
@@ -281,6 +296,7 @@ def resolve_model_for_loading_from_settings(
     expected_backend_id: str | None = None,
     expected_profile: str | None = None,
     expected_backend_model_id: str | None = None,
+    named_model_file: bool = False,
 ) -> tuple[ModelCandidateT, LoadedModelT]:
     """Resolves one compatible model artifact using settings-derived paths."""
     candidates = model_load_candidates(
@@ -288,6 +304,7 @@ def resolve_model_for_loading_from_settings(
         secure_model_file=secure_model_file,
         model_file=model_file,
         candidate_factory=candidate_factory,
+        named_model_file=named_model_file,
     )
 
     def load_secure_model(candidate: ModelCandidateT) -> LoadedModelT:

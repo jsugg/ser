@@ -538,7 +538,9 @@ def _build_fast_predictor(
     )
     loaded_model = load_fast_model_for_prediction(
         artifact_settings,
-        load_legacy=lambda: load_model(settings=artifact_settings, require_legacy_opt_in=True),
+        load_legacy=lambda named: load_model(
+            settings=artifact_settings, require_legacy_opt_in=True, named_model_file=named
+        ),
     )
 
     def _predict(audio_path: str) -> Sequence[SegmentLike]:
