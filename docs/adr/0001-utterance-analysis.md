@@ -166,6 +166,42 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   owns its process. `BackendLoadRequest.max_threads` is `None` inline, and a loader then leaves thread
   settings alone.
 
+**Rule: start-up and the compile cache**
+
+- **Warm-up.** Both modes warm the backend up at `load`, before it returns. The first `analyze`
+  then compiles nothing and imports nothing. In both modes `worker_start_timeout_s` bounds the
+  load plus the warm-up; inline, a warm-up that fails or overruns closes the backend, and `load`
+  raises `AnalysisModelLoadError`.
+- **Where the worker caches compiled code.** The fast backend's feature code is compiled by numba
+  on first use, and numba caches the result on disk. Before loading the backend, the worker
+  tries these locations in order and uses the first one where it can create a directory and a file:
+  1. the caller's `NUMBA_CACHE_DIR`, if set;
+  2. `ser/numba` under the user cache directory (`$XDG_CACHE_HOME` or `~/.cache` on Linux,
+     `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows).
+
+  It sets `NUMBA_CACHE_DIR` in its own environment to that location, so numba writes nowhere
+  else; in particular it never writes into the installed packages' `__pycache__`.
+- **When neither is writable**, the worker turns numba's cache off: numba has no setting for
+  this, so the worker makes every cache numba creates its `NullCache`, which neither reads nor
+  writes. The worker still becomes ready, writes nothing, and compiles everything on each start.
+- **Measured cost** (fast backend, 1 s clip, median of three on a shared 16-core Linux machine
+  with load average 15–30; measured once, not a test):
+
+  | Mode | Cache | `load` returns | 1st `analyze` | 10th `analyze` |
+  |---|---|---|---|---|
+  | worker | empty, writable | 39 s | 0.28 s | 0.21 s |
+  | worker | filled | 6.8 s | 0.27 s | 0.28 s |
+  | worker | none writable | 33 s, on every start | 0.26 s | 0.24 s |
+  | inline | empty, writable | 41 s | 0.25 s | 0.22 s |
+  | inline | filled | 3.5 s | 0.24 s | 0.25 s |
+
+  A start without a writable cache costs about as much as a first start with one, every time.
+  The default `worker_start_timeout_s` of 60 s covers it on this machine, with less margin when it
+  is loaded.
+- **Inline** uses the caller's numba settings and default cache locations, per the rule above. If
+  numba has nowhere to write there, the failure now surfaces at `load` as
+  `AnalysisModelLoadError`, not in the first `analyze`.
+
 **Reason**
 
 - Section 2.2 makes the deadline part of the contract, and U9 says nothing hangs past it.
@@ -588,7 +624,8 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files.
+  files. The one exception is numba's compile cache at `load`, in the location D3 states; `analyze`
+  writes nothing.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.
@@ -616,7 +653,22 @@ restart is the one event an operator needs to see.
 - `test_logging_and_warnings_are_left_alone`
 - `test_results_are_deterministic`
 
+**Tests (`test_analyzer_startup.py`)**
+
+Each case runs a fresh interpreter with its own home, working, temporary and cache directories, so
+nothing is compiled beforehand. An audit hook in that interpreter (and in the worker it spawns)
+records every write, and refuses those outside the case's allowed directories.
+
+- `test_a_worker_is_ready_when_no_cache_location_is_writable`
+- `test_a_worker_falls_back_to_the_analyser_cache_when_the_caller_cache_is_read_only`
+- `test_inline_warms_up_at_load_so_the_first_analysis_compiles_and_writes_nothing`: no compile
+  event and no new import in the 1st or 10th call; no write after `load`
+
 **Gaps**
+
+The audit hook sees writes made through Python only. Each startup case also lists its own
+directories at the end, which catches a write there by any means, but not one elsewhere. The
+semaphore that multiprocessing creates in `/dev/shm` is not covered.
 
 Memory growth of under 5% across many calls is measured by the C7 harness, not here. The audit hook sees
 only the parent. The worker's load count, I/O, network and logs are acceptance items (below).

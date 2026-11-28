@@ -97,12 +97,27 @@ def _open_model(
 
 
 class _InlineSession:
-    def __init__(self, request: backend.BackendLoadRequest, loader: backend.BackendLoader) -> None:
+    def __init__(
+        self,
+        request: backend.BackendLoadRequest,
+        loader: backend.BackendLoader,
+        start_timeout_s: float,
+    ) -> None:
+        deadline = time.monotonic() + start_timeout_s
         try:
             self._backend = loader(request)
         except MemoryError:
             raise
         except Exception:
+            raise AnalysisModelLoadError("The analysis backend could not start.") from None
+        try:
+            warm_up = getattr(self._backend, "warm_up", None)
+            if callable(warm_up):
+                warm_up(deadline_monotonic_s=deadline)
+        except BaseException as error:
+            self._backend.close()
+            if isinstance(error, MemoryError) or not isinstance(error, Exception):
+                raise
             raise AnalysisModelLoadError("The analysis backend could not start.") from None
         self._labels = request.manifest.identity.labels
         self._condition = Condition()
@@ -311,7 +326,9 @@ class UtteranceAnalyzer:
         )
         worker_runner: worker.WorkerSupervisor | None = None
         if config.isolation == "inline":
-            runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(request, loader)
+            runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(
+                request, loader, config.worker_start_timeout_s
+            )
         else:
             worker_runner = worker.WorkerSupervisor(
                 request,

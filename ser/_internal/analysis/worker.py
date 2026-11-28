@@ -15,6 +15,7 @@ import multiprocessing as mp
 import os
 import signal
 import sys
+import tempfile
 import time
 from collections import deque
 from collections.abc import Callable
@@ -134,6 +135,7 @@ def _worker_main(
             "ZE_AFFINITY_MASK",
         ):
             os.environ[key] = ""
+        _place_compile_cache()
         if hasattr(os, "nice"):
             current_nice = os.nice(0)
             os.nice(max(0, settings.nice - current_nice))
@@ -157,6 +159,36 @@ def _worker_main(
         _LOGGER.debug("Analysis worker ended before completing its operation.")
     finally:
         connection.close()
+
+
+def _place_compile_cache() -> None:
+    """Points numba's compile cache at the first writable location, or turns it off.
+
+    Tried in order: the caller's ``NUMBA_CACHE_DIR``, then ``<user cache>/ser/numba``.
+    Numba reads its configuration when first imported, which in the worker is later,
+    inside the loader. With neither writable, every cache numba creates is its own
+    null cache, so nothing is written and each start compiles from scratch.
+    """
+    from ser._internal.config.schema import _default_cache_root
+
+    candidates = [os.environ.get("NUMBA_CACHE_DIR", ""), str(_default_cache_root() / "numba")]
+    for candidate in filter(None, candidates):
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            tempfile.TemporaryFile(dir=candidate).close()
+        except (OSError, ValueError):
+            continue
+        os.environ["NUMBA_CACHE_DIR"] = candidate
+        break
+    else:
+        os.environ.pop("NUMBA_CACHE_DIR", None)
+        from numba.core import caching
+
+        caching.Cache.__new__ = lambda cls, *args, **kwargs: caching.NullCache()
+    if "numba" in sys.modules:
+        from numba.core import config
+
+        config.reload_config()
 
 
 def _run_work(
