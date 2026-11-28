@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from tests.suites.unit.bench import _runs
@@ -11,10 +13,14 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.audit import run_audit
-from ser._internal.bench.bundle import load_bundle
+from ser._internal.bench.bundle import LoadedBundle, load_bundle
+from ser._internal.bench.contracts import BundleManifest
 from ser._internal.bench.errors import ModelCardError
 from ser._internal.bench.provenance import (
+    LoadedModelCard,
+    ProvenanceAssessment,
     assess_provenance,
+    check_against_bundle,
     check_against_manifest,
     derive_comparator_card,
     effective_level,
@@ -55,6 +61,33 @@ def test_a_changed_inventory_is_refused(tmp_path: Path) -> None:
     _expect("model_card_invalid", path)
 
 
+def _staged(tmp_path: Path, card_name: str, inventory_stage: str) -> Path:
+    return _runs.write_model(
+        tmp_path,
+        "synth-candidate",
+        stages=[{"all_rows_known": True, "name": card_name, "source_collections": ["synth-x"]}],
+        inventory=[
+            {
+                "audio_sha256": None,
+                "sample_id": "synth-alpha:s01/take-1.wav",
+                "stage": inventory_stage,
+            }
+        ],
+    )
+
+
+@PENDING
+def test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule(tmp_path: Path) -> None:
+    for index, (card_name, inventory_stage) in enumerate(
+        [("fit\n", "fit\n"), ("fit", "fit\n"), ("fit\n", "fit")]
+    ):
+        _expect("model_card_invalid", _staged(tmp_path / str(index), card_name, inventory_stage))
+    for name in ("fit\nfine", " fit", "étape"):
+        card = load_model_card(_staged(tmp_path / f"ok-{len(name)}{name[0]!r}", name, name))
+        assert card.card["provenance"]["stages"][0]["name"] == name
+        assert card.inventory is not None and card.inventory[0]["stage"] == name
+
+
 @PENDING
 def test_a_verified_claim_gets_only_the_level_its_evidence_supports(tmp_path: Path) -> None:
     with_list = load_model_card(
@@ -93,8 +126,12 @@ def test_known_rows_in_a_test_partition_set_test_overlap(tmp_path: Path) -> None
             "stage": "calibrate",
         },
     ]
+    stages = [
+        {"all_rows_known": True, "name": name, "source_collections": ["synth-external"]}
+        for name in ("calibrate", "fit")
+    ]
     card = load_model_card(
-        _runs.write_model(tmp_path / "m", "synth-candidate", inventory=inventory)
+        _runs.write_model(tmp_path / "m", "synth-candidate", inventory=inventory, stages=stages)
     )
     assessment = assess_provenance(card, load_bundle(written.root))
     assert assessment.level == "declared"
@@ -201,7 +238,7 @@ def test_an_inventory_id_absent_from_the_bundle_never_verifies_separation(
     )
     assessment = assess_provenance(loaded, load_bundle(written.root))
     assert assessment.separation_unverified == frozenset({"synth-gamma"})
-    assert assessment.test_overlap == frozenset()
+    assert assessment.test_overlap == frozenset({"synth-alpha"})
     assert assessment.level == "declared"
 
 
@@ -242,10 +279,9 @@ def test_naming_a_test_speaker_node_sets_test_overlap(tmp_path: Path) -> None:
     )
 
 
-@PENDING
-def test_training_on_a_training_only_dataset_that_may_share_sets_overlap_unverified(
-    tmp_path: Path,
-) -> None:
+def _may_share_bundle(tmp_path: Path) -> LoadedBundle:
+    """``synth-epsilon`` is training-only and its card may share speakers with
+    ``synth-alpha``."""
     spec = synth.training_only_spec()
     spec.datasets = [
         (
@@ -267,11 +303,37 @@ def test_training_on_a_training_only_dataset_that_may_share_sets_overlap_unverif
             "status": "unresolved",
         }
     )
-    written = synth.write_bundle(spec, tmp_path / "bundle")
+    return load_bundle(synth.write_bundle(spec, tmp_path / "bundle").root)
+
+
+@PENDING
+def test_training_on_a_training_only_dataset_of_unknown_revision_flags_every_test_dataset(
+    tmp_path: Path,
+) -> None:
+    """Named without its revision, the bundle's card need not describe the copy the
+    model trained on, so its ``may_share`` rules nothing out (protocol 6.1)."""
+    bundle = _may_share_bundle(tmp_path)
     card = load_model_card(
         _runs.write_model(tmp_path / "m", "synth-candidate", named=["synth-epsilon"])
     )
-    assessment = assess_provenance(card, load_bundle(written.root))
+    assessment = assess_provenance(card, bundle)
+    assert assessment.overlap_unverified == frozenset({"synth-alpha", "synth-beta"})
+    assert "overlap_unverified" in assessment.result_flags("synth-alpha")
+    assert "overlap_unverified" in assessment.result_flags("synth-beta")
+
+
+@PENDING
+def test_training_on_the_held_revision_of_a_dataset_that_may_share_flags_only_that_dataset(
+    tmp_path: Path,
+) -> None:
+    bundle = _may_share_bundle(tmp_path)
+    card = load_model_card(
+        _runs.write_model(tmp_path / "m", "synth-candidate", named=["synth-epsilon"])
+    )
+    held = bundle.cards["synth-epsilon"]["revision"]
+    assessment = assess_provenance(
+        card, bundle, trained_revisions={"synth-epsilon": frozenset({held})}
+    )
     assert assessment.overlap_unverified == frozenset({"synth-alpha"})
     assert "overlap_unverified" in assessment.result_flags("synth-alpha")
     assert assessment.result_flags("synth-beta") == ("provenance_declared",)
@@ -369,7 +431,6 @@ def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
     }
 
 
-@PENDING
 def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
     with pytest.raises(ModelCardError) as caught:
         derive_comparator_card(
@@ -399,3 +460,323 @@ def test_a_label_set_alias_that_is_not_the_labels_digest_is_refused(tmp_path: Pa
     card["label_set"]["id"] = "labels-" + "0" * 64 + "-4-v1"
     path.write_bytes(synth.dumps_document(card))
     _expect("model_card_invalid", path)
+
+
+def _loaded(card: dict[str, object]) -> LoadedModelCard:
+    return LoadedModelCard(card, b"", "", Path("x.ser"), None, None, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("level", "publisher_list", "effective"),
+    [
+        ("verified", True, "declared"),
+        ("verified", False, "unknown"),
+        ("declared", True, "declared"),
+        ("declared", False, "unknown"),
+        ("unknown", True, "unknown"),
+    ],
+)
+def test_the_effective_level_follows_the_evidence(
+    level: str, publisher_list: bool, effective: str
+) -> None:
+    card = _runs.model_card("synth-a", b"a", level=level, publisher_list=publisher_list)
+    assert effective_level(card) == effective  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("field", "change"),
+    [
+        ("artifact.sha256", {"model_sha256": "0" * 64}),
+        ("artifact.profile", {"profile": "medium"}),
+        ("model_id", {"model_id": "baseline:other"}),
+        ("label_set.public_id", {"label_set_id": "synth-4-v1"}),
+        ("label_set.labels", {"labels": tuple(reversed(LEGACY_LABELS))}),
+        ("artifact.allow_legacy_baseline", {"baseline": False}),
+    ],
+)
+def test_the_first_field_a_manifest_disagrees_on_is_named(
+    field: str, change: dict[str, object]
+) -> None:
+    card = _runs.model_card(
+        f"baseline:fast-handcrafted@{LEGACY_SHA}",
+        _runs.artifact_bytes("synth-fast"),
+        profile="fast",
+        labels=LEGACY_LABELS,
+    )
+    card["label_set"]["public_id"] = LEGACY_LABEL_SET
+    check_against_manifest(_loaded(card), _legacy_manifest())
+    baseline = change.pop("baseline", True)
+    identity = _legacy_manifest().identity
+    fields = {
+        "profile": identity.profile,
+        "model_id": identity.model_id,
+        "model_sha256": identity.model_sha256,
+        "label_set_id": identity.label_set_id,
+        "labels": identity.labels,
+        **change,
+    }
+    manifest = _legacy_manifest(identity=ModelIdentity(**fields), baseline=baseline)  # type: ignore[arg-type]
+    with pytest.raises(ModelCardError) as caught:
+        check_against_manifest(_loaded(card), manifest)
+    assert (caught.value.code, str(caught.value)) == ("model_mismatch", field)
+
+
+def test_result_flags_are_in_code_point_order() -> None:
+    every = frozenset({"synth-alpha"})
+    assessment = ProvenanceAssessment("unknown", every, every, every)
+    assert assessment.result_flags("synth-alpha") == (
+        "overlap_unverified",
+        "provenance_unknown",
+        "separation_unverified",
+        "test_overlap",
+    )
+    assert ProvenanceAssessment("verified", every, every, every).result_flags("synth-beta") == ()
+
+
+def test_a_card_label_set_named_by_the_bundle_must_carry_its_labels() -> None:
+    label_sets = {"synth-4-v1": sorted(synth.SYNTH_LABELS)}
+    bundle = LoadedBundle(
+        Path("b"),
+        cast(BundleManifest, {"label_sets": label_sets}),
+        "",
+        (),
+        (),
+        (),
+        {},
+        {},
+        "",
+        "",
+        {},
+    )
+    check_against_bundle(_loaded(_runs.model_card("synth-a", b"a")), bundle)
+    with pytest.raises(ModelCardError) as caught:
+        check_against_bundle(
+            _loaded(_runs.model_card("synth-c", b"c", labels=synth.SYNTH_LABELS[:3])), bundle
+        )
+    assert caught.value.code == "model_card_invalid"
+
+
+def _label_bundle() -> LoadedBundle:
+    label_sets = {"synth-4-v1": sorted(synth.SYNTH_LABELS)}
+    return _bundle(manifest={"label_sets": label_sets})
+
+
+def _alias(labels: list[str]) -> str:
+    digest = synth.sha256_hex(json.dumps(sorted(labels), separators=(",", ":")).encode())
+    return f"labels-{digest}-{len(labels)}-v1"
+
+
+THREE_LABELS = sorted(synth.SYNTH_LABELS[:3])
+
+
+@pytest.mark.parametrize(
+    ("label_set_id", "labels", "accepted"),
+    [
+        (_alias(THREE_LABELS), THREE_LABELS, True),
+        ("other-3-v1", THREE_LABELS, False),
+        ("other-4-v1", list(synth.SYNTH_LABELS), False),
+        (_alias(list(synth.SYNTH_LABELS)), list(synth.SYNTH_LABELS), False),
+    ],
+    ids=[
+        "alias-of-labels-the-bundle-lacks",
+        "unknown-id",
+        "unknown-id-of-bundle-labels",
+        "alias-of-bundle-labels",
+    ],
+)
+def test_a_label_set_id_outside_the_bundle_is_only_the_alias_of_labels_it_lacks(
+    label_set_id: str, labels: list[str], accepted: bool
+) -> None:
+    card = _loaded(_runs.model_card("synth-a", b"a", label_set_id=label_set_id, labels=labels))
+    if accepted:
+        check_against_bundle(card, _label_bundle())
+        return
+    with pytest.raises(ModelCardError) as caught:
+        check_against_bundle(card, _label_bundle())
+    assert caught.value.code == "model_card_invalid"
+
+
+def _bundle(
+    *,
+    manifest: dict[str, Any] | None = None,
+    rows: Sequence[tuple[str, str, str, str | None]] = (),
+    cards: dict[str, dict[str, Any]] | None = None,
+) -> LoadedBundle:
+    """A loaded bundle given directly: ``rows`` are ``(dataset, name, split,
+    speaker_group)``, each a row of both ledgers with audio of its own."""
+    split_ledger: tuple[dict[str, Any], ...] = tuple(
+        {
+            "sample_id": f"{dataset}:{name}",
+            "dataset": dataset,
+            "split": split,
+            "speaker_group": group,
+            "audio_sha256": synth.sha256_hex(f"{dataset}:{name}".encode()),
+        }
+        for dataset, name, split, group in rows
+    )
+    identity_ledger: tuple[dict[str, Any], ...] = tuple(
+        {"kind": "row", "sample_id": entry["sample_id"], "nodes": []} for entry in split_ledger
+    )
+    return LoadedBundle(
+        Path("b"),
+        cast(BundleManifest, manifest or {}),
+        "",
+        (),
+        cast(Any, split_ledger),
+        cast(Any, identity_ledger),
+        cast(Any, cards or {}),
+        {},
+        "",
+        "",
+        {},
+    )
+
+
+def _dataset(dataset: str, role: str, speaker_identity: bool) -> dict[str, object]:
+    return {"id": dataset, "role": role, "speaker_identity": speaker_identity}
+
+
+HELD_REVISION = "sha256:" + "1" * 64
+
+
+def _dataset_card(collection: str) -> dict[str, object]:
+    return {"source_collections": [collection], "may_share": [], "revision": HELD_REVISION}
+
+
+def _assess(
+    card: dict[str, object],
+    bundle: LoadedBundle,
+    inventory: Sequence[Mapping[str, object]] | None = None,
+    trained_revisions: Mapping[str, frozenset[str]] | None = None,
+) -> ProvenanceAssessment:
+    loaded = LoadedModelCard(
+        card,  # type: ignore[arg-type]
+        b"",
+        "",
+        Path("x.ser"),
+        None if inventory is None else tuple(inventory),  # type: ignore[arg-type]
+        None if inventory is None else b"",
+        None if inventory is None else "",
+    )
+    if trained_revisions is None:
+        return assess_provenance(loaded, bundle)
+    return assess_provenance(loaded, bundle, trained_revisions=trained_revisions)
+
+
+def test_a_stage_drawing_on_a_test_datasets_collection_sets_test_overlap() -> None:
+    """Protocol 6.1: the card naming a test dataset's source collection is enough,
+    wherever in the card it names it."""
+    bundle = _bundle(
+        manifest={"datasets": [_dataset("synth-alpha", "train_dev_test", True)]},
+        rows=[("synth-alpha", "t", "test", "g")],
+        cards={"synth-alpha": _dataset_card("synth-alpha-studio")},
+    )
+    stages = [{"all_rows_known": True, "name": "fit", "source_collections": ["synth-alpha-studio"]}]
+    assessment = _assess(_runs.model_card("synth-m", b"m", stages=stages), bundle)
+    assert assessment.test_overlap == frozenset({"synth-alpha"})
+    assert "test_overlap" in assessment.result_flags("synth-alpha")
+
+
+def test_a_card_listing_no_stage_never_verifies_separation() -> None:
+    """An empty inventory and no stage lists no source and no training row: nothing is
+    shown separate, though no stage fails a check."""
+    bundle = _bundle(
+        manifest={"datasets": [_dataset("synth-gamma", "test_only", False)]},
+        rows=[("synth-gamma", "t", "test", None)],
+        cards={"synth-gamma": _dataset_card("synth-gamma-studio")},
+    )
+    card = _runs.model_card("synth-m", b"m")
+    card["provenance"]["stages"] = []
+    assert _assess(card, bundle, inventory=[]).separation_unverified == frozenset({"synth-gamma"})
+
+
+EPSILON_ROW = "synth-epsilon:m/001.wav"
+EPSILON_AUDIO = synth.sha256_hex(EPSILON_ROW.encode())
+OTHER_REVISION = "sha256:" + "2" * 64
+EVERY_TEST_DATASET = {"synth-alpha", "synth-beta"}
+
+
+@pytest.mark.parametrize(
+    ("named", "inventory", "all_rows_known", "revisions", "flagged"),
+    [
+        (["synth-epsilon"], None, True, None, EVERY_TEST_DATASET),
+        (["synth-epsilon"], "external", True, None, EVERY_TEST_DATASET),
+        ([], "bundle", False, None, EVERY_TEST_DATASET),
+        ([], "bundle", True, None, EVERY_TEST_DATASET),
+        (["synth-epsilon"], "bundle", True, None, EVERY_TEST_DATASET),
+        ([], "shared-audio", True, None, EVERY_TEST_DATASET),
+        ([], "shared-audio", True, frozenset(), EVERY_TEST_DATASET),
+        ([], "shared-audio", True, frozenset({OTHER_REVISION}), EVERY_TEST_DATASET),
+        ([], "shared-audio", True, frozenset({HELD_REVISION, OTHER_REVISION}), EVERY_TEST_DATASET),
+        ([], "shared-audio", True, frozenset({HELD_REVISION}), set()),
+        (["synth-epsilon"], None, True, frozenset({HELD_REVISION}), set()),
+    ],
+    ids=[
+        "named-only",
+        "named-beside-external-rows",
+        "rows-not-all-known",
+        "complete-bundle-rows",
+        "named-beside-complete-rows",
+        "shared-audio",
+        "no-revision-given",
+        "another-revision",
+        "held-and-another-revision",
+        "held-revision",
+        "named-held-revision",
+    ],
+)
+def test_a_training_only_card_rules_sharing_out_only_for_the_revision_the_bundle_holds(
+    named: list[str],
+    inventory: str | None,
+    all_rows_known: bool,
+    revisions: frozenset[str] | None,
+    flagged: set[str],
+) -> None:
+    """The bundle's card of a training-only dataset says it shares nothing. It speaks
+    only for the revision the bundle holds, so it clears ``overlap_unverified`` only
+    when explicit evidence gives every revision the model trained on and that revision
+    is the held one. A shared row or audio digest shows overlap with the dataset, never
+    which revision was used, and a complete inventory does not say it either (protocol
+    3, 6.1)."""
+    bundle = _bundle(
+        manifest={
+            "datasets": [
+                _dataset("synth-alpha", "train_dev_test", True),
+                _dataset("synth-beta", "test_only", True),
+                _dataset("synth-epsilon", "training_only", False),
+            ]
+        },
+        rows=[
+            ("synth-alpha", "t", "test", "a"),
+            ("synth-beta", "t", "test", "b"),
+            ("synth-epsilon", "m/001.wav", "train", None),
+        ],
+        cards={
+            "synth-alpha": _dataset_card("synth-alpha-studio"),
+            "synth-beta": _dataset_card("synth-beta-studio"),
+            "synth-epsilon": _dataset_card("synth-epsilon-studio"),
+        },
+    )
+    stages = [
+        {
+            "all_rows_known": all_rows_known,
+            "name": "fit",
+            "source_collections": ["synth-epsilon-studio"],
+        }
+    ]
+    card = _runs.model_card("synth-m", b"m", named=named, stages=stages)
+    entries = {
+        "bundle": [{"audio_sha256": None, "sample_id": EPSILON_ROW, "stage": "fit"}],
+        "external": [{"audio_sha256": "e" * 64, "sample_id": None, "stage": "fit"}],
+        "shared-audio": [
+            {"audio_sha256": EPSILON_AUDIO, "sample_id": None, "stage": "fit"},
+            {"audio_sha256": "e" * 64, "sample_id": None, "stage": "fit"},
+        ],
+    }
+    assessment = _assess(
+        card,
+        bundle,
+        inventory=None if inventory is None else entries[inventory],
+        trained_revisions=None if revisions is None else {"synth-epsilon": revisions},
+    )
+    assert assessment.overlap_unverified == frozenset(flagged)
