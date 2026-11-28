@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -518,18 +519,32 @@ class NotOnMain(Exception):
 ROOT_HELP_TITLE = "Speech Emotion Recognition Tool"
 
 
-def _help_text(*args: str) -> str:
-    """``ser ARGS --help``; any failure to print help fails the calling test."""
-    result = subprocess.run(
-        ser_command(*args, "--help"),
-        env=clean_environment(),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    command = " ".join(("ser", *args, "--help"))
-    assert result.returncode == 0, f"`{command}` exited {result.returncode}: {result.stderr[-500:]}"
-    return result.stdout
+@functools.cache
+def _help_texts(command: str) -> tuple[str, str]:
+    """``ser --help`` and ``ser COMMAND --help``, run side by side; any failure to print
+    help fails the calling test."""
+    started = [
+        subprocess.Popen(
+            ser_command(*args, "--help"),
+            env=clean_environment(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for args in ((), (command,))
+    ]
+    texts: list[str] = []
+    try:
+        for args, process in zip(((), (command,)), started, strict=True):
+            out, err = process.communicate(timeout=120)
+            shown = " ".join(("ser", *args, "--help"))
+            assert process.returncode == 0, f"`{shown}` exited {process.returncode}: {err[-500:]}"
+            texts.append(out)
+    finally:
+        for process in started:
+            process.kill()
+            process.wait()
+    return texts[0], texts[1]
 
 
 def require_subcommand(command: str, prerequisite: str) -> None:
@@ -540,10 +555,9 @@ def require_subcommand(command: str, prerequisite: str) -> None:
     parser and prints the root help. A command the root help lists whose own help is
     the root help is a broken dispatch, and fails.
     """
-    root = _help_text()
+    root, own = _help_texts(command)
     assert root.startswith("usage:") and ROOT_HELP_TITLE in root, "unrecognised `ser --help`"
     listed = f"ser {command} " in root
-    own = _help_text(command)
     if own == root:
         assert not listed, f"`ser {command}` is listed but its help is the root help"
         raise NotOnMain(f"`ser {command}` is not available: {prerequisite}")

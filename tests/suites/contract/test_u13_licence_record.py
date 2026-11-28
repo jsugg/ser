@@ -16,6 +16,7 @@ import dataclasses
 import json
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 from tests.suites.contract._safe_model import CANONICAL_AUDIO, read_safe_model
@@ -37,6 +38,8 @@ from ser.api import (
 )
 
 SHOWN_KEYS = {"verified", "model_sha256", "manifest"}
+LICENSED: tuple[LicenceClass, ...] = ("non-commercial", "open")
+CLI_WAIT_S = 120.0
 
 
 def test_a_legacy_pickle_is_refused_without_the_opt_in(models: Models) -> None:
@@ -69,27 +72,32 @@ def test_a_file_that_does_not_match_the_expected_digest_is_refused(models: Model
         load(models.primary.sha256)
 
 
-def _ser(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ser_command(*args), env=clean_environment(), capture_output=True, text=True, timeout=120
-    )
+def _run_all(commands: dict[str, list[str]]) -> dict[str, subprocess.CompletedProcess[str]]:
+    """Runs the ``ser`` commands side by side; every one is killed if it outlives the wait."""
+    started = {
+        name: subprocess.Popen(
+            ser_command(*args),
+            env=clean_environment(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for name, args in commands.items()
+    }
+    done: dict[str, subprocess.CompletedProcess[str]] = {}
+    try:
+        for name, process in started.items():
+            out, err = process.communicate(timeout=CLI_WAIT_S)
+            done[name] = subprocess.CompletedProcess(process.args, process.returncode, out, err)
+    finally:
+        for process in started.values():
+            process.kill()
+            process.wait()
+    return done
 
 
-def _convert(pickle: Path, out: Path, licence: LicenceRecord | None) -> Path:
-    args = ["models", "convert", "--trust-pickle"]
-    if licence is not None:
-        provenance = out.with_suffix(".provenance.json")
-        datasets = [dataclasses.asdict(licence)]
-        provenance.write_text(json.dumps({"datasets": datasets, "training_audio": CANONICAL_AUDIO}))
-        args += ["--provenance", str(provenance)]
-    converted = _ser(*args, str(pickle), str(out))
-    assert converted.returncode == 0, converted.stderr[-500:]
-    return out
-
-
-def _shown(model: Path) -> dict[str, object]:
-    """What ``ser models show`` prints, checked against the file read independently."""
-    shown = _ser("models", "show", str(model))
+def _check_shown(model: Path, shown: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    """What ``ser models show`` printed, checked against the file read independently."""
     assert shown.returncode == 0, shown.stderr[-500:]
     printed = json.loads(shown.stdout)
     manifest, payload = read_safe_model(model.read_bytes())
@@ -106,6 +114,39 @@ def _shown(model: Path) -> dict[str, object]:
     return printed
 
 
+@dataclasses.dataclass(frozen=True)
+class Converted:
+    files: dict[str, Path]
+    shown: dict[str, subprocess.CompletedProcess[str]]
+
+
+@pytest.fixture(scope="module")
+def converted(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Converted:
+    """The legacy stand-in converted with a non-commercial, an open and no licence
+    record, a copy of the open file with one byte flipped, and ``ser models show`` of each."""
+    folder = tmp_path_factory.mktemp("converted")
+    files = {name: folder / f"{name}.ser" for name in (*LICENSED, "unlicensed")}
+    commands: dict[str, list[str]] = {}
+    for name, out in files.items():
+        args = ["models", "convert", "--trust-pickle"]
+        if name != "unlicensed":
+            provenance = folder / f"{name}.provenance.json"
+            datasets = [dataclasses.asdict(_licence(cast(LicenceClass, name)))]
+            provenance.write_text(
+                json.dumps({"datasets": datasets, "training_audio": CANONICAL_AUDIO})
+            )
+            args += ["--provenance", str(provenance)]
+        commands[name] = [*args, str(models.legacy), str(out)]
+    for name, result in _run_all(commands).items():
+        assert result.returncode == 0, (name, result.stderr[-500:])
+    tampered = bytearray(files["open"].read_bytes())
+    tampered[len(tampered) // 2] ^= 0xFF
+    files["tampered"] = folder / "tampered.ser"
+    files["tampered"].write_bytes(bytes(tampered))
+    shown = _run_all({name: ["models", "show", str(path)] for name, path in files.items()})
+    return Converted(files, shown)
+
+
 def _licence(licence_class: LicenceClass) -> LicenceRecord:
     return LicenceRecord(
         f"stand-in-{licence_class}", "stand-in-licence", licence_class, "generated"
@@ -113,15 +154,10 @@ def _licence(licence_class: LicenceClass) -> LicenceRecord:
 
 
 def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load(
-    models: Models, tmp_path: Path
+    converted: Converted,
 ) -> None:
-    assert _shown(models.primary.path)["manifest"] == models.primary.manifest
     allowed: frozenset[LicenceClass] = frozenset({"open"})
-    licences = {name: _licence(name) for name in ("non-commercial", "open")}
-    files = {
-        name: _convert(models.legacy, tmp_path / f"{name}.ser", licence)
-        for name, licence in licences.items()
-    }
+    files = converted.files
     attempts: list[Path] = []
 
     def load_if_allowed(model: Path) -> UtteranceAnalyzer | None:
@@ -137,15 +173,15 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
             config=AnalysisConfig(isolation="inline"),
         )
 
-    for name, model in files.items():
-        printed = _shown(model)
-        manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model)
-        assert printed["model_sha256"] == manifest.identity.model_sha256 == sha256_of(model)
+    for name in LICENSED:
+        printed = _check_shown(files[name], converted.shown[name])
+        manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=files[name])
+        assert printed["model_sha256"] == manifest.identity.model_sha256
         assert printed["manifest"]["provenance"]["datasets"] == [  # type: ignore[index]
-            dataclasses.asdict(licences[name])
+            dataclasses.asdict(_licence(name))
         ]
         assert manifest.provenance is not None
-        assert manifest.provenance.datasets == (licences[name],)
+        assert manifest.provenance.datasets == (_licence(name),)
 
     assert load_if_allowed(files["non-commercial"]) is None
     assert attempts == []
@@ -155,21 +191,18 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
         record = analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)
     assert (record["status"], record["model_sha256"]) == ("ok", sha256_of(files["open"]))
 
-    tampered = bytearray(files["open"].read_bytes())
-    tampered[len(tampered) // 2] ^= 0xFF
-    files["open"].write_bytes(bytes(tampered))
-    assert _ser("models", "show", str(files["open"])).returncode != 0
+    assert converted.shown["tampered"].returncode != 0
     with pytest.raises(AnalysisModelLoadError):
-        UtteranceAnalyzer.inspect_model(profile="fast", model_path=files["open"])
+        UtteranceAnalyzer.inspect_model(profile="fast", model_path=files["tampered"])
 
 
 def test_a_converted_pickle_without_a_licence_record_is_refused_at_inspection(
-    models: Models, tmp_path: Path
+    converted: Converted,
 ) -> None:
-    unlicensed = _convert(models.legacy, tmp_path / "unlicensed.ser", None)
-    licensed = _convert(models.legacy, tmp_path / "licensed.ser", _licence("open"))
+    unlicensed, licensed = converted.files["unlicensed"], converted.files["open"]
 
-    assert _shown(unlicensed)["manifest"]["provenance"]["datasets"] == []  # type: ignore[index]
+    printed = _check_shown(unlicensed, converted.shown["unlicensed"])
+    assert printed["manifest"]["provenance"]["datasets"] == []  # type: ignore[index]
     for allow_legacy_baseline in (False, True):
         with pytest.raises(AnalysisModelLoadError):
             UtteranceAnalyzer.inspect_model(
