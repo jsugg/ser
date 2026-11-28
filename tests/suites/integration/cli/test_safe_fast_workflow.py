@@ -438,7 +438,9 @@ def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profil
     sample = _generated_corpus(tmp_path)
     (tmp_path / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
     offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
-    trained = _cli(tmp_path, "--train", "--profile", profile, "--preflight", "off", **offline)
+    trained = _cli(
+        tmp_path, "--train", "--profile", profile, "--preflight", "off", use_worker=False, **offline
+    )
     assert trained.returncode == 0, trained.stderr
     assert [path.suffix for path in (tmp_path / "models").glob("ser_model*")] == [".pkl"]
     isolation = f"SER_{profile.upper()}_PROCESS_ISOLATION"
@@ -452,6 +454,7 @@ def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profil
             "--no-transcript",
             "--preflight",
             "off",
+            use_worker=False,
             **{isolation: isolated, **offline},
         )
         assert predicted.returncode == 0, predicted.stderr

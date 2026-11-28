@@ -33,7 +33,7 @@ from ser._internal.models.artifact_safe import verify_artifact
 from ser._internal.repr import HandcraftedBackend
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 from ser.config import AppConfig, FeatureFlags
-from ser.runtime.contracts import LicenceRecord
+from ser.runtime.contracts import LicenceClass, LicenceRecord
 
 
 def test_training_rows_equal_analysis_windows(tmp_path: Path) -> None:
@@ -293,7 +293,7 @@ def test_fast_training_calls_the_analysis_window_extractor(
 
 
 # The licence class each dataset policy publishes as (ADR 0004 provenance).
-_POLICY_CLASSES = {
+_POLICY_CLASSES: dict[str, LicenceClass] = {
     "open": "open",
     "share_alike": "open",
     "noncommercial": "non-commercial",
@@ -360,7 +360,7 @@ def test_training_licences_refuse_a_catalogue_conflict(record: dict[str, str]) -
     )
     assert (descriptor.license_id, descriptor.policy_id) != ("CC0-1.0", "open")
     with pytest.raises(ValueError, match="conflicts with the catalogue"):
-        fast_training._training_licences([_licensed(name, **record)])
+        fast_training._training_licences([_licensed(name, 0, **record)])
 
 
 @pytest.mark.parametrize("missing", ["dataset_license_id", "dataset_policy_id", "source_url"])
@@ -372,7 +372,7 @@ def test_training_licences_refuse_a_missing_record(missing: str) -> None:
         missing: None,
     }
     with pytest.raises(ValueError, match="requires a licence, policy and source"):
-        fast_training._training_licences([_licensed("generated", **record)])
+        fast_training._training_licences([_licensed("generated", 0, **record)])
 
 
 def test_training_licences_refuse_two_records_for_one_dataset() -> None:
