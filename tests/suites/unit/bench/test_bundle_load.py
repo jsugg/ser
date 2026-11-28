@@ -52,7 +52,9 @@ def test_a_clean_bundle_loads_with_recomputed_digests(tmp_path: Path) -> None:
     assert [r["sample_id"] for r in bundle.rows] == [r.sample_id for r in written.rows]
     assert set(bundle.cards) == {"synth-alpha", "synth-beta"}
     assert [e["sample_id"] for e in scored_entries(bundle, "synth-beta")] == [
-        r.sample_id for r in written.rows if r.dataset == "synth-beta"
+        r.sample_id
+        for r in written.rows
+        if r.dataset == "synth-beta" and r.sample_id != synth.UNDECODABLE_SAMPLE_ID
     ]
     assert row_for(bundle, "synth-beta", "synth-beta:a/clip-1.wav")["audio_path"] == "a/clip-1.wav"
     verify_scored_audio(bundle)
