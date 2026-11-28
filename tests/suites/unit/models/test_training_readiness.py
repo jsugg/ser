@@ -40,6 +40,8 @@ from ser._internal.models.training_readiness import (  # noqa: TID251
     TrainingMode,
     TrainingOperation,
     WindowContainmentError,
+    _fast_training_memory_bytes,
+    _resource_findings,
     atomic_write_json,
     build_prepared_plan,
     build_quarantine_record,
@@ -190,6 +192,16 @@ def _readiness_report(tmp_path: Path) -> ReadinessReport:
     return report
 
 
+@given(st.integers(min_value=1, max_value=20_000), st.integers(min_value=1, max_value=100))
+def test_fast_memory_estimate_grows_with_inventory(clip_count: int, added: int) -> None:
+    settings = AppConfig(emotions={"01": "calm", "02": "happy"})
+    clips = [(3, _MIB)] * clip_count
+
+    assert _fast_training_memory_bytes(
+        settings, [*clips, *([(4, 2 * _MIB)] * added)], class_count=2
+    ) > _fast_training_memory_bytes(settings, clips, class_count=2)
+
+
 def test_readiness_ignores_low_free_memory_when_page_cache_is_reclaimable(
     tmp_path: Path,
     readiness_host: ReadinessHost,
@@ -204,7 +216,20 @@ def test_readiness_ignores_low_free_memory_when_page_cache_is_reclaimable(
     assert report.ready is True
 
 
-@pytest.mark.parametrize("available_mib", [200, 0], ids=["low", "zero"])
+def test_fast_readiness_accepts_full_inventory_on_16_gb_host(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+) -> None:
+    readiness_host.available_memory_bytes = 15_600_000_000
+
+    findings = _resource_findings(
+        _settings(tmp_path), 8_875, fast_clips=[(3, _MIB)] * 8_875, class_count=8
+    )
+
+    assert [finding.message for finding in findings if finding.blocking] == []
+
+
+@pytest.mark.parametrize("available_mib", [64, 500, 0], ids=["low", "headroom", "zero"])
 def test_readiness_blocks_when_available_memory_is_below_requirement(
     tmp_path: Path,
     readiness_host: ReadinessHost,
@@ -216,14 +241,14 @@ def test_readiness_blocks_when_available_memory_is_below_requirement(
     report = _readiness_report(tmp_path)
 
     assert report.ready is False
-    assert _memory_findings(report) == [
-        (
-            FailureSeverity.ERROR,
-            True,
-            f"Available memory {available_mib * _MIB} is below conservative requirement "
-            f"{512 * _MIB}.",
-        )
-    ]
+    [(severity, blocking, message)] = _memory_findings(report)
+    assert severity is FailureSeverity.ERROR
+    assert blocking is True
+    assert message.startswith(f"Available memory is {available_mib:.1f} MiB.")
+    assert "profile fast needs an estimated" in message
+    assert message.count(" MiB") == 2
+    assert "for 8 clips" in message
+    assert "Free memory" in message
 
 
 def test_readiness_reports_unreadable_memory_without_blocking(
