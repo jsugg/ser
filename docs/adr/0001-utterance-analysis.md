@@ -431,7 +431,8 @@ to the alphabetically first label.
 
 A backend's scores, for the utterance and for each frame, must meet all of these:
 - the keys are exactly the label set;
-- every value is finite and in `[0, 1]`;
+- every value is finite and in `[0, 1]`, except that a value within 1e-9 of that range is rounding
+  and is clamped into it before the sum is checked;
 - the values sum to 1 within 1e-6.
 
 The frames must not leave a gap from 0 to the duration, and must not lie outside it.
@@ -597,7 +598,7 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   - No record at any level, no exception message and no metric carries audio, file contents,
     caller-supplied paths or backend content (backend exception text, features, scores). This holds in
     the parent and in the worker.
-  - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none.
+  - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none. `ser analyze` prints the notice of its own model load as a stderr line instead; any other load, nested in, concurrent with or after that one, still warns.
 - **Determinism.** The same audio and the same model give the same record apart from `timing_ms`.
 
 **Reason**
