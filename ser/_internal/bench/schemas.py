@@ -130,26 +130,78 @@ type _Failure = tuple[str, str]
 def _load(schema_id: SchemaId) -> _Schema:
     data = resources.files(__package__).joinpath("schemas", SCHEMA_FILES[schema_id]).read_bytes()
     schema = cast(_Schema, loads_strict(data))
-    unsupported = _unsupported_keywords(schema)
-    if unsupported:
-        raise ValueError(f"{schema_id}: unsupported keywords {sorted(unsupported)}")
+    errors = _form_errors(schema, "")
+    if errors:
+        raise ValueError(f"{schema_id}: schema outside the supported subset: {errors}")
     if schema.get("$id") != schema_uri(schema_id):
         raise ValueError(f"{schema_id}: $id does not match")
     return schema
 
 
-def _unsupported_keywords(schema: object) -> set[str]:
+_TYPE_NAMES: Final = frozenset(
+    {"null", "boolean", "integer", "number", "string", "array", "object"}
+)
+_SCHEMA_KEYWORDS: Final = ("propertyNames", "items", "if", "then", "else")
+_COUNT_KEYWORDS: Final = ("minProperties", "minLength", "maxLength", "minItems")
+
+
+def _form_errors(schema: object, at: str) -> list[str]:
+    """Every node or keyword value of ``schema`` outside the listed subset (ADR 0003, D5).
+
+    A schema node is an object of supported keywords; ``properties`` maps names to
+    schema nodes, ``additionalProperties`` is a boolean or a schema node, and ``items``,
+    ``propertyNames``, ``if``, ``then`` and ``else`` are each one schema node.
+    """
     if not isinstance(schema, Mapping):
-        return set()
+        return [f"{at or '/'}: not a schema object"]
     node = cast(_Schema, schema)
-    found = set(node) - _SUPPORTED_KEYWORDS
-    for key in ("propertyNames", "items", "if", "then", "else", "additionalProperties"):
-        found |= _unsupported_keywords(node.get(key))
-    properties = node.get("properties")
-    if isinstance(properties, Mapping):
-        for child in cast(_Schema, properties).values():
-            found |= _unsupported_keywords(child)
-    return found
+    errors = [f"{at}/{key}: unsupported keyword" for key in sorted(set(node) - _SUPPORTED_KEYWORDS)]
+    for key in ("$schema", "$id", "title", "pattern"):
+        if key in node and not isinstance(node[key], str):
+            errors.append(f"{at}/{key}: not a string")
+    if "pattern" in node and isinstance(node["pattern"], str):
+        try:
+            _compile(node["pattern"])
+        except re.error:
+            errors.append(f"{at}/pattern: not a regular expression")
+    if "type" in node:
+        names = node["type"]
+        listed = [names] if isinstance(names, str) else names
+        if (
+            not isinstance(listed, list)
+            or not listed
+            or not all(
+                isinstance(name, str) and name in _TYPE_NAMES for name in cast(list[object], listed)
+            )
+        ):
+            errors.append(f"{at}/type: not a type name or a list of them")
+    if "enum" in node and not isinstance(node["enum"], list):
+        errors.append(f"{at}/enum: not an array")
+    if "required" in node and not (
+        isinstance(node["required"], list)
+        and all(isinstance(name, str) for name in cast(list[object], node["required"]))
+    ):
+        errors.append(f"{at}/required: not an array of strings")
+    for key in _COUNT_KEYWORDS:
+        value = node.get(key)
+        if key in node and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            errors.append(f"{at}/{key}: not a non-negative integer")
+    for key in ("minimum", "maximum"):
+        if key in node and not _is_number(node[key]):
+            errors.append(f"{at}/{key}: not a number")
+    for key in _SCHEMA_KEYWORDS:
+        if key in node:
+            errors += _form_errors(node[key], f"{at}/{key}")
+    additional = node.get("additionalProperties", True)
+    if not isinstance(additional, bool):
+        errors += _form_errors(additional, f"{at}/additionalProperties")
+    properties = node.get("properties", {})
+    if not isinstance(properties, Mapping):
+        errors.append(f"{at}/properties: not an object")
+    else:
+        for name, child in cast(_Schema, properties).items():
+            errors += _form_errors(child, _pointer(f"{at}/properties", name))
+    return errors
 
 
 @cache
@@ -186,10 +238,10 @@ def _pointer(base: str, token: str | int) -> str:
 def _check(instance: object, schema: _Schema, pointer: str) -> _Failure | None:
     if "type" in schema and not _matches_type(instance, schema["type"]):
         return pointer, "type"
-    if "const" in schema and not _json_equal(instance, schema["const"]):
+    if "const" in schema and not json_equal(instance, schema["const"]):
         return pointer, "const"
     if "enum" in schema and not any(
-        _json_equal(instance, option) for option in cast(Sequence[object], schema["enum"])
+        json_equal(instance, option) for option in cast(Sequence[object], schema["enum"])
     ):
         return pointer, "enum"
     failure = _check_value(instance, schema, pointer)
@@ -294,15 +346,16 @@ def _is_number(instance: object) -> bool:
     return not isinstance(instance, float) or math.isfinite(instance)
 
 
-def _json_equal(left: object, right: object) -> bool:
+def json_equal(left: object, right: object) -> bool:
+    """JSON equality: numbers by value, other types only to their own type (``true != 1``)."""
     if _is_number(left) and _is_number(right):
         return left == right
     if isinstance(left, list) and isinstance(right, list):
         a, b = cast(list[object], left), cast(list[object], right)
-        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+        return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(left, dict) and isinstance(right, dict):
         a2, b2 = cast(dict[str, object], left), cast(dict[str, object], right)
-        return a2.keys() == b2.keys() and all(_json_equal(a2[k], b2[k]) for k in a2)
+        return a2.keys() == b2.keys() and all(json_equal(a2[k], b2[k]) for k in a2)
     return type(left) is type(right) and left == right
 
 
@@ -310,6 +363,7 @@ __all__ = [
     "SCHEMA_FILES",
     "SCHEMA_URI_PREFIX",
     "SchemaValidationError",
+    "json_equal",
     "load_schema",
     "schema_uri",
     "validate",

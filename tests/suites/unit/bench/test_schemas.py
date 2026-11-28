@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ser._internal.bench import schemas
 from ser._internal.bench.contracts import SchemaId
 from ser._internal.bench.schemas import (
     SCHEMA_FILES,
@@ -79,3 +80,41 @@ def test_an_identifier_or_digest_with_a_trailing_newline_is_rejected(example: Pa
         (pointer, "pattern"),
         (pointer, "maxLength"),
     }
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        {"items": [{"uniqueItems": True}]},
+        {"items": False},
+        {"items": True},
+        {"properties": {"a": False}},
+        {"properties": []},
+        {"additionalProperties": []},
+        {"propertyNames": "x"},
+        {"if": True, "then": {"type": "string"}},
+        {"type": 3},
+        {"required": "a"},
+        {"enum": "a"},
+        {"pattern": 1},
+        {"minLength": 1.5},
+        {"minimum": "0"},
+    ],
+    ids=lambda node: json.dumps(node, sort_keys=True),
+)
+def test_a_schema_node_of_a_form_the_record_does_not_list_is_refused_at_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, node: dict[str, object]
+) -> None:
+    schema_id = sorted(SCHEMA_FILES)[0]
+    folder = tmp_path / "schemas"
+    folder.mkdir()
+    document = {"$id": schema_uri(schema_id), "properties": {"a": node}, "type": "object"}
+    (folder / SCHEMA_FILES[schema_id]).write_text(json.dumps(document))
+    monkeypatch.setattr(schemas.resources, "files", lambda package: tmp_path)
+    schemas._load.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    try:
+        with pytest.raises(ValueError):
+            load_schema(schema_id)
+    finally:
+        monkeypatch.undo()
+        schemas._load.cache_clear()  # pyright: ignore[reportPrivateUsage]
