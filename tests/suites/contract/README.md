@@ -15,7 +15,8 @@ yet. The measured time is at the end.
 ## Release gate
 
 A release tag requires `make test-release-gate` to pass. The target owns its pytest run: it drops
-every inherited `PYTEST_*` and `PYTHON*` variable, names the configuration file, the root and this
+every inherited `PYTEST_*`, `PYTHON*` and `COVERAGE_*` variable (so the run is never under
+coverage measurement), names the configuration file, the root and this
 directory itself, loads `_release_gate.py` with `-p`, and refuses `make -n`, `-t`, `-q` and `-i`.
 In that run the plugin fails the session unless all of these hold:
 
@@ -131,6 +132,14 @@ expected failure.
   SHA-256, on which the seed-0 stand-in's two best labels differ by a few 1e-9. If the stand-in
   model changes, its "inside the tie band" check fails and the input must be found again by
   bisecting the mix weight.
+- U5 under `make test-cov`: coverage patches `multiprocessing`, so each spawned worker starts
+  measurement in its bootstrap, which creates the directory of `COVERAGE_FILE` and later removes
+  and renames its own data file. The product makes none of these calls. The probe reports
+  `MEASURED` when `coverage.Coverage.current()` in the observed process is a started instance,
+  and only for that process `writes` leaves out an `os.mkdir` of exactly that directory and an
+  `os.remove` or `os.rename` of the data file or of that process's own data file as coverage
+  names it (`.HOST.pidPID.X??????x`, optionally `.H??????????h`). Anything else is still
+  reported (`test_u05_measured_writes.py`).
 - U5: at load a worker may write the compile cache of its numerical dependencies (the
   `__pycache__` directories of installed packages other than SER, or `$XDG_CACHE_HOME/numba`);
   every other write, and any write after the worker's ready message, fails.
