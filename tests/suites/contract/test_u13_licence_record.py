@@ -1,22 +1,29 @@
 """U13: `ser models show` prints the model's licence record; a caller can refuse a
 licence class it does not allow, before the model loads.
 
-An unsigned legacy pickle is refused unless the caller opts in, an opted-in pickle is
+An unsigned legacy pickle is refused unless the caller opts in, before anything of it
+is unpickled (an audit hook counts the unpickler's class resolutions in the calling
+thread; the opted-in inspection is its positive control); an opted-in pickle is
 reported as a baseline with no provenance, and a file that does not match the digest
 the caller approved is refused. ``ser models convert --provenance`` turns a legacy
 pickle into a data-only file with a licence record; ``ser models show`` prints
 exactly the verified manifest and its file digest, without the weights (ADR 0004).
 SER keeps no allow-list (ADR 0001, D4): the caller refuses a class from the
-inspected manifest.
+inspected manifest. The inspected provenance must be the file's own: its payload
+digest, encoder and datasets.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import subprocess
+import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from tests.suites.contract._safe_model import CANONICAL_AUDIO, read_safe_model
@@ -34,6 +41,7 @@ from ser.api import (
     AnalysisModelNotConformingError,
     LicenceClass,
     LicenceRecord,
+    ModelProvenance,
     UtteranceAnalyzer,
 )
 
@@ -42,11 +50,42 @@ LICENSED: tuple[LicenceClass, ...] = ("non-commercial", "open")
 CLI_WAIT_S = 120.0
 
 
+def _resolutions_during(call: Callable[[], object]) -> list[str]:
+    """The classes the unpickler resolved in this thread while ``call`` ran."""
+    thread, resolved, active = threading.get_ident(), [], [True]
+
+    def hook(event: str, args: tuple[object, ...]) -> None:
+        if active[0] and event == "pickle.find_class" and threading.get_ident() == thread:
+            resolved.append(f"{args[0]}:{args[1]}")
+
+    sys.addaudithook(hook)
+    try:
+        call()
+    finally:
+        active[0] = False
+    return resolved
+
+
+def _refused(call: Callable[[], object]) -> Callable[[], None]:
+    def refused() -> None:
+        with pytest.raises(AnalysisModelNotConformingError):
+            call()
+
+    return refused
+
+
 def test_a_legacy_pickle_is_refused_without_the_opt_in(models: Models) -> None:
-    with pytest.raises(AnalysisModelNotConformingError):
-        UtteranceAnalyzer.inspect_model(profile="fast", model_path=models.legacy)
-    with pytest.raises(AnalysisModelNotConformingError):
-        UtteranceAnalyzer.load(profile="fast", model_path=models.legacy)
+    def inspect(allow_legacy_baseline: bool = False) -> object:
+        return UtteranceAnalyzer.inspect_model(
+            profile="fast", model_path=models.legacy, allow_legacy_baseline=allow_legacy_baseline
+        )
+
+    def load() -> object:
+        return UtteranceAnalyzer.load(profile="fast", model_path=models.legacy)
+
+    assert _resolutions_during(_refused(inspect)) == []
+    assert _resolutions_during(_refused(load)) == []
+    assert _resolutions_during(lambda: inspect(allow_legacy_baseline=True)) != []
 
 
 def test_an_opted_in_pickle_is_a_baseline_without_provenance(models: Models) -> None:
@@ -147,6 +186,19 @@ def converted(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Conve
     return Converted(files, shown)
 
 
+def _file_provenance(model: Path) -> ModelProvenance:
+    """The provenance a verified manifest of ``model`` must carry, read from the file."""
+    manifest, payload = read_safe_model(model.read_bytes())
+    provenance = cast(dict[str, object], manifest["provenance"])
+    encoder = provenance["encoder"]
+    datasets = cast(list[dict[str, Any]], provenance["datasets"])
+    return ModelProvenance(
+        payload_sha256=hashlib.sha256(payload).hexdigest(),
+        encoder="none" if encoder == "none" else LicenceRecord(**cast(dict[str, Any], encoder)),
+        datasets=tuple(LicenceRecord(**record) for record in datasets),
+    )
+
+
 def _licence(licence_class: LicenceClass) -> LicenceRecord:
     return LicenceRecord(
         f"stand-in-{licence_class}", "stand-in-licence", licence_class, "generated"
@@ -182,6 +234,7 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
         ]
         assert manifest.provenance is not None
         assert manifest.provenance.datasets == (_licence(name),)
+        assert manifest.provenance == _file_provenance(files[name])
 
     assert load_if_allowed(files["non-commercial"]) is None
     assert attempts == []
@@ -211,6 +264,7 @@ def test_a_converted_pickle_without_a_licence_record_is_refused_at_inspection(
     manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=licensed)
     assert manifest.provenance is not None
     assert manifest.provenance.datasets == (_licence("open"),)
+    assert manifest.provenance == _file_provenance(licensed)
     with UtteranceAnalyzer.load(
         profile="fast",
         model_path=licensed,
