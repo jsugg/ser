@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -15,23 +13,6 @@ _INTEGRATION_SUITE_PREFIX = ("tests", "suites", "integration")
 _ARCHITECTURE_SUITE_PREFIX = ("tests", "suites", "integration", "architecture")
 _SMOKE_SUITE_PREFIX = ("tests", "suites", "smoke")
 _RESET_AMBIENT_SETTINGS_FIXTURE = "reset_ambient_settings"
-
-
-@pytest.fixture(autouse=True, scope="session")
-def private_compile_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Analysis workers started by any suite, CLI runs included, share one private compile cache.
-
-    Without it they use the user's real cache, which a shared parent makes unusable (a
-    WARNING on stderr, and every start compiles from scratch).
-    """
-    if os.environ.get("NUMBA_CACHE_DIR"):
-        yield
-        return
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv(
-            "NUMBA_CACHE_DIR", str(tmp_path_factory.getbasetemp().parent / "ser-numba-cache")
-        )
-        yield
 
 
 def _matches_suite_prefix(path: Path, prefix: tuple[str, ...]) -> bool:
