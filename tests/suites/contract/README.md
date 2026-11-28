@@ -84,21 +84,6 @@ defect, so each fails loudly once the change fixing it lands and the marker must
 | `test_u05_quiet_offline.py::test_a_first_inline_analysis_writes_nothing` | an inline analyser writes the compile cache during its first analysis |
 | `test_u05_quiet_offline.py::test_with_no_writable_compile_cache_a_worker_becomes_ready` | with no writable compile cache a worker does not become ready |
 
-## Prerequisites not on `main`
-
-A test whose prerequisite is not on `main` is `xfail(strict=True, raises=NotOnMain)` and names the
-prerequisite. `NotOnMain` is raised in one place, `require_subcommand`, and only when `ser --help`
-succeeds with the recognised root help, that help does not list the subcommand, and the
-subcommand's `--help` prints exactly that root help (an unknown subcommand falls through to the
-root parser). A listed subcommand whose help is the root help is a broken dispatch and fails, as
-does a crash or any later failure; a pass is reported as an unexpected pass, which means the
-marker must be removed.
-
-| Test | Waits for |
-|---|---|
-| `test_u10_batch_resume.py::test_a_killed_batch_resumes_without_duplicate_or_missing_rows` | `ser analyze --manifest --out` (brief A1-3, branch `feat/analyze-batch-command`) |
-| `test_u14_archive_reanalysis.py::test_an_archive_with_bad_rows_gives_one_row_per_turn` | the same command |
-
 ## Notes on single lines
 
 - U4: `near_tie()` is a 0.9 s noise-to-voice mix, rebuilt from its recipe and checked by its
@@ -114,8 +99,7 @@ marker must be removed.
   other analysers have settled.
 - U9 and T8-3: each deadline overrun has its own analyser, because a timeout evicts the worker and
   a call made while it restarts never reaches a worker. A watchdog bounds every call at 5 s.
-- U10: 1,000 files, most of them 0.3 s of silence, so the run stays within the budget once the
-  batch command lands.
+- U10: 1,000 files, most of them 0.3 s of silence.
 
 ## Checklist
 
@@ -130,10 +114,10 @@ marker must be removed.
 | U7 | p95 processing time is at most 0.5 × audio length on 2 threads, and the first call returns within 20 s. | `test_u07_latency.py` | First call and the ratio on 2 to 30 s clips: proven for `fast` on this machine. p95 on the reference machine: release check, waits for brief C7-1. |
 | U8 | Peak memory of the default model is at most 1.0 GB. | `test_u08_memory.py` | Proven for `fast` workers of every feature group on this machine. The release default model: release check, waits for brief C7-1. |
 | U9 | Too short, silent, corrupt and missing inputs give their documented status or exception, and nothing hangs past the deadline. | `test_u09_bad_inputs.py` | Proven for `fast` only. 16 bad inputs with their `audio` fields, both duration limits, the misuse and missing-model exceptions, a read that blocks forever (floor deadline) and scoring that blocks (duration deadline), each shown to reach its stage and to return neither early nor late. |
-| U10 | A batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no missing row. | `test_u10_batch_resume.py` | Waits for the batch command (see above). Every row is validated against v1 under the `record` key; the resumed run reads no committed input. |
+| U10 | A batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no missing row. | `test_u10_batch_resume.py` | Proven for `fast` only, through `ser analyze --manifest --out` (ADR 0002). Every row is validated against v1 under the `record` key; the resumed run reads no committed input. |
 | U12 | Records of the same turn from two models coexist in one store, and both parse. | `test_u12_two_models.py` | Proven for `fast` only, with two data-only and two legacy stand-ins whose scores differ, and stand-ins with a fixed, distinct score per label that every record and frame must report under that label. |
 | U13 | `ser models show` prints the model's licence record, and a caller can refuse a disallowed class. | `test_u13_licence_record.py` | Proven: pickle refusal without the opt-in, baseline identity, digest pinning, conversion with and without a licence record, `show` printing exactly the verified manifest without weights, provenance equal to the file's, refusal before load, and no class unpickled on a refusal. |
-| U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Waits for the batch command (see above). Each failure is a v1 record with its status; each success carries its own turn's duration and the scores, top label and frames of a direct analysis of that turn's file. |
+| U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Proven for `fast` only, through the same command. Each failure is a v1 record with its status; each success carries its own turn's duration and the scores, top label and frames of a direct analysis of that turn's file. |
 | T8-3 | Paths, file names and file contents never reach a record, a log line at any level, an exception, a warning or the output, including on failure and on a deadline overrun. | `test_u05_privacy.py`, `test_u09_bad_inputs.py::test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing` | Proven for `fast` only, in worker and inline isolation; deadline overruns in worker isolation. |
 
 ## Measured runs

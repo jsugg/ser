@@ -15,7 +15,6 @@ from typing import cast
 import pytest
 from tests.suites.contract._audio import noise, write_wav
 from tests.suites.contract._support import (
-    NotOnMain,
     batch_rows,
     clean_environment,
     samples_of,
@@ -26,9 +25,7 @@ from tests.suites.contract.conftest import Models
 from tests.suites.contract.test_u04_determinism import _scores
 from tests.suites.contract.test_u10_batch_resume import (
     BATCH_WAIT_S,
-    NOT_ON_MAIN,
     batch_command,
-    require_batch_command,
 )
 
 from ser.api import UtteranceAnalyzer, UtteranceRecord
@@ -41,13 +38,11 @@ def _spans(record: UtteranceRecord) -> list[tuple[float, float]]:
     return [(frame["start_s"], frame["end_s"]) for frame in record["frames"]]
 
 
-@pytest.mark.xfail(strict=True, raises=NotOnMain, reason=f"{NOT_ON_MAIN} is not on main")
 def test_an_archive_with_bad_rows_gives_one_row_per_turn(
     models: Models,
     inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer],
     tmp_path: Path,
 ) -> None:
-    require_batch_command()
     audio = tmp_path / "archive"
     paths = {
         "turn-1": write_wav(audio / "1.wav", samples_of(1.0)),

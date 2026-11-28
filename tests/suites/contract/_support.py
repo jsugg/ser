@@ -20,14 +20,12 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import functools
 import hashlib
 import json
 import os
 import re
 import signal
 import stat
-import subprocess
 import sys
 import sysconfig
 import threading
@@ -559,57 +557,6 @@ def probe_environment(probe: Path) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join([str(PROBE_DIR), *filter(None, [env.get("PYTHONPATH")])])
     env["SER_CONTRACT_PROBE_LOG"] = str(probe)
     return env
-
-
-class NotOnMain(Exception):
-    """A prerequisite of a contract line has not landed; the only reason a strict xfail may fail."""
-
-
-ROOT_HELP_TITLE = "Speech Emotion Recognition Tool"
-
-
-@functools.cache
-def _help_texts(command: str) -> tuple[str, str]:
-    """``ser --help`` and ``ser COMMAND --help``, run side by side; any failure to print
-    help fails the calling test."""
-    started = [
-        subprocess.Popen(
-            ser_command(*args, "--help"),
-            env=clean_environment(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for args in ((), (command,))
-    ]
-    texts: list[str] = []
-    try:
-        for args, process in zip(((), (command,)), started, strict=True):
-            out, err = process.communicate(timeout=120)
-            shown = " ".join(("ser", *args, "--help"))
-            assert process.returncode == 0, f"`{shown}` exited {process.returncode}: {err[-500:]}"
-            texts.append(out)
-    finally:
-        for process in started:
-            process.kill()
-            process.wait()
-    return texts[0], texts[1]
-
-
-def require_subcommand(command: str, prerequisite: str) -> None:
-    """Raises ``NotOnMain`` only when ``ser COMMAND`` does not exist at all.
-
-    It does not exist when the recognised root help neither lists ``ser COMMAND`` nor
-    gives it its own help: on main an unknown subcommand falls through to the root
-    parser and prints the root help. A command the root help lists whose own help is
-    the root help is a broken dispatch, and fails.
-    """
-    root, own = _help_texts(command)
-    assert root.startswith("usage:") and ROOT_HELP_TITLE in root, "unrecognised `ser --help`"
-    listed = f"ser {command} " in root
-    if own == root:
-        assert not listed, f"`ser {command}` is listed but its help is the root help"
-        raise NotOnMain(f"`ser {command}` is not available: {prerequisite}")
 
 
 def write_manifest(path: Path, rows: Sequence[Mapping[str, str]]) -> Path:
