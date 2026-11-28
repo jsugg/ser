@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from tests.suites.unit.analysis import _scripted_backend
 from tests.suites.unit.analysis._contract import (
     INLINE,
     UNHURRIED,
@@ -18,8 +19,10 @@ from tests.suites.unit.analysis._contract import (
 )
 from tests.suites.unit.analysis._scripted_backend import CALLS, CENTROID_LABELS, LANGUAGE_LABELS
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, sine, tone, write_wav
-from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
+from tests.suites.unit.analysis._synthetic_artifacts import SyntheticSafeFormat, write_artifact
 
+import ser._internal.analysis.artifact as artifact_module
+import ser._internal.analysis.backend as backend_module
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser.api import AnalysisConfig, AnalysisUsageError, LanguageHint, UtteranceAnalyzer
 
@@ -29,6 +32,25 @@ def _centroid_model(tmp_path: Path, config: AnalysisConfig | None = None) -> Utt
         tmp_path / "centroid.ser", script={"mode": "centroid"}, labels=CENTROID_LABELS
     )
     return load_artifact(path, config)
+
+
+@pytest.fixture(scope="module")
+def centroid_worker(tmp_path_factory: pytest.TempPathFactory) -> Iterator[UtteranceAnalyzer]:
+    """One started worker for every input rate; none of them needs a fresh one."""
+    path = write_artifact(
+        tmp_path_factory.mktemp("centroid") / "centroid.ser",
+        script={"mode": "centroid"},
+        labels=CENTROID_LABELS,
+    )
+    formats = (SyntheticSafeFormat(), artifact_module.LegacyPickleFormat())
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(artifact_module, "artifact_formats", lambda: formats)
+        patch.setattr(
+            backend_module, "backend_loaders", lambda: {"fast": _scripted_backend.load_scripted}
+        )
+        analyzer = UtteranceAnalyzer.load(profile="fast", model_path=path, config=UNHURRIED)
+    with analyzer:
+        yield analyzer
 
 
 def test_wav_path_may_be_str_or_pathlike(tmp_path: Path, fast_model_path: Path) -> None:
@@ -57,10 +79,11 @@ def test_samples_and_float_wav_of_the_same_audio_give_the_same_record(
     assert without_timing(from_samples) == without_timing(from_file)
 
 
-@pytest.mark.usefixtures("scripted")
 @pytest.mark.parametrize("rate", [8_000, 44_100, 48_000])
-def test_every_input_rate_is_resampled_to_the_same_scores(tmp_path: Path, rate: int) -> None:
-    analyzer = _centroid_model(tmp_path, UNHURRIED)
+def test_every_input_rate_is_resampled_to_the_same_scores(
+    tmp_path: Path, rate: int, centroid_worker: UtteranceAnalyzer
+) -> None:
+    analyzer = centroid_worker
     reference = analyzer.analyze(sine(900.0, 2.0), sample_rate_hz=CANONICAL_RATE_HZ)
     samples = sine(900.0, 2.0, sample_rate_hz=rate)
     wav = write_wav(tmp_path / "clip.wav", samples, sample_rate_hz=rate)
@@ -228,12 +251,22 @@ _MISUSES: dict[str, Misuse] = {
 }
 
 
+# Each misuse is refused by the caller-side argument check, before any worker is used.
 @pytest.mark.parametrize("misuse", list(_MISUSES.values()), ids=list(_MISUSES))
 def test_malformed_arguments_are_usage_errors(
     tmp_path: Path, fast_model_path: Path, misuse: Misuse
 ) -> None:
     wav = write_wav(tmp_path / "clip.wav", tone(1.0))
-    analyzer = load_baseline(fast_model_path, UNHURRIED)
+    analyzer = load_baseline(fast_model_path, INLINE)
 
     with pytest.raises(AnalysisUsageError):
         misuse(analyzer, wav)
+
+
+def test_a_worker_refuses_malformed_arguments_the_same_way(
+    tmp_path: Path, fast_model_path: Path
+) -> None:
+    analyzer = load_baseline(fast_model_path, UNHURRIED)
+
+    with pytest.raises(AnalysisUsageError):
+        _MISUSES["two-dimensional"](analyzer, tmp_path / "unused.wav")

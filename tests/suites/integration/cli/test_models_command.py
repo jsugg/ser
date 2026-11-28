@@ -137,7 +137,7 @@ def test_converted_feature_subset_scores_in_worker(tmp_path: Path) -> None:
         features["pooling_strategy"],
     ) == (3, 1, "mean")
     # Neither time nor priority is under test (see UNHURRIED in the analysis tests).
-    unhurried = AnalysisConfig(timeout_floor_s=120.0, worker_start_timeout_s=120.0, worker_nice=0)
+    unhurried = AnalysisConfig(timeout_floor_s=30.0, worker_nice=0)
     with UtteranceAnalyzer.load(profile="fast", model_path=safe, config=unhurried) as analyzer:
         assert (
             analyzer.analyze(
