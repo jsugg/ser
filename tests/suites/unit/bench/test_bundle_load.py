@@ -54,7 +54,6 @@ def _expect(code: str, root: Path, check: str | None = None) -> None:
         assert caught.value.check == check
 
 
-@PENDING
 def test_a_clean_bundle_loads_with_recomputed_digests(tmp_path: Path) -> None:
     written = _write(tmp_path, synth.clean_spec())
     bundle = load_bundle(written.root)
@@ -73,7 +72,6 @@ def test_a_clean_bundle_loads_with_recomputed_digests(tmp_path: Path) -> None:
     verify_scored_audio(bundle)
 
 
-@PENDING
 def test_a_test_only_dataset_without_speaker_identity_loads(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.no_speaker_spec()).root)
     gamma = [e for e in bundle.split_ledger if e["dataset"] == "synth-gamma"]
@@ -87,7 +85,6 @@ def test_a_test_only_dataset_without_speaker_identity_loads(tmp_path: Path) -> N
     assert all(e["nodes"] == [] for e in rows)
 
 
-@PENDING
 @pytest.mark.parametrize(
     "spec", [synth.wrong_ledger_digest_spec, synth.row_missing_from_ledger_spec]
 )
@@ -97,7 +94,6 @@ def test_digest_and_coverage_defects_are_left_to_the_audit(
     load_bundle(_write(tmp_path, spec()).root)
 
 
-@PENDING
 def test_another_protocol_document_is_refused(tmp_path: Path) -> None:
     def change(manifest: dict[str, object]) -> None:
         manifest["protocol"] = {**synth.PROTOCOL, "document_sha256": "0" * 64}
@@ -105,14 +101,12 @@ def test_another_protocol_document_is_refused(tmp_path: Path) -> None:
     _expect("protocol_mismatch", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root)
 
 
-@PENDING
 def test_a_missing_manifest_is_unreadable(tmp_path: Path) -> None:
     root = _write(tmp_path, synth.clean_spec()).root
     (root / "manifest.json").unlink()
     _expect("bundle_unreadable", root)
 
 
-@PENDING
 def test_a_schema_violation_is_invalid(tmp_path: Path) -> None:
     def change(manifest: dict[str, object]) -> None:
         manifest["split_seed"] = 18
@@ -120,7 +114,6 @@ def test_a_schema_violation_is_invalid(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root)
 
 
-@PENDING
 def test_unsorted_rows_are_invalid(tmp_path: Path) -> None:
     def reverse(files: dict[str, bytes]) -> None:
         lines = files["manifest-rows.jsonl"].splitlines(keepends=True)
@@ -132,7 +125,6 @@ def test_unsorted_rows_are_invalid(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), reverse).root)
 
 
-@PENDING
 def test_a_rows_digest_mismatch_is_invalid(tmp_path: Path) -> None:
     def change(manifest: dict[str, object]) -> None:
         manifest["rows_sha256"] = "0" * 64
@@ -140,7 +132,6 @@ def test_a_rows_digest_mismatch_is_invalid(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root)
 
 
-@PENDING
 def test_a_changed_dataset_card_is_invalid(tmp_path: Path) -> None:
     def change(files: dict[str, bytes]) -> None:
         files["cards/synth-beta.json"] += b" "
@@ -148,7 +139,6 @@ def test_a_changed_dataset_card_is_invalid(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), change).root)
 
 
-@PENDING
 def test_a_speaker_group_other_than_the_identity_component_is_invalid(tmp_path: Path) -> None:
     def change(files: dict[str, bytes]) -> None:
         entries = [json.loads(line) for line in files["split-ledger.jsonl"].splitlines()]
@@ -161,7 +151,6 @@ def test_a_speaker_group_other_than_the_identity_component_is_invalid(tmp_path: 
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), change).root)
 
 
-@PENDING
 def test_changed_scored_audio_is_refused(tmp_path: Path) -> None:
     root = _write(tmp_path, synth.clean_spec()).root
     bundle = load_bundle(root)
@@ -172,7 +161,6 @@ def test_changed_scored_audio_is_refused(tmp_path: Path) -> None:
     assert str(tmp_path) not in str(caught.value)
 
 
-@PENDING
 def test_missing_scored_audio_is_refused(tmp_path: Path) -> None:
     root = _write(tmp_path, synth.clean_spec()).root
     bundle = load_bundle(root)
@@ -182,7 +170,6 @@ def test_missing_scored_audio_is_refused(tmp_path: Path) -> None:
     assert caught.value.code == "bundle_audio_missing"
 
 
-@PENDING
 def test_symlinked_audio_is_refused(tmp_path: Path) -> None:
     root = _write(tmp_path, synth.clean_spec()).root
     bundle = load_bundle(root)
@@ -222,7 +209,6 @@ def _card(
     return edit
 
 
-@PENDING
 def test_a_rehashed_test_only_row_moved_to_train_is_refused(tmp_path: Path) -> None:
     def move(lines: list[dict[str, Any]]) -> None:
         row = next(e for e in lines if e["dataset"] == "synth-gamma")
@@ -231,7 +217,6 @@ def test_a_rehashed_test_only_row_moved_to_train_is_refused(tmp_path: Path) -> N
     _expect("bundle_invalid", _write(tmp_path, synth.no_speaker_spec(), _ledger(move)).root, "L8")
 
 
-@PENDING
 def test_a_rehashed_training_only_row_in_test_is_refused(tmp_path: Path) -> None:
     def move(lines: list[dict[str, Any]]) -> None:
         row = next(e for e in lines if e["dataset"] == "synth-epsilon")
@@ -242,7 +227,6 @@ def test_a_rehashed_training_only_row_in_test_is_refused(tmp_path: Path) -> None
     )
 
 
-@PENDING
 def test_a_label_that_does_not_follow_the_raw_category_is_refused(tmp_path: Path) -> None:
     def relabel(lines: list[dict[str, Any]]) -> None:
         row = next(e for e in lines if e["dataset"] == "synth-alpha" and e["label"] == "angry")
@@ -251,7 +235,6 @@ def test_a_label_that_does_not_follow_the_raw_category_is_refused(tmp_path: Path
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _ledger(relabel)).root, "L8")
 
 
-@PENDING
 def test_a_training_only_row_with_a_label_is_refused(tmp_path: Path) -> None:
     def label(lines: list[dict[str, Any]]) -> None:
         next(e for e in lines if e["dataset"] == "synth-epsilon")["label"] = "angry"
@@ -261,7 +244,6 @@ def test_a_training_only_row_with_a_label_is_refused(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_an_eligible_no_speaker_dataset_keeps_its_excluded_row(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.no_speaker_with_excluded_row_spec()).root)
     excluded = next(e for e in bundle.split_ledger if e["sample_id"] == synth.UNSCORED_SAMPLE_ID)
@@ -276,7 +258,6 @@ def test_an_eligible_no_speaker_dataset_keeps_its_excluded_row(tmp_path: Path) -
     assert len(scored_entries(bundle, "synth-gamma")) == 4
 
 
-@PENDING
 def test_a_training_only_dataset_without_speaker_identity_loads(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.training_only_spec()).root)
     epsilon = [e for e in bundle.split_ledger if e["dataset"] == "synth-epsilon"]
@@ -286,7 +267,6 @@ def test_a_training_only_dataset_without_speaker_identity_loads(tmp_path: Path) 
     assert scored_entries(bundle, "synth-epsilon") == ()
 
 
-@PENDING
 def test_source_nodes_on_a_dataset_without_speaker_identity_load(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.source_nodes_spec()).root)
     gamma = [e for e in bundle.split_ledger if e["dataset"] == "synth-gamma"]
@@ -296,7 +276,6 @@ def test_source_nodes_on_a_dataset_without_speaker_identity_load(tmp_path: Path)
     )
 
 
-@PENDING
 def test_a_speaker_node_on_a_dataset_without_speaker_identity_is_refused(tmp_path: Path) -> None:
     def add_speaker(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for e in lines:
@@ -317,7 +296,6 @@ def test_a_speaker_node_on_a_dataset_without_speaker_identity_is_refused(tmp_pat
     )
 
 
-@PENDING
 def test_an_identity_ledger_missing_a_row_is_refused(tmp_path: Path) -> None:
     def drop(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [e for e in lines if e.get("sample_id") != synth.MISSING_SAMPLE_ID]
@@ -325,7 +303,6 @@ def test_an_identity_ledger_missing_a_row_is_refused(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _identity(drop)).root, "L7")
 
 
-@PENDING
 def test_removing_a_card_declared_pair_is_refused(tmp_path: Path) -> None:
     def drop(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [e for e in lines if e["kind"] != "pair"]
@@ -335,7 +312,6 @@ def test_removing_a_card_declared_pair_is_refused(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_one_sided_may_share_is_refused(tmp_path: Path) -> None:
     def one_sided(card: dict[str, Any]) -> None:
         card["may_share"] = []
@@ -344,7 +320,6 @@ def test_a_one_sided_may_share_is_refused(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, spec, _card("synth-beta", one_sided)).root, "L4")
 
 
-@PENDING
 def test_an_alias_no_card_states_is_refused(tmp_path: Path) -> None:
     def alias(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -359,7 +334,6 @@ def test_an_alias_no_card_states_is_refused(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _identity(alias)).root, "L7")
 
 
-@PENDING
 def test_a_declared_unresolved_pair_loads(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.declared_pair_spec()).root)
     assert [
@@ -376,7 +350,6 @@ def _manifest_dataset(dataset: str, **changes: object) -> Callable[[dict[str, by
     return edit
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("spec", "edit"),
     [
@@ -430,7 +403,6 @@ def test_a_dataset_id_the_protocol_does_not_list_is_refused(tmp_path: Path) -> N
     _expect("bundle_invalid", _write(tmp_path, spec).root, "L5")
 
 
-@PENDING
 def test_a_changed_reference_label_set_is_refused(tmp_path: Path) -> None:
     def change(manifest: dict[str, Any]) -> None:
         manifest["label_sets"]["ser-8-v1"] = manifest["label_sets"]["ser-8-v1"][:-1]
@@ -440,7 +412,6 @@ def test_a_changed_reference_label_set_is_refused(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_wrong_source_listing_digest_is_refused(tmp_path: Path) -> None:
     def change(files: dict[str, bytes]) -> None:
         files["listings/synth-beta.txt"] += b"00\n"
@@ -448,7 +419,6 @@ def test_a_wrong_source_listing_digest_is_refused(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), change).root, "L3")
 
 
-@PENDING
 def test_a_row_path_missing_from_its_listing_is_refused(tmp_path: Path) -> None:
     def change(files: dict[str, bytes]) -> None:
         lines = files["listings/synth-beta.txt"].splitlines(keepends=True)
@@ -458,7 +428,6 @@ def test_a_row_path_missing_from_its_listing_is_refused(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), change).root, "L3")
 
 
-@PENDING
 def test_a_segment_that_disagrees_with_its_sample_id_is_refused(tmp_path: Path) -> None:
     def shift(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row = next(e for e in lines if e["sample_id"] == synth.SEGMENT_SAMPLE_ID)
@@ -473,7 +442,6 @@ def test_a_segment_that_disagrees_with_its_sample_id_is_refused(tmp_path: Path) 
     )
 
 
-@PENDING
 def test_an_audio_path_other_than_the_sample_path_is_refused(tmp_path: Path) -> None:
     def move(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row = next(e for e in lines if e["sample_id"] == "synth-beta:a/clip-1.wav")
@@ -487,7 +455,6 @@ def test_an_audio_path_other_than_the_sample_path_is_refused(tmp_path: Path) -> 
     )
 
 
-@PENDING
 def test_an_unsorted_card_list_is_refused(tmp_path: Path) -> None:
     def unsort(card: dict[str, Any]) -> None:
         card["source_collections"] = ["synth-z", "synth-a"]
@@ -499,7 +466,6 @@ def test_an_unsorted_card_list_is_refused(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_category_map_outside_the_label_set_is_refused(tmp_path: Path) -> None:
     def remap(card: dict[str, Any]) -> None:
         card["category_map"] = {**card["category_map"], "SUR": "surprised"}
@@ -511,7 +477,6 @@ def test_a_category_map_outside_the_label_set_is_refused(tmp_path: Path) -> None
     )
 
 
-@PENDING
 def test_a_rehashed_kept_row_with_an_unmapped_category_is_refused(tmp_path: Path) -> None:
     def keep(lines: list[dict[str, Any]]) -> None:
         row = next(e for e in lines if e["sample_id"] == synth.UNSCORED_SAMPLE_ID)
@@ -521,7 +486,6 @@ def test_a_rehashed_kept_row_with_an_unmapped_category_is_refused(tmp_path: Path
     _expect("bundle_invalid", _write(tmp_path, spec, _ledger(keep)).root, "L8")
 
 
-@PENDING
 def test_an_excluded_row_keeps_its_known_label(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.clean_spec()).root)
     broken = next(e for e in bundle.split_ledger if e["sample_id"] == synth.UNDECODABLE_SAMPLE_ID)
@@ -532,7 +496,6 @@ def test_an_excluded_row_keeps_its_known_label(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_rehashed_null_label_on_an_excluded_row_with_a_known_category_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -542,7 +505,6 @@ def test_a_rehashed_null_label_on_an_excluded_row_with_a_known_category_is_refus
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _ledger(drop)).root, "L8")
 
 
-@PENDING
 def test_a_ledger_language_other_than_the_manifests_is_refused(tmp_path: Path) -> None:
     def relabel(lines: list[dict[str, Any]]) -> None:
         next(e for e in lines if e["dataset"] == "synth-beta")["language"] = "en"
@@ -550,7 +512,6 @@ def test_a_ledger_language_other_than_the_manifests_is_refused(tmp_path: Path) -
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), _ledger(relabel)).root, "L8")
 
 
-@PENDING
 def test_a_ledger_decode_invalid_row_whose_manifest_row_has_audio_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -565,7 +526,6 @@ def _source_rows(bundle: Any) -> list[dict[str, Any]]:
     return [r for r in bundle.rows if "!" in r["sample_id"]]
 
 
-@PENDING
 def test_malformed_bounds_on_a_valid_shared_path_load_as_source_rows(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.malformed_bounds_spec()).root)
     records = bundle.source_listings["synth-beta"]
@@ -585,7 +545,6 @@ def test_malformed_bounds_on_a_valid_shared_path_load_as_source_rows(tmp_path: P
     assert row_for(bundle, "synth-beta", segment)["segment"] == {"end": 16000, "start": 8000}
 
 
-@PENDING
 def test_a_source_row_id_on_a_writable_record_is_refused(tmp_path: Path) -> None:
     def writable(files: dict[str, bytes]) -> None:
         old = synth.MALFORMED_BOUNDS[0].hex().encode()
@@ -597,7 +556,6 @@ def test_a_source_row_id_on_a_writable_record_is_refused(tmp_path: Path) -> None
     _expect("bundle_invalid", _write(tmp_path, synth.malformed_bounds_spec(), writable).root, "L3")
 
 
-@PENDING
 def test_a_listing_record_without_a_row_is_refused(tmp_path: Path) -> None:
     def extra(files: dict[str, bytes]) -> None:
         lines = files["listings/synth-beta.txt"].splitlines(keepends=True)
@@ -608,7 +566,6 @@ def test_a_listing_record_without_a_row_is_refused(tmp_path: Path) -> None:
     _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), extra).root, "L3")
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -633,7 +590,6 @@ def test_a_call_the_pins_do_not_allow_is_refused_at_load(
     )
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -662,7 +618,6 @@ def test_a_call_the_analyser_would_refuse_is_refused_at_load(
     )
 
 
-@PENDING
 def test_a_call_at_the_analysers_inclusive_bounds_loads(tmp_path: Path) -> None:
     def change(manifest: dict[str, Any]) -> None:
         manifest["preprocessing"]["call"]["analysis_config"].update(
@@ -707,7 +662,6 @@ def test_the_call_bounds_are_the_public_analysers(tmp_path: Path) -> None:
     ) | {"isolation", "silence_rms_dbfs"}
 
 
-@PENDING
 def test_equal_malformed_records_load_as_two_source_rows(tmp_path: Path) -> None:
     bundle = load_bundle(_write(tmp_path, synth.equal_malformed_bounds_spec()).root)
     records = bundle.source_listings["synth-beta"]

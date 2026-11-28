@@ -7,23 +7,71 @@ that, and need the recomputed digests this module records rather than enforces.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import bisect
+import itertools
+import json
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, cast
 
+from ser._internal.bench.canonical_json import loads_strict, sha256_hex
 from ser._internal.bench.contracts import (
+    ANALYSIS_CONFIG_INTEGER_RANGES,
+    ANALYSIS_CONFIG_POSITIVE,
+    ANALYSIS_CONFIG_SILENCE_MAX_DBFS,
+    AUDIO_DIR,
+    BENCHMARK_LANGUAGES,
+    BUNDLE_MANIFEST_FILE,
+    BUNDLE_ROWS_FILE,
+    CARDS_DIR,
+    IDENTITY_LEDGER_FILE,
+    LISTINGS_DIR,
+    NATIVE_PROBE_SECONDS,
+    PROTOCOL_DOCUMENT_SHA256,
+    PROTOCOL_ID,
+    PROTOCOL_VERSION,
+    REFERENCE_LABEL_SET_ID,
+    REFERENCE_LABELS,
+    SCHEMA_BUNDLE,
+    SCHEMA_BUNDLE_ROWS,
+    SCHEMA_DATASET_CARD,
+    SCHEMA_IDENTITY_LEDGER,
+    SCHEMA_SPLIT_LEDGER,
+    SPLIT_LEDGER_FILE,
+    SYNTHETIC_DATASET_PREFIX,
+    BundleDataset,
     BundleManifest,
     BundleRow,
     DatasetCard,
     DatasetRole,
     IdentityLedgerEntry,
     LedgerReason,
+    SchemaId,
+    Segment,
     Split,
     SplitLedgerEntry,
 )
-from ser._internal.bench.errors import NOT_IMPLEMENTED
-from ser._internal.bench.identity import ListingRecord
+from ser._internal.bench.errors import (
+    NOT_IMPLEMENTED,
+    BenchErrorCode,
+    BundleCheck,
+    BundleError,
+)
+from ser._internal.bench.files import read_regular_file
+from ser._internal.bench.identity import (
+    ListingRecord,
+    SampleIdParts,
+    check_identity_ledger,
+    listing_sample_id,
+    parse_listing,
+    parse_sample_id,
+    serialise_identity_ledger,
+    serialise_split_ledger,
+)
+from ser._internal.bench.schemas import SchemaValidationError, validate
 
 _EXCLUDED_ANY_ROLE: Final[frozenset[LedgerReason]] = frozenset(
     {
@@ -125,17 +173,65 @@ def load_bundle(root: Path) -> LoadedBundle:
             audio and runs later (``verify_scored_audio``). Digest and coverage defects
             the audit reports (A1, A2) are recorded, not refused.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    files = _read_files(root)
+    manifest_value = files.manifest
+    if isinstance(manifest_value, dict) and manifest_value.get("protocol") != _PROTOCOL:
+        raise BundleError("protocol_mismatch", "L1", "manifest names another protocol document")
+    manifest = cast("BundleManifest", manifest_value)
+    _check_schemas(files)
+    _check_call(files.manifest_bytes)
+    rows = cast("tuple[BundleRow, ...]", tuple(files.rows))
+    split_ledger = cast("tuple[SplitLedgerEntry, ...]", tuple(files.split_ledger))
+    identity_ledger = cast("tuple[IdentityLedgerEntry, ...]", tuple(files.identity_ledger))
+    cards = cast("dict[str, DatasetCard]", files.cards)
+    datasets = {d["id"]: d for d in manifest["datasets"]}
+    listings = _check_rows(manifest, rows, files)
+    _check_cards(manifest, rows, cards, files)
+    _check_datasets(manifest, cards)
+    if serialise_split_ledger(split_ledger) != files.split_ledger_bytes:
+        raise _invalid("L6", "the split ledger is not canonical")
+    if serialise_identity_ledger(identity_ledger) != files.identity_ledger_bytes:
+        raise _invalid("L6", "the identity ledger is not canonical")
+    check_identity_ledger(
+        identity_ledger,
+        rows,
+        split_ledger,
+        {d: v["speaker_identity"] for d, v in datasets.items()},
+        cards,
+    )
+    _check_ledger(datasets, rows, split_ledger, cards)
+    return LoadedBundle(
+        root=root,
+        manifest=manifest,
+        manifest_sha256=sha256_hex(files.manifest_bytes),
+        rows=rows,
+        split_ledger=split_ledger,
+        identity_ledger=identity_ledger,
+        cards=cards,
+        card_sha256={d: sha256_hex(b) for d, b in files.card_bytes.items()},
+        split_ledger_sha256=sha256_hex(files.split_ledger_bytes),
+        identity_ledger_sha256=sha256_hex(files.identity_ledger_bytes),
+        source_listings=listings,
+    )
 
 
 def scored_entries(bundle: LoadedBundle, dataset: str) -> tuple[SplitLedgerEntry, ...]:
     """``split == "test"`` and non-null ``label`` rows of ``dataset``, in ledger order."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return tuple(
+        e
+        for e in bundle.split_ledger
+        if e["dataset"] == dataset and e["split"] == "test" and e["label"] is not None
+    )
 
 
 def row_for(bundle: LoadedBundle, dataset: str, sample_id: str) -> BundleRow:
     """The rows-file entry of one ledger row (A2 having passed, it exists)."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    rows = bundle.rows
+    key = (dataset, sample_id)
+    index = bisect.bisect_left(rows, key, key=_row_key)
+    if index == len(rows) or _row_key(rows[index]) != key:
+        raise KeyError(sample_id)
+    return rows[index]
 
 
 def verify_scored_audio(bundle: LoadedBundle) -> None:
@@ -147,12 +243,334 @@ def verify_scored_audio(bundle: LoadedBundle) -> None:
             if there is no regular file; ``bundle_audio_changed`` if its SHA-256
             differs. The message names the ``sample_id``, never a path.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    for dataset in sorted(bundle.cards):
+        for entry in scored_entries(bundle, dataset):
+            row = row_for(bundle, dataset, entry["sample_id"])
+            data = audio_bytes(bundle, row)
+            if sha256_hex(data) != row["source_sha256"]:
+                raise BundleError("bundle_audio_changed", "L9", row["sample_id"])
 
 
 def audio_bytes(bundle: LoadedBundle, row: BundleRow) -> bytes:
     """Raw bytes of ``audio/<dataset>/<audio_path>``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    path = row["audio_path"]
+    if path is None:
+        raise BundleError("bundle_audio_missing", "L9", row["sample_id"])
+    try:
+        return read_regular_file(bundle.root, f"{AUDIO_DIR}/{row['dataset']}/{path}")
+    except BundleError as error:
+        code: BenchErrorCode = (
+            "bundle_invalid" if error.code == "bundle_invalid" else "bundle_audio_missing"
+        )
+        raise BundleError(code, "L9", row["sample_id"]) from None
+
+
+_PROTOCOL: Final = {
+    "id": PROTOCOL_ID,
+    "version": PROTOCOL_VERSION,
+    "document_sha256": PROTOCOL_DOCUMENT_SHA256,
+}
+_DATASET_ID: Final = re.compile(r"[a-z0-9][a-z0-9-]*")
+_SCORED_ROLES: Final[frozenset[DatasetRole]] = frozenset({"train_dev_test", "test_only"})
+
+
+def _row_key(row: BundleRow) -> tuple[str, str]:
+    return (row["dataset"], row["sample_id"])
+
+
+def _invalid(check: BundleCheck, message: str) -> BundleError:
+    return BundleError("bundle_invalid", check, message)
+
+
+@dataclass(slots=True)
+class _Files:
+    manifest_bytes: bytes
+    manifest: object
+    rows_bytes: bytes
+    rows: list[object]
+    split_ledger_bytes: bytes
+    split_ledger: list[object]
+    identity_ledger_bytes: bytes
+    identity_ledger: list[object]
+    card_bytes: dict[str, bytes]
+    cards: dict[str, object]
+    listing_bytes: dict[str, bytes]
+
+
+def _json(data: bytes) -> object:
+    try:
+        return loads_strict(data)
+    except ValueError:
+        raise BundleError("bundle_unreadable", "files", "not strict JSON") from None
+
+
+def _json_lines(data: bytes) -> list[object]:
+    if not data:
+        return []
+    lines = data.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    return [_json(line) for line in lines]
+
+
+def _manifest_dataset_ids(manifest: object) -> list[str]:
+    """Ids of ``manifest``'s datasets that can name a file; the rest are L2's to refuse."""
+    if not isinstance(manifest, dict):
+        return []
+    datasets = manifest.get("datasets")
+    if not isinstance(datasets, list):
+        return []
+    ids = []
+    for entry in datasets:
+        value = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(value, str) and _DATASET_ID.fullmatch(value) and value not in ids:
+            ids.append(value)
+    return ids
+
+
+def _read_files(root: Path) -> _Files:
+    manifest_bytes = read_regular_file(root, BUNDLE_MANIFEST_FILE)
+    manifest = _json(manifest_bytes)
+    rows_bytes = read_regular_file(root, BUNDLE_ROWS_FILE)
+    split_bytes = read_regular_file(root, SPLIT_LEDGER_FILE)
+    identity_bytes = read_regular_file(root, IDENTITY_LEDGER_FILE)
+    ids = _manifest_dataset_ids(manifest)
+    card_bytes = {d: read_regular_file(root, f"{CARDS_DIR}/{d}.json") for d in ids}
+    listing_bytes = {d: read_regular_file(root, f"{LISTINGS_DIR}/{d}.txt") for d in ids}
+    return _Files(
+        manifest_bytes=manifest_bytes,
+        manifest=manifest,
+        rows_bytes=rows_bytes,
+        rows=_json_lines(rows_bytes),
+        split_ledger_bytes=split_bytes,
+        split_ledger=_json_lines(split_bytes),
+        identity_ledger_bytes=identity_bytes,
+        identity_ledger=_json_lines(identity_bytes),
+        card_bytes=card_bytes,
+        cards={d: _json(b) for d, b in card_bytes.items()},
+        listing_bytes=listing_bytes,
+    )
+
+
+def _check_schemas(files: _Files) -> None:
+    checks: tuple[tuple[SchemaId, Sequence[object]], ...] = (
+        (SCHEMA_BUNDLE, [files.manifest]),
+        (SCHEMA_BUNDLE_ROWS, files.rows),
+        (SCHEMA_SPLIT_LEDGER, files.split_ledger),
+        (SCHEMA_IDENTITY_LEDGER, files.identity_ledger),
+        (SCHEMA_DATASET_CARD, list(files.cards.values())),
+    )
+    for schema_id, instances in checks:
+        for instance in instances:
+            try:
+                validate(schema_id, instance)
+            except SchemaValidationError as error:
+                raise _invalid("L2", str(error)) from None
+
+
+class _JsonFloat(Fraction):
+    """The exact value of a JSON number written with a fraction part or an exponent."""
+
+    __slots__ = ()
+
+
+def _check_call(manifest_bytes: bytes) -> None:
+    """The call rules of L2 on the exact JSON numbers of ``analysis_config``."""
+    exact = json.loads(manifest_bytes, parse_float=_JsonFloat)
+    config: dict[str, object] = exact["preprocessing"]["call"]["analysis_config"]
+    timeout = Fraction(exact["preprocessing"]["timeout_seconds"])
+
+    def number(field: str) -> Fraction:
+        value = config[field]
+        assert isinstance(value, int | Fraction)
+        return Fraction(value)
+
+    for field in ANALYSIS_CONFIG_POSITIVE:
+        if number(field) <= 0:
+            raise _invalid("L2", f"{field} is not above 0")
+    if number("silence_rms_dbfs") > ANALYSIS_CONFIG_SILENCE_MAX_DBFS:
+        raise _invalid("L2", "silence_rms_dbfs is above the analyser's bound")
+    for field, (low, high) in ANALYSIS_CONFIG_INTEGER_RANGES.items():
+        value = config[field]
+        if type(value) is not int or value < low or (high is not None and value > high):
+            raise _invalid("L2", f"{field} is not an integer the analyser accepts")
+    if number("timeout_floor_s") != timeout:
+        raise _invalid("L2", "timeout_floor_s is not timeout_seconds")
+    if number("timeout_per_audio_second") * number("max_duration_s") > timeout:
+        raise _invalid("L2", "the analyser's deadline can exceed timeout_seconds")
+    if not number("min_duration_s") <= NATIVE_PROBE_SECONDS <= number("max_duration_s"):
+        raise _invalid("L2", "the native-rate probe is outside the duration bounds")
+
+
+def _segment_of(parts: SampleIdParts) -> Segment | None:
+    if parts.start is None or parts.end is None:
+        return None
+    return {"end": parts.end, "start": parts.start}
+
+
+def _check_rows(
+    manifest: BundleManifest, rows: Sequence[BundleRow], files: _Files
+) -> dict[str, tuple[ListingRecord, ...]]:
+    if sha256_hex(files.rows_bytes) != manifest["rows_sha256"]:
+        raise _invalid("L3", "rows do not hash to rows_sha256")
+    keys = [_row_key(r) for r in rows]
+    if any(a >= b for a, b in itertools.pairwise(keys)):
+        raise _invalid("L3", "rows are not sorted and unique")
+    datasets = {d["id"] for d in manifest["datasets"]}
+    for row in rows:
+        try:
+            parts = parse_sample_id(row["sample_id"])
+        except ValueError:
+            raise _invalid("L3", f"malformed sample_id {row['sample_id']}") from None
+        if parts.dataset != row["dataset"] or row["dataset"] not in datasets:
+            raise _invalid("L3", f"{row['sample_id']} is not of its dataset")
+        audio = (row["audio_path"], row["segment"], row["source_sha256"])
+        if row["audio_path"] is None:
+            if audio != (None, None, None) or row["native_sample_rate_hz"] is not None:
+                raise _invalid("L3", f"{row['sample_id']} has partial audio fields")
+        elif (
+            parts.path != row["audio_path"]
+            or row["segment"] != _segment_of(parts)
+            or row["source_sha256"] is None
+            or row["native_sample_rate_hz"] is None
+        ):
+            raise _invalid("L3", f"{row['sample_id']} disagrees with its audio fields")
+    listings: dict[str, tuple[ListingRecord, ...]] = {}
+    for dataset in manifest["datasets"]:
+        data = files.listing_bytes[dataset["id"]]
+        if sha256_hex(data) != dataset["source_listing_sha256"]:
+            raise _invalid("L3", f"listing of {dataset['id']} does not hash to its digest")
+        try:
+            records = parse_listing(data)
+        except ValueError:
+            raise _invalid("L3", f"listing of {dataset['id']} does not parse") from None
+        _check_listing(dataset["id"], records, {k[1] for k in keys if k[0] == dataset["id"]})
+        listings[dataset["id"]] = records
+    return listings
+
+
+def _check_listing(dataset: str, records: Sequence[ListingRecord], sample_ids: set[str]) -> None:
+    matched: set[str] = set()
+    for index, record in enumerate(records):
+        sample_id = listing_sample_id(dataset, record) or f"{dataset}!{index}"
+        if sample_id not in sample_ids or sample_id in matched:
+            raise _invalid("L3", f"listing record {index} of {dataset} has no row of its own")
+        matched.add(sample_id)
+    if matched != sample_ids:
+        raise _invalid("L3", f"a row of {dataset} has no listing record")
+
+
+def _sorted_unique(values: Sequence[Any]) -> bool:
+    return all(a < b for a, b in itertools.pairwise(values))
+
+
+def _check_cards(
+    manifest: BundleManifest,
+    rows: Sequence[BundleRow],
+    cards: Mapping[str, DatasetCard],
+    files: _Files,
+) -> None:
+    ids = [d["id"] for d in manifest["datasets"]]
+    if not _sorted_unique(ids):
+        raise _invalid("L4", "datasets are not sorted and unique")
+    for dataset in manifest["datasets"]:
+        name = dataset["id"]
+        card = cards[name]
+        if sha256_hex(files.card_bytes[name]) != dataset["card_sha256"]:
+            raise _invalid("L4", f"card of {name} does not hash to card_sha256")
+        own = [r for r in rows if r["dataset"] == name]
+        rates = sorted({r for row in own if (r := row["native_sample_rate_hz"]) is not None})
+        if (
+            card["dataset"] != name
+            or card["speaker_identity"] != dataset["speaker_identity"]
+            or card["row_count"] != len(own)
+            or card["native_sample_rates_hz"] != rates
+        ):
+            raise _invalid("L4", f"card of {name} disagrees with the manifest or rows")
+        if not (
+            _sorted_unique(card["source_collections"])
+            and _sorted_unique([m["dataset"] for m in card["may_share"]])
+            and all(_sorted_unique(m["shares"]) for m in card["may_share"])
+            and all(_sorted_unique(pair) for pair in card["same_identity"])
+            and _sorted_unique(card["same_identity"])
+        ):
+            raise _invalid("L4", f"a list of the card of {name} is not sorted and unique")
+        for share in card["may_share"]:
+            other = cards.get(share["dataset"])
+            if other is None:
+                continue
+            back = [m for m in other["may_share"] if m["dataset"] == name]
+            if back != [{"dataset": name, "shares": share["shares"]}]:
+                raise _invalid("L4", f"may_share of {name} is not symmetric")
+        label_set_id = dataset["label_set_id"]
+        labels = [] if label_set_id is None else manifest["label_sets"].get(label_set_id)
+        if labels is None or not set(card["category_map"].values()) <= set(labels):
+            raise _invalid("L4", f"category_map of {name} leaves its label set")
+
+
+def _check_datasets(manifest: BundleManifest, cards: Mapping[str, DatasetCard]) -> None:
+    if manifest["label_sets"].get(REFERENCE_LABEL_SET_ID) != list(REFERENCE_LABELS):
+        raise _invalid("L5", "the reference label set is not REFERENCE_LABELS")
+    for dataset in manifest["datasets"]:
+        name, role = dataset["id"], dataset["role"]
+        if role == "train_dev_test" and not dataset["speaker_identity"]:
+            raise _invalid("L5", f"{name} is train_dev_test without speaker identity")
+        if (role == "training_only") != (dataset["label_set_id"] is None):
+            raise _invalid("L5", f"{name} has a label set its role does not allow")
+        if role == "training_only" and dataset["speaker_identity"]:
+            raise _invalid("L5", f"{name} is training_only with speaker identity")
+        if role in _SCORED_ROLES and dataset["language"] not in BENCHMARK_LANGUAGES:
+            raise _invalid("L5", f"{name} is scored in a language the benchmark does not cover")
+        if name.startswith(SYNTHETIC_DATASET_PREFIX):
+            continue
+        rule = protocol_dataset_rule(name)
+        if rule is None:
+            continue
+        if role not in rule.roles:
+            raise _invalid("L5", f"the protocol does not allow {name} as {role}")
+        if (dataset["qualification_record_sha256"] is not None) != rule.qualification_required:
+            raise _invalid("L5", f"{name} has a qualification record its rule does not allow")
+        if rule.category_map is not None and cards[name]["category_map"] != rule.category_map:
+            raise _invalid("L5", f"category_map of {name} is not the protocol's")
+
+
+def _check_ledger(
+    datasets: Mapping[str, BundleDataset],
+    rows: Sequence[BundleRow],
+    entries: Sequence[SplitLedgerEntry],
+    cards: Mapping[str, DatasetCard],
+) -> None:
+    by_key = {_row_key(r): r for r in rows}
+    for entry in entries:
+        row = by_key.get((entry["dataset"], entry["sample_id"]))
+        if row is None:
+            continue
+        sample_id, dataset = entry["sample_id"], datasets[entry["dataset"]]
+        role, category_map = dataset["role"], cards[dataset["id"]]["category_map"]
+        decode_invalid = entry["reason"] == "decode_invalid"
+        if entry["language"] != dataset["language"]:
+            raise _invalid("L8", f"{sample_id} has another language than its dataset")
+        if (entry["audio_sha256"] is None) != decode_invalid or (
+            row["source_sha256"] is None
+        ) != decode_invalid:
+            raise _invalid("L8", f"{sample_id} audio fields disagree with its reason")
+        raw = row["raw_category"]
+        if role == "training_only":
+            if entry["label"] is not None or raw is not None:
+                raise _invalid("L8", f"{sample_id} of a training-only dataset has a category")
+        else:
+            mapped = None if raw is None else category_map.get(raw)
+            if entry["label"] != mapped:
+                raise _invalid("L8", f"{sample_id} label does not follow its raw category")
+            if mapped is None and not (
+                entry["split"] == "excluded"
+                and entry["reason"] in ("label_not_scored", "decode_invalid")
+            ):
+                raise _invalid("L8", f"{sample_id} is kept without a mapped label")
+            if mapped is not None and entry["reason"] == "label_not_scored":
+                raise _invalid("L8", f"{sample_id} has a label but label_not_scored")
+        if entry["reason"] not in DISPOSITIONS[role].get(entry["split"], frozenset()):
+            raise _invalid("L8", f"{sample_id} has a disposition its role does not allow")
 
 
 __all__ = [
