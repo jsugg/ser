@@ -299,9 +299,11 @@ def _start(
     analyzer = cls(_LoadedSession(manifest, config, runner))
     if worker_runner is not None:
         analyzer._finalizer = weakref.finalize(analyzer, worker_runner.close_nowait)
-    if opened.legacy_version_mismatch:
-        _LOGGER.warning("Legacy analysis model was saved with a different scikit-learn version.")
     return analyzer
+
+
+# Logged by each ``load`` itself, so that the record's function is ``load``.
+_VERSION_MISMATCH = "Legacy analysis model was saved with a different scikit-learn version."
 
 
 class UtteranceAnalyzer:
@@ -349,7 +351,10 @@ class UtteranceAnalyzer:
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
         )
-        return _start(cls, manifest, opened, config, loader, settings)
+        analyzer = _start(cls, manifest, opened, config, loader, settings)
+        if opened.legacy_version_mismatch:
+            _LOGGER.warning(_VERSION_MISMATCH)
+        return analyzer
 
     @staticmethod
     def inspect_model(
@@ -450,7 +455,7 @@ class UtteranceAnalyzer:
         self.close()
 
 
-def load_reporting_legacy_notice(
+def load(
     *,
     legacy_notice: Callable[[str], None],
     profile: ProfileName,
@@ -465,6 +470,8 @@ def load_reporting_legacy_notice(
 
     The callback is an argument of this call only, passed down to the opening of
     this load's model file; every other load, nested, concurrent or later, warns.
+    Named ``load`` so that its log records name the same function as the public
+    load's; import it as ``load_reporting_legacy_notice``.
     """
     config, loader, settings = _prepare(profile, config, settings)
     manifest, opened = _open_model(
@@ -475,7 +482,10 @@ def load_reporting_legacy_notice(
         settings=settings,
         legacy_notice=legacy_notice,
     )
-    return _start(UtteranceAnalyzer, manifest, opened, config, loader, settings)
+    analyzer = _start(UtteranceAnalyzer, manifest, opened, config, loader, settings)
+    if opened.legacy_version_mismatch:
+        _LOGGER.warning(_VERSION_MISMATCH)
+    return analyzer
 
 
-__all__ = ["UtteranceAnalyzer", "load_reporting_legacy_notice"]
+__all__ = ["UtteranceAnalyzer", "load"]

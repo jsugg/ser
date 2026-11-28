@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import linecache
+import logging
 import os
 import pickle
 import subprocess
@@ -15,10 +17,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import sklearn
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 
+from ser._internal.analysis import analyzer as analyzer_module
 from ser._internal.analysis import artifact
-from ser._internal.analysis.analyzer import load_reporting_legacy_notice
+from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser._internal.analysis.batch import run_analyze_command
 from ser.api import AnalysisConfig, AnalysisModelLoadError, UtteranceAnalyzer
 from ser.config import get_settings
@@ -254,3 +258,65 @@ def test_concurrent_api_load_on_another_thread_warns(
         (FutureWarning, __file__, artifact.LEGACY_MODEL_NOTICE)
     ]
     assert capfd.readouterr() == ("", _COMMAND_NOTICE)
+
+
+def _version_mismatched(model: Path, directory: Path) -> Path:
+    current = sklearn.__version__.encode()
+    old = bytes(57 if char == 48 else 48 if 48 < char <= 57 else char for char in current)
+    original = model.read_bytes()
+    assert old != current and current in original
+    path = directory / "mismatch.pkl"
+    path.write_bytes(original.replace(current, old))
+    return path
+
+
+_RECORD_FIELDS = (
+    "name",
+    "levelno",
+    "levelname",
+    "msg",
+    "args",
+    "funcName",
+    "pathname",
+    "filename",
+    "module",
+    "exc_info",
+    "exc_text",
+    "stack_info",
+)
+
+
+@pytest.mark.parametrize("route", ["api", "command"])
+def test_version_mismatch_log_record_is_attributed_to_load(
+    fast_model_path: Path,
+    tmp_path: Path,
+    route: str,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """The record is the one the public ``load`` emitted before the command had its own
+    entry, down to the function name a ``%(funcName)s`` formatter shows."""
+    model = _version_mismatched(fast_model_path, tmp_path)
+    with warnings.catch_warnings(), caplog.at_level(logging.WARNING):
+        warnings.simplefilter("ignore")
+        if route == "api":
+            _public_load(model)
+        else:
+            assert _run_command(model, tmp_path) == 0
+    capfd.readouterr()
+    [record] = [item for item in caplog.records if item.name == analyzer_module.__name__]
+    assert {field: getattr(record, field) for field in _RECORD_FIELDS} == {
+        "name": "ser._internal.analysis.analyzer",
+        "levelno": logging.WARNING,
+        "levelname": "WARNING",
+        "msg": "Legacy analysis model was saved with a different scikit-learn version.",
+        "args": (),
+        "funcName": "load",
+        "pathname": analyzer_module.__file__,
+        "filename": "analyzer.py",
+        "module": "analyzer",
+        "exc_info": None,
+        "exc_text": None,
+        "stack_info": None,
+    }
+    assert linecache.getline(record.pathname, record.lineno).lstrip().startswith("_LOGGER.warning(")
