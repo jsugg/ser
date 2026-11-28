@@ -5,8 +5,9 @@ Written against ``ser analyze --manifest in.jsonl --out out.jsonl`` (brief A1-3,
 on main): its ``--model`` option and its row layout, ``{"id": ..., "record": ...}``,
 follow that branch's ADR 0002. The batch is killed as soon as its first chunk is
 published. Most files are silent, which costs no scoring; every hundredth is scored.
-The resumed run carries the worker probe, which records the SHA-256 of every
-``.wav`` path any of its processes opens for reading.
+The resumed run carries the worker probe, which records the SHA-256 of the resolved
+path of every ``.wav`` file any of its processes opens for reading, so a relative
+name or a path through ``/proc/self/root`` names the same file.
 """
 
 from __future__ import annotations

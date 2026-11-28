@@ -79,9 +79,9 @@ def _install(probe_path: str) -> None:
             if writing and path != os.devnull:
                 write("open-for-write", path)
             elif not writing and isinstance(path, (str, bytes)):
-                name = os.fsencode(path)
-                if name.lower().endswith(b".wav"):
-                    sink.write(f"READ {pid} {hashlib.sha256(name).hexdigest()}\n")
+                real = os.fsencode(os.path.realpath(os.fsencode(path)))
+                if real.lower().endswith(b".wav"):
+                    sink.write(f"READ {pid} {hashlib.sha256(real).hexdigest()}\n")
         elif event == "pickle.find_class":
             if f"{args[0]}:{args[1]}" == _COUNTED_CLASS:
                 sink.write(f"FIND_CLASS {pid} {_COUNTED_CLASS}\n")

@@ -70,8 +70,9 @@ def sha256_of(path: Path) -> str:
 
 
 def path_digest(path: str | os.PathLike[str]) -> str:
-    """How the worker probe names a file it opened for reading."""
-    return hashlib.sha256(os.fsencode(os.path.abspath(path))).hexdigest()
+    """How the worker probe names a file it opened for reading: by its resolved path, so
+    a relative name, a symlink or ``/proc/self/root`` cannot hide the read."""
+    return hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
 
 
 def schema_errors(record: Mapping[str, object]) -> list[str]:
