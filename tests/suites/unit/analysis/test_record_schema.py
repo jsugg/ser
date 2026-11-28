@@ -15,6 +15,7 @@ from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords,
 
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
+    UnacceptedModelOutput,
     UtteranceAudio,
     UtteranceFrame,
     UtteranceRecord,
@@ -22,7 +23,6 @@ from ser.api import (
     UtteranceTiming,
     utterance_record_json_schema,
 )
-from ser.runtime.schema import UnacceptedModelOutput
 
 _V1_FIXTURE = Path(__file__).parent / "fixtures" / "utterance_v1_ok.json"
 _FAILURE_STATUSES = ["too_short", "too_long", "silent", "unreadable", "timeout", "model_error"]

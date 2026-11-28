@@ -1867,6 +1867,32 @@
           },
           "kind": "alias"
         },
+        "UnacceptedModelOutput": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "confidence": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "language": {
+                "annotation": "Literal['en', 'es', 'pt'] | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "scores": {
+                "annotation": "dict[str, float]",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
         "UtteranceAnalyzer": {
           "contract": {
             "bases": [],
