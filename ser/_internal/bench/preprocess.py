@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from ser._internal.bench.contracts import Codec, Preprocessing, Resampler, Segment
+from ser._internal.bench.contracts import Codec, Decoder, Preprocessing, Resampler, Segment
 from ser._internal.bench.errors import NOT_IMPLEMENTED
 
 
@@ -26,12 +26,21 @@ class DecodedAudio:
 
 
 def installed_codecs() -> tuple[Codec, Codec]:
-    """Name, version and native library versions of the installed decoder and resampler."""
+    """Name, version and native library versions of the installed decoder and resampler.
+
+    Decoder: ``soundfile`` with ``soundfile.__version__`` and component ``libsndfile``
+    from ``soundfile.__libsndfile_version__``. Resampler: ``librosa`` with
+    ``librosa.__version__`` and component ``soxr`` from ``soxr.__version__``.
+    """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
 def check_environment(preprocessing: Preprocessing) -> None:
     """Installed decoder and resampler equal the pinned ones, components included.
+
+    The decoder and resampler ``options`` must equal ``DECODER_OPTIONS`` and
+    ``RESAMPLER_OPTIONS``. The platform is not pinned: the per-row 16 kHz hash check
+    guards any platform difference that changes audio.
 
     Raises:
         EnvironmentMismatchError: Any difference.
@@ -39,8 +48,11 @@ def check_environment(preprocessing: Preprocessing) -> None:
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
-def decode_mono(path: Path, segment: Segment | None) -> DecodedAudio:
+def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> DecodedAudio:
     """Steps 1 to 3: decode, cut ``[start, end)``, mean of channels, all in float64.
+
+    Decodes with ``soundfile.read(path, **decoder["options"])``, i.e. ``always_2d=True``
+    and ``dtype="float64"``; frames are the first axis and the mean is over axis 1.
 
     Raises:
         ValueError: Decode fails, bounds are outside ``0 ≤ start < end ≤ frames``, no

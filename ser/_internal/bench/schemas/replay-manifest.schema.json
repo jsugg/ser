@@ -132,12 +132,19 @@
         "properties": {
           "name": {
             "minLength": 1,
-            "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
             "type": "string"
           },
           "role": {
-            "minLength": 1,
-            "type": "string"
+            "enum": [
+              "comparator_card",
+              "comparator_inventory",
+              "model_card",
+              "model_inventory",
+              "own_recordings",
+              "predictions",
+              "selection_plan"
+            ]
           },
           "sha256": {
             "pattern": "^[0-9a-f]{64}$",

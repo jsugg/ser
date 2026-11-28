@@ -29,15 +29,19 @@ type BenchErrorCode = Literal[
     "model_card_required",
     "model_load_failed",
     "model_mismatch",
+    "native_rate_unsupported",
     "output_exists",
     "own_recordings_invalid",
     "plan_invalid",
     "plan_mismatch",
     "protocol_mismatch",
-    "provenance_unverifiable",
     "run_invalid",
     "usage",
 ]
+
+
+type BundleCheck = Literal["files", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"]
+"""The load check of ADR 0002, decision 1, that refused a bundle."""
 
 
 class BenchError(Exception):
@@ -63,7 +67,15 @@ class OutputExistsError(BenchError):
 
 
 class BundleError(BenchError):
-    """The bundle cannot be read or breaks ``ser.bench.bundle/v1`` (load checks L1 to L8)."""
+    """The bundle cannot be read or breaks ``ser.bench.bundle/v1`` (load checks L1 to L9).
+
+    ``check`` names the failed check of ADR 0002, decision 1; the command line prints
+    only ``code``.
+    """
+
+    def __init__(self, code: BenchErrorCode, check: BundleCheck, message: str = "") -> None:
+        super().__init__(code, message)
+        self.check: BundleCheck = check
 
 
 class ModelCardError(BenchError):
@@ -109,6 +121,7 @@ __all__ = [
     "BenchError",
     "BenchErrorCode",
     "BenchUsageError",
+    "BundleCheck",
     "BundleError",
     "EnvironmentMismatchError",
     "ModelCardError",

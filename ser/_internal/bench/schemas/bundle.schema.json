@@ -77,6 +77,10 @@
             ],
             "type": "string"
           },
+          "source_listing_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
           "speaker_identity": {
             "type": "boolean"
           }
@@ -88,7 +92,8 @@
           "label_set_id",
           "speaker_identity",
           "card_sha256",
-          "qualification_record_sha256"
+          "qualification_record_sha256",
+          "source_listing_sha256"
         ],
         "type": "object"
       },
@@ -201,8 +206,13 @@
               "type": "object"
             },
             "name": {
-              "minLength": 1,
-              "type": "string"
+              "const": "soundfile"
+            },
+            "options": {
+              "const": {
+                "always_2d": true,
+                "dtype": "float64"
+              }
             },
             "version": {
               "minLength": 1,
@@ -212,7 +222,8 @@
           "required": [
             "name",
             "version",
-            "components"
+            "components",
+            "options"
           ],
           "type": "object"
         },
@@ -231,24 +242,14 @@
               "type": "object"
             },
             "name": {
-              "minLength": 1,
-              "type": "string"
+              "const": "librosa"
             },
             "options": {
-              "additionalProperties": {
-                "type": [
-                  "string",
-                  "integer",
-                  "number",
-                  "boolean",
-                  "null"
-                ]
-              },
-              "propertyNames": {
-                "minLength": 1,
-                "type": "string"
-              },
-              "type": "object"
+              "const": {
+                "fix": true,
+                "res_type": "soxr_hq",
+                "scale": false
+              }
             },
             "version": {
               "minLength": 1,

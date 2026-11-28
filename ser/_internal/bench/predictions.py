@@ -27,7 +27,9 @@ def row_from_record(dataset: str, sample_id: str, record: UtteranceRecord) -> Pr
 
     A record whose ``labels`` hold a non-finite value gives ``outcome: non_finite``,
     the record's status, and ``probabilities: null``. A non-``ok`` record has
-    ``probabilities: null`` (the analyser returns no labels for it).
+    ``probabilities: null`` (the analyser returns no labels for it). An ``ok`` record
+    keeps its vector as returned, even empty or of the wrong length: the archive is
+    valid and ``score_row`` fails that row (protocol 4.3).
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
@@ -50,8 +52,13 @@ def serialise_predictions(archive: PredictionsArchive) -> bytes:
 def parse_predictions(data: bytes) -> PredictionsArchive:
     """Inverse of ``serialise_predictions``; refuses any byte that would not round-trip.
 
+    Each line is read with ``canonical_json.loads_strict``, validated against the
+    schema, and must re-serialise to its own bytes; every probability must pass
+    ``canonical_json.check_probability_text``; ``header.rows`` must equal the row count;
+    rows are strictly increasing in ``(dataset, sample_id)``.
+
     Raises:
-        RunIntegrityError: Not canonical, not sorted, or a line breaks the schema.
+        RunIntegrityError: ``run_invalid`` for any of the above.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 from ser._internal.bench.contracts import CallOptions, PredictionRow
 from ser._internal.bench.errors import NOT_IMPLEMENTED
 from ser._internal.bench.provenance import LoadedModelCard
+from ser.config import AppConfig
 
 
 class Observer(Protocol):
@@ -27,8 +28,14 @@ class Observer(Protocol):
 
 
 @contextmanager
-def open_observer(card: LoadedModelCard, call: CallOptions) -> Iterator[Observer]:
+def open_observer(
+    card: LoadedModelCard, call: CallOptions, settings: AppConfig
+) -> Iterator[Observer]:
     """Loads the card's artifact with ``expected_sha256`` and ``call.analysis_config``.
+
+    ``settings`` is the one ``reload_settings()`` value the run read at its start; it is
+    passed to ``load`` explicitly so no environment change during a run reaches the
+    analyser. ``allow_legacy_baseline`` is the card's.
 
     ``analyze`` gets ``language=call.language`` (``None`` in bench-v1). The analyser's
     own deadline enforces the pinned timeout: the bundle pins ``timeout_floor_s`` equal

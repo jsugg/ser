@@ -24,8 +24,16 @@ def resampling_unit(bundle: LoadedBundle, dataset: str) -> ResamplingUnit:
 
 
 def resampling_units(bundle: LoadedBundle, dataset: str) -> tuple[tuple[str, ...], ...]:
-    """Scored ``sample_id`` values of each unit, units in code-point order of group id
-    (or of ``sample_id`` for row units)."""
+    """The fixed draw population of protocol 8.3, the same for every model.
+
+    One unit per speaker group (or per row without speaker identity) of every
+    ``split == "test"`` ledger row of ``dataset``, whatever its label: a unit whose rows
+    all have a null label or a label outside a model's ``K`` stays in the population.
+    Each unit is its ``sample_id`` values in code-point order; units are in code-point
+    order of group id (or of ``sample_id`` for row units). Filtering by ``K`` happens
+    inside each drawn unit; a resample whose drawn units hold no row of ``K`` has no
+    value and makes the interval ``ci_undefined``.
+    """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 

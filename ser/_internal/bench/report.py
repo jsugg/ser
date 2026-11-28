@@ -47,8 +47,15 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
 
     ``datasets`` are the bundle's train/dev/test and test-only datasets in code-point
     order; each has results ``model``, ``fast@16k``, ``fast@native``, ``chance`` and
-    ``majority``. The model and ``fast@native`` are scored on their own ``K``; ``fast@16k``
-    on ``K*_d`` when its label set allows, as frozen by the selection plan.
+    ``majority``, all on the model's ``K`` (protocol 9: the same test partition and
+    scored label set as the model). Separately, for U11, ``fast@16k`` is rescored on
+    exactly ``K*_d`` of every ``d ∈ D_ℓ`` (``score_row`` with ``scored = K*_d``) into
+    ``acceptance.languages[*].comparator_datasets``; ``comparator_uar`` is their mean.
+    Both are reported whether or not a plan is present; only a plan freezes them.
+
+    Arrays are ordered as decision 5 fixes: flags by code point, ``configurations`` as
+    ``CONFIGURATIONS``, languages as ``BENCHMARK_LANGUAGES``, datasets and
+    ``comparator_datasets`` by id, ``sample_rates_fed_hz`` ascending without duplicates.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

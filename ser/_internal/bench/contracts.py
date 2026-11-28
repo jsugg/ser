@@ -61,6 +61,37 @@ BOOTSTRAP_RESAMPLES: Final = 10_000
 DECIMAL_PLACES: Final = 6
 NO_PREDICTION: Final = "no_prediction"
 BENCHMARK_LANGUAGES: Final[tuple[str, ...]] = ("en", "es")
+REFERENCE_LABELS: Final[tuple[str, ...]] = (
+    "angry",
+    "calm",
+    "disgust",
+    "fearful",
+    "happy",
+    "neutral",
+    "sad",
+    "surprised",
+)
+"""``label_sets["ser-8-v1"]`` of every bundle, in this order (load check L5)."""
+DECODER_NAME: Final = "soundfile"
+DECODER_OPTIONS: Final[dict[str, str | bool]] = {"always_2d": True, "dtype": "float64"}
+"""``soundfile.read(path, always_2d=True, dtype="float64")``; the manifest pins these."""
+RESAMPLER_NAME: Final = "librosa"
+RESAMPLER_OPTIONS: Final[dict[str, str | bool]] = {
+    "fix": True,
+    "res_type": "soxr_hq",
+    "scale": False,
+}
+"""``librosa.resample(y, orig_sr=r, target_sr=16000, res_type="soxr_hq", fix=True,
+scale=False)``; the manifest pins these."""
+NATIVE_PROBE_SECONDS: Final = 1
+NATIVE_PROBE_FREQUENCY_HZ: Final = 440
+NATIVE_PROBE_AMPLITUDE: Final = 0.5
+"""The native-rate probe of decision 4: one second of a 440 Hz sine of amplitude 0.5,
+float32 mono, generated at each probed rate as ``0.5 * sin(2*pi*440*n/rate)``."""
+LEGACY_LABEL_SET_PREFIX: Final = "labels:"
+LISTINGS_DIR: Final = "listings"
+SYNTHETIC_DATASET_PREFIX: Final = "synth-"
+"""Dataset ids of generated test bundles; protocol section 3's table does not apply."""
 
 BUNDLE_MANIFEST_FILE: Final = "manifest.json"
 BUNDLE_ROWS_FILE: Final = "manifest-rows.jsonl"
@@ -146,7 +177,15 @@ class Codec(TypedDict):
     components: dict[str, str]
 
 
+class Decoder(Codec):
+    """``name`` is ``DECODER_NAME`` and ``options`` equal ``DECODER_OPTIONS``."""
+
+    options: dict[str, str | int | float | bool | None]
+
+
 class Resampler(Codec):
+    """``name`` is ``RESAMPLER_NAME`` and ``options`` equal ``RESAMPLER_OPTIONS``."""
+
     options: dict[str, str | int | float | bool | None]
 
 
@@ -171,7 +210,7 @@ class CallOptions(TypedDict):
 
 class Preprocessing(TypedDict):
     contract: Literal["ser-preproc-v1"]
-    decoder: Codec
+    decoder: Decoder
     resampler: Resampler
     target_sample_rate_hz: Literal[16000]
     timeout_seconds: float
@@ -195,6 +234,9 @@ class BundleDataset(TypedDict):
     speaker_identity: bool
     card_sha256: str
     qualification_record_sha256: str | None
+    source_listing_sha256: str
+    """SHA-256 of ``listings/<id>.txt``: the pinned source listing whose zero-based line
+    index is ``<n>`` in ``<id>!<n>`` (decision 1)."""
 
 
 class BundleManifest(TypedDict):
@@ -228,6 +270,9 @@ class BundleRow(TypedDict):
     source_sha256: str | None
     native_sample_rate_hz: int | None
     official_split: Literal["train", "dev", "test"] | None
+    raw_category: str | None
+    """The source's category string, case-folded where protocol 4.1 says so, as the
+    card's ``raw_category_source`` reads it; null when it cannot be read."""
 
 
 class SplitLedgerEntry(TypedDict):
@@ -269,9 +314,13 @@ type IdentityLedgerEntry = IdentityRowEntry | IdentityAliasEntry | IdentityPairE
 class OfficialSplit(TypedDict):
     exists: bool
     speaker_disjoint: bool
+    evidence_url: str | None
+    """Where the source documents its split; non-null iff ``exists``."""
 
 
 class MayShare(TypedDict):
+    """Listed on both cards with the same ``shares`` (load check L4)."""
+
     dataset: str
     shares: list[Literal["recordings", "speakers"]]
 
@@ -292,6 +341,11 @@ class DatasetCard(TypedDict):
     source_collections: list[str]
     may_share: list[MayShare]
     same_identity: list[list[str]]
+    raw_category_source: str
+    """Where in the source the raw category of a row is read (a field or path rule)."""
+    category_map: dict[str, str]
+    """Raw category to label of the dataset's label set (protocol 4.1). A raw category
+    that is not a key is ``label_not_scored``. Empty for a training-only dataset."""
 
 
 class ArtifactRef(TypedDict):
@@ -302,7 +356,14 @@ class ArtifactRef(TypedDict):
 
 
 class LabelSetRef(TypedDict):
+    """``id`` is the benchmark alias; ``public_id`` is what the public loader reports.
+
+    ``public_id`` equals ``ModelManifest.identity.label_set_id``: for a legacy artifact
+    without a declared id it is ``labels:<sha256>`` of the sorted labels (decision 3).
+    """
+
     id: str
+    public_id: str
     labels: list[str]
 
 
@@ -362,6 +423,7 @@ class ModelIdentityRef(TypedDict):
     artifact_sha256: str
     model_id: str
     label_set_id: str
+    public_label_set_id: str
     labels: list[str]
     profile: ProfileName
 
@@ -490,11 +552,22 @@ class AcceptanceConditions(TypedDict):
     own_recordings: bool
 
 
+class ComparatorDataset(TypedDict):
+    """``fast@16k`` rescored on ``K*_d`` for U11, apart from its descriptive result."""
+
+    dataset: str
+    scored_labels: list[str]
+    uar: str | None
+
+
 class AcceptanceLanguage(TypedDict):
     language: str
     uar: str | None
     chance: str | None
     comparator_uar: str | None
+    """Mean of ``comparator_datasets`` UAR over ``D_ℓ``; null if any is null. Computed with
+    or without a plan; condition ``uar_vs_comparator`` uses it only when frozen."""
+    comparator_datasets: list[ComparatorDataset]
     ece: str | None
     n_failed: int | None
     own_recordings_turns: int | None
@@ -514,6 +587,8 @@ class Acceptance(TypedDict):
     languages: list[AcceptanceLanguage]
     portuguese_own_recordings: OwnRecordingsStatus
     accepted: bool
+    """``label_set_is_reference``, ``comparator_frozen``, every condition of every
+    language true, and ``portuguese_own_recordings.status == "recorded"`` (10.4)."""
 
 
 class ReportBundle(TypedDict):
@@ -583,6 +658,8 @@ class ReplayBundle(TypedDict):
 
 
 class ReplayEnvironment(TypedDict):
+    """Recorded, never compared: ``platform`` is ``sys.platform + "-" + platform.machine()``."""
+
     decoder: Codec
     resampler: Codec
     platform: str
@@ -631,6 +708,8 @@ class PlanThresholds(TypedDict):
 
 
 class Familywise(TypedDict):
+    """``candidate_pairs = C(n, 2)``; ``m = candidate_pairs * required_contrasts``, 0 allowed."""
+
     candidate_pairs: int
     required_contrasts: int
     m: int

@@ -13,6 +13,17 @@
       ],
       "type": "string"
     },
+    "category_map": {
+      "additionalProperties": {
+        "pattern": "^[a-z][a-z0-9_]*$",
+        "type": "string"
+      },
+      "propertyNames": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "object"
+    },
     "dataset": {
       "pattern": "^[a-z0-9][a-z0-9-]*$",
       "type": "string"
@@ -58,7 +69,31 @@
     },
     "official_split": {
       "additionalProperties": false,
+      "else": {
+        "properties": {
+          "evidence_url": {
+            "type": "null"
+          },
+          "speaker_disjoint": {
+            "const": false
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "exists": {
+            "const": true
+          }
+        }
+      },
       "properties": {
+        "evidence_url": {
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "exists": {
           "type": "boolean"
         },
@@ -68,9 +103,21 @@
       },
       "required": [
         "exists",
-        "speaker_disjoint"
+        "speaker_disjoint",
+        "evidence_url"
       ],
+      "then": {
+        "properties": {
+          "evidence_url": {
+            "type": "string"
+          }
+        }
+      },
       "type": "object"
+    },
+    "raw_category_source": {
+      "minLength": 1,
+      "type": "string"
     },
     "revision": {
       "minLength": 1,
@@ -96,7 +143,7 @@
     },
     "source_collections": {
       "items": {
-        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9._-]*$",
         "type": "string"
       },
       "minItems": 1,
@@ -123,7 +170,9 @@
     "official_split",
     "source_collections",
     "may_share",
-    "same_identity"
+    "same_identity",
+    "raw_category_source",
+    "category_map"
   ],
   "title": "Dataset card (protocol 3)",
   "type": "object"

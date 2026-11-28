@@ -26,6 +26,38 @@
                   "null"
                 ]
               },
+              "comparator_datasets": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "dataset": {
+                      "pattern": "^[a-z0-9][a-z0-9-]*$",
+                      "type": "string"
+                    },
+                    "scored_labels": {
+                      "items": {
+                        "pattern": "^[a-z][a-z0-9_]*$",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "uar": {
+                      "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "dataset",
+                    "scored_labels",
+                    "uar"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
               "comparator_uar": {
                 "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
                 "type": [
@@ -115,6 +147,7 @@
               "uar",
               "chance",
               "comparator_uar",
+              "comparator_datasets",
               "ece",
               "n_failed",
               "own_recordings_turns",
@@ -336,6 +369,10 @@
           ],
           "type": "string"
         },
+        "public_label_set_id": {
+          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$",
+          "type": "string"
+        },
         "training_inventory_sha256": {
           "pattern": "^[0-9a-f]{64}$",
           "type": [
@@ -348,6 +385,7 @@
         "artifact_sha256",
         "model_id",
         "label_set_id",
+        "public_label_set_id",
         "labels",
         "profile",
         "provenance",
@@ -2828,6 +2866,10 @@
           ],
           "type": "string"
         },
+        "public_label_set_id": {
+          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$",
+          "type": "string"
+        },
         "training_inventory_sha256": {
           "pattern": "^[0-9a-f]{64}$",
           "type": [
@@ -2840,6 +2882,7 @@
         "artifact_sha256",
         "model_id",
         "label_set_id",
+        "public_label_set_id",
         "labels",
         "profile",
         "provenance",

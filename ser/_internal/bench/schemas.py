@@ -16,6 +16,9 @@ from typing import Final
 from ser._internal.bench.contracts import SchemaId
 from ser._internal.bench.errors import NOT_IMPLEMENTED
 
+SCHEMA_URI_PREFIX: Final = "https://github.com/jsugg/ser/schemas/"
+"""Every schema's ``$id`` is this prefix followed by its short wire id."""
+
 SCHEMA_FILES: Final[dict[SchemaId, str]] = {
     "ser.bench.bundle/v1": "bundle.schema.json",
     "ser.bench.bundle-rows/v1": "bundle-rows.schema.json",
@@ -47,13 +50,28 @@ class SchemaValidationError(ValueError):
         self.keyword = keyword
 
 
+def schema_uri(schema_id: SchemaId) -> str:
+    """``SCHEMA_URI_PREFIX + schema_id``, the ``$id`` of the schema file."""
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
 def load_schema(schema_id: SchemaId) -> Mapping[str, object]:
-    """The parsed schema document for ``schema_id``, read from package data."""
+    """The schema document for ``schema_id`` exactly as read from package data.
+
+    Its ``$id`` is ``schema_uri(schema_id)``; files are written canonically
+    (``canonical_json.dumps_document``).
+    """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
 def validate(schema_id: SchemaId, instance: object) -> None:
-    """Validates ``instance`` (a parsed document or one parsed JSON Lines record).
+    r"""Validates ``instance`` (a parsed document or one parsed JSON Lines record).
+
+    Patterns keep their ECMA-262 meaning: every pattern is anchored with ``^`` and ``$``,
+    and ``$`` matches only at the end of the string, so ``"synth-alpha\n"`` does not
+    match ``^[a-z0-9][a-z0-9-]*$`` (Python's ``re`` would accept it; the validator
+    compiles each ``$`` anchor as ``\Z``). Path and ``sample_id`` patterns also refuse
+    every control character.
 
     Raises:
         SchemaValidationError: The first violation, in document order.
@@ -61,4 +79,11 @@ def validate(schema_id: SchemaId, instance: object) -> None:
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
-__all__ = ["SCHEMA_FILES", "SchemaValidationError", "load_schema", "validate"]
+__all__ = [
+    "SCHEMA_FILES",
+    "SCHEMA_URI_PREFIX",
+    "SchemaValidationError",
+    "load_schema",
+    "schema_uri",
+    "validate",
+]

@@ -96,9 +96,12 @@ def score_row(
     """Applies 4.3 to one archived observation.
 
     A row fails if ``outcome`` is not ``returned``, ``status`` is not ``ok``, the
-    vector's keys are not exactly ``model_labels``, a value is negative, ``|Σq − 1| >
-    10^-4``, or ``Σ_K q = 0``. Otherwise ``p = q / Σ_K q`` and the argmax over ``K``
-    breaks ties by code-point order. Probabilities are read with ``parse_probability``.
+    vector's keys are not exactly ``model_labels`` (an empty vector included), a value
+    is negative, ``|Σq − 1| > 10^-4``, or ``Σ_K q = 0``. Otherwise ``p = q / Σ_K q`` and
+    the argmax over ``K`` breaks ties by code-point order. Probabilities are read with
+    ``parse_probability``. ``scored`` may hold labels outside ``model_labels`` only when
+    the comparator is rescored on ``K*_d`` for U11: after the vector is checked against
+    ``model_labels``, such a label has ``q = 0``; nothing is added to the archive.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

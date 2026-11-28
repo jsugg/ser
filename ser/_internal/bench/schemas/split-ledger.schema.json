@@ -2,6 +2,72 @@
   "$id": "https://github.com/jsugg/ser/schemas/ser.bench.split-ledger/v1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "else": {
+    "else": {
+      "properties": {
+        "reason": {
+          "enum": [
+            "assigned",
+            "label_not_from_source",
+            "native_speaker_disjoint_split",
+            "test_only_dataset",
+            "training_only_dataset"
+          ]
+        }
+      }
+    },
+    "if": {
+      "properties": {
+        "split": {
+          "const": "excluded"
+        }
+      }
+    },
+    "properties": {
+      "audio_sha256": {
+        "type": "string"
+      }
+    },
+    "then": {
+      "if": {
+        "properties": {
+          "reason": {
+            "const": "label_not_scored"
+          }
+        }
+      },
+      "properties": {
+        "reason": {
+          "enum": [
+            "decode_invalid",
+            "duplicate_conflicting_label",
+            "duplicate_identity_conflict",
+            "duplicate_same_label",
+            "empty_partition",
+            "identity_quarantined",
+            "label_not_scored",
+            "no_speaker_identity",
+            "speaker_in_training_partition",
+            "too_few_speaker_groups"
+          ]
+        }
+      },
+      "then": {
+        "properties": {
+          "label": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "reason": {
+        "const": "decode_invalid"
+      }
+    }
+  },
   "properties": {
     "audio_sha256": {
       "pattern": "^[0-9a-f]{64}$",
@@ -46,7 +112,7 @@
       "type": "string"
     },
     "sample_id": {
-      "pattern": "^[a-z0-9][a-z0-9-]*(:[^#]+(#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))$",
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])[a-z0-9][a-z0-9-]*(:[^#]+(#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))$",
       "type": "string"
     },
     "speaker_group": {
@@ -76,6 +142,16 @@
     "speaker_group",
     "split"
   ],
+  "then": {
+    "properties": {
+      "audio_sha256": {
+        "type": "null"
+      },
+      "split": {
+        "const": "excluded"
+      }
+    }
+  },
   "title": "One line of split-ledger.jsonl (protocol 5.5)",
   "type": "object"
 }
