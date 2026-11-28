@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from perf import report, system
 from perf.clips import SAMPLE_RATE_HZ, make_clip
 from perf.measure import measure_cell
