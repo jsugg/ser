@@ -7,8 +7,11 @@ import json
 import os
 import stat
 import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Final, Protocol, cast
 
 from ser._internal.analysis.errors import (
     AnalysisModelLoadError,
@@ -25,6 +28,26 @@ from ser.runtime.contracts import (
     ModelProvenance,
     TrainingAudioForm,
 )
+
+LEGACY_MODEL_NOTICE: Final = (
+    "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
+)
+_legacy_notice_route: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "_legacy_notice_route", default=None
+)
+
+
+@contextmanager
+def routed_legacy_notice(report: Callable[[str], None]) -> Iterator[None]:
+    """Sends the legacy notice of loads in this thread's context to ``report``.
+
+    Loads outside the block, or in another thread, warn as usual.
+    """
+    token = _legacy_notice_route.set(report)
+    try:
+        yield
+    finally:
+        _legacy_notice_route.reset(token)
 
 
 @dataclass(frozen=True)
@@ -226,11 +249,11 @@ def open_model(
             "The legacy model requires baseline opt-in."
         ) from None
     if legacy:
-        warnings.warn(
-            "Loading a legacy pickle analysis model is deprecated; use a safe model artifact.",
-            FutureWarning,
-            stacklevel=4,
-        )
+        report = _legacy_notice_route.get()
+        if report is None:
+            warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=4)
+        else:
+            report(LEGACY_MODEL_NOTICE)
         try:
             opened = artifact_format.open(data)
         except MemoryError:
@@ -285,6 +308,7 @@ def open_model(
 
 
 __all__ = [
+    "LEGACY_MODEL_NOTICE",
     "ArtifactFormat",
     "ArtifactMetadata",
     "LegacyPickleFormat",
@@ -292,4 +316,5 @@ __all__ = [
     "artifact_formats",
     "open_model",
     "read_model_file",
+    "routed_legacy_notice",
 ]

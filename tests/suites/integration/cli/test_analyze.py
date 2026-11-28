@@ -29,6 +29,7 @@ from tests.suites.unit.analysis._stand_ins import (
 )
 
 from ser._internal.features.feature_extractor import extract_feature_from_signal
+from ser._internal.models.artifact_cli import run_models_command
 from ser.api import AnalysisConfig, UtteranceAnalyzer, utterance_record_json_schema
 
 _PRIVATE = "caller-content-never-logged"
@@ -60,8 +61,47 @@ def _argv(*args: str | Path) -> list[str]:
     return [sys.executable, "-m", "ser", "analyze", *map(str, args)]
 
 
-def _run(*args: str | Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(_argv(*args), capture_output=True, text=True, timeout=90, check=False)
+@pytest.fixture(scope="module")
+def safe_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path) -> Path:
+    directory = tmp_path_factory.mktemp("safe-batch-model")
+    provenance = directory / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "training_audio": {
+                    "sample_rate_hz": CANONICAL_RATE_HZ,
+                    "channels": 1,
+                    "canonical_conversion": True,
+                },
+                "datasets": [
+                    {
+                        "name": "synthetic",
+                        "licence": "MIT",
+                        "licence_class": "open",
+                        "source": "generated",
+                    }
+                ],
+            }
+        )
+    )
+    safe = directory / "synthetic.ser"
+    argv = [
+        "convert",
+        "--trust-pickle",
+        "--provenance",
+        str(provenance),
+        str(batch_model),
+        str(safe),
+    ]
+    assert run_models_command(argv) == 0
+    return safe
+
+
+def _run(*args: str | Path, python_warnings: str | None = None) -> subprocess.CompletedProcess[str]:
+    env = None if python_warnings is None else {**os.environ, "PYTHONWARNINGS": python_warnings}
+    return subprocess.run(
+        _argv(*args), capture_output=True, text=True, timeout=90, check=False, env=env
+    )
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -164,13 +204,17 @@ def test_batch_continues_after_model_error(tmp_path: Path) -> None:
     ]
 
 
-def test_batch_directory_is_sorted_and_quiet(tmp_path: Path, batch_model: Path) -> None:
+@pytest.mark.parametrize("python_warnings", [None, "ignore::FutureWarning"])
+def test_batch_directory_is_sorted_and_quiet(
+    tmp_path: Path, batch_model: Path, python_warnings: str | None
+) -> None:
     audio = tmp_path / "audio"
     for name in ("b.WAV", "a.wav", "nested/c.wav"):
         write_wav(audio / name, tone(0.1))
     (audio / "not-a-wav.txt").touch()
     out = tmp_path / "output.jsonl"
-    result = _run("--dir", audio, "--out", out, "--model", batch_model, "--allow-legacy-baseline")
+    args = ("--dir", audio, "--out", out, "--model", batch_model, "--allow-legacy-baseline")
+    result = _run(*args, python_warnings=python_warnings)
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert result.stderr == (
@@ -178,6 +222,15 @@ def test_batch_directory_is_sorted_and_quiet(tmp_path: Path, batch_model: Path) 
         "use a safe model artifact.\n"
     )
     assert [row["id"] for row in _rows(out)] == ["a.wav", "b.WAV"]
+
+
+def test_batch_safe_model_prints_no_legacy_notice(tmp_path: Path, safe_batch_model: Path) -> None:
+    audio = write_wav(tmp_path / "audio" / "a.wav", tone(0.35))
+    out = tmp_path / "output.jsonl"
+    result = _run("--dir", audio.parent, "--out", out, "--model", safe_batch_model)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == ""
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok"]
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,6 @@ import secrets
 import shutil
 import stat
 import sys
-import warnings
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -19,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Never, cast
 
+from ser._internal.analysis.artifact import routed_legacy_notice
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     AnalysisConfig,
@@ -308,13 +308,8 @@ def _run(args: _BatchArgs, settings: AppConfig) -> None:
         _run_batch(args, settings, rows, out)
 
 
-def _report_load_warnings(raised: Sequence[warnings.WarningMessage]) -> None:
-    """Prints a model deprecation as one line and passes other warnings on."""
-    for item in raised:
-        if issubclass(item.category, FutureWarning):
-            print(f"ser analyze: {item.message}", file=sys.stderr, flush=True)
-        else:
-            warnings.warn_explicit(item.message, item.category, item.filename, item.lineno)
+def _print_notice(notice: str) -> None:
+    print(f"ser analyze: {notice}", file=sys.stderr, flush=True)
 
 
 def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out: Path) -> None:
@@ -325,8 +320,7 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
     skipped = counts.total()
     has_checkpoint = checkpoint is not None
     if skipped < len(rows):
-        with warnings.catch_warnings(record=True) as raised:
-            warnings.simplefilter("always")
+        with routed_legacy_notice(_print_notice):
             loaded = UtteranceAnalyzer.load(
                 profile="fast",
                 model_path=args.model,
@@ -335,7 +329,6 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
                 config=AnalysisConfig(max_threads=args.threads),
                 settings=settings,
             )
-        _report_load_warnings(raised)
         with loaded as analyzer:
             chunk: list[bytes] = []
             for index in range(skipped, len(rows)):

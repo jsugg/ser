@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
-from collections.abc import Iterator
+import warnings
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Never
+from typing import Literal, Never, cast
 
 import pytest
 
 from ser._internal.analysis.batch import run_analyze_command
+from ser._internal.models.artifact_cli import run_models_command
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
+    AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     AnalysisModelUnavailableError,
     UtteranceAnalyzer,
@@ -24,6 +28,8 @@ from ser.api import (
 from ser.config import get_settings
 
 _ROW = '{"id":"first","path":"audio/x.wav"}\n'
+_NOTICE = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
+_LOAD_FAILED = "ser analyze: analysis could not complete; check the model and settings.\n"
 
 
 def _run(*args: str | Path) -> int:
@@ -317,3 +323,161 @@ def test_batch_model_load_error_exits_1(
     stderr = capsys.readouterr().err
     assert diagnostic in stderr and "private-model-path" not in stderr
     assert not out.exists()
+
+
+def _dependency_warning(message: str, category: type[Warning]) -> None:
+    warnings.warn(message, category, stacklevel=1)
+
+
+def _warn_during_load(
+    monkeypatch: pytest.MonkeyPatch, before: Callable[[], None], *, fail: bool = False
+) -> None:
+    loaded = cast(Callable[..., object], UtteranceAnalyzer.load)
+
+    def load(**kwargs: object) -> object:
+        before()
+        if fail:
+            raise AnalysisModelLoadError("private-model-path")
+        return loaded(**kwargs)
+
+    monkeypatch.setattr(UtteranceAnalyzer, "load", load)
+
+
+def _assert_api_load_warns(model: Path) -> None:
+    with pytest.warns(FutureWarning) as raised:
+        UtteranceAnalyzer.inspect_model(
+            profile="fast", model_path=model, allow_legacy_baseline=True
+        )
+    assert [(item.filename, str(item.message)) for item in raised] == [(__file__, _NOTICE)]
+
+
+@pytest.mark.usefixtures("analyzed_paths")
+def test_batch_keeps_a_filtered_load_warning_hidden(
+    manifest: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _warn_during_load(
+        monkeypatch,
+        lambda: _dependency_warning("cache migration for /private/caller-model.ser", FutureWarning),
+    )
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        warnings.filterwarnings("ignore", "cache migration", FutureWarning)
+        assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl") == 0
+    assert capsys.readouterr() == ("", "")
+    assert shown == []
+
+
+@pytest.mark.usefixtures("analyzed_paths")
+@pytest.mark.parametrize("module_filter", [False, True], ids=["default", "module-ignored"])
+def test_batch_leaves_other_load_warnings_to_python(
+    manifest: Path,
+    module_filter: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def twice() -> None:
+        for _ in range(2):
+            _dependency_warning("duplicate during load", UserWarning)
+
+    _warn_during_load(monkeypatch, twice)
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("default")
+        if module_filter:
+            warnings.filterwarnings("ignore", category=UserWarning, module=re.escape(__name__))
+        assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl") == 0
+    assert capsys.readouterr() == ("", "")
+    assert [str(item.message) for item in shown] == (
+        [] if module_filter else ["duplicate during load"]
+    )
+
+
+def test_batch_failed_load_keeps_its_warnings(
+    manifest: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _warn_during_load(
+        monkeypatch, lambda: _dependency_warning("raised before failing", UserWarning), fail=True
+    )
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("default")
+        assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl") == 1
+    assert capsys.readouterr() == ("", _LOAD_FAILED)
+    assert [str(item.message) for item in shown] == ["raised before failing"]
+
+
+@pytest.mark.parametrize("action", ["always", "ignore"])
+def test_batch_prints_the_legacy_notice_once_per_load(
+    manifest: Path,
+    fast_model_path: Path,
+    action: Literal["always", "ignore"],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = ("--manifest", manifest, "--model", fast_model_path, "--allow-legacy-baseline")
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter(action, FutureWarning)
+        assert _run(*args, "--out", manifest.parent / "out.jsonl") == 0
+    assert capsys.readouterr() == ("", f"ser analyze: {_NOTICE}\n")
+    assert shown == []
+    _assert_api_load_warns(fast_model_path)
+
+
+def test_batch_failed_legacy_load_uninstalls_the_notice(
+    manifest: Path,
+    fast_model_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    corrupt = tmp_path / "corrupt.pkl"
+    corrupt.write_bytes(b"\x80\x05private-model-content")
+    args = ("--manifest", manifest, "--out", manifest.parent / "out.jsonl", "--model", corrupt)
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        assert _run(*args, "--allow-legacy-baseline") == 1
+    assert capsys.readouterr() == ("", f"ser analyze: {_NOTICE}\n{_LOAD_FAILED}")
+    assert shown == []
+    _assert_api_load_warns(fast_model_path)
+
+
+def _convert_to_safe(legacy: Path, directory: Path) -> Path:
+    provenance = directory / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "training_audio": {
+                    "sample_rate_hz": 16_000,
+                    "channels": 1,
+                    "canonical_conversion": True,
+                },
+                "datasets": [
+                    {
+                        "name": "synthetic",
+                        "licence": "MIT",
+                        "licence_class": "open",
+                        "source": "generated",
+                    }
+                ],
+            }
+        )
+    )
+    safe = directory / "model.ser"
+    argv = ["convert", "--trust-pickle", "--provenance", str(provenance), str(legacy), str(safe)]
+    assert run_models_command(argv) == 0
+    return safe
+
+
+@pytest.mark.parametrize("opt_in", [(), ("--allow-legacy-baseline",)], ids=["plain", "opt-in"])
+def test_batch_safe_model_prints_no_legacy_notice(
+    manifest: Path,
+    fast_model_path: Path,
+    tmp_path: Path,
+    opt_in: tuple[str, ...],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = _convert_to_safe(fast_model_path, tmp_path)
+    capsys.readouterr()
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        out = manifest.parent / "out.jsonl"
+        assert _run("--manifest", manifest, "--out", out, "--model", model, *opt_in) == 0
+    assert capsys.readouterr() == ("", "")
+    assert shown == []

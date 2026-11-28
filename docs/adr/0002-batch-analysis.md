@@ -93,5 +93,7 @@ reports count-only progress, which can include rows not yet committed.
 `--summary` reports rows read, analysed this run, skipped, and status totals
 across both groups. Both write to stderr, not stdout.
 
-With `--allow-legacy-baseline`, loading the model prints one line on stderr saying
-that legacy pickle models are deprecated; a safe model file prints nothing.
+An opted-in legacy pickle load emits a one-line deprecation notice on stderr.
+Safe-format loads emit no legacy notice. The notice is a diagnostic of the
+command, like its other `ser analyze:` lines, so a `FutureWarning` filter does
+not silence it. Python's filters govern every other warning.
