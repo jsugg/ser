@@ -69,7 +69,7 @@ def resampling_units(bundle: LoadedBundle, dataset: str) -> tuple[tuple[str, ...
     """
     rows = tuple(_test_rows(bundle, {dataset}))
     if any(row["label"] is None for row in rows):
-        raise BundleError("bundle_invalid", "L8", "label_not_scored") from None
+        raise BundleError("bundle_invalid", "L8", "test_label_null") from None
     if resampling_unit(bundle, dataset) == "row":
         return tuple((sample_id,) for sample_id in sorted(row["sample_id"] for row in rows))
     groups: defaultdict[str, list[str]] = defaultdict(list)

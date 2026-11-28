@@ -119,17 +119,21 @@ def test_a_speaker_whose_only_label_a_model_lacks_stays_a_unit(tmp_path: Path) -
 
 def test_units_hold_test_rows_only_and_excluded_rows_never(tmp_path: Path) -> None:
     bundle = _bundle(synth.no_speaker_with_excluded_row_spec(), tmp_path)
+    excluded = next(
+        row for row in bundle.split_ledger if row["sample_id"] == synth.UNSCORED_SAMPLE_ID
+    )
+    assert (excluded["split"], excluded["reason"]) == ("excluded", "label_not_scored")
     units = resampling_units(bundle, "synth-gamma")
     assert units == tuple((f"synth-gamma:c/{k:04d}.wav",) for k in range(1, 5))
     assert (synth.UNSCORED_SAMPLE_ID,) not in units
 
 
-def test_a_null_label_in_test_units_is_refused_as_label_not_scored(tmp_path: Path) -> None:
+def test_a_null_label_in_test_units_is_refused_as_test_label_null(tmp_path: Path) -> None:
     bundle = _bundle(synth.no_speaker_with_excluded_row_spec(), tmp_path)
     ledger = list(bundle.split_ledger)
     index = next(i for i, row in enumerate(ledger) if row["sample_id"] == synth.UNSCORED_SAMPLE_ID)
     ledger[index] = {**ledger[index], "split": "test", "reason": "test_only_dataset"}
-    with pytest.raises(BundleError, match="^label_not_scored$") as error:
+    with pytest.raises(BundleError, match=r"\Atest_label_null\Z") as error:
         resampling_units(replace(bundle, split_ledger=tuple(ledger)), "synth-gamma")
     assert (error.value.code, error.value.check) == ("bundle_invalid", "L8")
 

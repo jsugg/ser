@@ -184,8 +184,11 @@ only; a component shared with a train/dev/test dataset is assigned with it, and 
 train or dev is `speaker_in_training_partition`. Every other exclusion keeps its reason (`synth-gamma` with an
 unmapped raw category: `label_not_scored`, `label: null`).
 
+When forming resampling units, a `test` row with `label: null` is refused as `bundle_invalid` (L8), with diagnostic
+`test_label_null`. This is not a split-ledger reason; `label_not_scored` still marks an excluded unmapped category.
+
 The bootstrap unit follows the manifest's `speaker_identity`, never the graph: `resampling_unit: "row"`, units are
-its `test` rows in `sample_id` order whatever their labels, `n_units` their count, `n_speakers: null`, dataset flag
+its `test` rows in `sample_id` order, `n_units` their count, `n_speakers: null`, dataset flag
 `ci_utterance_unit` (protocol 8.3) and `underpowered` with fewer than 5 units (8.2), with the dataset's own seed. A
 language whose required datasets mix row and speaker units has null intervals flagged `ci_mixed_units` (8.4) and
 per-dataset confirmatory contrasts (10.2). A7 sets `source_in_training` when the dataset shares a source collection
