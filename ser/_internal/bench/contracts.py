@@ -87,8 +87,21 @@ NATIVE_PROBE_SECONDS: Final = 1
 NATIVE_PROBE_FREQUENCY_HZ: Final = 440
 NATIVE_PROBE_AMPLITUDE: Final = 0.5
 """The native-rate probe of decision 4: one second of a 440 Hz sine of amplitude 0.5,
-float32 mono, generated at each probed rate as ``0.5 * sin(2*pi*440*n/rate)``."""
+float32 mono, generated at each probed rate as ``0.5 * sin(2*pi*440*n/rate)``. Load
+check L2 requires ``min_duration_s <= NATIVE_PROBE_SECONDS <= max_duration_s``, so the
+analyser never answers ``too_short`` or ``too_long`` to a probe."""
+NATIVE_FALLBACK_REVISION: Final[str | None] = None
+"""The last commit whose inference path took a native rate (protocol 9), the only
+commit a ``fast@native`` fallback archive may come from. ``None`` while this revision's
+public call takes native rates: then no fallback archive is accepted. The change that
+makes the public call refuse a native rate sets it."""
 LEGACY_LABEL_SET_PREFIX: Final = "labels:"
+LEGACY_LABEL_SET_ALIAS_PREFIX: Final = "labels-"
+"""A card's ``label_set.id`` for labels no bundle label set has: ``labels-<h>-<k>-v1``,
+with ``labels:<h>`` the public loader's id of those labels and ``k`` their count, a
+``<name>-<count>-v<version>`` id every schema accepts (protocol 4.1, decision 3)."""
+LISTING_WHOLE_FILE: Final = "-"
+"""The bounds field of a whole-file record in ``listings/<dataset>.txt`` (decision 1)."""
 LISTINGS_DIR: Final = "listings"
 SYNTHETIC_DATASET_PREFIX: Final = "synth-"
 """Dataset ids of generated test bundles; protocol section 3's table does not apply."""
@@ -235,8 +248,8 @@ class BundleDataset(TypedDict):
     card_sha256: str
     qualification_record_sha256: str | None
     source_listing_sha256: str
-    """SHA-256 of ``listings/<id>.txt``: the pinned source listing whose zero-based line
-    index is ``<n>`` in ``<id>!<n>`` (decision 1)."""
+    """SHA-256 of ``listings/<id>.txt``: the pinned source listing, one record per source
+    row, whose zero-based line index is ``<n>`` in ``<id>!<n>`` (decision 1)."""
 
 
 class BundleManifest(TypedDict):
@@ -588,7 +601,9 @@ class Acceptance(TypedDict):
     portuguese_own_recordings: OwnRecordingsStatus
     accepted: bool
     """``label_set_is_reference``, ``comparator_frozen``, every condition of every
-    language true, and ``portuguese_own_recordings.status == "recorded"`` (10.4)."""
+    language true, and a ``pt`` entry present in the own-recordings file
+    (``decision.portuguese_recorded``). The ``pt`` status and turn count are reported
+    and decide nothing (10.4, last paragraph; O9)."""
 
 
 class ReportBundle(TypedDict):
@@ -676,6 +691,9 @@ class ReplayManifest(TypedDict):
     environment: ReplayEnvironment
     split_seed: Literal[17]
     bootstrap_resamples: Literal[10000]
+    scoring_code_sha256: str
+    """``replay.scoring_code_sha256()`` of the observing process; replay refuses another
+    (``environment_mismatch``)."""
 
 
 class PlanCandidate(TypedDict):
@@ -807,6 +825,9 @@ class Comparison(TypedDict):
 
 
 class OwnRecordingsLanguage(TypedDict):
+    """``turns`` is an integer for ``recorded``; for ``not_recorded`` an integer (zero
+    included) or null, the kit having reported no count."""
+
     language: Literal["en", "es", "pt"]
     status: Literal["recorded", "not_recorded"]
     turns: int | None

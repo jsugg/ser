@@ -23,6 +23,7 @@ from ser._internal.bench.contracts import (
     SplitLedgerEntry,
 )
 from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.identity import ListingRecord
 
 _EXCLUDED_ANY_ROLE: Final[frozenset[LedgerReason]] = frozenset(
     {
@@ -106,9 +107,9 @@ class LoadedBundle:
     """Recomputed from the file's bytes; the manifest's value may differ (A1)."""
     identity_ledger_sha256: str
     """Recomputed from the file's bytes; the manifest's value may differ (A1)."""
-    source_listings: Mapping[str, tuple[bytes, ...]]
-    """Source path bytes of each line of ``listings/<dataset>.txt`` (decoded from hex),
-    by dataset; the line index is ``<n>`` of a source-row id."""
+    source_listings: Mapping[str, tuple[ListingRecord, ...]]
+    """``identity.parse_listing`` of ``listings/<dataset>.txt``, by dataset; the index of
+    a record is ``<n>`` of a source-row id."""
 
 
 def load_bundle(root: Path) -> LoadedBundle:
@@ -116,8 +117,9 @@ def load_bundle(root: Path) -> LoadedBundle:
 
     Raises:
         BundleError: ``bundle_unreadable`` (check ``files``) if a fixed file or a
-            listing is missing, is not UTF-8, or is not strict JSON
-            (``canonical_json.loads_strict``); ``protocol_mismatch`` (``L1``) if the
+            listing is missing or not a regular file, or a JSON file is not strict
+            JSON (``canonical_json.loads_strict``; a listing is not JSON and is parsed
+            at L3); ``protocol_mismatch`` (``L1``) if the
             manifest names another protocol document; ``bundle_invalid`` with ``check``
             set to the first failed check of L2 to L8, run in that order. L9 reads
             audio and runs later (``verify_scored_audio``). Digest and coverage defects

@@ -99,9 +99,12 @@ def score_row(
     vector's keys are not exactly ``model_labels`` (an empty vector included), a value
     is negative, ``|Σq − 1| > 10^-4``, or ``Σ_K q = 0``. Otherwise ``p = q / Σ_K q`` and
     the argmax over ``K`` breaks ties by code-point order. Probabilities are read with
-    ``parse_probability``. ``scored`` may hold labels outside ``model_labels`` only when
-    the comparator is rescored on ``K*_d`` for U11: after the vector is checked against
-    ``model_labels``, such a label has ``q = 0``; nothing is added to the archive.
+    ``parse_probability``. ``scored`` may hold labels outside ``model_labels`` whenever
+    a configuration is scored on a label set its artifact does not cover: ``fast@16k``
+    and ``fast@native`` on the model's ``K`` (protocol 9) and ``fast@16k`` on ``K*_d``
+    for U11. After the vector is checked against ``model_labels``, such a label has
+    ``q = 0``, so it counts in ``K``'s denominators and is never predicted; nothing is
+    added to the archive.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

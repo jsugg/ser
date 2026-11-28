@@ -6,13 +6,6 @@
     "languages": {
       "items": {
         "additionalProperties": false,
-        "else": {
-          "properties": {
-            "turns": {
-              "type": "null"
-            }
-          }
-        },
         "if": {
           "properties": {
             "status": {

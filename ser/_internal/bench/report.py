@@ -52,6 +52,8 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     exactly ``K*_d`` of every ``d ∈ D_ℓ`` (``score_row`` with ``scored = K*_d``) into
     ``acceptance.languages[*].comparator_datasets``; ``comparator_uar`` is their mean.
     Both are reported whether or not a plan is present; only a plan freezes them.
+    ``acceptance.accepted`` uses ``decision.portuguese_recorded``, never the ``pt``
+    status or turn count.
 
     Arrays are ordered as decision 5 fixes: flags by code point, ``configurations`` as
     ``CONFIGURATIONS``, languages as ``BENCHMARK_LANGUAGES``, datasets and

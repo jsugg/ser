@@ -268,8 +268,7 @@
           "const": 16000
         },
         "timeout_seconds": {
-          "minimum": 0,
-          "type": "number"
+          "const": 120
         }
       },
       "required": [

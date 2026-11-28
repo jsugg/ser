@@ -34,6 +34,17 @@ class SampleIdParts:
 
 
 @dataclass(frozen=True, slots=True)
+class ListingRecord:
+    """One line of ``listings/<dataset>.txt``: one source row at the pinned revision."""
+
+    path: bytes
+    """The source file's path bytes relative to the dataset root."""
+    bounds: bytes | None
+    """The bytes of the source's bound record for a segment row; ``None`` for a
+    whole-file row."""
+
+
+@dataclass(frozen=True, slots=True)
 class SplitCounts:
     train: int
     dev: int
@@ -50,6 +61,36 @@ def parse_sample_id(sample_id: str) -> SampleIdParts:
 
     Raises:
         ValueError: The id matches neither form or breaks a rule above.
+    """
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
+def parse_listing(data: bytes) -> tuple[ListingRecord, ...]:
+    """Reads a source listing (ADR 0002, decision 1); not JSON.
+
+    Every line is ``<path> TAB <bounds> LF``. ``<path>`` is the lowercase hexadecimal of
+    the path bytes, non-empty. ``<bounds>`` is ``-`` for a whole-file row, else the
+    lowercase hexadecimal of the source's bound record bytes, non-empty. There is one
+    line per source row, so a file with several segment rows has several lines. Lines
+    are in ascending order of their bytes; equal lines are allowed, each a distinct
+    source row. The zero-based line index is ``<n>`` of ``<dataset>!<n>``. An empty
+    listing has no line.
+
+    Raises:
+        ValueError: Any other byte or field count, odd-length or uppercase hex, a last
+            line without LF, or lines out of order.
+    """
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
+def listing_sample_id(dataset: str, record: ListingRecord) -> str | None:
+    """``<dataset>:<path>[#<start>-<end>]`` for ``record``, or ``None`` if it cannot be written.
+
+    ``None`` (the row is ``<dataset>!<n>``, protocol 2.1) when the path bytes are not
+    strict UTF-8 or the decoded path breaks a path rule of ``parse_sample_id``, or when
+    the bounds are not ASCII ``<start>-<end>`` with both decimal and without leading
+    zeros. ``start < end`` is not checked: the id does not validate bounds (2.1), the
+    builder's decode does (``decode_invalid``).
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
@@ -150,6 +191,7 @@ def groups_by_split(entries: Sequence[SplitLedgerEntry]) -> Mapping[str, frozens
 
 
 __all__ = [
+    "ListingRecord",
     "RowKey",
     "SampleIdParts",
     "SplitCounts",
@@ -157,6 +199,8 @@ __all__ = [
     "generated_split_counts",
     "generated_split_order",
     "groups_by_split",
+    "listing_sample_id",
+    "parse_listing",
     "parse_sample_id",
     "serialise_identity_ledger",
     "serialise_split_ledger",

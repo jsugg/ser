@@ -220,6 +220,10 @@
     "schema": {
       "const": "ser.bench.replay-manifest/v1"
     },
+    "scoring_code_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
     "split_seed": {
       "const": 17
     }
@@ -232,7 +236,8 @@
     "observation_code",
     "environment",
     "split_seed",
-    "bootstrap_resamples"
+    "bootstrap_resamples",
+    "scoring_code_sha256"
   ],
   "title": "Replay manifest of a run (replay.json)",
   "type": "object"

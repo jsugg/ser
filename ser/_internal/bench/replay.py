@@ -20,6 +20,16 @@ class ReplayOutcome:
     report_sha256: str
 
 
+def scoring_code_sha256() -> str:
+    """Identity of the code that turns archives into report bytes.
+
+    Over every ``.py`` and ``.json`` file of the installed ``ser._internal.bench``
+    package, in code-point order of its POSIX path relative to the package directory:
+    the line ``<sha256 of its bytes> <path>`` LF; the SHA-256 of the concatenated lines.
+    """
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
 def replay_run(bundle_root: Path, run_dir: Path, out: Path) -> ReplayOutcome:
     """Rescores ``run_dir`` and writes ``report.json``, ``report.md`` and ``replay.json``.
 
@@ -41,8 +51,9 @@ def replay_run(bundle_root: Path, run_dir: Path, out: Path) -> ReplayOutcome:
        call and timeout; its rows are exactly the ledger's ``test`` rows with a non-null
        label, none missing and none extra;
     6. the installed numpy and SER versions equal ``observation_code.numpy_version``
-       and ``ser_version``: the draws of 8.3 depend on numpy's PCG64 stream and the
-       scoring on SER's code, so another version could change a byte.
+       and ``ser_version``, and ``scoring_code_sha256()`` equals ``replay.json``'s: the
+       draws of 8.3 depend on numpy's PCG64 stream and the bytes on the scoring code,
+       which another checkout at the same SER version may change.
 
     The report's ``code`` is ``observation_code``, never the replaying process's.
 
@@ -66,10 +77,14 @@ def compare_runs(
     ``K*_d`` (``reference``) or ``K_AB`` (``common``). Writes ``comparison.json``;
     returns its SHA-256.
 
-    Each run passes ``replay_run``'s checks 2 to 6 first. Refuses an existing ``out``
-    or ``out.incomplete`` before reading anything, and leaves nothing on failure.
-    ``files`` are ``a/<name>`` and ``b/<name>`` for each run's ``report.json``, cards and
-    archives, sorted by name; datasets and languages are in code-point order.
+    Refuses an existing ``out`` or ``out.incomplete`` before reading anything, and
+    leaves nothing on failure. Each run then passes ``replay_run``'s checks 2 to 6, and
+    its ``report.json`` must equal, byte for byte, the report regenerated from its
+    archives (``run_invalid``); the comparison reads the regenerated values only.
+    ``files`` bind everything read: for each run, ``a/<name>`` or ``b/<name>`` for every
+    file of its ``replay.json`` ``files`` (cards, inventories, plan, own recordings,
+    archives), ``replay.json`` and ``report.json``; sorted by name. Datasets and
+    languages are in code-point order.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
@@ -85,16 +100,21 @@ def select_candidates(
 
     Writes ``selection.json``; returns its SHA-256. Order of checks: ``out`` and
     ``out.incomplete`` absent; the plan (strict JSON, schema, ``check_plan``); the cost
-    evidence (its SHA-256 is the plan's, it lists every candidate once); each run
-    passes ``replay_run``'s checks 2 to 6 and its report records the plan's SHA-256;
-    every plan candidate has exactly one run. Nothing is left on failure.
+    evidence (its SHA-256 is the plan's, it lists every candidate once); then for each
+    run: ``replay_run``'s checks 2 to 6; its ``inputs/selection-plan.json`` exists and
+    its bytes equal ``plan``'s (``plan_mismatch``); its ``report.json`` equals, byte for
+    byte, the report regenerated from its archives (``run_invalid``); finally every plan
+    candidate has exactly one run. Eligibility, acceptance and the contrasts come from
+    the regenerated reports and archives only. Nothing is left on failure.
 
     The result does not depend on the order of ``runs``: candidates are in code-point
     order of ``artifact_sha256``; ``comparisons`` hold one entry per unordered pair,
     ``a`` the smaller SHA-256, with the contrasts of protocol 10.2 (``Δ = UAR_a −
     UAR_b``) in the plan's language order, a mixed-unit language's datasets in
     code-point order in its place; ``files`` are ``<artifact_sha256>/<name in the run
-    directory>`` for each run's ``report.json`` and archives, sorted by name;
+    directory>`` for every file of each run's ``replay.json`` ``files``, its
+    ``replay.json`` and its ``report.json``, sorted by name, while ``plan_sha256`` and
+    ``cost_evidence_sha256`` bind the plan and the cost evidence;
     ``tail_levels`` are the two exact fractions of ``familywise_levels(m)`` written
     ``p/q`` in lowest terms; ``tie_break`` lists the tied eligible candidates in
     ``cost_order_key`` order, empty without a tie. With ``familywise.m == 0`` no
@@ -103,10 +123,18 @@ def select_candidates(
 
     Raises:
         PlanError: ``plan_mismatch`` if a run was scored without this plan, or a plan
-            candidate has no run; ``cost_evidence_invalid`` if the evidence's SHA-256 is
+            candidate has no run;
+        RunIntegrityError: ``run_invalid`` if a run fails a replay check or its report
+            is not the regenerated one; ``cost_evidence_invalid`` if the evidence's SHA-256 is
             not the plan's or a candidate is missing from it.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
-__all__ = ["ReplayOutcome", "compare_runs", "replay_run", "select_candidates"]
+__all__ = [
+    "ReplayOutcome",
+    "compare_runs",
+    "replay_run",
+    "scoring_code_sha256",
+    "select_candidates",
+]

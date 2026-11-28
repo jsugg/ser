@@ -67,7 +67,18 @@ def acceptance_language(values: LanguageValues, *, plan_present: bool) -> Accept
 
 
 def portuguese_status(own: OwnRecordings | None) -> tuple[str | None, int | None]:
-    """``(status, turns)`` of ``pt``, or ``(None, None)`` without an own-recordings file."""
+    """``(status, turns)`` of ``pt``, or ``(None, None)`` without an own-recordings file
+    or without a ``pt`` entry; reported as given, never compared with a threshold."""
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
+def portuguese_recorded(own: OwnRecordings | None) -> bool:
+    """The last clause of 10.4: the E3-4 Portuguese check "is recorded".
+
+    A presence condition (O9): true iff ``own`` has an entry for ``pt``, whatever its
+    status and turn count (``not_recorded`` with zero or null turns included); false
+    without an own-recordings file or without a ``pt`` entry.
+    """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
@@ -125,7 +136,11 @@ class RunIdentity:
 def required_contrast_count(
     required_datasets: Mapping[str, Sequence[str]], mixed_units: frozenset[str]
 ) -> int:
-    """``c`` of 10.2: one contrast per language, or ``|D_ℓ|`` for a mixed-unit language."""
+    """``c`` of 10.2: one contrast per benchmark language, or ``|D_ℓ|`` for a mixed-unit one.
+
+    A language with an empty ``D_ℓ`` still contributes its one contrast: its value is
+    null (8.5), so no candidate beats another (10.2).
+    """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
@@ -160,6 +175,7 @@ __all__ = [
     "check_plan_against_run",
     "cost_order_key",
     "familywise_levels",
+    "portuguese_recorded",
     "portuguese_status",
     "required_contrast_count",
 ]
