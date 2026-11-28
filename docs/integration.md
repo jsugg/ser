@@ -9,6 +9,14 @@ them exits with an error or is not run. It also fails on any block that is neith
 block it skips, which says why in the text. Behaviour is specified in the decision records under
 [`docs/adr/`](adr/README.md).
 
+## Before you upgrade: records are version 2
+
+This revision returns every record as `ser.utterance/v2`, `ok` records included. A consumer that
+accepts only `ser.utterance/v1`, by validating against the v1 schema or by comparing
+`schema_version`, refuses every record it returns. Make your consumer accept version 2 before you
+upgrade SER. Records you stored earlier stay version 1; validate them with
+`utterance_record_json_schema("ser.utterance/v1")` (D9).
+
 ## Not on main yet
 
 The following items describe work that is not on `main`. Treat them as planned, and do not build on
@@ -287,7 +295,11 @@ noncanonical baseline was not necessarily trained on that representation (D7, D8
 
 - `analyze(path)` takes the rate from the file. Passing a rate with a path is a usage error.
 - `analyze(samples, sample_rate_hz=16_000)` takes the samples and their rate.
-- `language` is `None`, `"en"`, `"es"` or `"pt"`.
+- `language` is `None`, `"en"`, `"es"` or `"pt"`: the language you know the speaker used. SER does
+  not detect language. A model that declares a proven-language set gives a reading only when the hint
+  is in that set; without a hint, or with another language, the result is `language_unproven` (see
+  [A model's reading policy](#a-models-reading-policy)). A model without such a set does not use the
+  hint to decide whether to give a reading.
 
 These raise `AnalysisUsageError` (D8):
 
@@ -312,9 +324,9 @@ yourself. To change the inclusive limits, pass `config=AnalysisConfig(...)` to `
 
 Store every record, and decide what each status means for your application. Only `ok` is a reading.
 Every other status is **no reading**, which is not the same as a neutral reading. Never store or display
-it as `neutral`, and never as a score of zero. A failure status carries `null` in `labels`, `top_label`,
-`confidence` and `frames`. Even so, it still carries every identity field, `audio` as far as known, and
-`timing_ms` (D9).
+it as `neutral`, and never as a score of zero. Every status other than `ok` carries `null` in
+`labels`, `top_label`, `confidence` and `frames`. Even so, it still carries every identity field,
+`audio` as far as known, `timing_ms` and the model's policy fields (D9).
 
 | `status` | Meaning (D11, D12) | Do |
 |---|---|---|
@@ -325,9 +337,13 @@ it as `neutral`, and never as a score of zero. A failure status carries `null` i
 | `unreadable` | the file cannot be decoded, or conversion rejects a non-finite value; source duration and rate are retained when known | no reading; check your capture or storage |
 | `timeout` | the call's deadline expired before an outcome was available; active worker work may be evicted | no reading; you may retry once later |
 | `model_error` | the backend raised, the worker died, or the scores were invalid | no reading; count it |
+| `language_unproven` | the model declares a proven-language set, and the hint is missing or not in it | no reading; pass the real hint if you know it, or use a model proven for that language |
+| `low_confidence` | the model declares a confidence floor, and the top score is strictly below it | no reading; do not retry the same audio with the same model |
 
-The checks run in this order: validation, duration, conversion, silence, then scoring. The first one
-that decides the outcome ends the call (D11). Duration is checked before conversion, so out-of-range
+The checks run in this order: validation, duration, conversion, silence, scoring, then the model's
+two reading rules, language before confidence. The first one that decides the outcome ends the call
+(D11). The two rules apply only to valid scores received before the deadline, so `timeout` and
+`model_error` take precedence over them. Duration is checked before conversion, so out-of-range
 NaN/Inf audio can be `too_short` or `too_long`. A missing or undecodable file has no known duration or
 rate, so its `audio` fields are `null`. The example above stores `has_reading` beside the record, so
 that a query cannot mistake no reading for a neutral one.
@@ -338,10 +354,95 @@ rounding takes up to 1e-9 outside `[0, 1]` is clamped into it, so a fully confid
 a score further out, or a non-finite one, is still `model_error` (D10). Records written by an earlier
 revision can hold `model_error` for such utterances.
 
+## A model's reading policy
+
+A model can declare a confidence floor and a proven-language set, the languages it has been shown to
+work for. `inspect_model` returns them as `confidence_floor`, `proven_language_set_id` and
+`proven_languages` on the manifest, and every record carries `confidence_floor` and
+`proven_language_set_id`, `null` when the model declares none. Legacy pickles declare neither. After
+valid scoring, SER applies the two rules in this order (D11):
+
+1. **Language.** If the model declares a proven-language set and the hint is missing or not in it, the
+   status is `language_unproven`. There is no language detection or fallback.
+2. **Confidence.** If the model declares a floor and the top score is strictly below it, the status is
+   `low_confidence`. At equality the result is `ok`. There is no tolerance band, so a result near the
+   floor can fall on different sides under different thread settings.
+
+If neither rule withholds the reading, the status is `ok`. A withheld record has no label: `labels`,
+`top_label`, `confidence` and `frames` are `null`, and it carries `unaccepted_model_output` with the
+validated `scores`, their maximum as `confidence`, and the `language` hint it was given, or `null`.
+That is not a verdict. Store the record as no reading, as the service above does, and never show or
+count the withheld scores as an emotion. They are kept so that, with the policy fields, you can
+re-evaluate the record against the identified language set without running inference again. For
+`language_unproven`, pass the speaker's real language if you know it; otherwise the model cannot give
+a reading for that audio. Retrying `low_confidence` audio with the same model and settings gives the
+same result (D14).
+
+If you converted your own model, you can see both statuses with the stand-in. This provenance file is
+the one above with a floor and a proven-language set added; the converter adds their `required`
+entries ([ADR 0004](adr/0004-model-artifact-format.md)):
+
+<!-- example: policy-provenance.json -->
+```json
+{
+  "datasets": [
+    {"name": "stand-in", "licence": "MIT", "licence_class": "open", "source": "generated"}
+  ],
+  "training_audio": {"sample_rate_hz": 16000, "channels": 1, "canonical_conversion": true},
+  "confidence_floor": 0.9,
+  "proven_language_set": {"id": "stand-in-en", "languages": ["en"]}
+}
+```
+
+<!-- example: policy.py -->
+```python
+"""Analyse one file with a model that declares a reading policy, under three language hints."""
+
+import sys
+
+from ser.api import UtteranceAnalyzer
+
+
+def main() -> None:
+    model_path, source = sys.argv[1:]
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model_path)
+    print(f"floor {manifest.confidence_floor}, languages {manifest.proven_languages}")
+    with UtteranceAnalyzer.load(profile="fast", model_path=model_path) as analyzer:
+        for language in (None, "es", "en"):
+            record = analyzer.analyze(source, language=language)
+            withheld = record.get("unaccepted_model_output")
+            print(
+                f"{language}: {record['schema_version']} {record['status']},"
+                f" top_label {record['top_label']},"
+                f" withheld {sorted(withheld) if withheld else None}"
+            )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+<!-- example: run-policy -->
+```bash
+ser models convert --trust-pickle --provenance policy-provenance.json trusted.pkl policy.ser
+python policy.py policy.ser a.wav
+```
+
+It prints:
+
+- `floor 0.9, languages ('en',)`
+- `None: ser.utterance/v2 language_unproven, top_label None, withheld ['confidence', 'language', 'scores']`
+- `es: ser.utterance/v2 language_unproven, top_label None, withheld ['confidence', 'language', 'scores']`
+- `en: ser.utterance/v2 low_confidence, top_label None, withheld ['confidence', 'language', 'scores']`
+
+The stand-in's top score for `a.wav` is below the floor, yet without a hint or with `es` the status is
+`language_unproven`, because language is checked first. Only with `en` does the confidence rule decide.
+
 ## The record and what to store
 
 Store the whole record as returned, plus your own key for the source and how you passed it. The record
-is the closed JSON schema `ser.utterance/v1`, with exactly 13 fields (D9):
+is the closed JSON schema `ser.utterance/v2`, with 15 fields in every record and a sixteenth,
+`unaccepted_model_output`, only on `language_unproven` and `low_confidence` (D9):
 
 | Field | Store it because |
 |---|---|
@@ -351,14 +452,16 @@ is the closed JSON schema `ser.utterance/v1`, with exactly 13 fields (D9):
 | `model_sha256` | readings are comparable only within one model file; key on it |
 | `label_set_id`, `labels`, `top_label`, `confidence` | the reading; `confidence` is the top score |
 | `frames` | each frame has `start_s`, `end_s` and `labels`; `fast` starts frames every second, uses up to three seconds per frame and stops when a frame reaches the end. Do not treat them as a second verdict (D10) |
-| `dimensions` | `null` in v1 |
+| `dimensions` | `null` in this version |
 | `audio` | `duration_s` and `input_sample_rate_hz` of your source |
 | `status` | whether this is a reading |
+| `confidence_floor`, `proven_language_set_id` | the model's reading policy, `null` when the model declares none; they explain a `low_confidence` or `language_unproven` record |
+| `unaccepted_model_output` | only on the two policy statuses: the withheld `scores`, their `confidence` and the `language` hint given. It is not a verdict |
 | `timing_ms` | `features` is elapsed whole milliseconds for decode/conversion/extraction and `predict` for scoring; unstarted stages report zero. It is the only field that varies between identical runs |
 
 `labels` carries the model's scores, which sum to 1. The `fast` scores of a legacy model are not
 calibrated (D10). Do not interpret an uncalibrated score as a probability merely because it is in a
-`.ser` file. Fetch the schema with `ser.api.utterance_record_json_schema("ser.utterance/v1")` if you
+`.ser` file. Fetch the schema with `ser.api.utterance_record_json_schema("ser.utterance/v2")` if you
 validate on ingest.
 
 ## Deadlines and `timeout`
@@ -588,29 +691,46 @@ status=0; ser analyze --model trusted.pkl --manifest recordings.jsonl --out resu
 It prints `ser analyze: model is not conforming; see --allow-legacy-baseline.` and writes no output,
 only its lock file, `results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
 
+The command passes no language hint and ignores a `language` key in a manifest row (see
+[Known limits](#the-batch-command-passes-no-language-hint)). If you built `policy.ser` in
+[A model's reading policy](#a-models-reading-policy), a manifest that gives every row `"language":
+"en"` still gets no reading:
+
+<!-- example: batch-no-hint -->
+```bash
+printf '{"id": "en-%s", "path": "a.wav", "language": "en"}\n' 1 2 > hinted.jsonl
+ser analyze --model policy.ser --manifest hinted.jsonl --out results/hinted.jsonl --summary
+```
+
+It prints `{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"language_unproven": 2}}`, and each
+record's `unaccepted_model_output.language` is `null`.
+
 What you must know before you run it on your own backlog:
 
 - **Inputs.** Each manifest line is a JSON object with a unique string `id` and a non-empty string
   `path`; other keys are ignored, and relative paths resolve against the manifest's directory. A malformed line or a repeated ID exits 2 before any
   output is written. `--dir DIRECTORY` takes instead the `.wav` files directly in that directory,
   matched case-insensitively, in filename order, with the filename as ID.
-- **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v1 record>}`. The output's
+- **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v2 record>}`. The output's
   directory must exist and must not be the directory of any input file. On POSIX a new output file has
   mode `0600`.
 - **Reserved names.** On platforms with `fcntl`, next to `results/readings.jsonl` the command keeps a
   lock file, `results/.readings.jsonl.lock`, which stays after the run. It creates staging files named
   `.readings.jsonl.ser-batch-` followed by eight ASCII lowercase letters, digits or underscores. An
-  `--out` with either form of name exits 2.
+  `--out` with either form of name, in any letter case, exits 2.
 - **A rerun keeps every row already written.** Resume accepts a newline-terminated prefix of valid
   records in input-ID order. It validates and counts existing statuses but does not retry them or
   re-read their audio. A finished checkpoint is read and checked without loading the model. To retry a
-  status, or after audio files change, write to a fresh output. While work remains, the model digest
-  in the first written record must match the model you pass, or the run exits 1.
+  status, or after audio files change, write to a fresh output. A checkpoint must hold records of the
+  current version; an output written with `ser.utterance/v1` records needs a fresh output. While work
+  remains, the model digest in the first written record must match the model you pass, or the run
+  exits 1.
 - **One writer.** A second run on the same output while the first holds the lock exits 2 without
   writing. On platforms without `fcntl`, you must make sure there is only one writer yourself.
 - **Crash safety.** This example simulates a process crash. Each successful atomic replacement
   publishes up to 32 more rows; after a process crash at most one chunk is recomputed. Keep each
-  manifest to at most 5,000 rows; split larger jobs. This is a recommendation from ADR 0002, not an enforced limit.
+  manifest to at most 5,000 rows; split larger jobs. This is a recommendation from ADR 0002, not an
+  enforced limit.
 - **The worker.** The command analyses one file at a time in the same worker mode as the API, with
   a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of
   `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and
@@ -622,7 +742,9 @@ Key stored readings on `schema_version` and `model_sha256`, and store `model_id`
 Git release exists, pin and retain the deployed source commit separately; the `ser_version` field is
 package metadata and can be the same for different commits.
 
-- **Record shape.** Adding, removing or retyping a field requires a new `schema_version`.
+- **Record shape.** Adding, removing or retyping a field requires a new `schema_version`; this revision
+  moved from version 1 to version 2 (see
+  [Before you upgrade](#before-you-upgrade-records-are-version-2)).
   `utterance_record_json_schema(version)` keeps the schema of every published version, so a stored
   record stays readable through the version it carries (D9).
 - **Python API.** From the first Git tag, the supported public names will not be removed or changed
@@ -633,6 +755,14 @@ package metadata and can be the same for different commits.
 ## Known limits today
 
 These are limits of this revision.
+
+### The batch command passes no language hint
+
+`ser analyze` gives the analyser no language hint, and it ignores a `language` key in a manifest row.
+With a model that declares a proven-language set, every row whose audio is scored is therefore
+`language_unproven`, as the [batch section](#stored-recordings-the-batch-command) shows. For such a
+model, analyse stored recordings through the Python API with the real hint, as the service example
+does.
 
 ### Start-up needs a writable cache location
 
@@ -646,13 +776,16 @@ Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, a
 ### The first in-process analysis is slow
 
 In `isolation="inline"` mode, `load` returns at once. Inline `load` does not warm the feature path.
-The first `analyze` can compile and write cache files when the cache is cold. In one measurement with an empty cache on a busy machine, `load` took 0.02 s, the first
-one-second analysis took 27.5 s and returned `timeout`, and the next two took 0.16 s each and returned
-`ok`. A cold call can finish late with `timeout`, because inline mode cannot preempt a running stage.
+The first `analyze` can compile and write cache files when the cache is cold. In one measurement with
+an empty cache on a busy machine, `load` took 0.02 s, the first one-second analysis took 27.5 s and
+returned `timeout`, and the next two took 0.16 s each and returned `ok`. A cold call can finish late
+with `timeout`, because inline mode cannot preempt a running stage.
 
 Use the default worker mode. If you must run in-process, analyse a warm-up clip right after
 `load`, check its status, and measure before you accept traffic. Save this as `inline.py`, then run
-`python inline.py model.ser a.wav` using a model you have already verified.
+`python inline.py model.ser a.wav` using a model you have already verified. The warm-up accepts any
+status that means scoring ran, because a model with a reading policy withholds the reading of a tone
+given without a language hint.
 
 <!-- example: inline.py -->
 ```python
@@ -665,13 +798,14 @@ import numpy as np
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 
 WARM_UP_ATTEMPTS = 3
+SCORED = {"ok", "language_unproven", "low_confidence"}
 
 with UtteranceAnalyzer.load(
     profile="fast", model_path=sys.argv[1], config=AnalysisConfig(isolation="inline")
 ) as analyzer:
     tone = (0.25 * np.sin(2 * np.pi * 220 * np.arange(48_000) / 16_000)).astype(np.float32)
     for _ in range(WARM_UP_ATTEMPTS):
-        if analyzer.analyze(tone, sample_rate_hz=16_000)["status"] == "ok":
+        if analyzer.analyze(tone, sample_rate_hz=16_000)["status"] in SCORED:
             break
     else:
         raise SystemExit("the in-process analyser did not warm up")

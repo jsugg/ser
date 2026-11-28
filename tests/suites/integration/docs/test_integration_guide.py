@@ -47,6 +47,8 @@ _FILES = {
     "service.py": "python",
     "recheck.py": "python",
     "inline.py": "python",
+    "policy-provenance.json": "json",
+    "policy.py": "python",
 }
 _SHELL = (
     "publisher-digest",
@@ -54,11 +56,13 @@ _SHELL = (
     "convert-digest",
     "sample-audio",
     "run-service",
+    "run-policy",
     "run-recheck",
     "batch-first",
     "batch-resume",
     "batch-changed-input",
     "batch-legacy",
+    "batch-no-hint",
     "run-inline",
 )
 _ONLY = {
@@ -67,9 +71,14 @@ _ONLY = {
     "convert": "convert",
     "convert-digest": "convert",
     "batch-legacy": "convert",
+    "policy-provenance.json": "convert",
+    "policy.py": "convert",
+    "run-policy": "convert",
+    "batch-no-hint": "convert",
 }
 _READERS = ("publisher", "convert")
 _PLACEHOLDER = "<publisher-digest>"
+_RECORD_VERSION = "ser.utterance/v2"
 _SKIPS = {"needs network access": "bash"}
 _LABELS = ["angry", "calm", "happy", "neutral", "sad"]
 
@@ -119,6 +128,7 @@ def _manifest() -> list[_Block]:
     skips = sorted((block.name, block.language) for block in blocks if block.kind == "not-run")
     assert skips == sorted(_SKIPS.items())
     for position, block in enumerate(examples):
+        assert "ser.utterance/v1" not in block.body, f"{block.name} shows a version 1 record"
         if block.name in _FILES:
             used = re.compile(rf"(?<![\w.-]){re.escape(block.name)}(?![\w.-])")
             assert any(
@@ -260,7 +270,18 @@ def converted(_followed: dict[str, _Guide], tmp_path_factory: pytest.TempPathFac
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        if row.get("record") is not None:
+            assert row["record"]["schema_version"] == _RECORD_VERSION
+    return rows
+
+
+def _shown(output: str) -> None:
+    """Every line an example prints is shown in the guide as it is printed."""
+    text = _GUIDE.read_text(encoding="utf-8")
+    for line in output.strip().splitlines():
+        assert f"`{line}`" in text, line
 
 
 def test_the_examples_convert_store_recheck_and_warm_up(guide: _Guide) -> None:
@@ -279,6 +300,10 @@ def test_the_examples_convert_store_recheck_and_warm_up(guide: _Guide) -> None:
         ("turn.pcm", "ok", True),
     ]
     assert {row["record"]["model_sha256"] for row in rows} == {guide.digest}
+    policy = {
+        (row["record"]["confidence_floor"], row["record"]["proven_language_set_id"]) for row in rows
+    }
+    assert policy == {(None, None)}
     assert rows[1]["input"] == {"format": "pcm_s16le", "sample_rate_hz": 16_000, "language": "en"}
     assert {row["max_threads"] for row in rows} == {2}
 
@@ -287,6 +312,18 @@ def test_the_examples_convert_store_recheck_and_warm_up(guide: _Guide) -> None:
         "turn.pcm agrees",
     ]
     assert guide.outputs["run-inline"].stdout == "ok\n"
+
+
+def test_the_policy_example_withholds_the_reading_language_first(converted: _Guide) -> None:
+    printed = converted.outputs["run-policy"].stdout
+    withheld = "withheld ['confidence', 'language', 'scores']"
+    assert printed.splitlines() == [
+        "floor 0.9, languages ('en',)",
+        f"None: {_RECORD_VERSION} language_unproven, top_label None, {withheld}",
+        f"es: {_RECORD_VERSION} language_unproven, top_label None, {withheld}",
+        f"en: {_RECORD_VERSION} low_confidence, top_label None, {withheld}",
+    ]
+    _shown(printed)
 
 
 def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> None:
@@ -308,6 +345,23 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
     }
     for printed in (first.stderr, resumed.stderr):
         assert f"`{printed.strip()}`" in text
+    if guide.reader == "convert":
+        unhinted = guide.outputs["batch-no-hint"]
+        assert json.loads(unhinted.stderr) == {
+            "analyzed": 2,
+            "read": 2,
+            "skipped": 0,
+            "statuses": {"language_unproven": 2},
+        }
+        _shown(unhinted.stderr)
+        for row in _rows(guide.work / "results" / "hinted.jsonl"):
+            record = row["record"]
+            assert (record["confidence_floor"], record["proven_language_set_id"]) == (
+                0.9,
+                "stand-in-en",
+            )
+            assert record["top_label"] is None
+            assert record["unaccepted_model_output"]["language"] is None
     rows = _rows(guide.work / "results" / "readings.jsonl")
     assert [row["id"] for row in rows] == [f"call-{i:02d}" for i in range(1, 63)]
     assert [row["record"]["status"] for row in rows[-3:]] == ["ok", "silent", "unreadable"]
@@ -320,7 +374,8 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
         assert guide.outputs["batch-legacy"].stderr == (
             "ser analyze: model is not conforming; see --allow-legacy-baseline.\n"
         )
-        listing.insert(0, ".legacy.jsonl.lock")
+        listing = [".hinted.jsonl.lock", ".legacy.jsonl.lock", *listing, "hinted.jsonl"]
+        listing.sort()
     assert sorted(os.listdir(guide.work / "results")) == listing
 
 
