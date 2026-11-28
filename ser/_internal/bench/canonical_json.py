@@ -22,6 +22,7 @@ from typing import Final, cast
 
 _SCALE: Final = 10**6
 _BOM: Final = b"\xef\xbb\xbf"
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
 _DECIMAL_LITERAL: Final = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
@@ -117,7 +118,8 @@ def loads_strict(data: bytes) -> JsonValue:
 
     Refused: a BOM, invalid UTF-8, a duplicate key in any object, the constants
     ``NaN``, ``Infinity`` and ``-Infinity``, and a number literal whose float value is
-    not finite (such as ``1e999``).
+    not finite (such as ``1e999``), and a string or key holding a lone surrogate
+    (an escape such as ``\\ud800`` that is not half of a pair), which is not Unicode text.
 
     Raises:
         ValueError: Any of the above, or malformed JSON.
@@ -128,7 +130,7 @@ def loads_strict(data: bytes) -> JsonValue:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("JSON input is not valid UTF-8") from None
-    return cast(
+    value = cast(
         JsonValue,
         json.loads(
             text,
@@ -137,6 +139,21 @@ def loads_strict(data: bytes) -> JsonValue:
             parse_float=_finite_float,
         ),
     )
+    _refuse_surrogates(value)
+    return value
+
+
+def _refuse_surrogates(value: JsonValue) -> None:
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(cast(dict[str, object], item))
+            pending.extend(cast(dict[str, object], item).values())
+        elif isinstance(item, list):
+            pending.extend(cast(list[object], item))
+        elif isinstance(item, str) and _SURROGATE.search(item):
+            raise ValueError("JSON string is not Unicode text (lone surrogate)")
 
 
 def _unique_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:

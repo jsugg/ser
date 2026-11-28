@@ -129,3 +129,17 @@ def test_canonical_probability_text_passes(text: str) -> None:
 def test_non_canonical_probability_text_is_refused(text: str) -> None:
     with pytest.raises(ValueError):
         check_probability_text(text)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b'{"a": "\\ud800"}', b'{"\\udc00": 1}', b'["x\\ude00y"]', b'"\\ud83d"'],
+    ids=["value", "key", "nested", "high-alone"],
+)
+def test_strict_json_refuses_a_lone_surrogate(data: bytes) -> None:
+    with pytest.raises(ValueError):
+        loads_strict(data)
+
+
+def test_strict_json_keeps_a_surrogate_pair_and_non_ascii() -> None:
+    assert loads_strict(b'{"\\ud83d\\ude00": "caf\\u00e9 \xc3\xa9"}') == {"\U0001f600": "café é"}
