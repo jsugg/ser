@@ -558,8 +558,9 @@ ser analyze --model model.ser --manifest recordings.jsonl --out results/readings
 The 32 rows already written are a complete prefix of the full list, so this run keeps them, analyses
 the other 30, exits 0 and prints on stderr
 `{"analyzed": 30, "read": 62, "skipped": 32, "statuses": {"ok": 60, "silent": 1, "unreadable": 1}}`.
-A run interrupted at any moment leaves the rows of the chunks it had published, a prefix of whole rows
-whose length depends on when it stopped, and running it again resumes from there in the same way.
+A run interrupted at any moment leaves the rows of the chunks it had published, possibly none: a prefix
+of whole rows whose length depends on when it stopped. Running it again resumes from there in the same
+way.
 
 The missing file is not an error: it gets its normal `unreadable` record and counts as done. The run
 exits 0 when every row is written, whatever the statuses. It exits 2 for invalid arguments, input or
