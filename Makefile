@@ -61,8 +61,8 @@ test:
 test-contract:
 	uv run --frozen --extra dev pytest -q -s -m contract --durations=5 tests/suites/contract
 
-# The release target owns its pytest run: inherited PYTEST_* and PYTHON* variables are
-# dropped, the options are fixed here, and it passes only if a separate process reads
+# The release target owns its pytest run: inherited PYTEST_*, PYTHON* and COVERAGE_*
+# variables are dropped, the options are fixed here, and it passes only if a separate process reads
 # this run's result file and finds every release check and every test passed
 # (tests/suites/contract/_release_gate.py). Make's -n, -t, -q and -i cannot pass it.
 ifneq ($(filter test-release-gate,$(MAKECMDGOALS)),)
@@ -75,7 +75,7 @@ test-release-gate: override SHELL := /bin/sh
 test-release-gate: override .SHELLFLAGS := -c
 test-release-gate:
 	@root='$(RELEASE_GATE_ROOT)'; suite="$$root/tests/suites/contract"; \
-	clean=$$(env | sed -n 's/^\(PYTEST_[A-Za-z0-9_]*\|PYTHON[A-Za-z0-9_]*\)=.*/-u \1/p'); \
+	clean=$$(env | sed -n 's/^\(PYTEST_[A-Za-z0-9_]*\|PYTHON[A-Za-z0-9_]*\|COVERAGE_[A-Za-z0-9_]*\)=.*/-u \1/p'); \
 	dir=$$(mktemp -d) || exit 1; result="$$dir/result.json"; rm -f "$$result"; \
 	nonce=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); \
 	cd "$$root" || exit 1; \

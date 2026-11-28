@@ -298,6 +298,33 @@ def test_the_release_target_passes_a_project_whose_every_check_ran_and_passed(
     assert "release gate: passed" in result.stdout
 
 
+_UNMEASURED = """import sys
+
+
+def test_unmeasured():
+    assert "coverage" not in sys.modules
+"""
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"COVERAGE_PROCESS_START": "{project}/pyproject.toml"},
+        {"COVERAGE_PROCESS_CONFIG": "[run]\n"},
+    ],
+    ids=["process-start", "process-config"],
+)
+def test_the_release_target_runs_unmeasured_whatever_coverage_variables_it_inherits(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    project = _project(tmp_path, {"test_more.py": _UNMEASURED})
+    env = {key: value.format(project=project) for key, value in env.items()}
+    result = _make(project, "test-release-gate", env=env)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    assert "release gate: passed" in result.stdout
+
+
 @_needs_make
 @pytest.mark.parametrize(
     ("extra", "make_args", "env", "reason"),
