@@ -154,6 +154,55 @@ def _alpha_train(tmp_path: Path) -> list[dict[str, object]]:
     return _runs.separating_inventory(written)
 
 
+def _without_split_entry(written: synth.WrittenBundle, sample_id: str) -> LoadedBundle:
+    """The bundle with ``sample_id``'s split-ledger line removed, which loads (audit A2)."""
+    path = written.root / "split-ledger.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    kept = [line for line in lines if json.loads(line)["sample_id"] != sample_id]
+    assert len(kept) == len(lines) - 1
+    path.write_bytes(b"".join(kept))
+    bundle = load_bundle(written.root)
+    assert sample_id in {e["sample_id"] for e in bundle.identity_ledger if e["kind"] == "row"}
+    return bundle
+
+
+def test_a_known_training_only_row_missing_from_the_split_ledger_keeps_the_flags(
+    tmp_path: Path,
+) -> None:
+    written = synth.write_bundle(synth.training_only_spec(), tmp_path / "bundle")
+    missing = next(r.sample_id for r in written.rows if r.dataset == "synth-epsilon")
+    bundle = _without_split_entry(written, missing)
+    card = load_model_card(
+        _runs.write_model(
+            tmp_path / "m",
+            "synth-candidate",
+            inventory=[{"audio_sha256": None, "sample_id": missing, "stage": "fit"}],
+        )
+    )
+    assessment = assess_provenance(card, bundle)
+    assert assessment.overlap_unverified == frozenset({"synth-alpha", "synth-beta"})
+    assert assessment.test_overlap == frozenset()
+
+
+def test_a_known_row_missing_from_the_split_ledger_leaves_separation_unverified(
+    tmp_path: Path,
+) -> None:
+    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
+    inventory = _runs.separating_inventory(written)
+    card = load_model_card(
+        _runs.write_model(
+            tmp_path / "m", "synth-clear", stages=_runs.SEPARATING_STAGES, inventory=inventory
+        )
+    )
+    whole = assess_provenance(card, load_bundle(written.root))
+    assert whole.separation_unverified == frozenset()
+    bundle = _without_split_entry(written, str(inventory[0]["sample_id"]))
+    assessment = assess_provenance(card, bundle)
+    assert assessment.separation_unverified == frozenset({"synth-gamma"})
+    assert assessment.test_overlap == whole.test_overlap
+    assert assessment.overlap_unverified == whole.overlap_unverified
+
+
 def test_a_claim_that_all_rows_are_known_without_an_inventory_proves_nothing(
     tmp_path: Path,
 ) -> None:

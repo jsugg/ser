@@ -27,6 +27,7 @@ from ser._internal.bench.contracts import (
     TrainingInventoryEntry,
 )
 from ser._internal.bench.errors import NOT_IMPLEMENTED, ModelCardError
+from ser._internal.bench.identity import speaker_groups
 from ser.runtime.contracts import ModelManifest
 
 _LEVEL_FLAG: dict[ProvenanceLevel, tuple[ResultFlag, ...]] = {
@@ -383,6 +384,8 @@ def assess_provenance(
     source collections.
     ``all_rows_known`` is a claim: with no inventory, a stage without entries, or an
     unresolved entry (a training row that is not a known row, 6.1), it proves nothing.
+    A known row the split ledger lacks (A2) counts as unresolved, since its audio digest
+    is not known; its dataset and its identity-ledger speaker group still count.
     External inventory entries are known rows; a stage that has only external entries
     is still complete if ``all_rows_known`` is true, since every row of it is then
     listed.
@@ -419,11 +422,23 @@ def assess_provenance(
     test_datasets = frozenset(e["dataset"] for e in bundle.split_ledger if e["split"] == "test")
 
     entries = card.inventory or ()
-    known_rows = [ledger[e["sample_id"]] for e in entries if e["sample_id"] in nodes]
-    known_ids = frozenset(row["sample_id"] for row in known_rows)
-    unresolved = any(e["sample_id"] is not None and e["sample_id"] not in nodes for e in entries)
+    known = [e["sample_id"] for e in entries if e["sample_id"] in nodes]
+    known_ids = frozenset(known)
+    known_rows = [ledger[sample_id] for sample_id in known if sample_id in ledger]
+    unledgered: dict[tuple[str, str], str | None] = {}
+    if len(known_rows) < len(known):
+        unledgered = {
+            key: group
+            for key, group in speaker_groups(bundle.identity_ledger).items()
+            if key[1] in known_ids and key[1] not in ledger
+        }
+    unresolved = bool(unledgered) or any(
+        e["sample_id"] is not None and e["sample_id"] not in nodes for e in entries
+    )
     known_groups = frozenset(
-        row["speaker_group"] for row in known_rows if row["speaker_group"] is not None
+        group
+        for group in (*(row["speaker_group"] for row in known_rows), *unledgered.values())
+        if group is not None
     )
     known_audio = frozenset(
         audio
@@ -475,6 +490,7 @@ def assess_provenance(
 
     reached = {d for d in datasets if not (named | stage_collections).isdisjoint(names(d))}
     reached |= {row["dataset"] for row in known_rows}
+    reached |= {dataset for dataset, _ in unledgered}
     reached |= {
         row["dataset"]
         for row in bundle.split_ledger

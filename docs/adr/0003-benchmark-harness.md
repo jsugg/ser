@@ -254,7 +254,8 @@ run:
   a `sample_id` present in the identity ledger, or an external file by `audio_sha256`. An entry whose `sample_id` is
   not a bundle row is unresolved: it is not a known row, so the stage it belongs to has a training row that is not
   known and the flag stays; it is neither refused nor run-stopping, and every other check runs on the entries that
-  resolve;
+  resolve. A known row that the split ledger lacks (A2, which loads) counts as unresolved too, since its audio
+  digest is unknown; its dataset and its identity-ledger speaker group still count;
 - `overlap_unverified` on test dataset `d` when `named`, a stage's collections or inventory rows reach a dataset
   that protocol section 3 makes training-only and sharing with `d` is not ruled out for every revision of it the
   model trained on. A reached training-only dataset without evidence identifying every training revision sets
