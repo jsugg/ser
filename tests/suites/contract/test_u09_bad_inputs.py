@@ -140,7 +140,7 @@ def test_misuse_and_a_missing_model_raise_the_documented_family(
 
 def test_nothing_hangs_past_the_deadline(served: Served, tmp_path: Path) -> None:
     """A path whose read blocks forever, then audio that takes far longer than the deadline."""
-    analyzer = served.deadline_analyzer("u09")
+    analyzer = served.background_analyzer("u09")
     blocking = tmp_path / "pipe.wav"
     os.mkfifo(blocking)
     deadline_s = DEADLINE_CONFIG.timeout_floor_s

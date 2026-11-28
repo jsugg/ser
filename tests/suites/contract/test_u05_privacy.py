@@ -14,6 +14,7 @@ import os
 import traceback
 import warnings
 from pathlib import Path
+from typing import Any
 
 import pytest
 import soundfile as sf
@@ -80,12 +81,13 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
     capfd.readouterr()
     mark = served.watch.mark()
     errors: list[BaseException] = []
+    analyze_any: Any = served.analyzer.analyze
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         records = [served.analyzer.analyze(path) for path in inputs]
         for misuse in (
-            lambda: served.analyzer.analyze(inputs[0], sample_rate_hz=16_000),  # type: ignore[call-overload]
+            lambda: analyze_any(inputs[0], sample_rate_hz=16_000),
             lambda: UtteranceAnalyzer.load(
                 profile="fast", model_path=models.model_dir / f"{MODEL_MARKER}-absent.pkl"
             ),
@@ -123,7 +125,7 @@ def test_a_deadline_overrun_on_a_marked_path_leaks_nothing(
     caplog: pytest.LogCaptureFixture,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    analyzer = served.deadline_analyzer("privacy")
+    analyzer = served.background_analyzer("privacy")
     folder = tmp_path / f"{MARKER}-long"
     folder.mkdir()
     long_turn = folder / f"{MARKER}-long.wav"

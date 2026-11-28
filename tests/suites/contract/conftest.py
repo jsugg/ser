@@ -4,10 +4,12 @@ Loading an analyser spawns a worker that imports the feature stack, which costs
 seconds; the suite therefore shares its worker analysers:
 
 - ``served.analyzer``: default configuration, its model file deleted after load;
-- ``served.deadline_analyzer(name)``: a default-features model with a half-second
-  deadline, one per test that overruns it, because a timeout evicts the worker and
-  calls made while it restarts never reach a worker. They are spawned after the
-  first analyser's cold start is measured and load in the background.
+- ``served.background_analyzer(name)``: the others, spawned after the first
+  analyser's cold start is measured, loading while other tests run. ``privacy`` and
+  ``u09`` serve a default-features model with a half-second deadline, one per test
+  that overruns it, because a timeout evicts the worker and calls made while it
+  restarts never reach a worker. ``u04-two-threads`` and ``u04-one-thread`` serve the
+  primary model with the default and with a one-thread cap.
 """
 
 from __future__ import annotations
@@ -40,7 +42,6 @@ from ser.api import AnalysisConfig, AppConfig, UtteranceAnalyzer, UtteranceRecor
 
 _CONTRACT_DIR = Path(__file__).parent
 DEADLINE_CONFIG = AnalysisConfig(timeout_floor_s=0.5, timeout_per_audio_second=0.001)
-DEADLINE_ANALYZERS = ("privacy", "u09")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -74,11 +75,11 @@ class Served:
     watch: WorkerWatch
     cold_start_s: float
     first_record: UtteranceRecord
-    _pending_deadline: dict[str, PendingLoad]
+    _pending: dict[str, PendingLoad]
 
-    def deadline_analyzer(self, name: str) -> UtteranceAnalyzer:
-        """Waits for one deadline analyser, which loads while other tests run."""
-        return finish_load(self._pending_deadline[name])
+    def background_analyzer(self, name: str) -> UtteranceAnalyzer:
+        """Waits for one analyser that loads while other tests run."""
+        return finish_load(self._pending[name])
 
 
 @pytest.fixture(scope="package")
@@ -116,12 +117,18 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
         first_record = analyzer.analyze(samples_of(0.5), sample_rate_hz=16_000)
         cold_start_s = time.monotonic() - started
         os.remove(copy)
-        pending_deadline: dict[str, PendingLoad] = {}
-        for name in DEADLINE_ANALYZERS:
+        background: dict[str, PendingLoad] = {}
+        for name in ("privacy", "u09"):
             with observed_spawns(watch, quiet_dir):
-                pending_deadline[name], _ = start_load(models.default_features, DEADLINE_CONFIG)
-            stack.callback(_close_when_loaded, pending_deadline[name])
-        yield Served(analyzer, worker_pid, watch, cold_start_s, first_record, pending_deadline)
+                background[name], _ = start_load(models.default_features, DEADLINE_CONFIG)
+        for name, config in (
+            ("u04-two-threads", AnalysisConfig()),
+            ("u04-one-thread", AnalysisConfig(max_threads=1)),
+        ):
+            background[name], _ = start_load(models.primary, config, models.settings)
+        for name in background:
+            stack.callback(_close_when_loaded, background[name])
+        yield Served(analyzer, worker_pid, watch, cold_start_s, first_record, background)
 
 
 def _close_when_loaded(pending: PendingLoad) -> None:
