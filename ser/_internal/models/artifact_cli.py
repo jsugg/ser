@@ -17,11 +17,11 @@ from typing import cast
 from ser._internal.analysis.artifact import read_model_file
 from ser._internal.analysis.errors import AnalysisError
 from ser._internal.models.artifact_safe import (
+    ConversionProvenance,
     encode_model,
     read_conversion_provenance,
     verify_artifact,
 )
-from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 _TRUST_WARNING = "Conversion unpickles and can execute code. Only convert files you trust."
 
@@ -47,18 +47,18 @@ def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
         pass
     else:
         raise ValueError("The destination already exists.")
-    audio, datasets = _read_provenance(provenance) if provenance is not None else (None, ())
+    metadata = _read_provenance(provenance) if provenance is not None else ConversionProvenance()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as directory:
         staged = Path(directory) / "model"
         with staged.open("xb") as stream:
-            stream.write(_encode_legacy(read_model_file(source), audio, datasets))
+            stream.write(_encode_legacy(read_model_file(source), metadata))
             stream.flush()
             os.fsync(stream.fileno())
         os.link(staged, destination)
 
 
-def _read_provenance(path: Path) -> tuple[TrainingAudioForm, tuple[LicenceRecord, ...]]:
+def _read_provenance(path: Path) -> ConversionProvenance:
     try:
         return read_conversion_provenance(read_model_file(path))
     except AnalysisError:
@@ -67,9 +67,7 @@ def _read_provenance(path: Path) -> tuple[TrainingAudioForm, tuple[LicenceRecord
         raise ValueError(f"Invalid provenance file. {err}") from None
 
 
-def _encode_legacy(
-    data: bytes, audio: TrainingAudioForm | None, datasets: tuple[LicenceRecord, ...]
-) -> bytes:
+def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     from ser._internal.analysis.legacy import load_legacy
 
     try:
@@ -100,8 +98,9 @@ def _encode_legacy(
         frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
         frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
         pooling_strategy=cast(str, metadata["pooling_strategy"]),
-        training_audio=audio,
-        datasets=datasets,
+        training_audio=provenance.training_audio,
+        datasets=provenance.datasets,
+        reading_policy=provenance.reading_policy,
         split_ledger_digest=split if isinstance(split, str) else None,
         created_at=created if isinstance(created, str) else None,
     )
@@ -116,7 +115,9 @@ def run_models_command(argv: Sequence[str]) -> int:
     convert = commands.add_parser("convert", help=_TRUST_WARNING, description=_TRUST_WARNING)
     convert.add_argument("--trust-pickle", action="store_true", help=_TRUST_WARNING)
     convert.add_argument(
-        "--provenance", type=Path, help="JSON file containing datasets and training_audio."
+        "--provenance",
+        type=Path,
+        help="JSON file with licences, training audio and reading policy.",
     )
     convert.add_argument("pickle", type=Path)
     convert.add_argument("out", type=Path)

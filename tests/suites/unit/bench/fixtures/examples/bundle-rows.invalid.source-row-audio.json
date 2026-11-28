@@ -1,0 +1,10 @@
+{
+  "audio_path": "_source-rows/7",
+  "dataset": "synth-alpha",
+  "native_sample_rate_hz": 44100,
+  "official_split": null,
+  "raw_category": "sad",
+  "sample_id": "synth-alpha!7",
+  "segment": null,
+  "source_sha256": "d7439bee24773bcbfa2d0a97947ee36227b10d1022b1a55847e928965bb6bfde"
+}
