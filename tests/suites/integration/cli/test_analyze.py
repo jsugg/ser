@@ -63,7 +63,7 @@ def _argv(*args: str | Path) -> list[str]:
 
 @pytest.fixture(scope="module")
 def safe_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path) -> Path:
-    directory = tmp_path_factory.mktemp("safe-batch-model")
+    directory: Path = tmp_path_factory.mktemp("safe-batch-model")
     provenance = directory / "provenance.json"
     provenance.write_text(
         json.dumps(
