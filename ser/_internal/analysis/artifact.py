@@ -7,8 +7,9 @@ import json
 import os
 import stat
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Final, Protocol, cast
 
 from ser._internal.analysis.errors import (
     AnalysisModelLoadError,
@@ -24,6 +25,10 @@ from ser.runtime.contracts import (
     ModelManifest,
     ModelProvenance,
     TrainingAudioForm,
+)
+
+LEGACY_MODEL_NOTICE: Final = (
+    "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 )
 
 
@@ -191,6 +196,7 @@ def open_model(
     profile: ProfileName,
     expected_sha256: str | None,
     allow_legacy_baseline: bool,
+    legacy_notice: Callable[[str], None] | None = None,
 ) -> tuple[ModelManifest, OpenedArtifact]:
     """Identifies and verifies model bytes, in this order.
 
@@ -212,6 +218,9 @@ def open_model(
 
     ``model_sha256`` is the model's identity. A safe artifact's ``model_id`` is
     copied verbatim and is not promised unique: two different files may share it.
+
+    An opted-in legacy pickle raises ``FutureWarning`` at the public API caller's
+    line, unless this call was given ``legacy_notice``: then only that is called.
     """
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
@@ -226,11 +235,10 @@ def open_model(
             "The legacy model requires baseline opt-in."
         ) from None
     if legacy:
-        warnings.warn(
-            "Loading a legacy pickle analysis model is deprecated; use a safe model artifact.",
-            FutureWarning,
-            stacklevel=4,
-        )
+        if legacy_notice is None:
+            warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=4)
+        else:
+            legacy_notice(LEGACY_MODEL_NOTICE)
         try:
             opened = artifact_format.open(data)
         except MemoryError:
@@ -285,6 +293,7 @@ def open_model(
 
 
 __all__ = [
+    "LEGACY_MODEL_NOTICE",
     "ArtifactFormat",
     "ArtifactMetadata",
     "LegacyPickleFormat",
