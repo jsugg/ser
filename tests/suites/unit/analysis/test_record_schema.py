@@ -1,4 +1,4 @@
-"""The ``ser.utterance/v1`` JSON Schema: example records, rejections, and type parity."""
+"""Versioned utterance schemas: example records, rejections and type parity."""
 
 from __future__ import annotations
 
@@ -22,9 +22,10 @@ from ser.api import (
     UtteranceTiming,
     utterance_record_json_schema,
 )
+from ser.runtime.schema import UnacceptedModelOutput
 
 _V1_FIXTURE = Path(__file__).parent / "fixtures" / "utterance_v1_ok.json"
-_FAILURE_STATUSES = [s for s in typing.get_args(UtteranceStatus.__value__) if s != "ok"]
+_FAILURE_STATUSES = ["too_short", "too_long", "silent", "unreadable", "timeout", "model_error"]
 _IDENTITY_FIELDS = ["schema_version", "ser_version", "model_id", "model_sha256", "label_set_id"]
 _LABEL_FIELDS: dict[str, object] = {
     "labels": {"neutral": 1.0},
@@ -34,9 +35,18 @@ _LABEL_FIELDS: dict[str, object] = {
 }
 
 
-def _ok_record() -> dict[str, object]:
+def _v1_record() -> dict[str, object]:
     """The committed v1 example: once published, it must stay valid."""
     return typing.cast(dict[str, object], json.loads(_V1_FIXTURE.read_text()))
+
+
+def _ok_record() -> dict[str, object]:
+    return {
+        **_v1_record(),
+        "schema_version": UTTERANCE_SCHEMA_VERSION,
+        "confidence_floor": None,
+        "proven_language_set_id": None,
+    }
 
 
 def _failure_record(status: str) -> dict[str, object]:
@@ -56,13 +66,41 @@ def _failure_record(status: str) -> dict[str, object]:
 
 def test_published_v1_record_validates_against_v1() -> None:
     schema = utterance_record_json_schema("ser.utterance/v1")
-    assert validate(_ok_record(), schema) == []
-    assert record_type_errors(_ok_record()) == []
+    assert validate(_v1_record(), schema) == []
+    assert validate(_v1_record(), utterance_record_json_schema()) != []
 
 
 def test_unknown_schema_version_is_refused() -> None:
     with pytest.raises(ValueError):
         utterance_record_json_schema(typing.cast(typing.Any, "ser.utterance/v0"))
+
+
+@pytest.mark.parametrize("status", ["low_confidence", "language_unproven"])
+def test_v2_requires_raw_output_and_forbids_verdict_on_no_reading(status: str) -> None:
+    record = _failure_record(status)
+    record.update(
+        schema_version="ser.utterance/v2",
+        confidence_floor=0.8,
+        proven_language_set_id="fixture/v1",
+    )
+    schema = utterance_record_json_schema()
+    assert validate(record, schema) != []
+    record["unaccepted_model_output"] = {
+        "scores": {"neutral": 0.7, "sad": 0.3},
+        "confidence": 0.7,
+        "language": "en",
+    }
+    assert validate(record, schema) == []
+    assert validate(record, utterance_record_json_schema("ser.utterance/v1")) != []
+    for field, value in _LABEL_FIELDS.items():
+        assert validate({**record, field: value}, schema) != []
+    assert validate({**record, "status": "timeout"}, schema) != []
+    assert (
+        validate(
+            {**_ok_record(), "unaccepted_model_output": record["unaccepted_model_output"]}, schema
+        )
+        != []
+    )
 
 
 @pytest.mark.parametrize("status", _FAILURE_STATUSES)
@@ -98,7 +136,7 @@ def _set(path: tuple[str, ...], value: object) -> Callable[[dict[str, object]], 
 @pytest.mark.parametrize(
     "mutate",
     [
-        pytest.param(_set(("schema_version",), "ser.utterance/v2"), id="version"),
+        pytest.param(_set(("schema_version",), "ser.utterance/v1"), id="version"),
         pytest.param(_set(("status",), "error"), id="unknown-status"),
         pytest.param(_set(("turn_id",), "t-1"), id="extra-field"),
         pytest.param(_set(("model_sha256",), "ABC"), id="bad-sha"),
@@ -156,6 +194,8 @@ def _annotation_types(annotation: object) -> set[str]:
     if isinstance(annotation, typing.TypeAliasType):
         return _annotation_types(annotation.__value__)
     origin = typing.get_origin(annotation)
+    if origin is typing.NotRequired:
+        return _annotation_types(typing.get_args(annotation)[0])
     if origin in (types.UnionType, typing.Union):
         return set().union(*(_annotation_types(arg) for arg in typing.get_args(annotation)))
     if origin is typing.Literal:
@@ -185,10 +225,15 @@ def test_schema_matches_record_types() -> None:
         (UtteranceAudio, _node(schema, "audio")),
         (UtteranceTiming, _node(schema, "timing_ms")),
         (UtteranceFrame, frame_schema),
+        (UnacceptedModelOutput, _node(schema, "unaccepted_model_output")),
     ]
     for record_type, node in pairs:
-        hints = typing.get_type_hints(record_type)
-        assert set(typing.cast(list[str], node["required"])) == set(hints)
+        hints = typing.get_type_hints(record_type, include_extras=True)
+        assert set(typing.cast(list[str], node["required"])) == {
+            name
+            for name, hint in hints.items()
+            if typing.get_origin(hint) is not typing.NotRequired
+        }
         assert set(typing.cast(dict[str, object], node["properties"])) == set(hints)
         assert node["additionalProperties"] is False
         for key, hint in hints.items():

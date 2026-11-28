@@ -9,7 +9,7 @@
 
 `ser.api.infer()` takes a file path, reloads the model on every call, prints a timeline and transcribes
 by default. A consuming application needs a quiet, load-once call that analyses one utterance and returns
-one JSON-serialisable record, `ser.utterance/v1`, within a hard deadline.
+one JSON-serialisable, versioned utterance record within a hard deadline.
 
 The stubs in `ser/_internal/analysis/` raise `NotImplementedError`. The tests in
 `tests/suites/unit/analysis/` pin each decision below. They are marked
@@ -381,21 +381,29 @@ visible; a caller that wants leniency can map unknown hints to `None`.
 - `test_samples_and_float_wav_of_the_same_audio_give_the_same_record`
 - `test_integer_pcm_wav_is_accepted`
 
-### D9. The record `ser.utterance/v1`
+### D9. The utterance record
 
 **Rule**
 
-`UtteranceRecord` has exactly the 13 fields of the plan's example, and `schema_version` is typed
-`Literal["ser.utterance/v1"]`. `utterance_record_json_schema(version)` returns the closed Draft 2020-12
-schema (`additionalProperties: false`). An unknown version raises `ValueError`.
+`UtteranceRecord` describes records emitted as `ser.utterance/v2`.
+`utterance_record_json_schema(version)` returns the closed Draft 2020-12 schema
+(`additionalProperties: false`), defaulting to v2. An unknown version raises `ValueError`.
 
 - **Changes.** Adding, removing or retyping a field requires a new `schema_version`.
-- **Reading old records.** The function keeps the schema of every published version, so a record stays
-  readable through the version it carries.
+- **Reading old records.** The v1 schema is unchanged. V2 adds the model policy and two statuses;
+  validate stored v1 records by passing `"ser.utterance/v1"`.
 - **`ser_version`.** This is `ser.__version__`. Its SemVer promise is that of `docs/api-stability.md`.
-- **`dimensions`.** This is `null` in v1; real valence and arousal come with v2 (lead ruling 8).
+- **`dimensions`.** This remains `null`; real valence and arousal need a later record version.
 - **Failure statuses.** Any status other than `ok` carries `null` for `labels`, `top_label`, `confidence`
   and `frames`. It still carries every identity field, `audio` as far as known, and `timing_ms`.
+- **Model policy.** Every v2 record includes `confidence_floor` and `proven_language_set_id`. An
+  undeclared value is `null`; legacy pickles declare neither. `inspect_model` exposes the floor, set
+  identifier and member languages on `ModelManifest`.
+- **Withheld output.** Only `language_unproven` and `low_confidence` carry `unaccepted_model_output`.
+  It contains `scores` (validated, normalized utterance scores per label), `confidence` (the
+  maximum of those scores) and `language` (the caller's hint, or `null`). It is not a verdict.
+  The policy fields and the recorded confidence and hint support re-evaluation with the
+  identified language set, without running inference again.
 - **Timing (decision D-f).** The clock is `time.monotonic_ns`, floored to whole milliseconds.
   - `timing_ms.features` covers decode, conversion and extraction. `timing_ms.predict` covers scoring.
   - A stage that never started reports 0.
@@ -491,9 +499,17 @@ Each call goes through these steps in order. The first step that decides the out
    seam, as for NaN or infinite samples, is `unreadable`.
 4. **Silence.** It is decided on the canonical mono signal, by strict less-than (D12).
 5. **Scoring.** The backend scores the audio. If it raises, if the worker dies, or if the scores are
-   invalid (D10), the status is `model_error`. Otherwise it is `ok`.
+   invalid (D10), the status is `model_error`.
+6. **Language eligibility.** With valid scores, a declared proven-language set gives
+   `language_unproven` if the caller's hint is missing or not a member. There is no language detection
+   or fallback. Malformed hints raise at validation (D8). An undeclared set skips this check.
+7. **Confidence.** A declared floor gives `low_confidence` when the record's confidence is strictly
+   below it (`<`). At equality the result is `ok`. There is no rounding or tolerance band: results near
+   the floor can fall on different sides under different thread settings. An undeclared floor skips
+   this check. If neither check withholds the verdict, the result is `ok`.
 
-`timeout` can end any step (D3).
+`timeout` takes precedence over steps 6 and 7: they apply only to a valid scoring outcome
+received before the deadline (D3).
 
 `audio.duration_s` and `audio.input_sample_rate_hz` are the source's values whenever they are known,
 including on `too_short` and `too_long`. Otherwise they are `null`.
