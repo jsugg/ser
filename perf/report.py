@@ -56,7 +56,7 @@ def aggregate_runs(
             }
         )
     startup = {}
-    for phase in ("cold", "warm"):
+    for phase in ("cold", "cold_retry", "warm"):
         attempts = [run["starts"][phase] for run in runs if phase in run.get("starts", {})]
         if not attempts:
             continue
@@ -159,11 +159,22 @@ def render_markdown(document: dict[str, Any]) -> str:
         marks.append("**UNSTABLE** (repeated runs disagree by more than 10%)")
     if status.get("non_ok_records"):
         marks.append(f"**{status['non_ok_records']} analyses returned a status other than ok**")
+    if status.get("failed_runs"):
+        marks.append(f"**{status['failed_runs']} runs failed**")
     if not status["stability_checked"]:
         marks.append("stability not checked (fewer than 3 runs)")
+    settings = document.get("settings", {})
+    contention = settings.get("contention", False)
+    timeout = settings.get("worker_start_timeout_s")
+    headline = (
+        "Sharing a CPU with a busy process can delay worker startup and responses"
+        if contention
+        else f"Performance: {model['model_id']} ({model['profile']})"
+    )
     lines = [
-        f"# Performance: {model['model_id']} ({model['profile']})",
+        f"# {headline}",
         "",
+        *([f"- Model: {model['model_id']} ({model['profile']})"] if contention else []),
         f"- Date: {document['date']}; host: {document['host']}",
         f"- CPU: {machine['cpu_model']}, {machine['cores']} cores, {machine['mem_total_gib']} GiB,"
         f" kernel {machine['kernel']}",
@@ -171,17 +182,31 @@ def render_markdown(document: dict[str, Any]) -> str:
         + (" (dirty tree)" if document["ser"]["dirty"] else ""),
         f"- Model SHA-256: {model['sha256']}"
         + (" (stand-in, meaningless output)" if model["stand_in"] else ""),
+        *([f"- Worker start timeout: {timeout:g} s"] if timeout is not None else []),
         f"- Load average before/after: {document['load']['before']:.2f} / {document['load']['after']:.2f}",
         f"- Status: {'; '.join(marks) if marks else 'clean'}",
         "",
         "Stable = three runs agree within 10% (spread / median). Latencies include all returned statuses."
         " Each percentile is the median of the per-run percentiles.",
         "",
+        *(
+            [
+                "A free CPU can let a worker thread run at full speed. Core share estimates use "
+                "Linux nice weights for one busy worker thread on a shared CPU, with the "
+                "neighbours spread as evenly as possible. They exclude other host activity.",
+                "",
+            ]
+            if contention
+            else []
+        ),
         "| Threads | Load processes | Nice | Clip s | Runs | Calls | Timeouts | p50 s | p95 s |"
-        " p99 s | RTF p50 | RTF p95 | Peak MiB | Stable p50 / p95 / p99 / timeout / peak |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        " p99 s | RTF p50 | RTF p95 | Peak MiB | Stable p50 / p95 / p99 / timeout / peak |"
+        " Estimated core share |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|---:|",
     ]
     for entry in document["results"]:
+        core_share = entry.get("estimated_core_share")
+        share = "n/a" if core_share is None else f"{core_share:.2%}"
         for cell in entry["durations"]:
             stability = cell.get("metric_stability", {"p50_s": cell["stable"]})
             metric_marks = " / ".join(
@@ -197,34 +222,38 @@ def render_markdown(document: dict[str, Any]) -> str:
                 f" | {entry.get('worker_nice', 19)} | {cell['duration_s']:g}"
                 f" | {cell.get('runs', entry['runs'])} | {cell.get('calls', 0)}"
                 f" | {_ratio(cell.get('timeouts', 0), cell.get('calls', 0))}"
-                f" | {' | '.join(values)} | {metric_marks} |"
+                f" | {' | '.join(values)} | {metric_marks} | {share} |"
             )
     lines.extend(
         [
             "",
             "| Threads | Load processes | Nice | Phase | Successful starts | Start timeouts |"
-            " Other errors | Median ready s | Stable ready / timeout |",
-            "|---:|---:|---:|:---|---:|---:|---:|---:|:---:|",
+            " Other errors | Median ready s | Stable ready / timeout | Estimated core share |",
+            "|---:|---:|---:|:---|---:|---:|---:|---:|:---:|---:|",
         ]
     )
     for entry in document["results"]:
         condition = f"{entry['threads']} | {entry.get('load_processes', 0)} | {entry.get('worker_nice', 19)}"
+        core_share = entry.get("estimated_core_share")
+        share = "n/a" if core_share is None else f"{core_share:.2%}"
         for phase, row in entry.get("startup", {}).items():
             lines.append(
-                f"| {condition} | {phase} | {row['ready']}/{row['attempts']} |"
+                f"| {condition} | {phase.replace('_', ' ')} | {row['ready']}/{row['attempts']} |"
                 f" {_ratio(int(row['timeouts']), row['attempts'])} | {row['errors']} |"
                 f" {_number(row['ready_s'])} | {_mark(row['ready_stable'])}"
-                f" / {_mark(row['timeout_stable'])} |"
+                f" / {_mark(row['timeout_stable'])} | {share} |"
             )
     lines.extend(
         [
             "",
             "| Threads | Load processes | Nice | First result s (n) | Idle MiB (n) |"
-            " Whole-run peak MiB (n) | Stable first / idle / peak |",
-            "|---:|---:|---:|---:|---:|---:|:---:|",
+            " Whole-run peak MiB (n) | Stable first / idle / peak | Estimated core share |",
+            "|---:|---:|---:|---:|---:|---:|:---:|---:|",
         ]
     )
     for entry in document["results"]:
+        core_share = entry.get("estimated_core_share")
+        share = "n/a" if core_share is None else f"{core_share:.2%}"
         keys = ("cold_start_s", "idle_rss_mib", "peak_rss_mib")
         samples = entry.get("sample_counts", {})
         stable = entry.get("metric_stability", {})
@@ -232,7 +261,7 @@ def render_markdown(document: dict[str, Any]) -> str:
         metric_marks = " / ".join(_mark(stable.get(k)) for k in keys)
         lines.append(
             f"| {entry['threads']} | {entry.get('load_processes', 0)}"
-            f" | {entry.get('worker_nice', 19)} | {' | '.join(values)} | {metric_marks} |"
+            f" | {entry.get('worker_nice', 19)} | {' | '.join(values)} | {metric_marks} | {share} |"
         )
     lines.append("")
     return "\n".join(lines)

@@ -1,8 +1,8 @@
 """Performance harness for the utterance analyser.
 
-    uv run --frozen --extra dev python -m perf.run --stand-in
-    uv run --frozen --extra dev python -m perf.run --model-path fast.ser --allow-legacy
-    uv run --frozen --extra dev python -m perf.run --stand-in --budget 30
+    uv run --frozen --extra dev python -B -m perf.run --stand-in
+    uv run --frozen --extra dev python -B -m perf.run --model-path fast.ser --allow-legacy
+    uv run --frozen --extra dev python -B -m perf.run --stand-in --budget 30
 
 Each (thread count, run) is measured in a fresh child process pinned with ``taskset``;
 see perf/README.md.
@@ -11,6 +11,7 @@ see perf/README.md.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime
 import getpass
 import json
@@ -25,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +47,63 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 MARKER = "PERF-JSON "
 THREAD_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS")
 CONTENTION_DURATIONS_S = (2.0, 10.0, 30.0, 60.0, 120.0)
-CONTENTION_PROCESSES = (0, 4, 8, 16)
+CONTENTION_PROCESSES = (0, 1, 2, 4, 16)
+NICE_WEIGHTS = (
+    1024,
+    820,
+    655,
+    526,
+    423,
+    335,
+    272,
+    215,
+    172,
+    137,
+    110,
+    87,
+    70,
+    56,
+    45,
+    36,
+    29,
+    23,
+    18,
+    15,
+)
+
+
+@contextmanager
+def _scratch_environment(scratch: str) -> Iterator[None]:
+    settings = {
+        "NUMBA_CACHE_DIR": str(Path(scratch) / "numba"),
+        "JOBLIB_TEMP_FOLDER": scratch,
+        "TMPDIR": scratch,
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    previous = {key: os.environ.get(key) for key in settings}
+    bytecode = sys.dont_write_bytecode
+    tempdir = tempfile.tempdir
+    if "LIBROSA_CACHE_DIR" in os.environ:
+        settings["LIBROSA_CACHE_DIR"] = str(Path(scratch) / "librosa")
+        previous["LIBROSA_CACHE_DIR"] = os.environ["LIBROSA_CACHE_DIR"]
+    os.environ.update(settings)
+    sys.dont_write_bytecode = True
+    tempfile.tempdir = scratch
+    try:
+        yield
+    finally:
+        tempfile.tempdir = tempdir
+        sys.dont_write_bytecode = bytecode
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _core_share(threads: int, nice: int, neighbours: int) -> float:
+    weight = NICE_WEIGHTS[nice]
+    return weight / (weight + math.ceil(neighbours / threads) * NICE_WEIGHTS[0])
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -60,7 +119,11 @@ def _load(cfg: dict[str, Any], threads: int) -> Any:
         model_path=cfg["model_path"],
         expected_sha256=cfg.get("model_sha256"),
         allow_legacy_baseline=cfg["allow_legacy"],
-        config=AnalysisConfig(max_threads=threads, worker_nice=cfg.get("worker_nice", 19)),
+        config=AnalysisConfig(
+            max_threads=threads,
+            worker_nice=cfg["worker_nice"],
+            worker_start_timeout_s=cfg["worker_start_timeout_s"],
+        ),
     )
 
 
@@ -90,22 +153,24 @@ def run_cell_child(cfg: dict[str, Any]) -> int:
     idle_kib = None
     cells: list[dict[str, Any]] = []
     analyzer = None
-    pcm16 = cfg.get("contention", False)
+    contention = cfg.get("contention", False)
+    pcm16 = contention
     sampler.start()
     try:
         from ser.api import AnalysisConfig
 
-        timeout_s = AnalysisConfig().worker_start_timeout_s
+        timeout_s = cfg.get("worker_start_timeout_s", AnalysisConfig().worker_start_timeout_s)
         first_clip = make_clip(cfg["durations_s"][0], pcm16=pcm16)
         analyzer = _load_attempt(cfg, "cold", timeout_s)
         if analyzer is not None:
             first = analyzer.analyze(first_clip, sample_rate_hz=SAMPLE_RATE_HZ)
             _emit({"event": "first_result", "status": first["status"]})
-        if pcm16:
+        if contention:
+            phase = "cold_retry" if analyzer is None else "warm"
             if analyzer is not None:
                 analyzer.close()
                 analyzer = None
-            analyzer = _load_attempt(cfg, "warm", timeout_s)
+            analyzer = _load_attempt(cfg, phase, timeout_s)
         if analyzer is not None:
             time.sleep(0.5)
             idle_kib = system.tree_rss_kib(pid)
@@ -153,7 +218,8 @@ def _pin_prefix(threads: int, pin: bool) -> tuple[list[str], str | None]:
 def run_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
     """Runs one child and returns its result with parent-side cold start and CPU use."""
     prefix, cpus = _pin_prefix(cfg["threads"], pin)
-    command = [*prefix, sys.executable, "-m", "perf.run", "--cell-child", json.dumps(cfg)]
+    child_cfg = {**cfg, "parent_pid": os.getpid()}
+    command = [*prefix, sys.executable, "-m", "perf.run", "--cell-child", json.dumps(child_cfg)]
     env = {**os.environ, **dict.fromkeys(THREAD_ENV, str(cfg["threads"]))}
     before = system.load_snapshot()
     events: dict[str, dict[str, Any]] = {}
@@ -195,7 +261,7 @@ def run_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
     done["load_s"] = cold["seconds"]
     done["starts"] = {
         "cold": {"status": cold["status"], "seconds": cold["from_spawn_s"]},
-        **({"warm": events["warm"]} if "warm" in events else {}),
+        **{phase: events[phase] for phase in ("cold_retry", "warm") if phase in events},
     }
     other = (busy_s - done["cpu_seconds"] - load_cpu) / wall
     done["other_busy_cores"] = max(other, 0.0)
@@ -224,13 +290,15 @@ def _parser() -> argparse.ArgumentParser:
     source.add_argument("--model-path", type=Path, help="model file to measure")
     source.add_argument("--stand-in", action="store_true", help="measure a tiny generated model")
     p.add_argument("--allow-legacy", action="store_true", help="accept a legacy baseline model")
-    p.add_argument("--threads", type=_csv_ints, default=(1, 2, 4))
+    p.add_argument("--threads", type=_csv_ints)
     p.add_argument("--durations", type=_csv_floats)
     p.add_argument("--repeats", type=int, default=30, help="timed analyses per clip, at least 30")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--runs", type=int, default=3, help="repeated runs to compare, at least 3")
     p.add_argument("--no-pin", action="store_true", help="do not use taskset")
-    p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "perf" / "results")
+    p.add_argument("--out-dir", type=Path)
+    p.add_argument("--worker-nice", type=int, choices=range(20))
+    p.add_argument("--worker-start-timeout", type=float, default=60.0, metavar="SECONDS")
     p.add_argument("--max-load-before", type=float, default=NOISY_LOAD_BEFORE)
     p.add_argument("--max-other-busy-cores", type=float, default=NOISY_OTHER_BUSY_CORES)
     mode = p.add_mutually_exclusive_group()
@@ -239,7 +307,7 @@ def _parser() -> argparse.ArgumentParser:
         "--release-check", choices=("u7", "u8"), help="print one JSON release verdict"
     )
     mode.add_argument(
-        "--contention", action="store_true", help="compare nice 0/19 with 0/4/8/16 loads"
+        "--contention", action="store_true", help="measure beside 0, 1, 2, 4 and 16 busy neighbours"
     )
     mode.add_argument("--render", type=Path, metavar="RESULT_JSON", help="print its Markdown table")
     p.add_argument("--budget-clip", type=float, default=2.0, help="seconds of audio for --budget")
@@ -255,7 +323,11 @@ def _budget_mode(args: argparse.Namespace, model_path: Path | None) -> int:
             profile=args.profile,
             model_path=model_path,
             allow_legacy_baseline=args.allow_legacy,
-            config=AnalysisConfig(max_threads=args.threads[0]),
+            config=AnalysisConfig(
+                max_threads=args.threads[0],
+                worker_nice=args.worker_nice if args.worker_nice is not None else 19,
+                worker_start_timeout_s=args.worker_start_timeout,
+            ),
         ) as analyzer:
             record = analyzer.analyze(make_clip(args.budget_clip), sample_rate_hz=SAMPLE_RATE_HZ)
         return bool(record["status"] == "ok")
@@ -281,12 +353,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.cell_child:
-        return run_cell_child(json.loads(args.cell_child))
+        cfg = json.loads(args.cell_child)
+        parent_pid = cfg["parent_pid"]
+        if os.getppid() != parent_pid:
+            raise SystemExit(1)
+        pr_set_pdeathsig = 1
+        if ctypes.CDLL(None, use_errno=True).prctl(pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0):
+            raise OSError(
+                ctypes.get_errno(), "could not arm measurement process parent-death signal"
+            )
+        if os.getppid() != parent_pid:
+            raise SystemExit(1)
+        return run_cell_child(cfg)
     if args.render:
         sys.stdout.write(report.render_markdown(json.loads(args.render.read_text())))
         return 0
     if args.runs < 1 or args.repeats < 1 or args.warmup < 0:
         parser.error("runs and repeats must be positive and warmup must not be negative")
+    if args.threads is None:
+        args.threads = (2,) if args.contention else (1, 2, 4)
+    if not math.isfinite(args.worker_start_timeout) or args.worker_start_timeout <= 0:
+        parser.error("worker start timeout must be finite and positive")
     if not args.threads or min(args.threads) < 1:
         parser.error("threads must contain positive counts")
     if args.durations is not None and (
@@ -299,6 +386,19 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.release_check and (args.no_pin or args.durations is not None):
         parser.error("release checks require pinning and the fixed 2–30 s clip suite")
+    if args.release_check and (args.runs < 3 or args.repeats < 30):
+        parser.error("release checks require at least 3 runs and 30 timed calls per clip per run")
+    if args.contention and args.repeats < 30:
+        parser.error("contention requires at least 30 timed calls per clip per run")
+    if args.release_check and args.stand_in:
+        return _release_mode(args, None)
+    if args.worker_nice is not None and args.worker_nice < os.nice(0):
+        parser.error("worker nice cannot be lower than the caller's nice")
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if temp_root.is_relative_to(REPO_ROOT):
+        temp_root = Path("/tmp")
+    if args.out_dir is None:
+        args.out_dir = temp_root / f"ser-perf-results-{os.getuid()}"
     args.durations = (
         args.durations
         if args.durations is not None
@@ -306,7 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.budget is None and (args.repeats < 30 or args.runs < 3):
         print("warning: fewer than 30 repeats or 3 runs; not a baseline", file=sys.stderr)
-    with tempfile.TemporaryDirectory(prefix=".ser-perf-", dir=REPO_ROOT) as scratch:
+    with (
+        tempfile.TemporaryDirectory(prefix="ser-perf-", dir=temp_root) as scratch,
+        _scratch_environment(scratch),
+    ):
         model_path = args.model_path.resolve() if args.model_path is not None else None
         if args.stand_in:
             from perf.stand_in import write_stand_in
@@ -338,14 +441,25 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         "passed": False,
         "model_source": "stand_in" if args.stand_in else "explicit" if model_path else "default",
     }
-    runs: list[dict[str, Any]] = []
     cfg = _cell_config(args, model_path, DURATIONS_S)
+    result.update(
+        worker_nice=cfg["worker_nice"],
+        worker_start_timeout_s=cfg["worker_start_timeout_s"],
+        clip_encoding="float32",
+    )
+    if args.stand_in:
+        result.update(error="stand_in_model")
+        print(json.dumps(result, allow_nan=False))
+        return 1
+    runs: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
     try:
         for _ in range(args.runs):
             runs.append(run_cell({**cfg, "threads": 2}, pin=True))
     except RuntimeError as exc:
         print(f"release measurement failed: {exc}", file=sys.stderr)
         result["error"] = "measurement_failed"
+        failures.append({"run": len(runs) + 1, "phase": "measurement", "status": "error"})
     result["runs"] = len(runs)
     result["host_load"] = [r["host_load"] for r in runs]
     reasons = [
@@ -355,14 +469,15 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
     ]
     result.update(noisy=bool(reasons), noisy_reasons=reasons)
     with_result = [r for r in runs if r["first_status"] is not None]
-    valid = len(runs) == args.runs and all(
-        r["first_status"] == "ok"
-        and len(r["cells"]) == len(DURATIONS_S)
-        and all(set(c["statuses"]) == {"ok"} for c in r["cells"])
-        for r in runs
-    )
+    for number, run in enumerate(runs, start=1):
+        failures.extend(
+            {"run": number, **failure}
+            for failure in _analysis_failures(run, DURATIONS_S, args.repeats)
+        )
+    valid = not failures
     if not valid:
         result.setdefault("error", "incomplete_or_non_ok_analysis")
+        result["failures"] = failures
     if latency:
         per_clip = []
         for duration in DURATIONS_S:
@@ -402,6 +517,37 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
     return 0 if result["passed"] else 1
 
 
+def _analysis_failures(
+    run: dict[str, Any], durations: tuple[float, ...], repeats: int
+) -> Iterator[dict[str, Any]]:
+    if run["first_status"] != "ok":
+        status = run["first_status"] or run.get("starts", {}).get("cold", {}).get("status")
+        yield {
+            "phase": "first_result",
+            "duration_s": durations[0],
+            "status": status or "missing",
+        }
+    warm = run.get("starts", {}).get("warm")
+    if warm and warm["status"] != "ready":
+        yield {"phase": "warm_start", "duration_s": durations[0], "status": warm["status"]}
+    cells = {cell["duration_s"]: cell for cell in run["cells"]}
+    for duration in durations:
+        cell = cells.get(duration)
+        if cell is None or (
+            len(cell["times_s"]) != repeats or sum(cell["statuses"].values()) != repeats
+        ):
+            yield {"phase": "timed", "duration_s": duration, "status": "incomplete"}
+        if cell is not None:
+            for status, count in cell["statuses"].items():
+                if status != "ok":
+                    yield {
+                        "phase": "timed",
+                        "duration_s": duration,
+                        "status": status,
+                        "count": count,
+                    }
+
+
 def _cell_config(
     args: argparse.Namespace, model_path: Path | None, durations: tuple[float, ...]
 ) -> dict[str, Any]:
@@ -412,6 +558,8 @@ def _cell_config(
         "durations_s": list(durations),
         "repeats": args.repeats,
         "warmup": args.warmup,
+        "worker_nice": args.worker_nice if args.worker_nice is not None else 19,
+        "worker_start_timeout_s": args.worker_start_timeout,
     }
 
 
@@ -447,12 +595,17 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
         ).reasons
     ]
     non_ok = 0
+    failures = 0
     pinned: dict[str, str | None] = {}
-    conditions = (
-        [(2, nice, load) for load in CONTENTION_PROCESSES for nice in (0, 19)]
-        if args.contention
-        else [(threads, 19, 0) for threads in args.threads]
+    priorities = (
+        (0, 19) if args.contention and args.worker_nice is None else (cfg_base["worker_nice"],)
     )
+    conditions = [
+        (threads, nice, load)
+        for threads in args.threads
+        for load in (CONTENTION_PROCESSES if args.contention else (0,))
+        for nice in priorities
+    ]
     for threads, nice, processes in conditions:
         runs = []
         for number in range(1, args.runs + 1):
@@ -468,6 +621,7 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
                 for status, count in cell["statuses"].items()
                 if status != "ok"
             )
+            failures += any(_analysis_failures(run, args.durations, args.repeats))
             pinned[str(threads)] = run["pinned_cpus"]
             runs.append(run)
             print(f"{condition}: measured", file=sys.stderr, flush=True)
@@ -476,6 +630,9 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
                 "threads": threads,
                 "worker_nice": nice,
                 "load_processes": processes,
+                "estimated_core_share": (
+                    _core_share(threads, nice, processes) if args.contention else None
+                ),
                 **report.aggregate_runs(runs, args.durations),
             }
         )
@@ -507,7 +664,8 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
             "contention": args.contention,
             "worker_nice": sorted({nice for _, nice, _ in conditions}),
             "load_processes": sorted({load for _, _, load in conditions}),
-            "worker_start_timeout_s": runs[0]["worker_start_timeout_s"],
+            "worker_start_timeout_s": args.worker_start_timeout,
+            "clip_encoding": "pcm16_decoded_to_float32" if args.contention else "float32",
             "memory": "sum of resident set of analyser process tree, sampled every 20 ms",
             "thresholds": {
                 "max_load_before": args.max_load_before,
@@ -516,7 +674,11 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
             },
         },
         "load": {"before": load_before, "after": system.load_average()},
-        "status": {**report.verdict(per_thread, reasons), "non_ok_records": non_ok},
+        "status": {
+            **report.verdict(per_thread, reasons),
+            "non_ok_records": non_ok,
+            "failed_runs": failures,
+        },
         "results": per_thread,
     }
     report.assert_no_private_data(document, [str(Path.home()), getpass.getuser()])
@@ -529,9 +691,9 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
     print(f"wrote {args.out_dir / stem}.json and .md")
     print(
         f"noisy={document['status']['noisy']} unstable={document['status']['unstable']}"
-        f" non_ok_records={non_ok}"
+        f" non_ok_records={non_ok} failed_runs={failures}"
     )
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

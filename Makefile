@@ -47,8 +47,8 @@ lint:
 	uv run --frozen --extra dev isort --check-only ser tests
 
 type:
-	uv run --frozen --extra dev mypy ser tests
-	uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests
+	uv run --frozen --extra dev mypy ser tests perf
+	uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests perf
 
 type-completeness:
 	uv run --frozen --extra dev python scripts/check_type_completeness.py

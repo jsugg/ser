@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from perf import report, run, system
+from perf import load, report, run, system
 from perf.clips import SAMPLE_RATE_HZ, make_clip
 from perf.measure import ThreadedPeakSampler, measure_cell
 from perf.stats import agreement, assess_noise, check_budget, percentile, summarise
@@ -230,38 +230,203 @@ def test_whole_run_peak_survives_clip_reset() -> None:
     assert sampler.run_peak_kib() == 4096
 
 
-@pytest.mark.parametrize(("gate", "expected"), [("u7", 1), ("u8", 0)])
+def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "cold_start_s": 2.0,
+        "first_status": "ok",
+        "peak_rss_bytes": 1_000_000_000,
+        "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
+        "other_busy_cores": 0.25,
+        "cells": [
+            {
+                "duration_s": duration,
+                "times_s": [duration * 0.4] * cfg["repeats"],
+                "statuses": {"ok": cfg["repeats"]},
+            }
+            for duration in cfg["durations_s"]
+        ],
+    }
+
+
+@pytest.mark.parametrize(("gate", "ratio", "rc"), [("u7", 0.4, 0), ("u7", 0.51, 1), ("u8", 0.4, 0)])
 def test_release_check_prints_one_json_verdict(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], gate: str, expected: int
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    gate: str,
+    ratio: float,
+    rc: int,
 ) -> None:
     def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
         assert pin and cfg["threads"] == 2 and cfg["model_path"] is None
-        return {
-            "cold_start_s": 2.0,
-            "first_status": "ok",
-            "peak_rss_bytes": 1_000_000_000,
-            "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
-            "other_busy_cores": 0.25,
-            "cells": [
-                {
-                    "duration_s": duration,
-                    "times_s": [duration * (0.51 if duration == 10 else 0.4)],
-                    "statuses": {"ok": 1},
-                }
-                for duration in cfg["durations_s"]
-            ],
+        result = _release_run(cfg)
+        result["cells"][2]["times_s"] = [10 * ratio] * cfg["repeats"]
+        return result
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert run.main(["--release-check", gate]) == rc
+    result = json.loads(capsys.readouterr().out)
+    assert result["check"] == gate and result["passed"] is (rc == 0)
+    assert result["runs"] == 3
+    assert result["noisy"] is True and "load average" in result["noisy_reasons"][0]
+    assert (result["limit"], result["measured"]) == (
+        (0.5, pytest.approx(ratio)) if gate == "u7" else (1_000_000_000, 1_000_000_000)
+    )
+
+
+@pytest.mark.parametrize("option", ["--runs", "--repeats"])
+def test_release_refuses_too_few_samples(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    monkeypatch.setattr(run, "run_cell", lambda cfg, pin: _release_run(cfg))
+    with pytest.raises(SystemExit) as exc:
+        run.main(["--release-check", "u7", option, "2"])
+    assert exc.value.code == 2
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("gate", ["u7", "u8"])
+def test_release_fails_for_stand_in(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], gate: str
+) -> None:
+    monkeypatch.setattr(run, "run_cell", lambda cfg, pin: _release_run(cfg))
+    rc = run.main(["--release-check", gate, "--stand-in"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["passed"] is False
+    assert result["error"] == "stand_in_model" and rc == 1
+
+
+def test_release_checks_first_call_limit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        run, "run_cell", lambda cfg, pin: _release_run(cfg) | {"cold_start_s": 20.01}
+    )
+    assert run.main(["--release-check", "u7"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["first_result_s"] == 20.01 and result["passed"] is False
+
+
+def test_release_rejects_non_ok_first_result(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        run, "run_cell", lambda cfg, pin: _release_run(cfg) | {"first_status": "low_confidence"}
+    )
+    assert run.main(["--release-check", "u8"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["failures"][0] == {
+        "run": 1,
+        "duration_s": 2.0,
+        "phase": "first_result",
+        "status": "low_confidence",
+    }
+
+
+@pytest.mark.parametrize("status", ["language_unproven", "low_confidence"])
+def test_release_identifies_non_ok_timed_call(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: str
+) -> None:
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        result = _release_run(cfg)
+        result["cells"][1]["statuses"] = {"ok": 29, status: 1}
+        return result
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert run.main(["--release-check", "u8"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["failures"][0] == {
+        "run": 1,
+        "duration_s": 5.0,
+        "phase": "timed",
+        "status": status,
+        "count": 1,
+    }
+
+
+def test_load_worker_exits_when_parent_is_lost(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parents = iter([42, 42, 1])
+    clock = FakeClock([1.0, 1.0])
+    monkeypatch.setattr(load.os, "getppid", lambda: next(parents))
+    monkeypatch.setattr(load.time, "monotonic", clock)
+    load._burn(42, 60.0)
+    assert capsys.readouterr().out == "ready\n"
+    assert clock.now == 2.0
+
+
+def test_stand_in_scratch_avoids_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    monkeypatch.setattr(run, "REPO_ROOT", repo)
+    paths: list[Path] = []
+
+    def measure(args: Any, model_path: Path) -> int:
+        assert model_path.exists()
+        assert not model_path.is_relative_to(repo)
+        assert not args.out_dir.is_relative_to(repo)
+        paths.append(model_path.parent)
+        return 0
+
+    monkeypatch.setattr(run, "_budget_mode", measure)
+    assert run.main(["--stand-in", "--budget", "30"]) == 0
+    assert paths and not paths[0].exists()
+    assert list(repo.iterdir()) == []
+
+
+def test_failed_full_run_exits_nonzero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        return _release_run(cfg) | {
+            "cells": [],
+            "first_status": None,
+            "pinned_cpus": None,
+            "starts": {"cold": {"status": "timeout", "seconds": 60.0}},
+            "worker_start_timeout_s": 60.0,
         }
 
     monkeypatch.setattr(run, "run_cell", measure)
-    assert run.main(["--release-check", gate, "--runs", "1"]) == expected
-    captured = capsys.readouterr()
-    result = json.loads(captured.out)
-    assert result["check"] == gate and result["passed"] is (expected == 0)
-    assert result["runs"] == 1
-    assert result["noisy"] is True and "load average" in result["noisy_reasons"][0]
-    assert (result["limit"], result["measured"]) == (
-        (0.5, pytest.approx(0.51)) if gate == "u7" else (1_000_000_000, 1_000_000_000)
+    assert (
+        run.main(["--stand-in", "--threads", "1", "--runs", "1", "--out-dir", str(tmp_path)]) == 1
     )
+
+
+def test_failed_cold_start_has_no_warm_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[str] = []
+
+    def attempt(cfg: dict[str, Any], phase: str, timeout_s: float) -> None:
+        attempts.append(phase)
+
+    monkeypatch.setattr(run, "_load_attempt", attempt)
+    monkeypatch.setattr(system, "tree_rss_kib", lambda pid: 0)
+    run.run_cell_child({"threads": 1, "durations_s": [2.0], "contention": True})
+    assert attempts == ["cold", "cold_retry"]
+
+
+def test_worker_options_are_forwarded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(run.os, "nice", lambda _: 0)
+
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert cfg["worker_nice"] == 5 and cfg["worker_start_timeout_s"] == 300.0
+        return _release_run(cfg)
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert (
+        run.main(["--release-check", "u8", "--worker-nice", "5", "--worker-start-timeout", "300"])
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["worker_nice"] == 5 and result["worker_start_timeout_s"] == 300.0
+
+
+def test_contention_matrix_and_minimum(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run.os, "nice", lambda _: 0)
+    monkeypatch.setattr(run, "_full_run", lambda args, path: 0)
+    with pytest.raises(SystemExit) as exc:
+        run.main(["--contention", "--repeats", "29", "--stand-in"])
+    assert exc.value.code == 2
+    assert run.CONTENTION_PROCESSES == (0, 1, 2, 4, 16)
 
 
 def test_aggregation_counts_missing_start_and_returned_timeouts() -> None:
@@ -285,3 +450,22 @@ def test_load_worker_exits_when_its_watchdog_is_already_expired() -> None:
         check=False,
     )
     assert worker.returncode == 0 and worker.stdout == b""
+
+
+def test_cell_child_exits_if_parent_was_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "run_cell_child", lambda cfg: 0)
+    with pytest.raises(SystemExit) as exc:
+        run.main(["--cell-child", '{"parent_pid": 0}'])
+    assert exc.value.code == 1
+
+
+def test_contention_report_explains_core_share() -> None:
+    document = _document(False)
+    document["settings"] = {"contention": True}
+    document["results"][0]["estimated_core_share"] = run._core_share(2, 19, 1)
+    markdown = report.render_markdown(document)
+    assert run._core_share(2, 19, 0) == 1
+    assert run._core_share(2, 19, 1) == pytest.approx(15 / 1039)
+    assert run._core_share(2, 0, 16) == pytest.approx(1 / 9)
+    assert "Sharing a CPU with a busy process can delay" in markdown
+    assert "Estimated core share |" in markdown and "1.44% |" in markdown

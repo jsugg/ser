@@ -8,18 +8,18 @@ analyser (`ser.api`); the stand-in model builder is the one use of SER internals
 ```bash
 uv sync --frozen --extra dev
 # tiny generated model: checks the harness, numbers mean nothing for any real model
-uv run --frozen --extra dev python -m perf.run --stand-in
+uv run --frozen --extra dev python -B -m perf.run --stand-in
 # a real model file
-uv run --frozen --extra dev python -m perf.run --profile fast --model-path PATH [--allow-legacy]
+uv run --frozen --extra dev python -B -m perf.run --profile fast --model-path PATH [--allow-legacy]
 # CI budget check: load + one 2 s clip must finish in the limit; exit code 1 otherwise
-uv run --frozen --extra dev python -m perf.run --stand-in --budget 60
+uv run --frozen --extra dev python -B -m perf.run --stand-in --budget 60
 # Release checks: omit --model-path to resolve the default fast model
-uv run --frozen --extra dev python -m perf.run --release-check u7
-uv run --frozen --extra dev python -m perf.run --release-check u8
+uv run --frozen --extra dev python -B -m perf.run --release-check u7
+uv run --frozen --extra dev python -B -m perf.run --release-check u8
 # Contention: choose two allowed logical CPUs on distinct physical cores
-taskset -c 2,3 uv run --frozen --extra dev python -m perf.run --stand-in --contention
+taskset -c 2,3 uv run --frozen --extra dev python -B -m perf.run --stand-in --contention
 # print the Markdown table of an existing result
-uv run --frozen --extra dev python -m perf.run --render perf/results/RESULT.json
+uv run --frozen --extra dev python -B -m perf.run --render /path/to/RESULT.json
 ```
 
 A full run (threads 1, 2, 4; clips of 2, 5, 10 and 30 s; 30 timed repeats after 3 warm-ups; 3 runs)
@@ -30,29 +30,37 @@ Use `--threads`, `--durations`, `--repeats` and `--runs` to shorten a trial; a r
 ### Release checks
 
 `--release-check` writes one JSON object to stdout and exits 1 on failure. Both checks use two
-pinned CPUs and the default worker priority. U7 takes the maximum p95 real-time factor across the
+pinned CPUs and require at least three runs with 30 timed calls per clip in each run.
+`--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 19 and 60 s.
+The JSON records both options and the clip encoding. U7 takes the maximum p95 real-time factor across the
 fixed 2, 5, 10 and 30 s clips, pooling repeats per length. This must be at most 0.5 and the
 slowest first result at most 20 s. U8 compares the largest whole-run sampled tree RSS in bytes
-against 1,000,000,000 bytes. A missing or non-`ok` timed result fails either check. An explicit
-`--model-path` exercises a candidate; `--stand-in` only exercises the check, not the release model.
-The JSON includes the noise mark separately from the measured budget verdict.
+against 1,000,000,000 bytes. Either check is invalid if a first or timed call is missing or returns a status other than `ok`.
+The JSON identifies the run, clip and status, including v2 records with `language_unproven` or
+`low_confidence`. An explicit `--model-path` exercises a candidate. `--stand-in` returns
+`passed: false` and `error: stand_in_model` without a measurement. The verdict includes the noise mark.
 
 ### Contention
 
-`--contention` requires normal OS scheduling priority (nice 0) and uses exactly two CPUs. It runs
-each priority (nice 0 and nice 19, the SER default) without added load and with 4, 8 and 16
-normal-priority CPU loops on the same CPUs via `taskset`. The harness waits for every load process
-to start and stops them on exit; each load process also watches for parent loss and has a one-hour
-deadline. It prepares 2, 10, 30, 60 and 120 s mono PCM16 clips and converts them before timing to the
-float32 buffer expected by `UtteranceAnalyzer.analyze`.
+`--contention` requires a caller at nice 0. It defaults to two CPUs and compares nice 0 and nice 19
+with 0, 1, 2, 4 and 16 normal-priority CPU loops on the same CPUs. Use `--threads 1` for a single
+shared core and `--worker-nice N` for a single priority. Each worker that starts receives at least
+30 timed calls per clip per run. The harness waits for the load processes to start and stops them on
+exit. The burners and measurement child exit on loss of their parent. The harness uses 2, 10, 30, 60
+and 120 s mono PCM16 clips by default and decodes them to float32 before timing.
 
-Cold ready time starts at caller process spawn; this does not flush the OS disk cache. Warm ready
-time starts at the second `load` in the same caller, with a newly spawned worker. Timed calls use
-that second worker. Starts use the public default deadline (currently 60 s). The public API uses
+Cold ready time starts at caller process spawn. The OS disk cache is retained. Warm ready time
+starts at the second `load` in the same caller, with a newly spawned worker, after the cold
+worker reached ready. Otherwise the second start is a cold retry. Timed calls use the second
+worker. `--worker-start-timeout` sets the deadline.
+The public API uses
 the same startup error for an early failure and a deadline, so the harness counts a not-ready
 error as a timeout only if the load call took at least the deadline. An early failure is counted
 separately. Call timeout rates only count timed calls that actually returned `timeout`; a failed
-start does not count as an analysis. No synthetic condition represents a specific speech recognizer.
+start does not count as an analysis. Estimated core share uses Linux nice weights for one worker
+thread on the busiest shared CPU, assuming evenly spread neighbours and no background load.
+For example, nice 19 beside one busy nice-0 neighbour gets an estimated 15/(15+1024), or 1.44%,
+of that CPU. The synthetic loops model CPU contention for any busy process.
 
 ## What is measured
 
@@ -84,7 +92,10 @@ start does not count as an analysis. No synthetic condition represents a specifi
 
 ## Output
 
-`perf/results/<date>-<host>-<model id>.json` (schema `ser.perf/v1`) and a `.md` table generated from it.
+Full and contention runs write `<date>-<host>-<model id>.json` (schema `ser.perf/v1`) and a Markdown
+table under `--out-dir`, which defaults to `ser-perf-results-<uid>` under the system temp directory.
+Scratch lives in a separate temporary directory removed on normal exit. Full and contention runs
+exit nonzero if a start fails or a result is missing or has a status other than `ok`.
 Contention files add `-contention` to the stem. Raw times are kept while running; the JSON saves the
 aggregates, per-run summaries and host snapshots. Results contain neither model paths nor process
 command lines.
