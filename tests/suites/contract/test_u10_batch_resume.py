@@ -8,10 +8,15 @@ published. Most files are silent, which costs no scoring; every hundredth is sco
 The resumed run carries the worker probe, which records the SHA-256 of the resolved
 path of every ``.wav`` file any of its processes opens for reading, so a relative
 name or a path through ``/proc/self/root`` names the same file.
+
+An output written with the other record version, ``ser.utterance/v1``, complete or a
+prefix, is refused on resume and left as it was (ADR 0002), while the same prefix in
+the current version resumes.
 """
 
 from __future__ import annotations
 
+import json
 import signal
 import subprocess
 import time
@@ -19,13 +24,17 @@ from pathlib import Path
 
 from tests.suites.contract._audio import noise, silence, write_wav
 from tests.suites.contract._support import (
+    POLICY_FIELDS,
+    SCHEMA_V1,
     batch_rows,
     clean_environment,
     path_digest,
     probe_environment,
     probe_lines,
     samples_of,
+    schema_errors,
     ser_command,
+    without_timing,
     write_manifest,
 )
 from tests.suites.contract.conftest import Models
@@ -111,3 +120,54 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     assert probe_lines(again_text, "START"), "the probe did not watch the run"
     again_read = {line.split()[-1] for line in probe_lines(again_text, "READ")}
     assert again_read.isdisjoint(digests), "a completed batch read an input when run again"
+
+
+def _as_v1(line: bytes) -> bytes:
+    """The row as an earlier SER wrote it: the record without the policy fields, as v1."""
+    row = json.loads(line)
+    record = {key: value for key, value in row["record"].items() if key not in POLICY_FIELDS}
+    record["schema_version"] = SCHEMA_V1
+    assert schema_errors(record, SCHEMA_V1) == [], record
+    return (json.dumps({"id": row["id"], "record": record}) + "\n").encode()
+
+
+def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
+    models: Models, tmp_path: Path
+) -> None:
+    rows = [
+        {"id": "scored", "path": str(write_wav(tmp_path / "a" / "scored.wav", samples_of(0.5)))},
+        {"id": "silent", "path": str(write_wav(tmp_path / "a" / "silent.wav", silence(0.3)))},
+    ]
+    manifest = write_manifest(tmp_path / "in.jsonl", rows)
+    out = tmp_path / "out" / "out.jsonl"
+    out.parent.mkdir()
+    command = batch_command(manifest, out, models.primary.path)
+    first = subprocess.run(
+        command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+    )
+    assert first.returncode == 0, first.stderr[-500:]
+    current = out.read_bytes().splitlines(keepends=True)
+    completed = batch_rows(out)
+    assert [record["status"] for _, record in completed] == ["ok", "silent"]
+
+    for kept in (len(current), 1):
+        written = b"".join(_as_v1(line) for line in current[:kept])
+        out.write_bytes(written)
+        listing = sorted(path.name for path in out.parent.iterdir())
+        refused = subprocess.run(
+            command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+        )
+        assert refused.returncode == 2, (kept, refused.stderr[-500:])
+        assert refused.stdout == b""
+        assert out.read_bytes() == written, f"a v1 output of {kept} rows was changed"
+        assert sorted(path.name for path in out.parent.iterdir()) == listing
+
+    out.write_bytes(current[0])
+    resumed = subprocess.run(
+        command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+    )
+    assert resumed.returncode == 0, resumed.stderr[-500:]
+    assert out.read_bytes().startswith(current[0])
+    assert [(row_id, without_timing(record)) for row_id, record in batch_rows(out)] == [
+        (row_id, without_timing(record)) for row_id, record in completed
+    ]

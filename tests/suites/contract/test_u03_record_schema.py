@@ -1,10 +1,12 @@
-"""U3: output validates against the `ser.utterance/v1` schema; probabilities sum to
-1 within 1e-6; all identity fields are present. A scored record's frames are the
-documented windows over the whole source duration. ``dimensions`` is null in v1
-(ADR 0001), in the schema and in every record.
+"""U3: output validates against the `ser.utterance/v2` schema; probabilities sum to
+1 within 1e-6; all identity fields and both policy fields are present. A scored
+record's frames are the documented windows over the whole source duration.
+``dimensions`` is null (ADR 0001), in the schema and in every record.
 
-The schema is requested by its published id and the version is compared with that
-literal, never with the implementation's constant.
+Every record is emitted as v2, ``ok`` and input errors included (ADR 0001, D9). The v1
+schema is still served unchanged, for records stored earlier, and refuses every v2
+record. Schemas are requested by their published ids and the version is compared
+with that literal, never with the implementation's constant.
 """
 
 from __future__ import annotations
@@ -15,7 +17,9 @@ from pathlib import Path
 
 import numpy as np
 from tests.suites.contract._support import (
+    POLICY_FIELDS,
     SCHEMA_V1,
+    SCHEMA_V2,
     expected_frames,
     frame_spans,
     samples_of,
@@ -27,6 +31,22 @@ import ser
 from ser.api import UtteranceAnalyzer, UtteranceRecord, utterance_record_json_schema
 
 SUM_TOLERANCE = 1e-6
+V1_FIELDS = (
+    "schema_version",
+    "ser_version",
+    "model_id",
+    "model_sha256",
+    "label_set_id",
+    "labels",
+    "top_label",
+    "confidence",
+    "frames",
+    "dimensions",
+    "audio",
+    "status",
+    "timing_ms",
+)
+V1_STATUSES = ["ok", "too_short", "too_long", "silent", "unreadable", "timeout", "model_error"]
 
 
 def _records(served: Served, tmp_path: Path) -> list[UtteranceRecord]:
@@ -49,6 +69,38 @@ def test_the_published_v1_schema_is_available_by_its_id() -> None:
     assert isinstance(properties, dict)
     assert properties["schema_version"] == {"const": "ser.utterance/v1"}
     assert properties["dimensions"] == {"type": "null"}
+    assert schema["additionalProperties"] is False
+    required = schema["required"]
+    assert isinstance(required, list)
+    assert sorted(properties) == sorted(required) == sorted(V1_FIELDS)
+    assert properties["status"] == {"enum": V1_STATUSES}
+
+
+def test_the_published_v2_schema_is_available_by_its_id() -> None:
+    schema = utterance_record_json_schema("ser.utterance/v2")
+    assert schema["title"] == "ser.utterance/v2"
+    assert schema["additionalProperties"] is False
+    properties = schema["properties"]
+    assert isinstance(properties, dict)
+    assert properties["schema_version"] == {"const": "ser.utterance/v2"}
+    assert properties["dimensions"] == {"type": "null"}
+    assert sorted(properties) == sorted([*V1_FIELDS, *POLICY_FIELDS, "unaccepted_model_output"])
+    required = schema["required"]
+    assert isinstance(required, list)
+    assert sorted(required) == sorted([*V1_FIELDS, *POLICY_FIELDS])
+    assert properties["status"] == {"enum": [*V1_STATUSES, "low_confidence", "language_unproven"]}
+
+
+def test_the_v1_schema_refuses_every_v2_record_and_accepts_its_v1_form(
+    served: Served, tmp_path: Path
+) -> None:
+    for record in _records(served, tmp_path):
+        errors = schema_errors(record, SCHEMA_V1)
+        assert "$.schema_version: expected 'ser.utterance/v1'" in errors, errors
+        for field in POLICY_FIELDS:
+            assert f"$: unexpected property {field!r}" in errors, errors
+        v1_form = {key: value for key, value in record.items() if key not in POLICY_FIELDS}
+        assert schema_errors({**v1_form, "schema_version": SCHEMA_V1}, SCHEMA_V1) == []
 
 
 def test_every_record_validates_and_names_its_versions_and_model(
@@ -63,12 +115,16 @@ def test_every_record_validates_and_names_its_versions_and_model(
     for record in records:
         assert schema_errors(record) == []
         assert json.loads(json.dumps(record, allow_nan=False)) == record
-        assert record["schema_version"] == SCHEMA_V1
+        assert record["schema_version"] == SCHEMA_V2
         assert record["dimensions"] is None
         assert record["ser_version"] == ser.__version__
         assert record["model_sha256"] == models.primary.sha256
         assert record["model_id"] == identity.model_id != ""
         assert record["label_set_id"] == identity.label_set_id != ""
+        assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, None)
+        assert "unaccepted_model_output" not in record
+    assert (inspected.confidence_floor, inspected.proven_language_set_id) == (None, None)
+    assert inspected.proven_languages is None
 
 
 def test_ok_probabilities_sum_to_one_and_failures_carry_none(

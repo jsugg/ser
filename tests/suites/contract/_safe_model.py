@@ -10,6 +10,9 @@ safe stand-in and a legacy stand-in of one seed score alike.
 
 ADR 0004 names the handcrafted feature groups but not their widths; the widths
 below are the ones SER's reader checks a manifest's ``dimension`` against.
+
+A model may declare a confidence floor and a proven-language set, each a manifest key
+that the file names in ``required`` (ADR 0004).
 """
 
 from __future__ import annotations
@@ -138,11 +141,23 @@ def write_safe_model(
     training_audio: Mapping[str, object] | None = CANONICAL_AUDIO,
     hidden: int = 8,
     known: bool = False,
+    confidence_floor: float | None = None,
+    proven_languages: Sequence[str] | None = None,
+    proven_language_set_id: str = "contract-set/v1",
 ) -> SafeModel:
     payload = _json(fitted_weights(features, seed, hidden, known=known))
+    policy: dict[str, object] = {}
+    if confidence_floor is not None:
+        policy["confidence_floor"] = confidence_floor
+    if proven_languages is not None:
+        policy["proven_language_set"] = {
+            "id": proven_language_set_id,
+            "languages": list(proven_languages),
+        }
     manifest: dict[str, object] = {
+        **policy,
         "format_version": FORMAT_VERSION,
-        "required": [],
+        "required": list(policy),
         "profile": "fast",
         "model_id": f"{model_id}-{seed}",
         "label_set_id": "labels:" + hashlib.sha256(_json(sorted(LABELS))).hexdigest(),

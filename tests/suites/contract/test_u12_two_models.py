@@ -59,6 +59,9 @@ def test_records_of_two_models_on_one_turn_coexist_and_both_parse(
         models.other.manifest["model_id"],
     ]
     assert first["model_id"] != second["model_id"]
+    assert [(r["confidence_floor"], r["proven_language_set_id"]) for r in parsed] == [
+        (None, None)
+    ] * 2
     assert _largest_gap(inline_first, first) <= SCORE_TOLERANCE
     assert _largest_gap(second, first) > DISTINCT_BY
 

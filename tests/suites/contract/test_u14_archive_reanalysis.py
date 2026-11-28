@@ -4,20 +4,28 @@ cannot be analysed gets an explicit per-file failure, its record's status.
 Every turn that can be analysed has its own length, so each row's record must
 carry the duration of the turn its id names; and its scores, top label and frames must
 be those a direct in-process analysis of that turn's file gives.
+
+``ser analyze`` passes no language hint (ADR 0002), so with a model that declares a
+proven-language set every turn that scores is ``language_unproven``, its scores withheld
+with ``language`` null. That test pins today's command and fails once it has a language
+option or reads a language from the manifest; it must then pass the hint.
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import cast
 
 import pytest
-from tests.suites.contract._audio import noise, write_wav
+from tests.suites.contract._audio import noise, silence, write_wav
+from tests.suites.contract._safe_model import write_safe_model
 from tests.suites.contract._support import (
     batch_rows,
     clean_environment,
     samples_of,
+    ser_command,
     truncated_header_wav,
     write_manifest,
 )
@@ -78,6 +86,8 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
     }
     for key, row in rows:
         record = cast(UtteranceRecord, row)
+        assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, None)
+        assert "unaccepted_model_output" not in record
         if record["status"] != "ok":
             continue
         direct = inline_analyzers[0].analyze(paths[key])
@@ -87,3 +97,64 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
             _spans(direct),
         )
         assert _scores(record) == pytest.approx(_scores(direct), abs=SCORE_TOLERANCE), key
+
+
+def test_with_a_proven_language_set_the_batch_gives_no_reading_for_any_turn(
+    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer], tmp_path: Path
+) -> None:
+    model = write_safe_model(
+        tmp_path / "proven.ser",
+        proven_languages=("en", "es", "pt"),
+        proven_language_set_id="all/v1",
+    )
+    audio = tmp_path / "archive"
+    paths = {
+        "turn-1": write_wav(audio / "1.wav", samples_of(1.0)),
+        "turn-2": write_wav(audio / "2.wav", noise(1.3, seed=2)),
+        "turn-3": write_wav(audio / "3.wav", silence(0.5)),
+        "turn-4": truncated_header_wav(audio / "4.wav"),
+    }
+    manifest = write_manifest(
+        tmp_path / "in.jsonl",
+        [{"id": key, "path": str(path), "language": "en"} for key, path in paths.items()],
+    )
+    out = tmp_path / "out" / "out.jsonl"
+    out.parent.mkdir()
+    help_text = subprocess.run(
+        ser_command("analyze", "--help"),
+        env=clean_environment(),
+        capture_output=True,
+        text=True,
+        timeout=BATCH_WAIT_S,
+        check=True,
+    ).stdout
+    assert (
+        re.search(r"lang", help_text, re.IGNORECASE) is None
+    ), "ser analyze has a language option: pass the hint and expect ok here"
+
+    result = subprocess.run(
+        batch_command(manifest, out, model.path),
+        env=clean_environment(),
+        capture_output=True,
+        timeout=BATCH_WAIT_S,
+    )
+
+    assert result.returncode == 0, result.stderr[-500:]
+    rows = dict(batch_rows(out))
+    assert {key: record["status"] for key, record in rows.items()} == {
+        "turn-1": "language_unproven",
+        "turn-2": "language_unproven",
+        "turn-3": "silent",
+        "turn-4": "unreadable",
+    }
+    for key, row in rows.items():
+        record = cast(UtteranceRecord, row)
+        assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, "all/v1")
+        if record["status"] != "language_unproven":
+            assert "unaccepted_model_output" not in record
+            continue
+        withheld = record.get("unaccepted_model_output")
+        assert withheld is not None and withheld["language"] is None
+        direct = inline_analyzers[0].analyze(paths[key], language="en")
+        assert direct["labels"] is not None
+        assert withheld["scores"] == pytest.approx(direct["labels"], abs=SCORE_TOLERANCE), key

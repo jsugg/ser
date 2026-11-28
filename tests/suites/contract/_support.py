@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import numpy as np
 import psutil
@@ -54,6 +54,8 @@ from ser.api import (
 )
 
 SCHEMA_V1: Final = "ser.utterance/v1"
+SCHEMA_V2: Final = "ser.utterance/v2"
+POLICY_FIELDS: Final = ("confidence_floor", "proven_language_set_id")
 MARKER = "ctr-marker-5e1d9a"
 MODEL_MARKER = "ctr-model-marker-0b77c4"
 PROBE_DIR = Path(__file__).with_name("_probe")
@@ -73,9 +75,13 @@ def path_digest(path: str | os.PathLike[str]) -> str:
     return hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
 
 
-def schema_errors(record: Mapping[str, object]) -> list[str]:
-    """Violations of the published ``ser.utterance/v1`` schema, requested by its literal id."""
-    return validate(record, utterance_record_json_schema(SCHEMA_V1))
+def schema_errors(
+    record: Mapping[str, object],
+    version: Literal["ser.utterance/v1", "ser.utterance/v2"] = SCHEMA_V2,
+) -> list[str]:
+    """Violations of a published record schema, ``ser.utterance/v2`` unless named,
+    requested by its literal id."""
+    return validate(record, utterance_record_json_schema(version))
 
 
 def without_timing(record: Mapping[str, object]) -> dict[str, object]:
@@ -567,8 +573,8 @@ def write_manifest(path: Path, rows: Sequence[Mapping[str, str]]) -> Path:
 def batch_rows(path: Path) -> list[tuple[str, Mapping[str, object]]]:
     """``(id, record)`` for each output row of ``ser analyze``.
 
-    The row is exactly ``{"id": ..., "record": <ser.utterance/v1 record>}`` (brief
-    A1-3's ADR 0002); every record must validate against the published v1 schema.
+    The row is exactly ``{"id": ..., "record": <ser.utterance/v2 record>}`` (ADR 0002);
+    every record must validate against the published v2 schema.
     """
     rows: list[tuple[str, Mapping[str, object]]] = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
