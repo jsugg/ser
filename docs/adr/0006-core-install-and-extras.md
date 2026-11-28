@@ -27,9 +27,20 @@ interpreter and installs it into a fresh environment on that interpreter, with i
 core dependencies resolved from the package index, not from `uv.lock`, which pins
 older NumPy and Numba than a consumer gets. It never downloads an interpreter: a
 version that is not installed fails the check. It writes a data-only stand-in
-model and a generated clip, runs utterance analysis inline and in a worker, and
-checks, through an import audit hook in both processes, that no torch,
-transformers or speech-to-text module is imported, and that the `medium` profile
-and `ser doctor` name `ser[medium]` and `ser[transcript]`. It prints the resolved NumPy, Numba, SciPy and scikit-learn
-versions. The `core-install` job runs it on Python 3.12 and 3.13 as part of
-`required-ci`.
+model and a generated clip, analyses the clip twice in an inline and in a worker
+analyser, and runs `ser doctor`. An import audit loaded at start-up by every
+process of the environment records import statements and `importlib.import_module`
+calls; the check fails if any process, the analysis worker included, tried to import
+torch, transformers or a speech-to-text module, or if no analysis worker started.
+The `medium` profile and `ser doctor` must name `ser[medium]` and `ser[transcript]`.
+It prints the resolved NumPy, Numba, SciPy and scikit-learn versions. The
+`core-install` job runs it on Python 3.12 and 3.13, with the interpreter that
+setup-python installed, as part of `required-ci`.
+
+With `--reference`, the script instead analyses the stored clip in
+`scripts/workflows/core_install_reference/` with the stored model and requires the
+status, top label and label scores (within 1e-6) that the locked Python 3.12
+environment gives. With NumPy 2 the scores differ today, so the job runs this step
+with `continue-on-error` until that drift is fixed. The clip is stored rather than
+generated because generated audio is not guaranteed to be bit-identical across
+NumPy versions and CPUs.

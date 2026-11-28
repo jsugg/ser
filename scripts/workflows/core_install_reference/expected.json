@@ -1,0 +1,12 @@
+{
+  "source": "uv.lock, Python 3.12.12, numpy 1.26.4",
+  "sample_rate_hz": 8000,
+  "status": "ok",
+  "top_label": "calm",
+  "labels": {
+    "angry": 0.022866861988971653,
+    "calm": 0.5047654590691446,
+    "happy": 0.39912013020838816,
+    "sad": 0.07324754873349563
+  }
+}

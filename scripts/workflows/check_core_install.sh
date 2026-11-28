@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # Install the built wheel with its core dependencies only, resolved from the
 # package index rather than uv.lock, and check that utterance analysis works.
+# With --reference, compare instead the scores of a stored clip with those the
+# locked environment gives.
 set -euo pipefail
 
+mode=check
+if [[ ${1:-} == --reference ]]; then
+  mode=reference
+  shift
+fi
 python_request="${1:-3.12}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_dir="$(mktemp -d)"
@@ -27,8 +34,60 @@ uv venv --no-config --python "$python" --no-python-downloads "$work_dir/venv"
 venv_python="$work_dir/venv/bin/python"
 uv pip install --no-config --python "$venv_python" "${wheels[0]}"
 
+export HOME="$work_dir/home"
+export SER_DATA_DIR="$work_dir/data"
+export SER_CACHE_DIR="$work_dir/cache"
+export DATASET_FOLDER="$work_dir/dataset"
+mkdir -p "$HOME"
+
+if [[ $mode == reference ]]; then
+  cat > "$work_dir/reference.py" <<'PY'
+import importlib.metadata as md
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+TOLERANCE = 1e-6
+reference = Path(sys.argv[1])
+expected = json.loads((reference / "expected.json").read_text(encoding="utf-8"))
+clip = np.load(reference / "clip.npy", allow_pickle=False).astype(np.float32) / 32768
+config = AnalysisConfig(isolation="inline", timeout_floor_s=120)
+with UtteranceAnalyzer.load(
+    profile="fast", model_path=reference / "model.ser", config=config
+) as analyzer:
+    record = analyzer.analyze(clip, sample_rate_hz=expected["sample_rate_hz"])
+
+print(f"numpy {md.version('numpy')}; reference from {expected['source']}")
+print(f"status {record['status']} (expected {expected['status']})")
+print(f"top label {record['top_label']} (expected {expected['top_label']})")
+scores = record["labels"] or {}
+largest = float("inf") if scores.keys() != expected["labels"].keys() else 0.0
+for label, want in expected["labels"].items():
+    got = scores.get(label)
+    print(f"  {label}: {got} (expected {want})")
+    if got is not None and largest != float("inf"):
+        largest = max(largest, abs(got - want))
+print(f"largest per-label difference {largest:.3e} (tolerance {TOLERANCE:.0e})")
+if (
+    record["status"] != expected["status"]
+    or record["top_label"] != expected["top_label"]
+    or not largest <= TOLERANCE
+):
+    sys.exit("Scores differ from the locked environment.")
+print("Scores match the locked environment.")
+PY
+  "$venv_python" -I reference.py "$repo_root/scripts/workflows/core_install_reference"
+  exit
+fi
+
 site_packages="$("$venv_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 cat > "$site_packages/_core_install_import_audit.py" <<'PY'
+import importlib
+import importlib.util
 import os
 import sys
 
@@ -38,28 +97,107 @@ HEAVY = {
     "huggingface_hub",
 }
 _log = os.environ.get("CORE_INSTALL_IMPORT_LOG")
+_role = "subprocess"
 
 
-def _record(line: str) -> None:
-    with open(_log, "a", encoding="utf-8") as handle:
-        handle.write(f"{os.getpid()} {line}\n")
+def _record(event: str, detail: str = "") -> None:
+    try:
+        with open(_log, "a", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()} {os.getppid()} {_role} {event} {detail}\n")
+    except OSError:
+        pass
+
+
+def _check(name: object, how: str) -> None:
+    if isinstance(name, str) and name.partition(".")[0] in HEAVY:
+        _record("import", f"{name} {how}")
 
 
 def _audit(event: str, args: tuple) -> None:
-    if event == "import" and args[0].partition(".")[0] in HEAVY:
-        _record(f"import {args[0]}")
+    global _role
+    if event != "import":
+        return
+    if _role == "spawn-child" and args[0] == "ser._internal.analysis.worker":
+        _role = "analysis-worker"
+        _record("identified")
+    _check(args[0], "import-statement")
+
+
+def _wrap_import_module(original):
+    def import_module(name, package=None):
+        resolved = name
+        if isinstance(name, str) and name.startswith("."):
+            try:
+                resolved = importlib.util.resolve_name(name, package)
+            except (ImportError, ValueError):
+                pass
+        _check(resolved, "importlib.import_module")
+        return original(name, package)
+
+    return import_module
+
+
+def _wrap_dunder_import(original):
+    def __import__(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 0:
+            _check(name, "importlib.__import__")
+        return original(name, globals, locals, fromlist, level)
+
+    return __import__
 
 
 if _log:
-    _record("started")
+    if os.environ.get("CORE_INSTALL_ROLE") and not os.environ.get("CORE_INSTALL_AUDITED"):
+        _role = os.environ["CORE_INSTALL_ROLE"]
+        os.environ["CORE_INSTALL_AUDITED"] = "1"
+    else:
+        command = " ".join(getattr(sys, "orig_argv", ()))
+        if "multiprocessing.resource_tracker" in command:
+            _role = "resource-tracker"
+        elif "multiprocessing.spawn" in command:
+            _role = "spawn-child"
+    _record("start")
     sys.addaudithook(_audit)
+    importlib.import_module = _wrap_import_module(importlib.import_module)
+    importlib.__import__ = _wrap_dunder_import(importlib.__import__)
 PY
 echo "import _core_install_import_audit" > "$site_packages/_core_install_import_audit.pth"
+
+cat > "$work_dir/audit_check.py" <<'PY'
+import sys
+from pathlib import Path
+
+log = Path(sys.argv[1])
+lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+records = [line.split(" ", 4) for line in lines]
+roles = {pid: role for pid, _, role, _, _ in records}
+starts = {pid: ppid for pid, ppid, _, event, _ in records if event == "start"}
+problems = [
+    f"heavy module {detail.split()[0]} imported by the {role} process {pid}"
+    f" (parent {ppid}, via {detail.split()[1]})"
+    for pid, ppid, role, event, detail in records
+    if event == "import"
+]
+for top in ("probe", "doctor"):
+    if top not in roles.values():
+        problems.append(f"the {top} process did not start under the import audit")
+probes = {pid for pid, role in roles.items() if role == "probe"}
+workers = [
+    pid
+    for pid, role, event in ((r[0], r[2], r[3]) for r in records)
+    if event == "identified" and role == "analysis-worker" and starts.get(pid) in probes
+]
+if not workers:
+    problems.append("no analysis worker of the probe started under the import audit")
+print("audited processes: " + ", ".join(f"{roles[pid]} {pid}" for pid in starts))
+for problem in problems:
+    print(problem, file=sys.stderr)
+sys.exit(1 if problems else 0)
+PY
 
 cat > "$work_dir/probe.py" <<'PY'
 import importlib.metadata as md
 import importlib.util
-import os
 import sys
 import warnings
 from dataclasses import fields
@@ -68,20 +206,6 @@ from pathlib import Path
 from _core_install_import_audit import HEAVY
 
 RATE_HZ = 16_000
-IMPORT_LOG = Path(os.environ["CORE_INSTALL_IMPORT_LOG"])
-
-
-def check_imports() -> None:
-    entries = [line.split(" ", 1) for line in IMPORT_LOG.read_text(encoding="utf-8").splitlines()]
-    me = str(os.getpid())
-    workers = {pid for pid, event in entries if event == "started" and pid != me}
-    assert workers, "the import audit did not run in an analysis worker"
-    found = sorted(
-        f"{event.removeprefix('import ')} ({'probe' if pid == me else f'worker {pid}'})"
-        for pid, event in entries
-        if event.startswith("import ")
-    )
-    assert not found, f"heavy modules imported: {', '.join(found)}"
 
 
 def main() -> None:
@@ -136,9 +260,10 @@ def main() -> None:
         with UtteranceAnalyzer.load(
             profile="fast", model_path=model_path, config=config
         ) as analyzer:
-            record = analyzer.analyze(clip, sample_rate_hz=RATE_HZ)
-        assert record["status"] == "ok", record
-        print(f"{config.isolation} analysis: {record['status']}")
+            for call in (1, 2):
+                record = analyzer.analyze(clip, sample_rate_hz=RATE_HZ)
+                assert record["status"] == "ok", (call, record)
+        print(f"{config.isolation} analysis: ok on both calls")
 
     try:
         load_profile("medium")
@@ -151,31 +276,40 @@ def main() -> None:
 
     loaded = sorted(HEAVY.intersection(name.partition(".")[0] for name in sys.modules))
     assert not loaded, f"heavy modules imported: {loaded}"
-    check_imports()
-    print("heavy modules imported in the probe or the worker: none")
 
 
 if __name__ == "__main__":
     main()
 PY
 
-export HOME="$work_dir/home"
-export SER_DATA_DIR="$work_dir/data"
-export SER_CACHE_DIR="$work_dir/cache"
-export DATASET_FOLDER="$work_dir/dataset"
-mkdir -p "$HOME"
-CORE_INSTALL_IMPORT_LOG="$work_dir/imports.log" "$venv_python" -I probe.py
-
+import_log="$work_dir/imports.log"
 set +e
-doctor_output="$("$work_dir/venv/bin/ser" doctor --profile fast 2>&1)"
+CORE_INSTALL_IMPORT_LOG="$import_log" CORE_INSTALL_ROLE=probe "$venv_python" -I probe.py
+probe_status=$?
+doctor_output="$(CORE_INSTALL_IMPORT_LOG="$import_log" CORE_INSTALL_ROLE=doctor \
+  "$work_dir/venv/bin/ser" doctor --profile fast 2>&1)"
 doctor_status=$?
+"$venv_python" -I audit_check.py "$import_log"
+audit_status=$?
 set -e
+
+failed=$audit_status
+if [[ $probe_status -ne 0 ]]; then
+  printf 'The probe exited %s.\n' "$probe_status" >&2
+  failed=1
+fi
 if [[ $doctor_status -ne 2 ]] \
   || ! grep -Fq 'requires `ser[transcript]`' <<<"$doctor_output" \
   || grep -Eq 'Traceback|No module named' <<<"$doctor_output"; then
   printf 'ser doctor exited %s without naming ser[transcript] cleanly:\n%s\n' \
     "$doctor_status" "$doctor_output" >&2
+  failed=1
+else
+  echo "ser doctor: exit 2, names ser[transcript]"
+fi
+if [[ $failed -ne 0 ]]; then
+  echo "Core install check failed." >&2
   exit 1
 fi
-echo "ser doctor: exit 2, names ser[transcript]"
+echo "heavy modules imported by any audited process: none"
 echo "Core install check passed."
