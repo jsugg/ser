@@ -599,6 +599,12 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
     the parent and in the worker.
   - No warnings filter changes, and no warning is emitted.
 - **Determinism.** The same audio and the same model give the same record apart from `timing_ms`.
+  That holds for the same SER version and the same thread configuration: the worker's `max_threads`,
+  or for an inline analyser the caller's native thread pools, which it uses as they are (D3). Across
+  thread configurations every corresponding score (`labels`, `confidence` and each frame's `labels`)
+  agrees within an absolute tolerance of 1e-6, and every non-score field is identical. The top label
+  is the same whenever the reference record's winner leads its runner-up by more than 2e-6; inside
+  that band each record's `top_label` is its own record's highest score.
 
 **Reason**
 
