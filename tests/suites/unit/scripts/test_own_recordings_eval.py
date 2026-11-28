@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import ast
 import csv
+import importlib.util
 import json
+import os
+import random
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
@@ -53,6 +57,42 @@ def _run_eval(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.fixture
+def eval_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("own_recordings_eval", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def controlled_eval(eval_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    class Analyzer:
+        model_manifest = SimpleNamespace(identity=SimpleNamespace(model_id="stand-in"))
+
+        def __enter__(self) -> Analyzer:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            pass
+
+        def analyze(self, path: Path, *, language: str) -> dict[str, str | None]:
+            if path.stem == "silent":
+                return {"status": "silence", "top_label": None}
+            return {"status": "ok", "top_label": path.stem}
+
+    monkeypatch.setattr(eval_module.UtteranceAnalyzer, "load", lambda **kwargs: Analyzer())
+    return eval_module
+
+
+def _write_labels(tmp_path: Path, rows: str) -> Path:
+    csv_path = tmp_path / "labels.csv"
+    csv_path.write_text("recording,language,label,energy,pleasantness\n" + rows, encoding="utf-8")
+    return csv_path
+
+
 def test_script_imports_only_public_ser_api() -> None:
     """The evaluation script must only touch SER through ser.api."""
     tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"))
@@ -70,7 +110,7 @@ def test_script_imports_only_public_ser_api() -> None:
     assert all(name == "ser.api" for name in ser_imports), f"Non-public SER imports: {ser_imports}"
 
 
-def test_template_and_help_document_usage_and_coarse_mapping() -> None:
+def test_template_and_help_document_usage_and_coarse_mapping(eval_module: ModuleType) -> None:
     """Template CSV is valid and --help documents how to fill it and coarse axes."""
     assert TEMPLATE_PATH.is_file()
     with TEMPLATE_PATH.open(encoding="utf-8", newline="") as handle:
@@ -92,11 +132,27 @@ def test_template_and_help_document_usage_and_coarse_mapping() -> None:
     instructions = help_text.split(heading, 1)[1].split("\n\n", 1)[0].splitlines()
     assert len(instructions) == 10
     assert all(line.lstrip().startswith(f"{i}. ") for i, line in enumerate(instructions, start=1))
-    assert "high: angry, disgust, fearful, happy, surprised" in help_text
-    assert "low:  calm, neutral, sad" in help_text
-    assert "pleasant:   calm, happy" in help_text
-    assert "unpleasant: angry, disgust, fearful, sad" in help_text
-    assert "unmapped (excluded from pleasantness agreement): neutral, surprised" in help_text
+    mapping_text = help_text.split("Coarse axis mapping from SER's 8 labels:\n", 1)[1]
+    mapping_lines = {
+        pole.strip(): labels.strip().split(", ")
+        for line in mapping_text.split("\n\n", 1)[0].splitlines()
+        for pole, _, labels in [line.partition(":")]
+        if labels
+    }
+    assert mapping_lines == {
+        pole: sorted(label for label, mapped in axis.items() if mapped == value)
+        for axis, pole, value in (
+            (eval_module.ENERGY_AXIS_MAP, "high", "high"),
+            (eval_module.ENERGY_AXIS_MAP, "low", "low"),
+            (eval_module.PLEASANTNESS_AXIS_MAP, "pleasant", "pleasant"),
+            (eval_module.PLEASANTNESS_AXIS_MAP, "unpleasant", "unpleasant"),
+            (
+                eval_module.PLEASANTNESS_AXIS_MAP,
+                "unmapped (excluded from pleasantness agreement)",
+                None,
+            ),
+        )
+    }
 
 
 def test_no_marker_leaks_to_stdout_stderr_or_output_file(
@@ -178,6 +234,8 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
     err_csv = _run_eval(
         "--csv",
         str(missing_csv),
+        "--audio-dir",
+        str(audio_dir),
         "--model",
         str(stand_in_model),
         "--allow-legacy-baseline",
@@ -191,6 +249,8 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
     err_model = _run_eval(
         "--csv",
         str(csv_path),
+        "--audio-dir",
+        str(audio_dir),
         "--model",
         str(missing_model),
         "--allow-legacy-baseline",
@@ -205,6 +265,8 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
     err_corrupt = _run_eval(
         "--csv",
         str(corrupt_csv),
+        "--audio-dir",
+        str(audio_dir),
         "--model",
         str(stand_in_model),
         "--allow-legacy-baseline",
@@ -290,101 +352,246 @@ def test_identical_inputs_produce_byte_identical_output(
 @pytest.mark.parametrize(
     ("recordings", "expected_turns"),
     [
-        ("clip.wav,pt,calm\nclip.wav,es,sad\nclip.wav,en,happy\n", (1, 1, 1)),
-        ("clip.wav,en,happy\nclip.wav,en,unsure\nmissing.wav,es,sad\n", (1, 0, None)),
+        ("calm.wav,pt,calm\nsad.wav,es,sad\nhappy.wav,en,happy\n", {"en": 1, "es": 1, "pt": 1}),
+        (
+            "happy.wav,en,happy\nsilent.wav,en,sad\nhappy.wav,en,unsure\nhappy.wav,es,unsure\n",
+            {"en": 2},
+        ),
+        ("happy.wav,en,happy\nsilent.wav,es,sad\nhappy.wav,pt,invalid\n", {"en": 1, "es": 1}),
     ],
-    ids=("all-recorded", "recorded-zero-and-unknown"),
+    ids=("all-recorded", "unsure-only-and-absent", "no-reading-and-invalid"),
 )
 def test_status_export_validates_against_benchmark_schema(
     tmp_path: Path,
-    stand_in_model: Path,
+    controlled_eval: ModuleType,
     recordings: str,
-    expected_turns: tuple[int | None, ...],
+    expected_turns: dict[str, int],
 ) -> None:
-    write_wav(tmp_path / "clip.wav", tone(1.5))
-    csv_path = tmp_path / "labels.csv"
-    csv_path.write_text(f"recording,language,label\n{recordings}", encoding="utf-8")
+    csv_path = _write_labels(tmp_path, recordings)
     status_path = tmp_path / "status.json"
-    result = _run_eval(
-        "--csv",
-        str(csv_path),
-        "--audio-dir",
-        str(tmp_path),
-        "--model",
-        str(stand_in_model),
-        "--allow-legacy-baseline",
-        "--isolation",
-        "inline",
-        "--status-output",
-        str(status_path),
+    assert (
+        controlled_eval.main(
+            [
+                "--csv",
+                str(csv_path),
+                "--audio-dir",
+                str(tmp_path),
+                "--status-output",
+                str(status_path),
+            ]
+        )
+        == 0
     )
-    assert result.returncode == 0, result.stderr
-    assert "too few to conclude" in result.stdout
     schema = json.loads(STATUS_SCHEMA_PATH.read_bytes())
     assert not unsupported_keywords(schema)
     status = json.loads(status_path.read_bytes())
     assert not validate(status, schema)
     assert status["languages"] == [
-        {"language": lang, "status": "recorded" if turns else "not_recorded", "turns": turns}
-        for lang, turns in zip(("en", "es", "pt"), expected_turns, strict=True)
+        {"language": lang, "status": "recorded", "turns": turns}
+        for lang, turns in expected_turns.items()
     ]
-    assert all(
-        entry["turns"] is None or type(entry["turns"]) is int for entry in status["languages"]
+    assert all(type(entry["turns"]) is int for entry in status["languages"])
+
+
+@pytest.mark.parametrize("rows", ["", "clip.wav,pt,invalid\n", "clip.wav,pt,unsure\n"])
+def test_no_evaluated_turns_fails_without_status(
+    tmp_path: Path, controlled_eval: ModuleType, capsys: pytest.CaptureFixture[str], rows: str
+) -> None:
+    csv_path = _write_labels(tmp_path, rows)
+    status_path = tmp_path / "status.json"
+    assert (
+        controlled_eval.main(
+            [
+                "--csv",
+                str(csv_path),
+                "--audio-dir",
+                str(tmp_path),
+                "--status-output",
+                str(status_path),
+            ]
+        )
+        == 1
     )
+    assert not status_path.exists()
+    assert "no labelled turns to evaluate" in capsys.readouterr().err
 
 
-def test_status_write_error_does_not_echo_output_path(tmp_path: Path, stand_in_model: Path) -> None:
-    csv_path = tmp_path / "labels.csv"
-    csv_path.write_text("recording,language,label\n", encoding="utf-8")
-    status_path = tmp_path / "LEAK_MARKER_STATUS_DIRECTORY"
-    status_path.mkdir()
-    result = _run_eval(
-        "--csv",
-        str(csv_path),
-        "--model",
-        str(stand_in_model),
-        "--allow-legacy-baseline",
-        "--isolation",
-        "inline",
-        "--status-output",
-        str(status_path),
-    )
-    assert result.returncode == 1
-    assert result.stdout == ""
-    assert result.stderr.splitlines()[-1] == "error: could not write the benchmark status file."
-    assert status_path.name not in result.stderr
+def test_missing_audio_dir_fails_and_removes_previous_status(
+    tmp_path: Path, controlled_eval: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = _write_labels(tmp_path, "LEAK_MARKER/calm.wav,pt,calm\n")
+    status_path = tmp_path / "status.json"
+    args = ["--csv", str(csv_path), "--status-output", str(status_path)]
+    assert controlled_eval.main([*args, "--audio-dir", str(tmp_path)]) == 0
+    assert status_path.is_file()
+    capsys.readouterr()
+    assert controlled_eval.main(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --audio-dir is required.\n"
+    assert not status_path.exists()
 
 
-def test_thirty_scored_rows_omits_small_sample_notice(tmp_path: Path, stand_in_model: Path) -> None:
-    """A language with at least 30 scored rows does not print 'too few to conclude'."""
-    audio_dir = tmp_path / "audio"
-    clip = write_wav(audio_dir / "clip.wav", tone(1.0))
-
-    lines = ["recording,language,label,energy,pleasantness"]
-    for idx in range(30):
-        label = LABELS[idx % len(LABELS)]
-        lines.append(f"{clip.name},en,{label},high,pleasant")
-    lines.append(f"{clip.name},en,unsure,,")
-    csv_path = tmp_path / "thirty.csv"
-    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    result = _run_eval(
+@pytest.mark.parametrize("failure", ["csv", "analysis", "arguments", "report"])
+def test_failed_rerun_removes_previous_status(
+    tmp_path: Path, controlled_eval: ModuleType, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    csv_path = _write_labels(tmp_path, "calm.wav,pt,calm\n")
+    status_path = tmp_path / "status.json"
+    args = [
         "--csv",
         str(csv_path),
         "--audio-dir",
-        str(audio_dir),
-        "--model",
-        str(stand_in_model),
-        "--allow-legacy-baseline",
-        "--isolation",
-        "inline",
-        "--bootstrap-samples",
-        "200",
+        str(tmp_path),
+        "--status-output",
+        str(status_path),
+    ]
+    assert controlled_eval.main(args) == 0
+    assert status_path.is_file()
+
+    if failure == "csv":
+        csv_path.write_text("invalid header\n", encoding="utf-8")
+        assert controlled_eval.main(args) == 1
+    elif failure == "analysis":
+        analyzer = controlled_eval.UtteranceAnalyzer.load()
+
+        def fail(*args: object, **kwargs: object) -> None:
+            raise controlled_eval.AnalysisUsageError("synthetic analysis error")
+
+        monkeypatch.setattr(analyzer, "analyze", fail)
+        monkeypatch.setattr(controlled_eval.UtteranceAnalyzer, "load", lambda **kwargs: analyzer)
+        with pytest.raises(controlled_eval.AnalysisUsageError):
+            controlled_eval.main(args)
+    elif failure == "arguments":
+        with pytest.raises(SystemExit) as exc_info:
+            controlled_eval.main([*args, "--profile", "invalid"])
+        assert exc_info.value.code == 2
+    else:
+        assert controlled_eval.main([*args, "--output", str(tmp_path)]) == 1
+    assert not status_path.exists()
+
+
+@pytest.mark.parametrize("fail_replace", [False, True])
+def test_status_is_atomically_published(
+    tmp_path: Path,
+    controlled_eval: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fail_replace: bool,
+) -> None:
+    csv_path = _write_labels(tmp_path, "calm.wav,pt,calm\n")
+    status_path = tmp_path / "LEAK_MARKER_STATUS.json"
+    args = [
+        "--csv",
+        str(csv_path),
+        "--audio-dir",
+        str(tmp_path),
+        "--status-output",
+        str(status_path),
+    ]
+    assert controlled_eval.main(args) == 0
+    capsys.readouterr()
+    replace = os.replace
+    staged: list[Path] = []
+
+    def inspect_replace(src: Path, dst: Path) -> None:
+        assert dst == status_path
+        assert src.parent == dst.parent
+        assert src != dst
+        assert not dst.exists()
+        assert json.loads(src.read_bytes())["languages"] == [
+            {"language": "pt", "status": "recorded", "turns": 1}
+        ]
+        staged.append(src)
+        if fail_replace:
+            raise OSError("LEAK_MARKER_STATUS")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", inspect_replace)
+    assert controlled_eval.main(args) == int(fail_replace)
+    assert len(staged) == 1
+    assert not staged[0].exists()
+    assert status_path.exists() is not fail_replace
+    captured = capsys.readouterr()
+    assert captured.err == (
+        "error: could not write the benchmark status file.\n" if fail_replace else ""
     )
-    assert result.returncode == 0, result.stderr
-    assert "too few to conclude" not in result.stdout
-    assert "scored: 30" in result.stdout.lower()
-    assert "unsure: 1" in result.stdout.lower()
+
+
+def test_status_path_cannot_delete_existing_recording(
+    tmp_path: Path, controlled_eval: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = _write_labels(tmp_path, "calm.wav,pt,calm\n")
+    clip = write_wav(tmp_path / "calm.wav", tone(1.2))
+    original = clip.read_bytes()
+    assert (
+        controlled_eval.main(
+            ["--csv", str(csv_path), "--audio-dir", str(tmp_path), "--status-output", str(clip)]
+        )
+        == 1
+    )
+    assert clip.read_bytes() == original
+    assert capsys.readouterr().err == "error: could not clear the benchmark status file.\n"
+
+
+def test_status_and_report_cannot_share_a_destination(
+    tmp_path: Path, controlled_eval: ModuleType
+) -> None:
+    csv_path = _write_labels(tmp_path, "calm.wav,pt,calm\n")
+    status_path = tmp_path / "status.json"
+    args = [
+        "--csv",
+        str(csv_path),
+        "--audio-dir",
+        str(tmp_path),
+        "--status-output",
+        str(status_path),
+    ]
+    assert controlled_eval.main(args) == 0
+    assert controlled_eval.main([*args, "--output", str(status_path)]) == 1
+    assert not status_path.exists()
+
+
+def test_small_sample_notice_at_29_but_not_30(
+    tmp_path: Path, controlled_eval: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = _write_labels(tmp_path, "calm.wav,en,calm\n" * 29 + "calm.wav,es,calm\n" * 30)
+    assert controlled_eval.main(["--csv", str(csv_path), "--audio-dir", str(tmp_path)]) == 0
+    en, es = capsys.readouterr().out.split("Language: en\n")[1].split("Language: es\n")
+    assert "scored: 29" in en and "too few to conclude" in en
+    assert "scored: 30" in es and "too few to conclude" not in es
+
+
+def test_mixed_report_separates_no_reading_unsure_and_scored(
+    tmp_path: Path, controlled_eval: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = _write_labels(
+        tmp_path,
+        "calm.wav,en,calm,low,pleasant\n" * 2
+        + "happy.wav,en,calm,low,pleasant\n"
+        + "calm.wav,en,happy,high,pleasant\n"
+        + "silent.wav,en,calm,low,pleasant\n"
+        + "calm.wav,en,unsure\n",
+    )
+    assert controlled_eval.main(["--csv", str(csv_path), "--audio-dir", str(tmp_path)]) == 0
+    report = capsys.readouterr().out
+    assert "Counts: total=6, scored: 4, unsure: 1, no_reading: 1" in report
+    assert "Agreement: 50.0%" in report
+    assert "UAR (over labels present): 33.3%" in report
+    assert "No-reading share: 20.0% (1/5)" in report
+    assert "No-reading statuses: silence=1" in report
+    assert "Coarse energy agreement: 50.0% (2/4, 0 unmapped model predictions)" in report
+    assert "Coarse pleasantness agreement: 100.0% (4/4, 0 unmapped model predictions)" in report
+
+
+def test_bootstrap_uses_the_requested_seed(
+    eval_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Make fresh, unseeded generators reproducible so the regression cannot pass by luck.
+    rng = random.Random
+    monkeypatch.setattr(eval_module.random, "Random", lambda seed=0: rng(seed))
+    matches = [True] * 7 + [False] * 3
+    assert eval_module._bootstrap_rate_ci(matches, seed=42, num_samples=40) == (0.7, 0.4, 0.9)
 
 
 def test_default_worker_isolation_runs_without_leaking_markers(
@@ -417,15 +624,9 @@ def test_default_worker_isolation_runs_without_leaking_markers(
         assert marker not in combined
 
 
-def test_metric_helpers_compute_expected_uar_ci_and_coarse_axes() -> None:
+def test_metric_helpers_compute_expected_uar_ci_and_coarse_axes(eval_module: ModuleType) -> None:
     """Direct checks on UAR, bootstrap CI, confusion table, and coarse-axis mapping."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("own_recordings_eval", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["own_recordings_eval"] = module
-    spec.loader.exec_module(module)
+    module = eval_module
 
     pairs = [
         module.ScoredPair("happy", "happy", "high", "pleasant"),

@@ -11,8 +11,10 @@ import argparse
 import csv
 import json
 import math
+import os
 import random
 import sys
+import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -55,6 +57,7 @@ PLEASANTNESS_VALUES: Final[frozenset[str]] = frozenset({"pleasant", "unpleasant"
 MIN_SCORED_FOR_CONCLUSION: Final[int] = 30
 DEFAULT_SEED: Final[int] = 0
 DEFAULT_BOOTSTRAP_SAMPLES: Final[int] = 2000
+STATUS_SCHEMA: Final[str] = "ser.bench.own-recordings/v1"
 
 # Visible mapping from SER's 8 labels to the two coarse axes.
 # Labels not mapped to a pole (None) are excluded from that axis's agreement check.
@@ -83,7 +86,7 @@ PLEASANTNESS_AXIS_MAP: Final[Mapping[str, Literal["pleasant", "unpleasant"] | No
 TEMPLATE_HELP: Final[str] = """\
 How to fill scripts/own_recordings_template.csv:
   1. Copy scripts/own_recordings_template.csv to a private local path.
-  2. Put one recording per row: a relative filename (with --audio-dir) or a full path.
+  2. Put one recording per row: a filename relative to --audio-dir or a full path.
   3. Set language to en, es, or pt.
   4. Set label to one of: angry, calm, disgust, fearful, happy, neutral, sad, surprised.
   5. Use label=unsure when you cannot tell; unsure rows are counted and excluded from scoring.
@@ -103,9 +106,9 @@ Coarse axis mapping from SER's 8 labels:
     unmapped (excluded from pleasantness agreement): neutral, surprised
 
 Benchmark status export (--status-output):
-  The JSON lists en, es, and pt. The turn count includes only scored rows.
-  A positive count is recorded, even if the text report says too few to conclude.
-  Zero scored rows is not_recorded; no valid CSV rows for a language gives null.
+  Lists only languages evaluated in this run. An omitted language is not recorded.
+  Turns include scored and no-reading results, but not unsure or invalid rows.
+  A previous export is removed before evaluation; a failed run leaves no new export.
   Use --model and --expected-sha256 to match the benchmark candidate artifact.
 """
 
@@ -222,13 +225,6 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int]:
     return rows, unreadable_rows
 
 
-def _resolve_recording_path(recording: str, audio_dir: Path | None) -> Path:
-    candidate = Path(recording)
-    if candidate.is_absolute() or audio_dir is None:
-        return candidate
-    return audio_dir / candidate
-
-
 def _bootstrap_rate_ci(
     matches: Sequence[bool],
     *,
@@ -342,11 +338,6 @@ def _format_report(
     languages_present: list[LanguageHint] = [
         lang for lang in SUPPORTED_LANGUAGES if lang in accumulators
     ]
-    if not languages_present:
-        lines.append("")
-        lines.append("No valid rows found.")
-        return "\n".join(lines) + "\n"
-
     for lang_index, language in enumerate(languages_present):
         acc = accumulators[language]
         scored = acc.scored if acc.scored is not None else []
@@ -415,30 +406,74 @@ def _format_status(accumulators: Mapping[LanguageHint, LanguageAccumulator]) -> 
     languages = []
     for language in SUPPORTED_LANGUAGES:
         acc = accumulators.get(language)
-        turns = None if acc is None else len(acc.scored or ())
-        languages.append(
-            {
-                "language": language,
-                "status": "recorded" if turns else "not_recorded",
-                "turns": turns,
-            }
-        )
-    return json.dumps({"schema": "ser.bench.own-recordings/v1", "languages": languages}) + "\n"
+        if acc is None:
+            continue
+        turns = len(acc.scored or ()) + acc.no_reading_rows
+        if turns:
+            languages.append({"language": language, "status": "recorded", "turns": turns})
+    return json.dumps({"schema": STATUS_SCHEMA, "languages": languages}) + "\n"
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _clear_status(path: Path | None) -> bool:
+    if path is None:
+        return True
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as handle:
+            # A kit export has at most three short entries. Do not read or delete an input file.
+            previous = json.loads(handle.read(4096))
+        if not isinstance(previous, dict) or previous.get("schema") != STATUS_SCHEMA:
+            return False
+        path.unlink()
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _write_status(path: Path, status: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(status)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _build_status_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument(
+        "--status-output",
+        type=Path,
+        help="Optional JSON path for the benchmark's --own-recordings input (counts only).",
+    )
+    return parser
+
+
+def _build_parser(status_parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="own_recordings_eval.py",
         description="Evaluate a SER model locally against private owner-labelled recordings.",
         epilog=TEMPLATE_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+        parents=[status_parser],
     )
     parser.add_argument("--csv", required=True, type=Path, help="Path to the local labels CSV.")
     parser.add_argument(
         "--audio-dir",
         type=Path,
         default=None,
-        help="Optional base directory for relative recording paths in the CSV.",
+        help="Required base directory for relative recording paths in the CSV.",
     )
     parser.add_argument(
         "--profile",
@@ -487,11 +522,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to write the aggregate report (also printed to stdout).",
     )
-    parser.add_argument(
-        "--status-output",
-        type=Path,
-        help="Optional JSON path for the benchmark's --own-recordings input (counts only).",
-    )
     return parser
 
 
@@ -502,9 +532,28 @@ def _error_exit(message: str) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    status_parser = _build_status_parser()
+    parser = _build_parser(status_parser)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code != 0:
+            status_args, _ = status_parser.parse_known_args(argv)
+            if not _clear_status(status_args.status_output):
+                _error_exit("could not clear the benchmark status file.")
+        raise
 
+    if not _clear_status(args.status_output):
+        return _error_exit("could not clear the benchmark status file.")
+    if args.audio_dir is None:
+        return _error_exit("--audio-dir is required.")
+    if args.status_output is not None and args.output is not None:
+        try:
+            same_destination = args.status_output.resolve() == args.output.resolve()
+        except (OSError, RuntimeError):
+            return _error_exit("could not resolve the output destinations.")
+        if same_destination:
+            return _error_exit("--output and --status-output must be different.")
     if args.bootstrap_samples < 1:
         return _error_exit("bootstrap-samples must be at least 1.")
 
@@ -516,6 +565,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _error_exit(
             "input CSV is unreadable or missing required columns (recording, language, label)."
         )
+    if not any(row.label != "unsure" for row in rows):
+        return _error_exit("no labelled turns to evaluate.")
 
     profile: ProfileName = args.profile
     isolation: AnalysisIsolation = args.isolation
@@ -551,7 +602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if row.label == "unsure":
                 acc.unsure_rows += 1
                 continue
-            audio_path = _resolve_recording_path(row.recording, args.audio_dir)
+            audio_path = args.audio_dir / row.recording
             record = analyzer.analyze(audio_path, language=row.language)
             status = record["status"]
             top_label = record["top_label"]
@@ -586,14 +637,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError:
             return _error_exit("could not write the output report.")
 
+    try:
+        print(report, end="", flush=True)
+    except OSError:
+        return _error_exit("could not write the report to stdout.")
+
     if args.status_output is not None:
         try:
-            args.status_output.parent.mkdir(parents=True, exist_ok=True)
-            args.status_output.write_bytes(_format_status(accumulators).encode("utf-8"))
+            _write_status(args.status_output, _format_status(accumulators))
         except OSError:
             return _error_exit("could not write the benchmark status file.")
 
-    sys.stdout.write(report)
     return 0
 
 
