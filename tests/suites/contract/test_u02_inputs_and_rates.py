@@ -1,6 +1,7 @@
 """U2: a 16 kHz mono WAV path and an in-memory array are both accepted; 8, 16, 44.1
 and 48 kHz versions of the same clip give the same top label and probabilities
-within 0.05. Other channel counts are converted inside SER too (plan section 2.2).
+within 0.05. Other channel counts are converted inside SER too (plan section 2.2): a
+stereo file scores as the mean of its two channels, each a different signal.
 At every rate the record gives the source's duration and frames that cover it."""
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.suites.contract._audio import write_wav
+from tests.suites.contract._audio import noise, write_wav
 from tests.suites.contract._support import (
     expected_frames,
     frame_spans,
@@ -33,19 +34,23 @@ def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Pat
     samples = samples_of(1.0)
     float_wav = write_wav(tmp_path / "clip.wav", samples)
     pcm_wav = write_wav(tmp_path / "clip-pcm16.wav", samples, subtype="PCM_16")
-    stereo_wav = write_wav(tmp_path / "clip-stereo.wav", np.stack([samples, samples], axis=1))
+    right = noise(1.0)
+    stereo_wav = write_wav(tmp_path / "clip-stereo.wav", np.stack([samples, right], axis=1))
+    downmix = (samples + right) / np.float32(2)
 
     from_array = served.analyzer.analyze(samples, sample_rate_hz=16_000)
     from_path = served.analyzer.analyze(float_wav)
     from_str = served.analyzer.analyze(str(float_wav))
     from_pcm = served.analyzer.analyze(pcm_wav)
     from_stereo = served.analyzer.analyze(stereo_wav)
+    from_downmix = served.analyzer.analyze(downmix, sample_rate_hz=16_000)
 
     records = (from_array, from_path, from_str, from_pcm, from_stereo)
     assert [r["status"] for r in records] == ["ok"] * 5
     assert without_timing(from_path) == without_timing(from_array)
     assert without_timing(from_str) == without_timing(from_array)
-    assert without_timing(from_stereo) == without_timing(from_array)
+    assert without_timing(from_stereo) == without_timing(from_downmix)
+    assert from_stereo["labels"] != from_array["labels"]
     assert from_pcm["top_label"] == from_array["top_label"]
     pcm_labels, array_labels = from_pcm["labels"], from_array["labels"]
     assert pcm_labels is not None and array_labels is not None
