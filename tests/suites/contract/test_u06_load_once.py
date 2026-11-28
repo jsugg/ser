@@ -10,15 +10,23 @@ the payload's SHA-256; a legacy pickle's is the unpickler resolving the stand-in
 classifier class. The worker probe counts both in the worker from interpreter start,
 ``CallerDeserialisations`` in this process from before ``load``. The worker counts
 are read at readiness, before the first analysis, and again after the calls.
+
+Reading the file twice through one open stream is no audit event, so a fresh process
+also counts the bytes it reads from files (``rchar`` in ``/proc/self/io``) while it
+loads a model of several megabytes; that is the file once, not twice.
 """
 
 from __future__ import annotations
 
+import subprocess
 import sys
+from pathlib import Path
 
 import psutil
 import pytest
+from tests.suites.contract._safe_model import write_safe_model
 from tests.suites.contract._support import (
+    clean_environment,
     peak_and_current_rss_bytes,
     probe_lines,
     samples_of,
@@ -30,6 +38,23 @@ CALLS = 100
 WARM_UP_CALLS = 10
 LEGACY_CALLS = 10
 MAX_GROWTH = 0.05
+LARGE_MODEL_HIDDEN = 2_000
+MAX_READ_PER_FILE_BYTE = 1.5
+
+_BYTES_READ_BY_LOAD = """
+import sys
+from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+def bytes_read():
+    with open("/proc/self/io") as io:
+        return next(int(line.split()[1]) for line in io if line.startswith("rchar:"))
+
+inline = AnalysisConfig(isolation="inline")
+UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1], config=inline).close()
+before = bytes_read()
+UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[2], config=inline).close()
+print(bytes_read() - before)
+"""
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads worker memory from Linux /proc")
@@ -82,3 +107,20 @@ def test_a_legacy_baseline_is_unpickled_once_by_the_caller_and_once_by_its_worke
     assert {r["status"] for r in records} == {"ok"}
     assert at_ready == (1, 1)
     assert (served.caller.classes, in_worker()) == (1, 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads process I/O counts from Linux /proc")
+def test_load_reads_the_model_file_once(models: Models, tmp_path: Path) -> None:
+    large = write_safe_model(tmp_path / "large.ser", hidden=LARGE_MODEL_HIDDEN).path
+    result = subprocess.run(
+        [sys.executable, "-c", _BYTES_READ_BY_LOAD, str(models.primary.path), str(large)],
+        env=clean_environment(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    size = large.stat().st_size
+    read = int(result.stdout)
+    print(f"U6 load of a {size} B model read {read} B")
+    assert size <= read < MAX_READ_PER_FILE_BYTE * size

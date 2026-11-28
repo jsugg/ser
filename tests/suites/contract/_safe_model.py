@@ -89,12 +89,12 @@ def _tensor(array: NDArray[np.float64]) -> dict[str, object]:
     }
 
 
-def fitted_weights(features: Sequence[str], seed: int) -> dict[str, object]:
+def fitted_weights(features: Sequence[str], seed: int, hidden: int = 8) -> dict[str, object]:
     """The payload of a perceptron fitted on seeded random vectors, one class per label."""
     rng = np.random.default_rng(seed)
     vectors = rng.normal(size=(4 * len(LABELS), dimension(features)))
     targets = [LABELS[index % len(LABELS)] for index in range(vectors.shape[0])]
-    classifier = MLPClassifier(hidden_layer_sizes=(8,), max_iter=50, random_state=seed)
+    classifier = MLPClassifier(hidden_layer_sizes=(hidden,), max_iter=50, random_state=seed)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         classifier.fit(vectors, targets)
@@ -119,8 +119,9 @@ def write_safe_model(
     model_id: str = "contract-stand-in",
     datasets: Sequence[Mapping[str, str]] = (OPEN_DATASET,),
     training_audio: Mapping[str, object] | None = CANONICAL_AUDIO,
+    hidden: int = 8,
 ) -> SafeModel:
-    payload = _json(fitted_weights(features, seed))
+    payload = _json(fitted_weights(features, seed, hidden))
     manifest: dict[str, object] = {
         "format_version": FORMAT_VERSION,
         "required": [],
