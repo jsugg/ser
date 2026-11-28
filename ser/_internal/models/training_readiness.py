@@ -1909,17 +1909,19 @@ def _resource_findings(
             )
         )
     elif available_memory < required_memory:
+        message = (
+            f"Available memory is {available_memory / _MIB:.1f} MiB. "
+            f"Training profile {profile} needs an estimated {required_memory / _MIB:.1f} MiB "
+            f"for {sample_count:,} clips. Free memory, use fewer clips, "
+            "or train on a machine with more available memory."
+        )
+        logger.error("%s", message)
         findings.append(
             ReadinessFinding(
                 check="filesystem_resources",
                 reason_code=FailureReasonCode.RESOURCE_LIMIT,
                 severity=FailureSeverity.ERROR,
-                message=(
-                    f"Available memory is {available_memory / _MIB:.1f} MiB. "
-                    f"Training profile {profile} needs an estimated {required_memory / _MIB:.1f} MiB "
-                    f"for {sample_count:,} clips. Free memory, use fewer clips, "
-                    "or train on a machine with more available memory."
-                ),
+                message=message,
                 blocking=True,
             )
         )

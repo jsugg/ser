@@ -234,6 +234,7 @@ def test_readiness_blocks_when_available_memory_is_below_requirement(
     tmp_path: Path,
     readiness_host: ReadinessHost,
     available_mib: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     readiness_host.free_memory_bytes = available_mib * _MIB
     readiness_host.available_memory_bytes = available_mib * _MIB
@@ -249,6 +250,7 @@ def test_readiness_blocks_when_available_memory_is_below_requirement(
     assert message.count(" MiB") == 2
     assert "for 8 clips" in message
     assert "Free memory" in message
+    assert message in caplog.messages
 
 
 def test_readiness_reports_unreadable_memory_without_blocking(
