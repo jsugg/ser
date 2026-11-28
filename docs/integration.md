@@ -2,8 +2,11 @@
 
 This guide is for an engineer who runs the analyser in its own process beside an application, at low
 priority, and stores every reading. Each section starts with what to do. The reason comes after it.
-`tests/suites/integration/docs/test_integration_guide.py` runs every example marked `example` against a
-stand-in model. Behaviour is specified in the decision records under [`docs/adr/`](adr/README.md).
+`tests/suites/integration/docs/test_integration_guide.py` runs every block marked `example` against a
+stand-in model, in the order the guide gives them, and fails if any of them exits with an error or is
+not run. It also fails on any block that is neither run nor listed among the two blocks it skips, and
+each skipped block says why in the text. Behaviour is specified in the decision records under
+[`docs/adr/`](adr/README.md).
 
 ## Not on main yet
 
@@ -11,12 +14,19 @@ The following items describe work that is not on `main`. Treat them as planned, 
 them until they land.
 
 1. **Two new statuses, `low_confidence` and `language_unproven`.** See [Statuses that are coming](#statuses-that-are-coming).
-2. **The batch command, `ser analyze`.** It is written and reviewed on a branch, but not merged. See [Stored recordings: the batch command](#stored-recordings-the-batch-command).
+2. **The batch command, `ser analyze`.** It is written and reviewed on a branch, but not merged. See [Stored recordings: the batch command](#stored-recordings-the-batch-command-when-it-lands).
 3. **Numbers for running under CPU contention.** They are not yet measured. See [Running beside a busy application](#running-beside-a-busy-application).
+4. **Start-up without a writable cache, and in-process warm-up during `load`.** A change in review on
+   the branch `fix/analyzer-compile-cache` lets the worker start when no compile cache location is
+   writable, and warms the in-process analyser during `load`. Until it lands, `main` behaves as
+   [Known limits today](#known-limits-today) describes.
 
 ## Install the core
 
-Install the package from Git and pin a commit. Use the release tag instead once `v1.1.0` is published.
+Create and activate a Python 3.12 or 3.13 virtual environment. Replace `<commit>` with the full Git
+commit you deploy. Use the release tag instead once `v1.1.0` is published.
+
+The example test does not run this command, because it needs network access.
 
 <!-- not-run: needs network access -->
 ```bash
@@ -25,342 +35,22 @@ pip install "ser @ git+https://github.com/jsugg/ser.git@<commit>"
 
 The base install contains the CPU-only `fast` profile and the utterance analyser. It does not install
 PyTorch or speech-to-text, and the analyser needs neither ([ADR 0006](adr/0006-core-install-and-extras.md)).
-Supported Pythons are 3.12 and 3.13. Import only from `ser.api`. Every other module is internal and can
-change without notice ([api-stability.md](api-stability.md)).
-
-## Load once, analyse many times
-
-Keep one `UtteranceAnalyzer` for the life of the process, and call `analyze` once per utterance. The
-following program does everything a storing consumer needs:
-
-- it checks the model file against the digest you deployed it with;
-- it refuses training data under a licence you do not accept;
-- it loads the model once;
-- it analyses a file and a raw 16-bit PCM turn;
-- it appends one row per reading to a JSON Lines store.
-
-<!-- example: service.py -->
-```python
-"""Analyse recordings with one long-lived analyser and store every reading."""
-
-import json
-import os
-import sys
-from pathlib import Path
-
-import numpy as np
-
-from ser.api import UtteranceAnalyzer, UtteranceRecord
-
-ALLOWED_LICENCE_CLASSES = {"open"}
-
-
-def open_analyzer(model_path: Path, expected_sha256: str) -> UtteranceAnalyzer:
-    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model_path)
-    if manifest.identity.model_sha256 != expected_sha256:
-        raise SystemExit("model file is not the one this service was deployed with")
-    if manifest.provenance is None:
-        raise SystemExit("model has no licence record")
-    refused = [
-        dataset.name
-        for dataset in manifest.provenance.datasets
-        if dataset.licence_class not in ALLOWED_LICENCE_CLASSES
-    ]
-    if refused:
-        raise SystemExit(f"training data licence not allowed: {refused}")
-    return UtteranceAnalyzer.load(
-        profile="fast", model_path=model_path, expected_sha256=expected_sha256
-    )
-
-
-def pcm16_to_float32(data: bytes) -> np.ndarray:
-    """Little-endian signed 16-bit mono PCM to float32 in [-1, 1)."""
-    return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
-
-
-def stored_row(source: str, record: UtteranceRecord) -> dict[str, object]:
-    return {
-        "source": source,
-        "model_id": record["model_id"],
-        "model_sha256": record["model_sha256"],
-        "status": record["status"],
-        "has_reading": record["status"] == "ok",
-        "record": record,
-    }
-
-
-def main() -> None:
-    model_path, out_path, *sources = sys.argv[1:]
-    with (
-        open_analyzer(Path(model_path), os.environ["SER_MODEL_SHA256"]) as analyzer,
-        open(out_path, "a", encoding="utf-8") as out,
-    ):
-        for source in sources:
-            if source.endswith(".pcm"):
-                samples = pcm16_to_float32(Path(source).read_bytes())
-                record = analyzer.analyze(samples, sample_rate_hz=16_000, language="en")
-            else:
-                record = analyzer.analyze(source, language="en")
-            out.write(json.dumps(stored_row(source, record)) + "\n")
-
-
-if __name__ == "__main__":
-    main()
-```
-
-Run it as `SER_MODEL_SHA256=<digest> python service.py model.ser readings.jsonl a.wav turn.pcm`.
-
-Why it is written this way:
-
-- **Load once.** `load` reads the model file once and starts a worker process. After that, `analyze`
-  does not touch the file ([ADR 0001](adr/0001-utterance-analysis.md) D14). Loading per call would
-  pay the start-up cost every time (see [Start-up](#start-up-the-compile-cache-and-worker-versus-in-process)).
-- **The `__main__` guard is required.** The worker is started with the `spawn` method, which re-imports
-  your main module in the child.
-- **The `with` block.** It closes the analyser and stops its worker. A call made after `close()` began
-  raises `AnalysisClosedError` (D3, D11).
-- **The digest.** Take the expected digest from a channel you trust, such as your deployment
-  configuration, never from the file itself. `load(expected_sha256=...)` raises `AnalysisModelLoadError`
-  on a mismatch ([ADR 0004](adr/0004-model-artifact-format.md)).
-- **Threads.** `analyze` is synchronous and thread-safe. Calls on one instance run one at a time. An
-  async caller uses `await asyncio.to_thread(analyzer.analyze, ...)`. Every instance has its own worker
-  and its own memory, so a second instance doubles memory (D15).
-- **Quiet.** The analyser prints nothing, uses no network, and logs at WARNING only when a worker is
-  evicted, dies or fails to restart. No log line or exception message carries audio, paths or scores
-  (D14).
-
-Exceptions are for programming errors and unusable models. A bad recording is never an exception; it
-comes back as a status. Every exception derives from `AnalysisError` (D11):
-
-| Exception | Raised when | Do |
-|---|---|---|
-| `AnalysisUsageError` | wrong argument types, dtype, shape or rate; an unknown language hint; an invalid config | fix the caller |
-| `AnalysisClosedError` (a usage error) | a call made, or still queued, after `close()` began | do not call a closed analyser |
-| `AnalysisModelUnavailableError` | no model is configured, or the file is missing | deploy the model; SER never downloads one |
-| `AnalysisModelLoadError` | the file cannot be read or started, the digest does not match, or the worker did not become ready | treat as a deployment failure |
-| `AnalysisModelNotConformingError` (a load error) | the file does not meet the profile's contract, for example a legacy pickle without opt-in | convert the model (see [Model files](#model-files-and-licences)) |
-
-## What to pass
-
-Pass either a path to an audio file, or a one-dimensional `float32` NumPy array with its sample rate:
-
-- `analyze(path)` accepts a `str` or an `os.PathLike`. The rate comes from the file. Any rate and any
-  channel count are accepted, as are integer PCM and float WAV. A 44.1 kHz stereo 16-bit file was
-  verified to give `ok` with `audio.input_sample_rate_hz` 44100.
-- `analyze(samples, sample_rate_hz=16_000)` takes mono `float32` samples in [-1, 1] and a positive
-  `int` rate.
-- `language` is `None`, `"en"`, `"es"` or `"pt"`.
-
-The analyser converts every source once to the canonical form the model was trained on, mono at the
-model's rate (D7, D8). These raise `AnalysisUsageError` (D8):
-
-- `float64` arrays, other shapes and lists;
-- a missing, `bool` or float rate;
-- a path together with a rate;
-- any other language value.
-
-The analyser rejects `float64` so that your code makes the precision cut, not SER. If your input can
-carry unknown language hints, map them to `None` yourself.
-
-**16-bit PCM.** Divide signed 16-bit samples by 32768, as `pcm16_to_float32` does above. The analyser
-scales integer WAV samples the same way, so a raw turn and the same audio in a 16-bit WAV give the same
-input (`to_canonical_audio`, D7). For stereo raw PCM, average the channels
-before you pass it.
-
-**Duration.** Send 0.3 s to 120 s; both limits are inclusive. Shorter audio returns `too_short` and
-longer audio returns `too_long`. Neither is converted or scored. To read longer recordings, split them
-yourself. Both limits can be changed through `AnalysisConfig(min_duration_s=..., max_duration_s=...)`
-(D13).
-
-## Statuses: what to do with each
-
-Store every record, and decide what each status means for your application. Only `ok` is a reading.
-Every other status is **no reading**, which is not the same as a neutral reading. Never store or display
-it as `neutral`, and never as a score of zero. A failure status carries `null` in `labels`, `top_label`,
-`confidence` and `frames`. Even so, it still carries every identity field, `audio` as far as known, and
-`timing_ms` (D9).
-
-| `status` | Meaning (D11, D12) | Do |
-|---|---|---|
-| `ok` | scored; `labels` sum to 1 and `top_label` is the highest | use the reading |
-| `too_short` | under `min_duration_s`, or zero samples; `audio.duration_s` is kept | no reading; do not retry the same audio |
-| `too_long` | over `max_duration_s`; `audio.duration_s` is kept | no reading; split and resend if you need one |
-| `silent` | RMS of the canonical mono signal below -60 dBFS | no reading; do not treat as calm or neutral |
-| `unreadable` | missing, empty, truncated or non-audio file, or NaN/infinite samples; `audio` fields are `null` | no reading; check your capture or storage |
-| `timeout` | the call ran past its deadline and the worker was restarted | no reading; you may retry once later |
-| `model_error` | the backend raised, the worker died, or the scores were invalid | no reading; count it and alert on a rising rate (see [Known limits today](#known-limits-today)) |
-
-The checks run in that order: validation, duration, conversion, silence, then scoring. The first one
-that decides the outcome ends the call (D11). The example above stores `has_reading` beside the record,
-so that a query cannot mistake no reading for a neutral one.
-
-### Statuses that are coming
-
-**Not on main yet.** Two statuses are planned:
-
-- `low_confidence`: the model's confidence is below the floor the model file declares;
-- `language_unproven`: the hint names a language the model has not been shown to handle.
-
-Both will be **no reading**, with `labels`, `top_label` and `confidence` all `null`. The model's raw
-output will go in a separately named field, so that it cannot be mistaken for a verdict. The record will
-carry the applied floor and the identifier of the proven-language set. The floor comparison will be
-exact, with no tolerance band. The schema version that carries them has not been decided.
-
-Write your status handling as "`ok` is a reading, everything else is not", so that it stays correct when
-these statuses arrive. Pass one whole buffer per turn with an `"en"` or `"es"` hint.
-
-## The record and what to store
-
-Store the whole record as returned, plus your own key for the source. The record is the closed
-JSON schema `ser.utterance/v1`, with exactly 13 fields (D9):
-
-| Field | Store it because |
-|---|---|
-| `schema_version` | it tells you which schema to read the record with |
-| `ser_version` | it is the package version that produced the record |
-| `model_id`, `model_sha256` | readings are comparable only within one model file; key on both |
-| `label_set_id`, `labels`, `top_label`, `confidence` | the reading; `confidence` is the top score |
-| `frames` | descriptive per-window scores; for `fast`, 3 s windows every 1 s. Do not treat them as a second verdict (D10) |
-| `dimensions` | `null` in v1 |
-| `audio` | `duration_s` and `input_sample_rate_hz` of your source |
-| `status` | whether this is a reading |
-| `timing_ms` | `features` and `predict` milliseconds; the only field that varies between identical runs |
-
-`labels` carries the model's scores, which sum to 1. The `fast` scores of a legacy model are not
-calibrated, so do not read them as probabilities (D10). Fetch the schema with
-`ser.api.utterance_record_json_schema("ser.utterance/v1")` if you validate on ingest.
-
-## Deadlines and `timeout`
-
-Do not wrap `analyze` in your own timeout. Every call returns by its deadline, whatever the model is
-doing (D3). The deadline is
-
-    max(timeout_floor_s, timeout_per_audio_second × duration_s) = max(10 s, 2 × duration)
-
-For example, 5 s of audio has 10 s, and 120 s of audio has 240 s. For a path, the deadline starts at
-the floor and is extended once the duration is known.
-
-When the deadline passes, the call returns `timeout`, and the worker is killed and restarted on SER's
-own thread. A call that arrives during the restart waits inside its own deadline. It gets its result if
-the worker comes back in time, `timeout` if not, and `model_error` if the restart fails. A worker that
-died while idle is restarted at the next call (D3). So a `timeout` costs one reading and one restart.
-It does not need any action from you beyond counting it.
-
-## Determinism and re-checking a stored reading
-
-Compare a stored reading with a fresh analysis by score, not by equality, and compare labels only when
-the reading had a clear winner. Measured on `main`:
-
-- Within one thread setting, the same audio and model give an identical record apart from `timing_ms`
-  (D14).
-- Across 1, 2 and 4 threads, scores differed by up to about 1.6e-7. Treat scores as equal within 1e-6.
-- `top_label` can therefore flip only when the two highest scores are within 2e-6 of each other.
-
-This program re-analyses every stored `ok` reading and reports any that disagree. It reuses `service.py`
-from above:
-
-<!-- example: recheck.py -->
-```python
-"""Re-analyse stored readings and report any that disagree."""
-
-import json
-import os
-import sys
-from pathlib import Path
-
-from service import open_analyzer
-
-SCORE_TOLERANCE = 1e-6
-LABEL_MARGIN = 2e-6
-
-
-def agrees(stored: dict, fresh: dict) -> bool:
-    if (stored["model_sha256"], stored["schema_version"]) != (
-        fresh["model_sha256"],
-        fresh["schema_version"],
-    ):
-        raise ValueError("compare readings of the same model and schema only")
-    if stored["status"] != "ok" or fresh["status"] != "ok":
-        return stored["status"] == fresh["status"]
-    if any(
-        abs(stored["labels"][label] - fresh["labels"][label]) > SCORE_TOLERANCE
-        for label in stored["labels"]
-    ):
-        return False
-    first, second = sorted(stored["labels"].values(), reverse=True)[:2]
-    return first - second <= LABEL_MARGIN or stored["top_label"] == fresh["top_label"]
-
-
-def main() -> None:
-    model_path, store_path = sys.argv[1:]
-    rows = [json.loads(line) for line in Path(store_path).read_text("utf-8").splitlines()]
-    with open_analyzer(Path(model_path), os.environ["SER_MODEL_SHA256"]) as analyzer:
-        for row in rows:
-            if not row["has_reading"] or row["source"].endswith(".pcm"):
-                continue
-            fresh = analyzer.analyze(row["source"], language="en")
-            print(row["source"], "agrees" if agrees(row["record"], fresh) else "DIFFERS")
-
-
-if __name__ == "__main__":
-    main()
-```
-
-Re-checking is meaningful only with the same `model_sha256` and `schema_version`. A different model
-gives different scores by design, and the program refuses the comparison rather than reporting a
-difference. Use the thread setting you stored with if you want exact equality.
-
-## Start-up, the compile cache, and worker versus in-process
-
-Keep the default `isolation="worker"`, and give the analyser a writable, persistent compile cache
-directory. Set `NUMBA_CACHE_DIR` in the analyser process's environment to a directory that your service
-owns, and keep it across restarts and deploys. Then load once at deploy time to fill the directory before
-traffic arrives.
-
-Why:
-
-- **The compile cache.** The audio feature library compiles numerical code on first use, and caches it
-  on disk next to the installed package, or under `$XDG_CACHE_HOME/numba` when the package directory is
-  read-only. This is the one thing the analyser writes, and it writes it during `load`. Nothing is written
-  during `analyze` in worker mode. If no location is writable, the worker does not start (see
-  [Known limits today](#known-limits-today)).
-- **What a cold cache costs.** On one busy test machine, a worker with an empty `NUMBA_CACHE_DIR` took
-  37 s to become ready; with the cache filled, it took 5 to 11 s. One cold start with
-  `worker_start_timeout_s=30` failed with `AnalysisModelLoadError`. The default limit is 60 s (D13).
-  If you cannot fill the cache before start-up, raise `worker_start_timeout_s`.
-- **Worker mode (the default).** `load` returns only after the worker has warmed up, by running one
-  analysis of a 3 s tone. So the first `analyze` is as fast as later ones. In one run, `load` took 3.8 s
-  and the first three one-second analyses took about 0.2 s each. The worker is the only way to get the
-  hard deadline: an in-process call cannot be stopped. It also runs at nice 19 with a thread cap (D3,
-  D13, D15).
-- **In-process mode (`AnalysisConfig(isolation="inline")`).** It has no extra process and no
-  start-up wait. In exchange, it has no hard deadline, it competes with your threads at your priority,
-  and today its first `analyze` compiles (see [Known limits today](#known-limits-today)).
-
-## Running beside a busy application
-
-Leave the worker's priority and thread cap at their defaults unless you have measured otherwise. The
-worker runs at nice 19 (`worker_nice`), so the operating system schedules it after your application. Its
-native thread pools are capped at `max_threads=2`, and it sees no GPU (D13, D15). To give it less, pass
-`AnalysisConfig(max_threads=1)`. Under contention, an analysis takes longer and can reach its deadline;
-that returns `timeout`, never a late result (D3).
-
-**Not on main yet: contention numbers.** How much a loaded machine slows an analysis, and how much the
-analyser slows its neighbour, have not been measured. Until they are, size the deadline from your own
-measurements. The targets the project measures against are a p95 real-time factor of 0.5, a 20 s cold
-start and 1.0 GB steady memory (`AnalysisConfig.targets`). These are targets, not guarantees (D13).
-
-## Model files and licences
-
-Deploy models in the data-only `.ser` format. Record their SHA-256, and read their licence record before
-loading. A `.ser` file contains no executable code, is at most 8 MiB, and states the extensions a
-reader must understand in a `required` list. A reader refuses a file that lists an extension it does
-not know ([ADR 0004](adr/0004-model-artifact-format.md)). The analyser loads `.ser` files by default. It
-refuses a legacy pickle unless you pass `allow_legacy_baseline=True`, and you should do that only for a
-file you built yourself.
-
-Convert a trusted legacy pickle once, by giving it a licence record for its training data and the
-form of audio it was trained on:
+For this integration, import SER's analysis functions and types from `ser.api`; see the API stability
+policy ([api-stability.md](api-stability.md)) for the full public surface. Anything under
+`ser._internal` can change without notice.
+
+## Get a model
+
+The package does not ship a model: obtain a trusted, compatible `.ser` model and its whole-file digest
+from your publisher, or convert your own trusted legacy envelope using its real dataset licences and
+training audio information. Keep the digest in a channel you trust, such as your deployment
+configuration. The commands in this guide read it from the environment variable
+`EXPECTED_MODEL_SHA256`.
+
+The converter accepts a trusted fast handcrafted SER legacy envelope; it is not a generic pickle
+converter. Convert only if you can verify the actual feature and audio contract. The conversion takes
+a licence record for the training data and the form of audio the model was trained on. The JSON below
+describes synthetic test weights only; do not use it for another model.
 
 <!-- example: provenance.json -->
 ```json
@@ -379,106 +69,512 @@ ser models show model.ser
 sha256sum model.ser
 ```
 
-`ser models show` prints the verified manifest: identity, labels, training audio and each dataset's
-licence and licence class. `sha256sum` gives the digest to deploy with. It equals the
-`model_sha256` in every record the model produces, and it changes with every conversion, because the
-file records when it was created.
+`ser models show` prints the manifest it verified: identity, labels, training audio and each dataset's
+licence and licence class. `show` verifies the container and declared metadata, not the truth or legal
+sufficiency of the declared licences. Safe format does not imply conformance: missing provenance or
+noncanonical training audio can prevent default analysis even when `ser models show` verifies the file.
+For example, a file converted without `--provenance` shows `"verified": true`, but `inspect_model`
+raises `AnalysisModelLoadError` ("The model licence record is incomplete."), and so does `load`.
 
-In code, `UtteranceAnalyzer.inspect_model(profile=..., model_path=...)` returns the same manifest
-without starting a worker. `manifest.provenance.datasets` is a list of `LicenceRecord(name, licence,
-licence_class, source)`, where `licence_class` is one of `open`, `non-commercial`, `research-only` and
-`academic-only`. Check it against your allow-list before `load`, as `open_analyzer` does above.
+Compare the SHA-256 of the actual deployed bytes; a repeated conversion of the same envelope and
+provenance can yield the same digest. That digest equals the `model_sha256` in every record the model
+produces.
 
-## Stored recordings: the batch command
+`UtteranceAnalyzer.inspect_model(profile=..., model_path=...)` returns a typed analysis manifest without
+starting a worker; it is not the full CLI JSON. `manifest.provenance.datasets` is a tuple of
+`LicenceRecord(name, licence, licence_class, source)` values, where `licence_class` is one of `open`,
+`non-commercial`, `research-only` and `academic-only`. Check it against your allow-list before `load`, as
+`open_analyzer` does below.
 
-**Not on main yet.** The command below is reviewed on the branch `feat/analyze-batch-command`, but it
-has not merged. Until it does, loop over your files with the [service example](#load-once-analyse-many-times).
+A `.ser` file contains no executable code, is at most 8 MiB, and states the extensions a reader must
+understand in a `required` list. A reader refuses a file that lists an extension it does not know
+([ADR 0004](adr/0004-model-artifact-format.md)). The analyser loads `.ser` files by default. It refuses a
+legacy pickle unless you pass `allow_legacy_baseline=True`, and you should do that only for a file you
+built yourself. Opting into a legacy pickle can emit a `FutureWarning` and a scikit-learn
+version-mismatch warning.
 
-For a backlog of stored recordings, use one manifest of at most 5,000 rows per run, and write the output
-into its own directory:
+## Load once, analyse many times
+
+Keep one `UtteranceAnalyzer` for the life of the process, and call `analyze` once per utterance. The
+following program:
+
+- checks the model file against the digest you deployed it with;
+- refuses training data under a licence you do not accept;
+- loads the model once;
+- analyses audio files and raw 16-bit PCM turns;
+- appends one row per source to a JSON Lines store, with what is needed to re-check it later.
+
+<!-- example: service.py -->
+```python
+"""Analyse retained recordings with one long-lived analyser and store every reading."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from ser.api import AnalysisConfig, UtteranceAnalyzer, UtteranceRecord
+
+ALLOWED_LICENCE_CLASSES = {"open"}
+CONFIG = AnalysisConfig(max_threads=2)
+PCM_SAMPLE_RATE_HZ = 16_000
+LANGUAGE = "en"
+
+
+def open_analyzer(
+    model_path: Path, expected_sha256: str, config: AnalysisConfig = CONFIG
+) -> UtteranceAnalyzer:
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model_path)
+    if manifest.identity.model_sha256 != expected_sha256:
+        raise SystemExit("model file is not the one this service was deployed with")
+    if manifest.provenance is None:
+        raise SystemExit("model has no licence record")
+    refused = [
+        dataset.name
+        for dataset in manifest.provenance.datasets
+        if dataset.licence_class not in ALLOWED_LICENCE_CLASSES
+    ]
+    if refused:
+        raise SystemExit(f"training data licence not allowed: {refused}")
+    return UtteranceAnalyzer.load(
+        profile="fast", model_path=model_path, expected_sha256=expected_sha256, config=config
+    )
+
+
+def read_pcm16(path: str) -> np.ndarray:
+    """Raw signed little-endian, headerless 16-bit mono PCM to float32 in [-1, 1)."""
+    return np.frombuffer(Path(path).read_bytes(), dtype="<i2").astype(np.float32) / 32768.0
+
+
+def source_input(source: str) -> dict[str, object]:
+    """How the source is passed to SER; a re-check needs it to recreate the same input."""
+    if source.endswith(".pcm"):
+        return {"format": "pcm_s16le", "sample_rate_hz": PCM_SAMPLE_RATE_HZ, "language": LANGUAGE}
+    return {"format": "file", "sample_rate_hz": None, "language": LANGUAGE}
+
+
+def prepare(source: str, given: dict) -> np.ndarray | str:
+    """The value passed to `analyze`; reading raw PCM can raise OSError or ValueError."""
+    return read_pcm16(source) if given["format"] == "pcm_s16le" else source
+
+
+def analyse(
+    analyzer: UtteranceAnalyzer, prepared: np.ndarray | str, given: dict
+) -> UtteranceRecord:
+    if isinstance(prepared, np.ndarray):
+        return analyzer.analyze(
+            prepared, sample_rate_hz=given["sample_rate_hz"], language=given["language"]
+        )
+    return analyzer.analyze(prepared, language=given["language"])
+
+
+def main() -> None:
+    model_path, out_path, *sources = sys.argv[1:]
+    with (
+        open_analyzer(Path(model_path), os.environ["SER_MODEL_SHA256"]) as analyzer,
+        open(out_path, "a", encoding="utf-8") as out,
+    ):
+        for source in sources:
+            row = {"source": source, "input": source_input(source), "max_threads": CONFIG.max_threads}
+            try:
+                prepared = prepare(source, row["input"])
+            except (OSError, ValueError) as error:
+                row |= {"source_error": type(error).__name__, "status": None, "record": None}
+            else:
+                record = analyse(analyzer, prepared, row["input"])
+                row |= {"source_error": None, "status": record["status"], "record": record}
+            row["has_reading"] = row["status"] == "ok"
+            out.write(json.dumps(row) + "\n")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Save the Python block as `service.py`. Pass a writable output path and retained input paths. This
+example expects raw signed little-endian, headerless 16-bit mono PCM at 16,000 Hz and uses `en` for its
+sample inputs; supply the real source rate and actual hint, or `None` if unknown. With the trusted
+digest in `EXPECTED_MODEL_SHA256`, run:
+
+<!-- example: run-service -->
+```bash
+SER_MODEL_SHA256="$EXPECTED_MODEL_SHA256" python service.py model.ser readings.jsonl a.wav turn.pcm
+```
+
+The JSONL example assumes one writer and a normal shutdown; choose durable storage and a source-key
+policy appropriate to your service.
+
+Why it is written this way:
+
+- **Load once.** `load` reads the file once per call; `inspect_model` is a separate read. After `load`,
+  `analyze` does not touch the model file ([ADR 0001](adr/0001-utterance-analysis.md) D14). Loading per
+  call would pay the start-up cost every time (see [Start-up](#start-up-the-compile-cache-and-worker-versus-in-process)).
+- **The `__main__` guard.** In scripts, put worker start under a `__main__` guard. The worker is started
+  with the `spawn` method, which re-imports your main module in the child.
+- **The `with` block.** It closes the analyser and stops its worker. A call made after `close()` began
+  raises `AnalysisClosedError` (D3, D11).
+- **The digest.** Take the expected digest from a channel you trust, never from the file itself.
+  `load(expected_sha256=...)` raises `AnalysisModelLoadError` on a mismatch ([ADR 0004](adr/0004-model-artifact-format.md)).
+- **Threads.** `analyze` is synchronous and thread-safe. Calls on one instance run one at a time. An
+  async caller uses `await asyncio.to_thread(analyzer.analyze, ...)`. In worker mode each instance owns
+  a worker; a second instance adds a worker and its memory (D15).
+- **Quiet.** Safe analysis is intended to be quiet and offline; worker warnings report
+  eviction/death/restart failure. No log line or exception message carries audio, paths or scores
+  (D14).
+- **What the row keeps.** The input format, sample rate and hint, and the thread setting, are stored
+  beside the record, because a [re-check](#determinism-and-re-checking-a-stored-reading) needs them.
+
+The example appends every record SER returns. For raw PCM, the service must catch file I/O and
+malformed-buffer errors itself and separately persist a source failure before continuing; the example
+stores such a row with `source_error` set, `record` null and `has_reading` false. It catches them only
+around its own read (`prepare`), because `AnalysisUsageError` is also a `ValueError`. Invalid API
+arguments raise `AnalysisUsageError`; inline `KeyboardInterrupt` and `MemoryError` can propagate
+unchanged (D11). A bad file passed as a path comes back as a status, not an exception. Every SER
+exception derives from `AnalysisError` (D11):
+
+| Exception | Raised when | Do |
+|---|---|---|
+| `AnalysisUsageError` | wrong argument types, dtype, shape or rate; an unknown language hint; an invalid config; an unsupported profile | fix the caller |
+| `AnalysisClosedError` (a usage error) | a call made, or still queued, after `close()` began | do not call a closed analyser |
+| `AnalysisModelUnavailableError` | no model is configured, or the file is missing | deploy the model; SER never downloads one |
+| `AnalysisModelLoadError` | the file cannot be read or started, the digest does not match, the licence record is incomplete, or the worker did not become ready | treat as a deployment failure |
+| `AnalysisModelNotConformingError` (a load error) | the file does not meet the profile's contract, for example a legacy pickle without opt-in | convert the model (see [Get a model](#get-a-model)) |
+
+Unsupported analyser profiles also raise `AnalysisUsageError`; use `profile='fast'` on this revision.
+
+## What to pass
+
+Pass a `str` or a path-like object that resolves to a string for a regular audio file that the
+installed decoder supports. PCM and float WAV work, including 44.1 kHz stereo. Arrays must be
+one-dimensional NumPy `float32` with a positive built-in `int` rate; finite values outside `[-1, 1]` are
+clipped. Sources that reach conversion are mixed to mono and resampled to 16,000 Hz; an opted-in
+noncanonical baseline was not necessarily trained on that representation (D7, D8).
+
+- `analyze(path)` takes the rate from the file. Passing a rate with a path is a usage error.
+- `analyze(samples, sample_rate_hz=16_000)` takes the samples and their rate.
+- `language` is `None`, `"en"`, `"es"` or `"pt"`.
+
+These raise `AnalysisUsageError` (D8):
+
+- `float64` arrays, other shapes and lists;
+- a missing, zero, `bool`, float or NumPy integer rate;
+- a path together with a rate;
+- any other language value, including `"EN"`.
+
+The analyser rejects `float64` so that your code makes the precision cut, not SER. If your input can
+carry unknown language hints, map them to `None` yourself.
+
+**16-bit PCM.** Divide signed 16-bit samples by 32768, as `read_pcm16` does above. The analyser scales
+16-bit WAV samples the same way (`to_canonical_audio`, D7). For stereo PCM, scale the interleaved
+channels to float and average along the channel axis.
+
+**Duration.** Send 0.3 s to 120 s; both limits are inclusive. Shorter audio returns `too_short` and
+longer audio returns `too_long`. Neither is converted or scored. To read longer recordings, split them
+yourself. To change the inclusive limits, pass `config=AnalysisConfig(...)` to `load`, for example
+`AnalysisConfig(min_duration_s=..., max_duration_s=...)` (D13).
+
+## Statuses: what to do with each
+
+Store every record, and decide what each status means for your application. Only `ok` is a reading.
+Every other status is **no reading**, which is not the same as a neutral reading. Never store or display
+it as `neutral`, and never as a score of zero. A failure status carries `null` in `labels`, `top_label`,
+`confidence` and `frames`. Even so, it still carries every identity field, `audio` as far as known, and
+`timing_ms` (D9).
+
+| `status` | Meaning (D11, D12) | Do |
+|---|---|---|
+| `ok` | scores are normalized to sum to 1 within floating-point precision; `top_label` is the highest, ties alphabetically first | use the reading |
+| `too_short` | under `min_duration_s`, or zero samples; `audio.duration_s` is kept | no reading; do not retry the same audio |
+| `too_long` | over `max_duration_s`; `audio.duration_s` is kept | no reading; split and resend if you need one |
+| `silent` | canonical mono RMS strictly below `silence_rms_dbfs` (default −60 dBFS, full scale 1) | no reading; do not treat as calm or neutral |
+| `unreadable` | the file cannot be decoded, or conversion rejects a non-finite value; source duration and rate are retained when known | no reading; check your capture or storage |
+| `timeout` | the call's deadline expired before an outcome was available; active worker work may be evicted | no reading; you may retry once later |
+| `model_error` | the backend raised, the worker died, or the scores were invalid | no reading; count it |
+
+The checks run in this order: validation, duration, conversion, silence, then scoring. The first one
+that decides the outcome ends the call (D11). Duration is checked before conversion, so out-of-range
+NaN/Inf audio can be `too_short` or `too_long`. A missing or undecodable file has no known duration or
+rate, so its `audio` fields are `null`. The example above stores `has_reading` beside the record, so
+that a query cannot mistake no reading for a neutral one.
+
+Treat `model_error` as no reading; count it, and investigate a rising rate. The status does not
+identify its cause. Since the change merged in pull request #144 (commit `53aefc0`), a score that
+rounding takes up to 1e-9 outside `[0, 1]` is clamped into it, so a fully confident model returns `ok`;
+a score further out, or a non-finite one, is still `model_error` (D10). Records written by an earlier
+revision can hold `model_error` for such utterances.
+
+### Statuses that are coming
+
+**Not on main yet.** Two statuses are planned:
+
+- `low_confidence`: the model's confidence is below the floor the model file declares;
+- `language_unproven`: the hint names a language the model has not been shown to handle.
+
+Both planned statuses are no reading: `labels`, `top_label`, `confidence` and `frames` will be null;
+model output and the applied policy will be recorded separately. The floor comparison will be exact,
+with no tolerance band. The schema version that carries them has not been decided.
+
+Write your status handling as "`ok` is a reading, everything else is not", so that it stays correct when
+these statuses arrive. Pass one whole buffer per turn with an `"en"` or `"es"` hint.
+
+## The record and what to store
+
+Store the whole record as returned, plus your own key for the source and how you passed it. The record
+is the closed JSON schema `ser.utterance/v1`, with exactly 13 fields (D9):
+
+| Field | Store it because |
+|---|---|
+| `schema_version` | it tells you which schema to read the record with |
+| `ser_version` | it is the package version that produced the record |
+| `model_id` | a descriptive label the publisher gave the model (D5); store it, but use the digest as the model's identity |
+| `model_sha256` | readings are comparable only within one model file; key on it |
+| `label_set_id`, `labels`, `top_label`, `confidence` | the reading; `confidence` is the top score |
+| `frames` | each frame has `start_s`, `end_s` and `labels`; `fast` starts frames every second, uses up to three seconds per frame and stops when a frame reaches the end. Do not treat them as a second verdict (D10) |
+| `dimensions` | `null` in v1 |
+| `audio` | `duration_s` and `input_sample_rate_hz` of your source |
+| `status` | whether this is a reading |
+| `timing_ms` | `features` is elapsed whole milliseconds for decode/conversion/extraction and `predict` for scoring; unstarted stages report zero. It is the only field that varies between identical runs |
+
+`labels` carries the model's scores, which sum to 1. The `fast` scores of a legacy model are not
+calibrated (D10). Do not interpret an uncalibrated score as a probability merely because it is in a
+`.ser` file. Fetch the schema with `ser.api.utterance_record_json_schema("ser.utterance/v1")` if you
+validate on ingest.
+
+## Deadlines and `timeout`
+
+Every call has a deadline of `max(timeout_floor_s, timeout_per_audio_second × duration_s)`, by default
+`max(10 s, 2 × duration)`. For example, 5 s of audio has 10 s, and 120 s of audio has 240 s (D3, D13).
+
+In worker mode the deadline includes queueing and is measured from entry to `analyze`. For a path, the
+worker must report the duration before the floor expires; the longer deadline is still measured from
+entry. A deadline that expires during active work can evict the worker and trigger an asynchronous
+restart; one that expires waiting in the queue or for a restart does neither. Inline mode checks the
+deadline between stages and can return late. An application-level timeout can stop the application
+from waiting, but it does not cancel an already-running call.
+
+After an eviction, the worker restarts from the model bytes `load` kept, without reading the file again
+(D3):
+
+- A call that arrives during the restart waits inside its own deadline. It gets its result if the worker
+  comes back in time, `timeout` if not, and `model_error` if the restart fails.
+- A worker that died while idle is restarted at the next call.
+- A failed restart with no caller waiting leaves the analyser failed. The next call makes one new start
+  attempt and returns `model_error` if that attempt fails too.
+- Within `worker_start_timeout_s` of an eviction, calls either succeed again or return `model_error`.
+
+So in worker mode a `timeout` during active work costs that reading and one restart; count it.
+
+## Determinism and re-checking a stored reading
+
+Keep, besides the record, everything that decides what a re-analysis sees: the audio as stored, the
+model file by its digest, the SER version and deployed commit, and the thread setting. Then compare by
+score within a tolerance, not by equality.
+
+Re-analyse each stored `ok` row from the same retained audio, recreating PCM inputs with the recorded
+format and sample rate and passing the original hint. Require the same model digest, schema and label
+set; compare per-label utterance scores at an absolute tolerance of `1e-6`. If both analyses agree
+within that tolerance, a reference winner leading by more than `2e-6` must stay the winner. This script
+compares utterance labels and scores, not frames or timing. For exact reproducibility of successful
+analyses, retain the SER version, dependency versions, platform and thread setting, and hold those and
+the input metadata fixed. Runtime failures such as timeouts need not repeat.
+
+The tolerance is a margin over a measurement, not a guarantee for arbitrary deployments: on one Linux
+machine, 30 random clips of 0.5 to 8 s analysed with a stand-in model at 1, 2 and 4 threads differed by
+at most about 1.8e-8 per score, and no winner changed. Within one thread setting,
+the same audio and model gave an identical record apart from `timing_ms` (D14). Identity across
+dependency builds or machines is not promised ([ADR 0004](adr/0004-model-artifact-format.md), parity).
+
+This program re-analyses every stored `ok` row and reports any that disagree. It reuses `service.py`
+from above, and loads the analyser with the thread setting the rows were stored with:
+
+<!-- example: recheck.py -->
+```python
+"""Re-analyse stored readings from the retained audio and report any that disagree."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from ser.api import AnalysisConfig
+from service import analyse, open_analyzer, prepare
+
+SCORE_TOLERANCE = 1e-6
+WINNER_MARGIN = 2e-6
+IDENTITY = ("model_sha256", "schema_version", "label_set_id")
+
+
+def compare(stored: dict, fresh: dict) -> str:
+    if any(stored[field] != fresh[field] for field in IDENTITY):
+        raise ValueError("compare readings of the same model, schema and label set only")
+    if fresh["status"] != "ok":
+        return f"not compared ({fresh['status']})"
+    if stored["labels"].keys() != fresh["labels"].keys():
+        return "DIFFERS"
+    if any(
+        abs(score - fresh["labels"][label]) > SCORE_TOLERANCE
+        for label, score in stored["labels"].items()
+    ):
+        return "DIFFERS"
+    first, second = sorted(stored["labels"].values(), reverse=True)[:2]
+    if first - second > WINNER_MARGIN and fresh["top_label"] != stored["top_label"]:
+        return "DIFFERS"
+    return "agrees"
+
+
+def main() -> None:
+    model_path, store_path = sys.argv[1:]
+    rows = [json.loads(line) for line in Path(store_path).read_text("utf-8").splitlines()]
+    readings = [row for row in rows if row["has_reading"]]
+    settings = {row["max_threads"] for row in readings}
+    if len(settings) > 1:
+        raise SystemExit("re-check rows stored with one thread setting at a time")
+    config = AnalysisConfig(max_threads=settings.pop()) if settings else AnalysisConfig()
+    with open_analyzer(Path(model_path), os.environ["SER_MODEL_SHA256"], config) as analyzer:
+        for row in readings:
+            fresh = analyse(analyzer, prepare(row["source"], row["input"]), row["input"])
+            print(row["source"], compare(row["record"], fresh))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+With `service.py` and `recheck.py` in the same directory, run
+`SER_MODEL_SHA256="$EXPECTED_MODEL_SHA256" python recheck.py model.ser readings.jsonl`; the environment
+variable must contain the trusted digest.
+
+<!-- example: run-recheck -->
+```bash
+SER_MODEL_SHA256="$EXPECTED_MODEL_SHA256" python recheck.py model.ser readings.jsonl
+```
+
+A different model gives different scores by design, so the program refuses the comparison rather than
+reporting a difference.
+
+## Start-up, the compile cache, and worker versus in-process
+
+Do the first load at deploy time, wait for `load` to return before you send any request, and give the
+service a writable compile cache directory. Keep the default `isolation="worker"`.
+
+Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, and keep it across
+restarts and deploys. After a deploy or stack change, start the same worker with the same runtime and
+cache before admitting traffic; gate readiness on a successful `load` and representative input. Measure
+empty-cache latency on the deployment host and budget the startup probe and `worker_start_timeout_s`
+separately from the first `analyze` deadline. A warm cache reduces compilation but does not eliminate
+startup time or guarantee that all input paths have been warmed.
+
+Why:
+
+- **The compile cache.** The audio feature library compiles numerical code on first use, and caches it
+  on disk: next to the installed package, in the user cache directory (`$XDG_CACHE_HOME`), or in
+  `NUMBA_CACHE_DIR`. If none of the Numba cache locations is writable, `load` can raise
+  `AnalysisModelLoadError: The analysis worker did not become ready.` A startup failure may return
+  before `worker_start_timeout_s`; the message does not identify permissions as the cause.
+- **What a cold cache costs.** These are measurements on one busy shared machine, not guarantees:
+  three worker loads with an empty `NUMBA_CACHE_DIR` took 43.3 s, 68.9 s and 50.5 s to return, and the
+  same loads with the cache filled took 4.8 s, 6.3 s and 3.4 s (1-minute load average 21 to 31 on 16
+  cores, two-core affinity, `worker_start_timeout_s=120`). One cold load took longer than the default
+  60 s start limit (D13). With no writable cache location, `load` failed after 3.0 s with
+  `worker_start_timeout_s=60`.
+- **Worker mode (the default).** `load` returns only after the worker has warmed up: it extracts and
+  scores a canonical 3 s, 440 Hz tone at 16 kHz. Decoding, resampling and other input shapes can still
+  cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
+- **In-process mode (`AnalysisConfig(isolation="inline")`).** It has no extra process. It loads the model
+  synchronously without worker warm-up, so on `main` its first `analyze` compiles (see
+  [Known limits today](#known-limits-today)). It has no hard deadline, and it competes with your threads
+  at your priority.
+
+## Running beside a busy application
+
+Leave the worker's priority and thread cap at their defaults unless you have measured otherwise. Where
+supported, workers use nice 19 by default and cap their native pools at two threads; this lowers CPU
+scheduling priority, not a strict execution order or latency guarantee. A nice value can only be
+raised, so the worker runs at the larger of `worker_nice` and your process's nice value. The worker sees
+no GPU (D3, D13, D15). To give it less, pass `AnalysisConfig(max_threads=1)`. Under contention, an
+analysis takes longer and can reach its deadline, which in worker mode returns `timeout`.
+
+Inline runs at the priority and native pool limits you set, loads the model synchronously without
+worker warm-up, and cannot preempt a running stage.
+
+**Not on main yet: contention numbers.** How much a loaded machine slows an analysis, and how much the
+analyser slows its neighbour, have not been measured under controlled conditions. Until they are, size
+the deadline from your own measurements. The targets the project measures against are a p95 real-time
+factor of 0.5, a 20 s cold start and 1.0 GB steady memory (`AnalysisConfig.targets`). These are targets,
+not guarantees (D13); the cold starts above did not meet the 20 s target.
+
+## Stored recordings: the batch command, when it lands
+
+**Not on main yet.** The command is reviewed on the branch `feat/analyze-batch-command`, but it has not
+merged; `ser analyze` on `main` exits 2 as an unknown command. Everything in this section describes how
+it will behave, and its decision record, ADR 0002, will be linked here when it lands. Until then, loop
+over your files with the [service example](#load-once-analyse-many-times).
+
+When `ser analyze` lands, first create a writable output directory separate from the input audio. For
+a backlog of stored recordings, use one manifest per run, and name the model explicitly. The example
+test does not run this command, because it is not on `main`.
 
 <!-- not-run: the batch command is not on main yet -->
 ```bash
-ser analyze --manifest recordings.jsonl --out results/readings.jsonl --summary
+ser analyze --model model.ser --manifest recordings.jsonl --out results/readings.jsonl --summary
 ```
 
-Each manifest line is `{"id": "<unique id>", "path": "<audio path>"}`, and relative paths resolve
-against the manifest's directory. `--dir DIR` instead takes the `.wav` files in one directory, with the
-filename as the ID. Each output line is `{"id": ..., "record": <the ser.utterance/v1 record>}`, in input
-order. A missing or corrupt file gets its normal status and counts as done (ADR 0002).
-
-Resume rules:
-
-- **To resume, rerun the same command with the same inputs and options.** The existing output must be
-  a complete prefix of the input IDs. Those rows are done, whatever their status. The first record's
-  `model_sha256` pins the model for the rest of the run.
-- **To retry a status, or after audio files change, write to a fresh output.** SER does not re-hash
-  audio for IDs it has already done.
-- **One writer per output.** The command holds a lock on `.<output>.lock` next to the output. A second
-  writer exits 2 without writing. Leave the lock file in place.
-- **Crash safety.** Rows are published in atomic chunks of 32, so a crash loses at most one chunk of
-  work. Each chunk rewrites the whole output, which is why a manifest should stay at or under 5,000 rows.
-- **Exit codes.** 0 means every row was committed, whatever its status. 2 means invalid arguments,
-  input or existing output, or a held lock. 1 means an operational failure, such as a model that does
-  not load.
-
-Other options are `--model`, `--allow-legacy-baseline`, `--threads` (the worker's thread cap) and
-`--progress`. Progress and summaries go to stderr and contain only counts.
+- **Inputs.** Each manifest line will be `{"id": "<unique id>", "path": "<audio path>"}`, and relative
+  paths will resolve against the manifest's directory. `--dir` will take direct `.wav` files
+  case-insensitively in filename order, using the full filename as ID.
+- **Output.** Each output line will be `{"id": ..., "record": <the ser.utterance/v1 record>}`, in input
+  order. A missing or corrupt file will get its normal status and count as done.
+- **Resume.** Rerunning the same command with the same inputs and options will resume. Resume uses a
+  complete newline-terminated prefix in input order; the first record's digest pins a load only when
+  work remains. To retry a status, or after audio files change, you will write to a fresh output.
+- **One writer.** Platforms with `fcntl` lock the sidecar; elsewhere the caller must ensure one writer.
+- **Crash safety.** Atomic chunks contain up to 32 rows; at most one chunk must be recomputed after a
+  process crash. At most 5,000 rows is an operating recommendation, not an enforced cap.
+- **Exit codes.** 0 will mean every row was committed, whatever its status; 2, invalid arguments, input
+  or existing output, or a held lock; 1, an operational failure, such as a model that does not load.
 
 ## Versioning: what you can rely on
 
-Key stored readings on `schema_version`, `model_id` and `model_sha256`. Pin the package version you
-deploy.
+Key stored readings on `schema_version` and `model_sha256`, and store `model_id` beside them. Before a
+Git release exists, pin and retain the deployed source commit separately; the `ser_version` field is
+package metadata and can be the same for different commits.
 
 - **Record shape.** Adding, removing or retyping a field requires a new `schema_version`.
   `utterance_record_json_schema(version)` keeps the schema of every published version, so a stored
   record stays readable through the version it carries (D9).
-- **Python API.** From the first Git tag, the names exported by `ser.api` will not be removed or changed
-  incompatibly without a major version ([api-stability.md](api-stability.md)). Anything under
-  `ser._internal` is not a contract.
-- **Scores.** Scores are comparable only within one `model_sha256`. A new model, or a new conversion of
-  the same model, is a new identity.
+- **Python API.** From the first Git tag, the supported public names will not be removed or changed
+  incompatibly without a major version ([api-stability.md](api-stability.md)).
+- **Scores.** Scores are comparable only within one `model_sha256`. A file with a different digest is a
+  different model identity, even when it was converted from the same envelope.
 - **Coming changes.** The two statuses in [Statuses that are coming](#statuses-that-are-coming) will
   change what a failure record can say. Code that treats only `ok` as a reading keeps working.
 
 ## Known limits today
 
-Each limit below is being fixed. This guide will be updated when each fix lands.
-
-### A fully confident score is reported as `model_error`
-
-When a model is certain, rounding can make the pooled top score `1.0000000000000002`. The analyser
-rejects any score above 1, so that utterance returns `model_error` instead of `ok` (D10;
-`validated_scores` in `ser/_internal/analysis/pipeline.py`). With a stand-in model that is always
-certain, one of eight clip lengths tried, 5.7 s, returned `model_error`, and the other seven returned
-`ok` with confidence 1.0.
-
-Meanwhile:
-
-- treat `model_error` as no reading, as the status table says;
-- do not alert on single cases;
-- if `model_error` is frequent for a model that is otherwise healthy, it is likely this limit.
+These are limits of `main` as it is. The change listed as item 4 of
+[Not on main yet](#not-on-main-yet) addresses both; until it lands, plan for them.
 
 ### Start-up needs a writable cache location
 
-If neither the installed package's directory, nor `$XDG_CACHE_HOME`/`~/.cache`, nor `NUMBA_CACHE_DIR`
-is writable, for example on a read-only image, the worker never becomes ready. `load` then raises
-`AnalysisModelLoadError` ("The analysis worker did not become ready.") after `worker_start_timeout_s`.
-This was reproduced in the project's verification runs.
+If none of the Numba cache locations is writable, for example on a read-only image, the worker does not
+become ready, and `load` raises `AnalysisModelLoadError` ("The analysis worker did not become ready.").
+In one measurement it did so after 3.0 s, well before `worker_start_timeout_s`.
 
-Meanwhile, set `NUMBA_CACHE_DIR` to a writable directory that your service owns, as
-[Start-up](#start-up-the-compile-cache-and-worker-versus-in-process) describes. Keep it
-across restarts, so that start-up does not compile again.
+Meanwhile, set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, as
+[Start-up](#start-up-the-compile-cache-and-worker-versus-in-process) describes.
 
 ### The first in-process analysis is slow
 
 In `isolation="inline"` mode, `load` returns at once, but the first `analyze` compiles and writes the
-compile cache. In one run, the first one-second analysis took 3.2 s and the next ones took 0.2 s. On a
-cold machine it has been seen to take about 20 s and return `timeout`. The worker mode does not have
-this limit, because it warms up during `load`.
+compile cache. In one measurement with an empty cache on a busy machine, `load` took 0.02 s, the first
+one-second analysis took 27.5 s and returned `timeout`, and the next two took 0.16 s each and returned
+`ok`. A cold call can finish late with `timeout`, because inline mode cannot preempt a running stage.
 
-Meanwhile, use the default worker mode. If you must run in-process, analyse one throwaway clip right
-after `load`, and discard its record:
+Meanwhile, use the default worker mode. If you must run in-process, analyse a warm-up clip right after
+`load`, check its status, and measure before you accept traffic. Save this as `inline.py`, then run
+`python inline.py model.ser a.wav` using a model you have already verified.
 
 <!-- example: inline.py -->
 ```python
@@ -490,11 +586,22 @@ import numpy as np
 
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 
+WARM_UP_ATTEMPTS = 3
+
 with UtteranceAnalyzer.load(
     profile="fast", model_path=sys.argv[1], config=AnalysisConfig(isolation="inline")
 ) as analyzer:
-    tone = 0.25 * np.sin(2 * np.pi * 220 * np.arange(48_000) / 16_000)
-    analyzer.analyze(tone.astype(np.float32), sample_rate_hz=16_000)
+    tone = (0.25 * np.sin(2 * np.pi * 220 * np.arange(48_000) / 16_000)).astype(np.float32)
+    for _ in range(WARM_UP_ATTEMPTS):
+        if analyzer.analyze(tone, sample_rate_hz=16_000)["status"] == "ok":
+            break
+    else:
+        raise SystemExit("the in-process analyser did not warm up")
     record = analyzer.analyze(sys.argv[2])
     print(record["status"])
+```
+
+<!-- example: run-inline -->
+```bash
+python inline.py model.ser a.wav
 ```
