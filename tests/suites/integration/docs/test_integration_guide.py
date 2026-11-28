@@ -18,6 +18,7 @@ import sys
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -62,9 +63,9 @@ def _blocks(text: str) -> list[_Block]:
         mark = _MARK.fullmatch(line)
         if mark is None:
             assert not _FENCE.match(line), f"line {index + 1}: a fenced block without a mark"
-            assert "<!-- example" not in line and "<!-- not-run" not in line, (
-                f"line {index + 1}: a malformed mark"
-            )
+            assert (
+                "<!-- example" not in line and "<!-- not-run" not in line
+            ), f"line {index + 1}: a malformed mark"
             index += 1
             continue
         opening = lines[index + 1] if index + 1 < len(lines) else ""
@@ -173,7 +174,7 @@ def guide(tmp_path_factory: pytest.TempPathFactory) -> _Guide:
     return _Guide(work, digest, outputs)
 
 
-def _rows(path: Path) -> list[dict[str, object]]:
+def _rows(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
