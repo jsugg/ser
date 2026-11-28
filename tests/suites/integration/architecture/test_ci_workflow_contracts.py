@@ -218,6 +218,23 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
     assert "GITHUB_STEP_SUMMARY" in gate_script
 
 
+def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Path) -> None:
+    """The core-install job must run the check script with its matrix interpreter."""
+    core_install = _job(_workflow(repo_root, "ci.yml"), "core-install")
+    strategy = _as_mapping(core_install["strategy"], context="core-install strategy")
+    matrix = _as_mapping(strategy["matrix"], context="core-install matrix")
+    assert matrix == {"python-version": ["3.12", "3.13"]}
+
+    setup_python = _step_by_name(core_install, "Set up Python")
+    assert _as_mapping(setup_python["with"], context="Set up Python with") == {
+        "python-version": "${{ matrix.python-version }}"
+    }
+    check = _step_by_name(core_install, "Check the core install from the built wheel")
+    assert str(check["run"]).strip() == (
+        "./scripts/workflows/check_core_install.sh ${{ matrix.python-version }}"
+    )
+
+
 def test_ci_visibility_and_lock_controls_are_wired(repo_root: Path) -> None:
     """Default CI should run lock, workflow, report, and artifact visibility controls."""
     workflow = _workflow(repo_root, "ci.yml")
