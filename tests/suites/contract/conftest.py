@@ -6,8 +6,8 @@ seconds; the suite therefore shares its worker analysers:
 - ``served.analyzer``: the primary data-only model in the default configuration (two
   threads), its model file deleted after load, observed by the probe from before
   ``load``;
-- ``served.background(name)``: the others, spawned after the first analyser's cold
-  start is measured, loading while other tests run:
+- ``served.background(name)``: the others, each spawned when a test first asks for
+  it, so that a stage starts only the workers it needs:
   - ``blocking-read``: observed, a legacy pickle of every feature group with a
     one-second deadline, for the read that blocks;
   - ``blocked-scoring``: observed, the legacy pickle whose scoring blocks
@@ -30,9 +30,10 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -96,20 +97,30 @@ class Served:
     caller: CallerDeserialisations
     caller_payloads_at_load: int
     worker_payloads_at_ready: int
+    _starters: dict[str, Callable[[], PendingLoad]]
     _pending: dict[str, PendingLoad]
 
     def background(self, name: str) -> tuple[UtteranceAnalyzer, int]:
-        """Waits for an analyser that loads while other tests run; returns it and its worker pid."""
-        pending = self._pending[name]
+        """Starts the named analyser unless it has started and waits for it; returns it
+        and its worker pid."""
+        pending = self.load_of(name)
         return finish_load(pending), pending.worker_pid
 
     def settle(self) -> None:
-        """Waits until every background analyser has finished loading, so that nothing
-        of the suite's own start-up competes with a timed call."""
-        for name in self._pending:
-            self.load_of(name)
+        """Waits until every started analyser has finished loading, so that nothing of
+        the suite's own start-up competes with a timed call."""
+        for pending in list(self._pending.values()):
+            pending.thread.join(SPAWN_WAIT_S)
+
+    def prepare(self, *names: str) -> None:
+        """Starts the named analysers that have not started, without waiting for them."""
+        for name in names:
+            if name not in self._pending:
+                self._pending[name] = self._starters[name]()
 
     def load_of(self, name: str) -> PendingLoad:
+        """Starts the named analyser unless it has started; waits for its load to end."""
+        self.prepare(name)
         self._pending[name].thread.join(SPAWN_WAIT_S)
         return self._pending[name]
 
@@ -171,6 +182,7 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
         first_record = analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
         cold_start_s = time.monotonic() - started
         os.remove(copy)
+        starters: dict[str, Callable[[], PendingLoad]] = {}
         for name, model, config, settings, legacy, deny in (
             ("blocking-read", models.legacy_default, DEADLINE_CONFIG, None, True, False),
             ("blocked-scoring", models.blocking, SCORING_CONFIG, models.settings, True, False),
@@ -185,11 +197,13 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
             ("no-writable-cache", models.primary.path, AnalysisConfig(), None, False, True),
             ("legacy-default", models.legacy_default, AnalysisConfig(), None, True, False),
         ):
-            with observed_spawns(watch, quiet_dir, deny_writes=deny):
-                background[name] = start_load(model, config, settings, legacy=legacy)
+            starters[name] = partial(
+                _observed_load, watch, quiet_dir, deny, model, config, settings, legacy
+            )
         for name, threads in (("one-thread", 1), ("four-threads", 4), ("two-threads", 2)):
-            config = AnalysisConfig(max_threads=threads)
-            background[name] = start_load(models.primary.path, config)
+            starters[name] = partial(
+                start_load, models.primary.path, AnalysisConfig(max_threads=threads)
+            )
         yield Served(
             analyzer,
             pending.worker_pid,
@@ -200,8 +214,22 @@ def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator
             caller,
             caller_payloads_at_load,
             worker_payloads_at_ready,
+            starters,
             background,
         )
+
+
+def _observed_load(
+    watch: WorkerWatch,
+    quiet_dir: Path,
+    deny_writes: bool,
+    model: Path,
+    config: AnalysisConfig,
+    settings: AppConfig | None,
+    legacy: bool,
+) -> PendingLoad:
+    with observed_spawns(watch, quiet_dir, deny_writes=deny_writes):
+        return start_load(model, config, settings, legacy=legacy)
 
 
 def _close_all(

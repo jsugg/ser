@@ -59,6 +59,13 @@ type Analyze = Callable[[UtteranceAnalyzer, Path], UtteranceRecord]
 type Audio = tuple[float | None, int | None]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _deadline_workers(served: Served) -> None:
+    """The deadline cases' workers load while this module's other tests run, so that a
+    freshly started worker's first call does not decide a two-second deadline."""
+    served.prepare("blocking-read", "blocked-scoring")
+
+
 def _array(samples: np.ndarray) -> Analyze:
     return lambda analyzer, _: analyzer.analyze(samples.astype(np.float32), sample_rate_hz=16_000)
 

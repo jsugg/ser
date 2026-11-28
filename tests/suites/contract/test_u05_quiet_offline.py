@@ -97,6 +97,8 @@ def test_analysis_prints_writes_and_connects_nothing(
 
 
 def test_the_worker_has_written_nothing_to_its_output_since_it_was_spawned(served: Served) -> None:
+    for name in (*_OBSERVED_FROM_START, "no-writable-cache"):
+        served.load_of(name)
     assert served.watch.tap.read_text(encoding="utf-8") == ""
 
 
