@@ -281,7 +281,7 @@ The group is `ser bench`, handled by `cli.run_bench_command(argv, stdout=, stder
 
 ```text
 usage: ser bench audit --bundle DIR
-       ser bench run --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR
+       ser bench run --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] [--attempt ID] --out DIR
        ser bench replay --bundle DIR --run DIR --out DIR
        ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common} --run-log COMMIT:PATH --out DIR
        ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR
@@ -663,7 +663,7 @@ computed, a selection plan (`ser.bench.selection-plan/v1`) is committed."
 | part of the rule | the harness establishes, by a named check | the harness cannot establish |
 |---|---|---|
 | the plan freezes the comparator and the cohort | the plan's bytes are the blob `P:p` (`plan_uncommitted`); every admitted run observed what those bytes name (`plan_mismatch`) | |
-| the plan exists before any score | for every run of the cohort that has a line in the run log: the commit that added the line descends from `P` (`late_designation`); a run without a line is not admitted (`run_not_logged`); no line was removed or changed in the log's history (`run_log_invalid`) | that nobody computed a score of the cohort without logging it, logged it only after `P`, or logged it on history the log reference does not reach |
+| the plan exists before any score | for every run of the cohort that has a line in the run log: the commit that added the line descends from `P` (`late_designation`); a run is admitted only with a log line at `H` for the attempt id and identity declared in its verified replay files, an id no other submitted run declares (`run_not_logged`); no line was removed or changed in the log's history (`run_log_invalid`) | that nobody computed a score of the cohort without logging it, under another attempt's id, logged it only after `P`, or logged it on history the log reference does not reach |
 
 No check a harness runs on files it is handed proves that nobody computed a score off the record: a run directory,
 its `replay.json` and its report can all be written again after the fact (D7, evasion 2 of the fourth review). What
@@ -689,13 +689,30 @@ scores. In order:
 5. **Designation.** The author pushes the results branch and a tag that points at `P` (for example
    `bench-plan/<bundle id>/<name>`) to the shared remote. `P` designates the plan. A designation is never moved: a
    changed plan is a new commit and a new designation, and runs made under the old one stay bound to it.
-6. **Logging a run.** Before every scoring run of any kind (descriptive or under a plan, of a candidate, of the
-   comparator, of any model on any bundle), the person starting it appends the run's one line to the run log on the
-   results branch, commits that change alone, pushes the branch, and only then starts the run. The line is
-   `runlog.RunLogLine`, schema `ser.bench.run-log/v1`: the bundle id and manifest SHA-256, the model's and the
-   comparator's artifact SHA-256, the SER commit and clean-tree flag the run scores at, and the designation
-   `{commit, path}` it runs under, or `null`. Nothing else: no path, host, user, date or score.
-7. **Run.** Each run of the cohort is `ser bench run … --selection-plan P:p` from a checkout at `S`.
+6. **Logging an attempt.** Every scoring attempt of any kind (descriptive or under a plan, of a candidate, of the
+   comparator, of any model on any bundle) is logged by the person starting it, before it starts. A retry is a new
+   attempt. In order:
+   1. Draw the attempt id: 32 lowercase hexadecimal digits from a cryptographic random source
+      (`python -c "import secrets; print(secrets.token_hex(16))"`). A retry of the same model on the same bundle at
+      the same revision draws a new id, and two attempts started at the same moment draw independent ones, so their
+      ids differ.
+   2. Append the attempt's one line, with that id as `attempt`, to the run log at the tip of the results branch, and
+      commit that change alone.
+   3. Push the branch. If the push is refused because another attempt was logged first, fetch, append the same line
+      to the log of the new tip, commit and push again. Two appends are never merged: a merge's log cannot extend
+      both parents' logs (`run_log_invalid`).
+   4. Once the push has succeeded, start the run with `--attempt <id>`. The run records the id as `replay.json`'s
+      `attempt`, which the report, and every comparison and selection that reads the run, bind by `replay.json`'s
+      SHA-256.
+   5. The run's own line is the line of the log equal to `runlog.line_of_run` of its verified `replay.json` and
+      cards, `attempt` included. No other line of the log has that id (`run_log_invalid`), and no other run given
+      to the same `compare` or `select` declares it (`run_not_logged`). A run made without `--attempt` has `attempt`
+      null and no line (`run_not_logged`).
+
+   The line is `runlog.RunLogLine`, schema `ser.bench.run-log/v1`: the attempt id, the bundle id and manifest
+   SHA-256, the model's and the comparator's artifact SHA-256, the SER commit and clean-tree flag the run scores at,
+   and the designation `{commit, path}` it runs under, or `null`. Nothing else: no path, host, user, date or score.
+7. **Run.** Each run of the cohort is `ser bench run … --selection-plan P:p --attempt <id>` from a checkout at `S`.
    `designation.read_designated_plan` reads the plan's bytes from the object `P:p`, never from a working tree or a
    file, and requires the run's `code.commit` to be set, its tree clean, and `code.commit` a proper ancestor of `P`
    (`plan_uncommitted`). `check_plan_against_run` then requires `comparator.code_revision == code.commit` and the
@@ -706,8 +723,8 @@ scores. In order:
    ancestor of `P` (`plan_uncommitted`); then the run's identity, rebuilt from its bound files, passes
    `check_plan_against_run` (`plan_mismatch`, D7).
 9. **Compare.** `ser bench compare … --run-log H:bench/run-log.jsonl`, `H` a commit of the published results
-   branch: the log checks of step 10, then for each run step 8's checks and its line in the log
-   (`run_not_logged`). A comparison of a run whose cohort is late is still written, as every comparison is
+   branch: the log checks of step 10, then for each run step 8's checks and a log line at `H` for the attempt id
+   and identity declared in its verified replay files, an id the other run does not declare (`run_not_logged`). A comparison of a run whose cohort is late is still written, as every comparison is
    descriptive, and each of its dataset and language entries carries the flag `late_designation`.
 10. **Select.** `ser bench select --plan P:p --run-log H:bench/run-log.jsonl`, against these objects only:
     - the plan: the blob `P:p` (`plan_uncommitted`);
@@ -717,8 +734,8 @@ scores. In order:
       that path in each (`runlog.read_run_log`, `run_log_invalid`);
     - the order: every commit that added a line of the cohort has `P` as a proper ancestor (`runlog.is_late`,
       `late_designation`);
-    - each run: step 8's checks, then `runlog.line_of_run`, built from its verified `replay.json` and cards, is a
-      line of the log at `H` (`run_not_logged`).
+    - each run: step 8's checks, then a log line at `H` for the attempt id and identity declared in its verified
+      replay files (`runlog.line_of_run`), an id no other submitted run declares (`run_not_logged`).
 
     `selection.json` records `plan_commit`, `plan_path`, `plan_sha256`, `run_log_commit` (`H`) and `run_log_path`.
 
@@ -727,7 +744,8 @@ scores. In order:
 - *Line form.* Each line is the UTF-8 bytes of
   `json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF, as protocol 5.5
   defines its ledger lines. Unlike a ledger, the lines are in the order they were appended. The file is empty or a
-  sequence of such lines; a line that does not re-serialise to its own bytes is `run_log_invalid`.
+  sequence of such lines; a line that does not re-serialise to its own bytes, or that has the `attempt` of another
+  line, is `run_log_invalid`.
 - *Append-only, as a reviewer checks it.* For every commit `C` that `H` reaches and every parent `C′` of `C`, the
   log at `C′` is a byte prefix of the log at `C`; a commit whose tree has no file at the path holds the empty log.
   So no line is removed or changed between any commit and its descendants. A reviewer checks the same with
@@ -752,7 +770,10 @@ Objects are content-addressed, so any clone that holds `P` and `H` gives the sam
 - each admitted run observed the plan's comparator, candidate and cohort (`decision.check_plan_against_run`,
   `plan_mismatch`), and a selection admits only runs whose files name `P:p` (`plan_mismatch`). Files naming `P`
   were written after `P` existed; they do not show that the observations in them were made after `P`;
-- a run is admitted to a selection or a comparison only with its line in the log at `H` (`run_not_logged`);
+- Selection and comparison require a log line at `H` for the attempt identifier and identity declared in each run's
+  verified replay files (`run_not_logged`). Starting and logging every attempt before scoring is the author's duty;
+- no two runs given to one selection or comparison declare the same attempt id (`run_not_logged`), and no two lines
+  of the log at `H` have the same one (`run_log_invalid`);
 - the log at `H` has lost or changed no line in the history `H` reaches (`runlog.read_run_log`,
   `run_log_invalid`);
 - every logged run of the cohort, descriptive runs included, was logged in a commit that descends from `P`
@@ -762,8 +783,8 @@ Objects are content-addressed, so any clone that holds `P` and `H` gives the sam
 
 - not to compute any score of the cohort, `fast@16k` included, before `P` other than through a logged run, and not
   to compute one off the record at all;
-- to log every scoring run, and to commit and push its line before the run starts: a run scored first and logged
-  after `P` looks like a run made after `P`;
+- to log every scoring attempt under an id drawn for it alone, and to commit and push its line before the run
+  starts: a run scored first and logged after `P` looks like a run made after `P`;
 - to log on the published results branch only, and to give `select` and `compare` a commit `H` of that branch as
   published;
 - never to rewrite the results branch. A rewritten history that nobody else holds a copy of defeats the log: the
@@ -790,7 +811,10 @@ before `P` and a descriptive run of the cohort after it),
 `test_select.py::test_a_designation_after_logged_descriptive_runs_is_late`,
 `test_select.py::test_descriptive_runs_rebound_to_the_designation_are_refused`,
 `test_select.py::test_a_run_without_a_log_line_is_not_admitted`,
-`test_select.py::test_a_log_whose_history_lost_or_changed_a_line_is_refused`.
+`test_select.py::test_a_log_whose_history_lost_or_changed_a_line_is_refused`,
+`test_select.py::test_an_unlogged_retry_is_not_admitted_until_it_is_logged` (a new attempt of a logged run's model,
+bundle, revision and plan),
+`test_select.py::test_two_runs_claiming_one_log_line_are_refused` (a second run under the first one's attempt id).
 
 ## Open questions
 

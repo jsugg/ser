@@ -18,7 +18,8 @@ from ser._internal.bench.run import RunRequest, run_benchmark
 USAGE_TEXT = (
     "usage: ser bench audit --bundle DIR\n"
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
-    " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
+    " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE]"
+    " [--attempt ID] --out DIR\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
@@ -107,6 +108,7 @@ def test_the_usage_text_is_pinned() -> None:
             "--out",
             "o",
         ),
+        ("run", "--bundle", "b", "--model", "m", "--attempt", "3F9C1E2A", "--out", "o"),
     ],
     ids=[
         "unknown-flag",
@@ -118,6 +120,7 @@ def test_the_usage_text_is_pinned() -> None:
         "empty",
         "plan-file-not-a-reference",
         "plan-ref-name-not-a-commit",
+        "attempt-not-32-hex-digits",
     ],
 )
 def test_a_usage_error_prints_the_usage_then_one_error_line(argv: tuple[str, ...]) -> None:
@@ -192,6 +195,7 @@ def _full_run(tmp_path: Path, name: str, bundle: synth.WrittenBundle) -> Path:
             out=out,
             selection_plan=None,
             own_recordings=None,
+            attempt=_runs.new_attempt(),
         ),
         observer_factory=_runs.RecordingFactory(),
         code_version_provider=lambda: _runs.CODE,

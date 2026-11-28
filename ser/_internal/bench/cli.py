@@ -17,7 +17,8 @@ from ser._internal.bench.errors import NOT_IMPLEMENTED
 USAGE: Final = (
     "usage: ser bench audit --bundle DIR\n"
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
-    " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
+    " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE]"
+    " [--attempt ID] --out DIR\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
@@ -34,7 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     to ``BenchUsageError`` and handles ``--help`` itself. A flag given twice (other
     than ``--run`` of ``select``), an unknown flag, a missing required flag or a stray
     argument is a usage error, and so is a ``COMMIT:PATH`` (``--selection-plan``,
-    ``--plan``, ``--run-log``) that ``designation.parse_plan_ref`` refuses.
+    ``--plan``, ``--run-log``) that ``designation.parse_plan_ref`` refuses, or an
+    ``--attempt`` other than 32 lowercase hexadecimal digits.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

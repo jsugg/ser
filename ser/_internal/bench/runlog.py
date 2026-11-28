@@ -1,11 +1,11 @@
 """The run log of ADR 0003, decision 10: the order of scoring runs on the record.
 
-The log is a JSON Lines file kept in Git, one line per scoring run, appended and
-committed before the run scores. A log reference is ``<commit>:<path>``, parsed like a
+The log is a JSON Lines file kept in Git, one line per scoring attempt, appended and
+committed before the attempt starts. A log reference is ``<commit>:<path>``, parsed like a
 plan reference (``designation.parse_plan_ref``): the log as that commit holds it. The
 harness reads it from Git objects only. It can check that no line was removed or changed
 in the history it reads, and whether the commit that added a line descends from a
-designation. It cannot see a run nobody logged.
+designation. It cannot see an attempt nobody logged.
 """
 
 from __future__ import annotations
@@ -30,8 +30,12 @@ class LoggedCode(TypedDict):
 
 
 class RunLogLine(TypedDict):
-    """One line of ``ser.bench.run-log/v1``: what one run scores, and under which plan."""
+    """One line of ``ser.bench.run-log/v1``: what one attempt scores, and under which plan."""
 
+    attempt: str
+    """32 lowercase hexadecimal digits drawn from a cryptographic random source when the
+    attempt starts and passed to the run as ``--attempt``, which records it as
+    ``replay.json``'s ``attempt``. No two lines of a log have the same one."""
     bundle: LoggedBundle
     code: LoggedCode
     """The SER revision the run observes and scores at."""
@@ -43,10 +47,11 @@ class RunLogLine(TypedDict):
 
 def line_of_run(
     replay: ReplayManifest, model: LoadedModelCard, comparator: LoadedModelCard
-) -> RunLogLine:
+) -> RunLogLine | None:
     """The line a run must have in the log, built from its verified ``replay.json`` and
-    cards: ``bundle.id`` and ``bundle.manifest_sha256``, ``observation_code.commit``
-    and ``clean_tree``, each card's ``artifact.sha256``, and ``selection_plan``."""
+    cards: ``attempt``, ``bundle.id`` and ``bundle.manifest_sha256``,
+    ``observation_code.commit`` and ``clean_tree``, each card's ``artifact.sha256``,
+    and ``selection_plan``; ``None`` when ``attempt`` is null, a run that has no line."""
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
@@ -56,7 +61,8 @@ def read_run_log(repository: GitRepository, ref: PlanRef) -> tuple[RunLogLine, .
     1. ``repository.blob(ref.commit, ref.path)`` is not ``None``;
     2. the blob is empty or a sequence of LF-terminated lines, each strict JSON
        (``canonical_json.loads_strict``), valid against ``ser.bench.run-log/v1`` and
-       equal to its own ``canonical_json.dumps_line``;
+       equal to its own ``canonical_json.dumps_line``, and no two lines have the same
+       ``attempt``;
     3. append-only: for every commit ``C`` of ``repository.history(ref.commit)`` and
        every parent ``C'`` of ``C``, the log at ``C'`` is a byte prefix of the log at
        ``C``. The log at a commit is the blob at ``ref.path`` in its tree, or empty

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -138,12 +139,24 @@ class PlanRepository:
         return PlanRef(git(self.root, "rev-parse", "HEAD"), LOG_PATH)
 
 
+def new_attempt() -> str:
+    """A fresh attempt id, drawn as decision 10 says."""
+    return secrets.token_hex(16)
+
+
 def log_line(
-    bundle: synth.WrittenBundle, model: Path, comparator: Path, commit: str, plan: PlanRef | None
+    bundle: synth.WrittenBundle,
+    model: Path,
+    comparator: Path,
+    commit: str,
+    plan: PlanRef | None,
+    attempt: str,
 ) -> dict[str, Any]:
-    """The run log line of decision 10 for a run of the cards ``model`` and ``comparator``
-    on ``bundle`` at clean ``commit`` under ``plan``, written before the run."""
+    """The run log line of decision 10 for the attempt ``attempt`` of the cards ``model``
+    and ``comparator`` on ``bundle`` at clean ``commit`` under ``plan``, written before
+    the run."""
     return {
+        "attempt": attempt,
         "bundle": {"id": bundle.manifest["bundle_id"], "manifest_sha256": bundle.manifest_sha256},
         "code": {"clean_tree": True, "commit": commit},
         "comparator_artifact_sha256": json.loads(comparator.read_bytes())["artifact"]["sha256"],
@@ -161,6 +174,7 @@ def run_log_line(run_dir: Path) -> dict[str, Any]:
     }
     code = replay["observation_code"]
     return {
+        "attempt": replay["attempt"],
         "bundle": {k: replay["bundle"][k] for k in ("id", "manifest_sha256")},
         "code": {"clean_tree": code["clean_tree"], "commit": code["commit"]},
         "comparator_artifact_sha256": artifact["comparator"],
@@ -449,8 +463,10 @@ def write_run_dir(
     model_labels: Sequence[str] = synth.SYNTH_LABELS,
     model_label_set_id: str = "synth-4-v1",
     inventories: bool = False,
+    attempt: str | None = None,
 ) -> None:
-    """An archived run as ``ser bench run`` would leave it, minus its report files.
+    """An archived run as ``ser bench run`` would leave it, minus its report files, made
+    as ``attempt`` (default: a fresh one).
 
     With ``inventories`` both cards bind an inventory under its original name, while the
     run keeps the copy as ``inputs/<role>-inventory.jsonl`` (decision 7).
@@ -511,7 +527,9 @@ def write_run_dir(
             synth.dumps_line(scripted_row(r.dataset, r.sample_id, key, card["label_set"]["labels"]))
             for r in rows
         )
-    files["replay.json"] = replay_manifest(bundle, files, roles)
+    files["replay.json"] = replay_manifest(
+        bundle, files, roles, new_attempt() if attempt is None else attempt
+    )
     for name, data in files.items():
         path = run_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -519,12 +537,13 @@ def write_run_dir(
 
 
 def replay_manifest(
-    bundle: synth.WrittenBundle, files: Mapping[str, bytes], roles: Mapping[str, str]
+    bundle: synth.WrittenBundle, files: Mapping[str, bytes], roles: Mapping[str, str], attempt: str
 ) -> bytes:
     """``replay.json`` binding ``files`` (every name but ``replay.json`` and reports)."""
     manifest = bundle.manifest
     bound = {n: d for n, d in files.items() if n not in ("replay.json", "report.json", "report.md")}
     replay = {
+        "attempt": attempt,
         "bootstrap_resamples": 10000,
         "bundle": {
             "dataset_cards": {d["id"]: d["card_sha256"] for d in manifest["datasets"]},

@@ -105,7 +105,8 @@ def compare_runs(
     Refuses an existing ``out`` or ``out.incomplete`` before reading anything, and
     leaves nothing on failure. Then ``runlog.read_run_log(repository, run_log)``
     (``run_log_invalid``). Each run then passes ``replay_run``'s checks 2 to 8, its
-    ``runlog.line_of_run`` is a line of the log (``run_not_logged``), and its
+    ``runlog.line_of_run`` is a line of the log and the other run's ``attempt`` is not
+    its own (``run_not_logged``), and its
     ``report.json`` must equal, byte for byte, the report regenerated from its archives
     (``run_invalid``); the comparison reads the regenerated values only. When a run has
     a plan and ``runlog.is_late`` holds for it, every dataset and language entry
@@ -145,8 +146,8 @@ def select_candidates(
     the designation); then for each run: ``replay_run``'s checks 2 to 8, so the
     observation identities of the model and of ``fast@16k`` in the bound archive
     headers are the plan's (check 7) and the native archive's revision is checked on its
-    own (check 6); its ``runlog.line_of_run`` is a line of the log
-    (``run_not_logged``); its ``report.json`` equals, byte for byte, the report
+    own (check 6); its ``runlog.line_of_run`` is a line of the log and no other run of
+    ``runs`` has its ``attempt`` (``run_not_logged``); its ``report.json`` equals, byte for byte, the report
     regenerated from its archives (``run_invalid``); finally every plan candidate has
     exactly one run. Eligibility, acceptance and the contrasts come from the regenerated
     reports and archives only. Nothing is left on failure.

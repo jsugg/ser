@@ -3,6 +3,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "attempt": {
+      "pattern": "^[0-9a-f]{32}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "bootstrap_resamples": {
       "const": 10000
     },
@@ -260,7 +267,8 @@
     "split_seed",
     "bootstrap_resamples",
     "scoring_code_sha256",
-    "selection_plan"
+    "selection_plan",
+    "attempt"
   ],
   "title": "Replay manifest of a run (replay.json)",
   "type": "object"

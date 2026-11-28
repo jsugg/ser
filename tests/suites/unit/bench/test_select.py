@@ -15,7 +15,7 @@ from tests.suites.unit.bench._pending import PENDING
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import BenchError, PlanError, RunIntegrityError
 from ser._internal.bench.provenance import load_model_card
-from ser._internal.bench.replay import replay_run, select_candidates
+from ser._internal.bench.replay import compare_runs, replay_run, select_candidates
 from ser._internal.bench.run import RunRequest, run_benchmark
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
@@ -48,7 +48,9 @@ class Cohort:
     descriptive: dict[str, Path]
 
 
-def _run_candidate(cohort: Cohort, model_id: str, plan: PlanRef | None, out: Path) -> Path:
+def _run_candidate(
+    cohort: Cohort, model_id: str, plan: PlanRef | None, out: Path, attempt: str
+) -> Path:
     truth = {r.sample_id: r.label for r in cohort.written.rows if r.label is not None}
     run_benchmark(
         RunRequest(
@@ -58,6 +60,7 @@ def _run_candidate(cohort: Cohort, model_id: str, plan: PlanRef | None, out: Pat
             out=out,
             selection_plan=plan,
             own_recordings=cohort.own,
+            attempt=attempt,
         ),
         observer_factory=_runs.RecordingFactory(respond=_runs.perfect(truth)),
         code_version_provider=cohort.repo.code,
@@ -85,8 +88,14 @@ def _select(
 
 
 def _line(cohort: Cohort, model_id: str, plan: PlanRef | None) -> dict[str, Any]:
+    """The line of a new attempt of ``model_id``."""
     return _runs.log_line(
-        cohort.written, cohort.cards[model_id], cohort.comparator, cohort.repo.scoring, plan
+        cohort.written,
+        cohort.cards[model_id],
+        cohort.comparator,
+        cohort.repo.scoring,
+        plan,
+        _runs.new_attempt(),
     )
 
 
@@ -206,18 +215,20 @@ def _setup(
     base = repo.commit_log([other], parent=repo.scoring, message="a run on another bundle")
     sha_of = {model_id: loaded[model_id].card["artifact"]["sha256"] for model_id in cards}
     if descriptive:
-        lines = [_line(cohort, model_id, None) for model_id in CANDIDATES]
-        base = repo.commit_log(lines, parent=base.commit, message="descriptive runs")
-        for model_id in CANDIDATES:
+        early = {model_id: _line(cohort, model_id, None) for model_id in CANDIDATES}
+        base = repo.commit_log(list(early.values()), parent=base.commit, message="descriptive")
+        for model_id, line in early.items():
             out = tmp_path / "descriptive" / model_id
-            cohort.descriptive[sha_of[model_id]] = _run_candidate(cohort, model_id, None, out)
+            run = _run_candidate(cohort, model_id, None, out, line["attempt"])
+            cohort.descriptive[sha_of[model_id]] = run
     ref = repo.commit_plan(plan_bytes, parent=base.commit)
     cohort = replace(cohort, plan=ref)
-    lines = [_line(cohort, model_id, ref) for model_id in logged]
+    planned = {model_id: _line(cohort, model_id, ref) for model_id in CANDIDATES}
+    lines = [planned[model_id] for model_id in logged]
     cohort = replace(cohort, log=repo.commit_log(lines, parent=ref.commit, message="planned runs"))
-    for model_id in CANDIDATES:
+    for model_id, line in planned.items():
         out = tmp_path / "runs" / model_id
-        cohort.runs[sha_of[model_id]] = _run_candidate(cohort, model_id, ref, out)
+        cohort.runs[sha_of[model_id]] = _run_candidate(cohort, model_id, ref, out, line["attempt"])
     return cohort
 
 
@@ -345,7 +356,7 @@ def test_a_run_made_under_another_designation_is_refused(tmp_path: Path) -> None
     later = cohort.repo.commit_plan(cohort.plan_bytes, message="the same plan, committed again")
     assert later.commit != cohort.plan.commit
     model_b = next(m for m, c in cohort.cards.items() if cohort.runs[b].name == m)
-    rerun = _run_candidate(cohort, model_b, later, tmp_path / "rerun")
+    rerun = _run_candidate(cohort, model_b, later, tmp_path / "rerun", _runs.new_attempt())
     with pytest.raises(PlanError) as caught:
         _select(cohort, [cohort.runs[a], rerun], tmp_path / "sel", plan=later)
     assert caught.value.code == "plan_mismatch"
@@ -426,12 +437,14 @@ def test_descriptive_runs_rebound_to_the_designation_are_refused(
 ) -> None:
     """Evasion 2: the runs made before the plan, rebound to it with every file
     regenerated and no prediction changed; ``logged-again`` also logs them anew under the
-    plan, after it."""
+    plan, after it, as new attempts."""
     cohort = _setup(tmp_path, descriptive=True)
     for run in cohort.descriptive.values():
         predictions = {n: (run / n).read_bytes() for n in _runs.CONFIGURATION_FILES.values()}
         (run / "inputs/selection-plan.json").write_bytes(cohort.plan_bytes)
-        _runs.rebind(run, selection_plan={"commit": cohort.plan.commit, "path": cohort.plan.path})
+        designation = {"commit": cohort.plan.commit, "path": cohort.plan.path}
+        fresh = {"attempt": _runs.new_attempt()} if relogged else {}
+        _runs.rebind(run, selection_plan=designation, **fresh)
         _regenerated(cohort, run, tmp_path / f"regenerated-{run.name}")
         assert {n: (run / n).read_bytes() for n in predictions} == predictions
     a, b = sorted(cohort.descriptive)
@@ -464,7 +477,7 @@ def test_a_log_whose_history_lost_or_changed_a_line_is_refused(tmp_path: Path, c
     cohort = _setup(tmp_path, descriptive=True)
     held = _runs.git(cohort.repo.root, "show", f"{cohort.log.commit}:{cohort.log.path}")
     lines = [json.loads(line) for line in held.splitlines()]
-    early = [_line(cohort, model_id, None) for model_id in CANDIDATES]
+    early = [_runs.run_log_line(run) for run in cohort.descriptive.values()]
     assert all(line in lines for line in early)
     designation = {"commit": cohort.plan.commit, "path": cohort.plan.path}
     if change == "removed":
@@ -479,3 +492,56 @@ def test_a_log_whose_history_lost_or_changed_a_line_is_refused(tmp_path: Path, c
         _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel", run_log=log)
     assert caught.value.code == "run_log_invalid"
     assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_an_unlogged_retry_is_not_admitted_until_it_is_logged(tmp_path: Path) -> None:
+    """A retry of a candidate on the same bundle at the same revision under the same plan
+    as its logged first attempt, made as a new attempt: refused until its id is logged."""
+    cohort = _setup(tmp_path)
+    a, b = sorted(cohort.runs)
+    first = cohort.runs[a]
+    retry = _run_candidate(cohort, first.name, cohort.plan, tmp_path / "retry", _runs.new_attempt())
+    line = _runs.run_log_line(retry)
+    assert {**line, "attempt": _runs.run_log_line(first)["attempt"]} == _runs.run_log_line(first)
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [retry, cohort.runs[b]], tmp_path / "unlogged")
+    assert caught.value.code == "run_not_logged"
+    assert not (tmp_path / "unlogged").exists()
+    log = cohort.repo.commit_log([line], parent=cohort.log.commit, message="the retry")
+    _select(cohort, [retry, cohort.runs[b]], tmp_path / "logged", run_log=log)
+    selection = json.loads((tmp_path / "logged" / "selection.json").read_bytes())
+    bound = {f["name"]: f["sha256"] for f in selection["files"]}
+    assert bound[f"{a}/replay.json"] == synth.sha256_hex((retry / "replay.json").read_bytes())
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("times", "code"),
+    [(1, "run_not_logged"), (2, "run_log_invalid")],
+    ids=["logged-once", "logged-twice"],
+)
+def test_two_runs_claiming_one_log_line_are_refused(tmp_path: Path, times: int, code: str) -> None:
+    """A second attempt made under the first one's id: the log holds its line once, so
+    neither run shows which attempt it is, or twice, so the log is not one of attempts."""
+    cohort = _setup(tmp_path)
+    a, _ = sorted(cohort.runs)
+    first = cohort.runs[a]
+    line = _runs.run_log_line(first)
+    second = _run_candidate(cohort, first.name, cohort.plan, tmp_path / "second", line["attempt"])
+    assert _runs.run_log_line(second) == line
+    log = cohort.log
+    if times == 2:
+        log = cohort.repo.commit_log([line], parent=log.commit, message="the line again")
+    with pytest.raises(PlanError) as caught:
+        compare_runs(
+            cohort.written.root,
+            first,
+            second,
+            "reference",
+            tmp_path / "cmp",
+            run_log=log,
+            repository=cohort.repo.repository,
+        )
+    assert caught.value.code == code
+    assert not (tmp_path / "cmp").exists()

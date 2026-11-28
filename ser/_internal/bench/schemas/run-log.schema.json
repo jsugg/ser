@@ -3,6 +3,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "attempt": {
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
     "bundle": {
       "additionalProperties": false,
       "properties": {
@@ -73,12 +77,13 @@
     }
   },
   "required": [
+    "attempt",
     "bundle",
     "code",
     "model_artifact_sha256",
     "comparator_artifact_sha256",
     "selection_plan"
   ],
-  "title": "Run log line: one scoring run, logged before it scores",
+  "title": "Run log line: one scoring attempt, logged before it starts",
   "type": "object"
 }

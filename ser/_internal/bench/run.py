@@ -34,6 +34,9 @@ class RunRequest:
     own_recordings: Path | None
     native_archive: Path | None = None
     """``--native-archive``: the ``fast@native`` archive of the protocol 9 fallback."""
+    attempt: str | None = None
+    """``--attempt``: the 32 lowercase hexadecimal digits of the attempt's log line
+    (decision 10), recorded as ``replay.json``'s ``attempt``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,10 +164,10 @@ def run_benchmark(
         the step-3 float32 samples at the verified rate, unless the fallback archive
         replaces it (configuration flag ``confounded_code_revision``).
     13. Write the archives and ``inputs/`` copies into ``out.incomplete`` (the plan as
-        the bytes read in step 5, and ``replay.json`` ``selection_plan`` the plan
-        reference), score them with the code ``replay_run`` uses, write
-        ``replay.json``, ``report.json`` and ``report.md``, rename ``out.incomplete`` to
-        ``out``.
+        the bytes read in step 5, ``replay.json`` ``selection_plan`` the plan
+        reference and ``attempt`` the request's), score them with the code
+        ``replay_run`` uses, write ``replay.json``, ``report.json`` and ``report.md``,
+        rename ``out.incomplete`` to ``out``.
 
     A fallback archive is accepted only after ``probe_native_rates`` refused a rate,
     and only from ``native_fallback_revision`` (``NATIVE_FALLBACK_REVISION``), the

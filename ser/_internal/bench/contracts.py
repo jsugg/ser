@@ -724,6 +724,8 @@ class ReplayManifest(TypedDict):
     (``environment_mismatch``)."""
     selection_plan: SelectionPlanRef | None
     """The designated plan the run read (decision 10); null without a plan."""
+    attempt: str | None
+    """``--attempt``: the attempt id of the run's log line (decision 10); null without one."""
 
 
 class PlanCandidate(TypedDict):
