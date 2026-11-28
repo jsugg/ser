@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -724,6 +725,86 @@ def test_a_call_number_spelled_otherwise_but_exact_loads(tmp_path: Path, spellin
     bundle = load_bundle(_write(tmp_path, synth.clean_spec(), edit).root)
     config = bundle.manifest["preprocessing"]["call"]["analysis_config"]
     assert config["worker_start_timeout_s"] == 60
+
+
+_VERSION = b'"version": 1\n'
+
+
+def test_a_version_token_that_only_rounds_to_the_pin_is_another_protocol(
+    tmp_path: Path,
+) -> None:
+    edit = _raw_manifest((_VERSION, b'"version": 1.00000000000000001\n'))
+    _expect("protocol_mismatch", _write(tmp_path, synth.clean_spec(), edit).root, "L1")
+
+
+@pytest.mark.parametrize("spelling", [b"1", b"1.0", b"1e0", b"10E-1"])
+def test_an_exact_spelling_of_the_pinned_version_loads(tmp_path: Path, spelling: bytes) -> None:
+    edit = _raw_manifest((_VERSION, b'"version": ' + spelling + b"\n"))
+    bundle = load_bundle(_write(tmp_path, synth.clean_spec(), edit).root)
+    assert bundle.manifest["protocol"]["version"] == 1
+
+
+def _raw_file(name: str, old: bytes, new: bytes) -> Callable[[dict[str, bytes]], None]:
+    """Replaces the first ``old`` of file ``name``'s bytes and rehashes the bundle."""
+
+    def edit(files: dict[str, bytes]) -> None:
+        assert old in files[name]
+        files[name] = files[name].replace(old, new, 1)
+        synth.rehash(files)
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        _raw_manifest(
+            (b'"target_sample_rate_hz": 16000,', b'"target_sample_rate_hz": 16000.0000000000001,')
+        ),
+        _raw_manifest((b'"split_seed": 17\n', b'"split_seed": 17.000000000000001\n')),
+        _raw_file("manifest-rows.jsonl", b'"start":8000}', b'"start":8000.0000000000000001}'),
+        _raw_file("manifest-rows.jsonl", b'"start":8000}', b'"start":8e-99999999999}'),
+        _raw_file(
+            "manifest-rows.jsonl",
+            b'"native_sample_rate_hz":16000,',
+            b'"native_sample_rate_hz":16000.0000000000001,',
+        ),
+        _raw_file("cards/synth-beta.json", b'"row_count": 9,', b'"row_count": 9.0000000000000001,'),
+        _raw_file("cards/synth-beta.json", b"    16000,\n", b"    16000.0000000000001,\n"),
+    ],
+    ids=[
+        "target-rate",
+        "split-seed",
+        "segment",
+        "segment-huge-exponent",
+        "row-native-rate",
+        "card-row-count",
+        "card-native-rates",
+    ],
+)
+def test_a_bundle_number_that_only_rounds_to_its_expected_value_is_refused_at_l2(
+    tmp_path: Path, edit: Callable[[dict[str, bytes]], None]
+) -> None:
+    _expect("bundle_invalid", _write(tmp_path, synth.clean_spec(), edit).root, "L2")
+
+
+def test_a_huge_exponent_in_a_call_number_is_refused_promptly(tmp_path: Path) -> None:
+    edit = _raw_manifest((_WORKER_START, b'"worker_start_timeout_s": 6e-99999999'))
+    root = _write(tmp_path, synth.clean_spec(), edit).root
+    outcome: list[BaseException | object] = []
+
+    def load() -> None:
+        try:
+            outcome.append(load_bundle(root))
+        except BaseException as error:  # noqa: BLE001 - reported to the test thread
+            outcome.append(error)
+
+    loader = threading.Thread(target=load, daemon=True)
+    loader.start()
+    loader.join(timeout=5)
+    assert not loader.is_alive(), "the load computed the exact value of a huge exponent"
+    assert isinstance(outcome[0], BundleError)
+    assert (outcome[0].code, outcome[0].check) == ("bundle_invalid", "L2")
 
 
 def test_a_boolean_protocol_version_is_another_protocol(tmp_path: Path) -> None:

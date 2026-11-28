@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import bisect
 import itertools
-import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -17,7 +16,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, cast
 
-from ser._internal.bench.canonical_json import loads_strict, sha256_hex
+from ser._internal.bench.canonical_json import InexactFloat, loads_strict, sha256_hex
 from ser._internal.bench.contracts import (
     ANALYSIS_CONFIG_INTEGER_RANGES,
     ANALYSIS_CONFIG_POSITIVE,
@@ -176,13 +175,13 @@ def load_bundle(root: Path) -> LoadedBundle:
     """
     files = _read_files(root)
     manifest_value = files.manifest
-    if isinstance(manifest_value, dict) and not json_equal(
-        manifest_value.get("protocol"), _PROTOCOL
-    ):
-        raise BundleError("protocol_mismatch", "L1", "manifest names another protocol document")
+    if isinstance(manifest_value, dict):
+        protocol = manifest_value.get("protocol")
+        if _has_inexact(protocol) or not json_equal(protocol, _PROTOCOL):
+            raise BundleError("protocol_mismatch", "L1", "manifest names another protocol document")
     manifest = cast("BundleManifest", manifest_value)
     _check_schemas(files)
-    _check_call(files.manifest_bytes, manifest)
+    _check_call(manifest)
     rows = cast("tuple[BundleRow, ...]", tuple(files.rows))
     split_ledger = cast("tuple[SplitLedgerEntry, ...]", tuple(files.split_ledger))
     identity_ledger = cast("tuple[IdentityLedgerEntry, ...]", tuple(files.identity_ledger))
@@ -308,7 +307,7 @@ class _Files:
 
 def _json(data: bytes) -> object:
     try:
-        return loads_strict(data)
+        return loads_strict(data, mark_inexact=True)
     except ValueError:
         raise BundleError("bundle_unreadable", "files", "not strict JSON") from None
 
@@ -393,39 +392,43 @@ def _check_schemas(files: _Files) -> None:
     )
     for schema_id, instances in checks:
         for instance in instances:
+            if _has_inexact(instance):
+                raise _invalid("L2", "a number is not exactly the value it reads as")
             try:
                 validate(schema_id, instance)
             except SchemaValidationError as error:
                 raise _invalid("L2", str(error)) from None
 
 
-class _JsonFloat(Fraction):
-    """The exact value of a JSON number written with a fraction part or an exponent."""
+def _has_inexact(value: object) -> bool:
+    """Whether ``value`` holds a number read from a token it does not equal exactly."""
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, InexactFloat):
+            return True
+        if isinstance(item, dict):
+            pending.extend(cast("dict[str, object]", item).values())
+        elif isinstance(item, list):
+            pending.extend(cast("list[object]", item))
+    return False
 
-    __slots__ = ()
 
+def _check_call(manifest: BundleManifest) -> None:
+    """The call rules of L2 on the exact numbers of ``analysis_config``.
 
-def _check_call(manifest_bytes: bytes, manifest: BundleManifest) -> None:
-    """The call rules of L2 on the exact JSON numbers of ``analysis_config``.
-
-    Each number must reach the caller unchanged: a decimal token must be the shortest
-    decimal of the binary64 it reads as, and an integer token of a float setting must
-    be a binary64 exactly. The rules then hold for the exact and the loaded value alike.
+    Every float here equals its token exactly (no ``InexactFloat`` passed L2), so the
+    exact value of a float is that of its ``repr``. An integer for a float setting must
+    be a binary64 exactly. The rules then hold for the token and the loaded value alike.
     """
-    exact = json.loads(manifest_bytes, parse_float=_JsonFloat)
-    config: dict[str, object] = exact["preprocessing"]["call"]["analysis_config"]
-    loaded = cast("dict[str, object]", manifest["preprocessing"]["call"]["analysis_config"])
-    floats = (*ANALYSIS_CONFIG_POSITIVE, "silence_rms_dbfs")
-    for field in floats:
-        _exact_float(field, config[field], loaded[field])
-    timeout_value = exact["preprocessing"]["timeout_seconds"]
-    _exact_float("timeout_seconds", timeout_value, manifest["preprocessing"]["timeout_seconds"])
-    timeout = Fraction(timeout_value)
+    config = cast("dict[str, object]", manifest["preprocessing"]["call"]["analysis_config"])
+    for field in (*ANALYSIS_CONFIG_POSITIVE, "silence_rms_dbfs"):
+        _exact_float(field, config[field])
+    timeout_value: object = manifest["preprocessing"]["timeout_seconds"]
+    timeout = _exact_float("timeout_seconds", timeout_value)
 
     def number(field: str) -> Fraction:
-        value = config[field]
-        assert isinstance(value, int | Fraction)
-        return Fraction(value)
+        return _exact_float(field, config[field])
 
     for field in ANALYSIS_CONFIG_POSITIVE:
         if number(field) <= 0:
@@ -446,17 +449,17 @@ def _check_call(manifest_bytes: bytes, manifest: BundleManifest) -> None:
         raise _invalid("L2", "the native-rate probe is outside the duration bounds")
 
 
-def _exact_float(field: str, exact: object, loaded: object) -> None:
-    """Refuses ``field`` unless its loaded value is a finite binary64 equal to ``exact``."""
-    try:
-        if isinstance(exact, _JsonFloat):
-            same = isinstance(loaded, float) and Fraction(repr(loaded)) == exact
-        else:
-            same = isinstance(exact, int) and Fraction(float(exact)) == exact
-    except (OverflowError, ValueError):
-        same = False
-    if not same:
-        raise _invalid("L2", f"{field} is not a number the analyser gets exactly")
+def _exact_float(field: str, value: object) -> Fraction:
+    """The exact value of ``field``, refused unless the analyser gets it as a binary64."""
+    if isinstance(value, float) and not isinstance(value, InexactFloat):
+        return Fraction(repr(value))
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            if Fraction(float(value)) == value:
+                return Fraction(value)
+        except OverflowError:
+            pass
+    raise _invalid("L2", f"{field} is not a number the analyser gets exactly")
 
 
 def _segment_of(parts: SampleIdParts) -> Segment | None:

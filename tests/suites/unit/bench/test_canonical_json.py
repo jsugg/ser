@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
+from typing import cast
 
 import pytest
 from tests.suites.unit.bench import _toy as toy
 
 from ser._internal.bench.canonical_json import (
+    InexactFloat,
     check_probability_text,
     dumps_document,
     dumps_line,
@@ -143,3 +145,20 @@ def test_strict_json_refuses_a_lone_surrogate(data: bytes) -> None:
 
 def test_strict_json_keeps_a_surrogate_pair_and_non_ascii() -> None:
     assert loads_strict(b'{"\\ud83d\\ude00": "caf\\u00e9 \xc3\xa9"}') == {"\U0001f600": "café é"}
+
+
+def test_a_token_that_only_rounds_to_its_float_is_marked_when_asked() -> None:
+    data = b"[1.00000000000000001, 1.0, 1e0, 10E-1, 0.1, 1e-99999999, 7]"
+    marked = loads_strict(data, mark_inexact=True)
+    assert isinstance(marked, list)
+    assert [type(v) for v in marked] == [
+        InexactFloat,
+        float,
+        float,
+        float,
+        float,
+        InexactFloat,
+        int,
+    ]
+    assert cast(InexactFloat, marked[0]).token == "1.00000000000000001"
+    assert not any(isinstance(v, InexactFloat) for v in cast(list[object], loads_strict(data)))

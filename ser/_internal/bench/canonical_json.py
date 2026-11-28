@@ -17,6 +17,7 @@ import json
 import math
 import re
 from collections.abc import Iterable
+from decimal import Decimal
 from fractions import Fraction
 from typing import Final, cast
 
@@ -113,13 +114,28 @@ def check_probability_text(text: str) -> None:
         raise ValueError("probability is not the canonical repr of a finite double")
 
 
-def loads_strict(data: bytes) -> JsonValue:
+class InexactFloat(float):
+    """A float read from a number token whose exact decimal value it does not have.
+
+    ``token`` is the token as written, for example ``1.00000000000000001`` (read as 1.0).
+    """
+
+    __slots__ = ("token",)
+    token: str
+
+
+def loads_strict(data: bytes, *, mark_inexact: bool = False) -> JsonValue:
     """Parses one UTF-8 JSON text strictly, the only way the harness reads JSON input.
 
     Refused: a BOM, invalid UTF-8, a duplicate key in any object, the constants
     ``NaN``, ``Infinity`` and ``-Infinity``, and a number literal whose float value is
     not finite (such as ``1e999``), and a string or key holding a lone surrogate
     (an escape such as ``\\ud800`` that is not half of a pair), which is not Unicode text.
+
+    With ``mark_inexact``, a token with a fraction or an exponent whose decimal value
+    differs from that of the float's shortest round-trip ``repr`` is read as an
+    ``InexactFloat``, so a caller can refuse a number that only rounds to a value.
+    The test compares two ``Decimal`` values, so no exponent is ever expanded.
 
     Raises:
         ValueError: Any of the above, or malformed JSON.
@@ -136,7 +152,7 @@ def loads_strict(data: bytes) -> JsonValue:
             text,
             object_pairs_hook=_unique_object,
             parse_constant=_refuse_constant,
-            parse_float=_finite_float,
+            parse_float=_marked_float if mark_inexact else _finite_float,
         ),
     )
     _refuse_surrogates(value)
@@ -176,7 +192,17 @@ def _finite_float(text: str) -> float:
     return number
 
 
+def _marked_float(text: str) -> float:
+    number = _finite_float(text)
+    if Decimal(text) == Decimal(repr(number)):
+        return number
+    marked = InexactFloat(number)
+    marked.token = text
+    return marked
+
+
 __all__ = [
+    "InexactFloat",
     "JsonValue",
     "check_probability_text",
     "dumps_document",
