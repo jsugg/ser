@@ -33,6 +33,9 @@ from ser.api import (
 
 PROBABILITY_SUM_TOLERANCE = 1e-6
 INLINE = AnalysisConfig(isolation="inline")
+# Worker limits for tests about neither time nor priority. A busy machine stays well inside
+# them, and at nice 0 other work in the same cgroup does not starve the worker.
+UNHURRIED = AnalysisConfig(timeout_floor_s=120.0, worker_start_timeout_s=120.0, worker_nice=0)
 _ANALYZERS = ExitStack()
 
 

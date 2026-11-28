@@ -7,9 +7,11 @@ deadline only between stages and is not a hard bound.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 
 import numpy as np
@@ -22,17 +24,26 @@ from tests.suites.unit.analysis._contract import (
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 
+import ser._internal.analysis.worker as worker_module
 from ser._internal.analysis.pipeline import analysis_deadline_s
 from ser.api import AnalysisConfig, UtteranceAnalyzer, UtteranceRecord
 
-# The contract allows no overrun; this only absorbs thread scheduling on a real clock.
-_SCHEDULING_SLACK_S = 0.05
+# How long a call may take before the test fails, not how long it should take. Timing to
+# the deadline is pinned with an injected clock in test_worker_gates.py.
+_FAILURE_BOUND_S = 30.0
 
 
-def _timed(call: Callable[[], UtteranceRecord]) -> tuple[UtteranceRecord, float]:
-    start = time.monotonic()
-    record = call()
-    return record, time.monotonic() - start
+def _bounded(call: Callable[[], UtteranceRecord]) -> UtteranceRecord:
+    outcome: Future[UtteranceRecord] = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(call())
+        except BaseException as error:
+            outcome.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return outcome.result(timeout=_FAILURE_BOUND_S)
 
 
 def _analyse(analyzer: UtteranceAnalyzer, samples: NDArray[np.float32]) -> UtteranceRecord:
@@ -42,12 +53,11 @@ def _analyse(analyzer: UtteranceAnalyzer, samples: NDArray[np.float32]) -> Utter
 def _until_settled(
     analyzer: UtteranceAnalyzer, samples: NDArray[np.float32], config: AnalysisConfig
 ) -> list[UtteranceRecord]:
-    """Calls until a status other than ``timeout``; each call must keep its deadline."""
+    """Calls until a status other than ``timeout``."""
     records: list[UtteranceRecord] = []
     give_up = time.monotonic() + config.worker_start_timeout_s + 10.0
     while time.monotonic() < give_up:
-        record, elapsed = _timed(lambda: _analyse(analyzer, samples))
-        assert elapsed <= config.timeout_floor_s + _SCHEDULING_SLACK_S
+        record = _bounded(lambda: _analyse(analyzer, samples))
         records.append(record)
         if record["status"] != "timeout":
             return records
@@ -84,20 +94,41 @@ def test_both_deadline_branches_allow_work_within_them(
 
 @pytest.mark.usefixtures("scripted")
 def test_a_hung_backend_times_out_on_time_and_the_worker_comes_back(
-    tmp_path: Path, spies: Counter[str]
+    tmp_path: Path, spies: Counter[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.5)
+    released = threading.Event()
+    evictions = 0
+    stop = worker_module.AnalysisWorker.stop
+
+    def stop_once_released(self: worker_module.AnalysisWorker, *, graceful: bool) -> None:
+        nonlocal evictions
+        if not graceful:
+            evictions += 1
+        released.wait(2 * _FAILURE_BOUND_S)
+        stop(self, graceful=graceful)
+
+    monkeypatch.setattr(worker_module.AnalysisWorker, "stop", stop_once_released)
+    # Priority is not under test; at nice 19, busy work beside the suite starves the worker.
+    config = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.5, worker_nice=0)
     path = write_artifact(tmp_path / "model.ser", script={"hang_if_duration_at_least_s": 0.9})
     analyzer = load_artifact(path, config)
 
-    hung, elapsed = _timed(lambda: _analyse(analyzer, tone(1.0)))
+    try:
+        hung = _bounded(lambda: _analyse(analyzer, tone(1.0)))
+        # The eviction cannot finish yet, so this call can only end at its own deadline.
+        waiting = _bounded(lambda: _analyse(analyzer, tone(0.5)))
+    finally:
+        released.set()
     recovered = _until_settled(analyzer, tone(0.5), config)
 
     assert hung["status"] == "timeout"
-    assert elapsed <= 1.0 + _SCHEDULING_SLACK_S
+    assert waiting["status"] == "timeout"
     assert_valid_record(hung, analyzer.model_manifest)
     assert recovered[-1]["status"] == "ok"
-    assert spies["start_worker"] == 2
+    # A recovery call may also outlive its deadline on a busy machine; each eviction
+    # restarts the worker once.
+    assert evictions >= 1
+    assert spies["start_worker"] == 1 + evictions
     assert spies["read_model_file"] == 1
 
 

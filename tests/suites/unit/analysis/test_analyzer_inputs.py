@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from tests.suites.unit.analysis._contract import (
     INLINE,
+    UNHURRIED,
     assert_valid_record,
     load_artifact,
     load_baseline,
@@ -59,7 +60,7 @@ def test_samples_and_float_wav_of_the_same_audio_give_the_same_record(
 @pytest.mark.usefixtures("scripted")
 @pytest.mark.parametrize("rate", [8_000, 44_100, 48_000])
 def test_every_input_rate_is_resampled_to_the_same_scores(tmp_path: Path, rate: int) -> None:
-    analyzer = _centroid_model(tmp_path)
+    analyzer = _centroid_model(tmp_path, UNHURRIED)
     reference = analyzer.analyze(sine(900.0, 2.0), sample_rate_hz=CANONICAL_RATE_HZ)
     samples = sine(900.0, 2.0, sample_rate_hz=rate)
     wav = write_wav(tmp_path / "clip.wav", samples, sample_rate_hz=rate)
@@ -232,7 +233,7 @@ def test_malformed_arguments_are_usage_errors(
     tmp_path: Path, fast_model_path: Path, misuse: Misuse
 ) -> None:
     wav = write_wav(tmp_path / "clip.wav", tone(1.0))
-    analyzer = load_baseline(fast_model_path)
+    analyzer = load_baseline(fast_model_path, UNHURRIED)
 
     with pytest.raises(AnalysisUsageError):
         misuse(analyzer, wav)
