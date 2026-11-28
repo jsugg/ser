@@ -234,7 +234,8 @@ def _close_all(
 
 @pytest.fixture(scope="package")
 def inline_analyzers(models: Models) -> Iterator[tuple[UtteranceAnalyzer, UtteranceAnalyzer]]:
-    """In-process analysers of the primary and the other data-only model."""
+    """In-process analysers of the primary and the other data-only model, each past its
+    first analysis, which writes the compile cache (a defect pinned in U5)."""
     inline = AnalysisConfig(isolation="inline")
     with (
         UtteranceAnalyzer.load(
@@ -244,6 +245,8 @@ def inline_analyzers(models: Models) -> Iterator[tuple[UtteranceAnalyzer, Uttera
             profile="fast", model_path=models.other.path, config=inline
         ) as other,
     ):
+        for analyzer in (primary, other):
+            analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
         yield primary, other
 
 

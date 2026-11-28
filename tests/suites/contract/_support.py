@@ -24,7 +24,9 @@ import functools
 import hashlib
 import json
 import os
+import re
 import signal
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -227,6 +229,15 @@ class CallerWrites:
             writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 isinstance(flags, int) and flags & _WRITE_FLAGS
             )
+            if isinstance(path, int) and writing:
+                try:
+                    path = (
+                        os.readlink(f"/proc/self/fd/{path}")
+                        if stat.S_ISREG(os.fstat(path).st_mode)
+                        else None
+                    )
+                except OSError:
+                    path = None
             if writing and isinstance(path, (str, bytes)) and path != os.devnull:
                 targets = (path,)
         elif event in _PATH_EVENTS:
@@ -240,34 +251,71 @@ class CallerWrites:
             self.found.append(Write(time.monotonic_ns(), event, paths))
 
 
+def is_compile_cache_write(write: Write, cache_home: Path) -> bool:
+    """Whether every path of ``write`` is a compile cache file or location; network use
+    is not."""
+    directory = True if write.event in ("os.mkdir", "os.rmdir") else None
+    return bool(write.paths) and all(
+        is_compile_cache_path(path, cache_home, directory=directory) for path in write.paths
+    )
+
+
 def outside_compile_cache(found: Sequence[Write], cache_home: Path) -> list[Write]:
-    """The writes that are not all in a compile cache location, and all network use."""
-    return [
-        w
-        for w in found
-        if not w.paths or not all(is_compile_cache_path(path, cache_home) for path in w.paths)
-    ]
+    """The writes that are not all to a compile cache file, and all network use."""
+    return [w for w in found if not is_compile_cache_write(w, cache_home)]
 
 
-def is_compile_cache_path(path: str, cache_home: Path) -> bool:
-    """Whether ``path`` lies in a compile cache location of SER's numerical dependencies.
+_COMPILED_FILE = re.compile(r".+\.(pyc|nbi|nbc)(\.\d+|\.tmp\.[0-9a-f]+)?")
+_NUMBA_FILE = re.compile(r".+\.(nbi|nbc)(\.tmp\.[0-9a-f]+)?")
 
-    Those are the ``__pycache__`` directories of installed packages other than SER,
-    and the compiler's directory in the user cache, ``$XDG_CACHE_HOME/numba`` (or
-    ``NUMBA_CACHE_DIR`` when set).
-    """
-    target = Path(os.path.abspath(path))
+
+def _numba_roots(cache_home: Path) -> list[Path]:
     roots = [cache_home / "numba"]
     if os.environ.get("NUMBA_CACHE_DIR"):
         roots.append(Path(os.environ["NUMBA_CACHE_DIR"]))
-    if any(target.is_relative_to(root) for root in roots):
-        return True
+    return roots
+
+
+def is_compile_cache_path(path: str, cache_home: Path, *, directory: bool | None = None) -> bool:
+    """Whether ``path`` is a compile cache file of SER's numerical dependencies, in its
+    own location, or one of those locations.
+
+    The files are bytecode (``*.pyc``) and compiled functions (``*.nbi``, ``*.nbc``),
+    with the temporary names they are written under, in the ``__pycache__`` directories
+    of installed packages other than SER; and compiled functions in the compiler's
+    directory in the user cache, ``$XDG_CACHE_HOME/numba`` (or ``NUMBA_CACHE_DIR``). A
+    directory there is allowed: the compiler creates them and opens them to test that
+    they are writable. Any other name, in those locations too, is not a compile cache.
+    ``directory`` says what ``path`` is when it need not exist; by default, what it is now.
+    """
+    target = Path(os.path.abspath(path))
+    if directory is None:
+        directory = target.is_dir()
+    if any(target.is_relative_to(root) for root in _numba_roots(cache_home)):
+        return directory or _NUMBA_FILE.fullmatch(target.name) is not None
     for name in ("purelib", "platlib"):
         site = Path(sysconfig.get_paths()[name])
         if target.is_relative_to(site):
             parts = target.relative_to(site).parts
-            return len(parts) > 1 and parts[0] != "ser" and "__pycache__" in parts[1:]
+            if len(parts) < 2 or parts[0] == "ser":
+                return False
+            if directory:
+                return parts[-1] == "__pycache__"
+            return parts[-2] == "__pycache__" and _COMPILED_FILE.fullmatch(parts[-1]) is not None
     return False
+
+
+def files_not_compile_cache(root: Path, cache_home: Path) -> list[Path]:
+    """Every file under ``root`` that is not a compile cache file.
+
+    The audit hooks see writes made through Python; this sees what native code wrote
+    there too.
+    """
+    return sorted(
+        path
+        for path in root.rglob("*")
+        if not path.is_dir() and not is_compile_cache_path(str(path), cache_home)
+    )
 
 
 def worker_pids() -> set[int]:

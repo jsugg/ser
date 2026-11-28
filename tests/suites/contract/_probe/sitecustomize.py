@@ -70,6 +70,7 @@ def _install(probe_path: str) -> None:
                 try:
                     if not stat.S_ISREG(os.fstat(path).st_mode):
                         return
+                    path = os.readlink(f"/proc/self/fd/{path}")
                 except OSError:
                     return
             writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (

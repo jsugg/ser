@@ -8,10 +8,17 @@ probe that records its file writes and network use (``_probe/sitecustomize.py``)
 from interpreter start.
 
 ADR 0001 (D14, output): at load a worker may write the compile cache of its
-numerical dependencies in their own cache locations; the analyser writes nothing
-else at load, and nothing at all during analysis. An inline analyser does not warm
-up at load, so its first analysis writes that compile cache in the caller: the
-caller's check allows those writes, and a test of a fresh process pins them.
+numerical dependencies, in their own cache locations; the analyser writes nothing
+else at load, and nothing at all during analysis. ``is_compile_cache_path`` says
+which files those are. Two defects against that ruling are strict xfails: an inline
+analyser writes the compile cache during its first analysis, and a worker with no
+writable compile cache does not become ready.
+
+What the observers do not see: a write by native code is not an audit event, so the
+worker's cache directory is walked as well, but native writes elsewhere (``/tmp``,
+the package directories) are not seen; nor are writes through shared memory in
+``/dev/shm``, which the worker uses for IPC, or through a file descriptor that was
+opened before the probe started.
 """
 
 from __future__ import annotations
@@ -27,8 +34,8 @@ import pytest
 from tests.suites.contract._audio import write_wav
 from tests.suites.contract._support import (
     CallerWrites,
+    files_not_compile_cache,
     finish_load,
-    is_compile_cache_path,
     outside_compile_cache,
     probe_environment,
     probe_lines,
@@ -78,7 +85,7 @@ def test_analysis_prints_writes_and_connects_nothing(
     assert statuses == [["ok", "ok", "silent", "unreadable"]] * 2
     assert probe_lines(probe, "LOG", served.worker_pid), "the worker probe recorded nothing"
     assert (caller_output.out, caller_output.err, worker_output) == ("", "", "")
-    assert outside_compile_cache(found, user_cache_home()) == []
+    assert found == []
     assert probe_lines(probe, "VIOLATION", served.worker_pid) == []
     assert sorted(path.name for path in tmp_path.iterdir()) == ["clip.wav", "empty.wav"]
     assert [str(w.message) for w in caught] == []
@@ -109,28 +116,30 @@ def test_a_worker_writes_only_its_compile_cache_before_ready_and_nothing_after(
         found = writes(probe, pid)
         before = [w for w in found if w.ns < ready_ns]
         print(f"U5 worker {pid}: {len(before)} compile cache writes before ready")
-        outside = [
-            w
-            for w in before
-            if not all(is_compile_cache_path(path, served.watch.cache_home) for path in w.paths)
-            or not w.paths
-        ]
-        assert outside == [], pid
+        assert outside_compile_cache(before, served.watch.cache_home) == [], pid
         assert [w for w in found if w.ns >= ready_ns] == [], pid
+    assert files_not_compile_cache(served.watch.cache_home, served.watch.cache_home) == []
 
 
-def test_with_no_writable_compile_cache_a_worker_does_not_become_ready(served: Served) -> None:
-    """Pins what happens today, a defect reported to the analyser's owner: with every
-    compile cache location read-only and no writable fallback, ``load`` fails."""
+class CompileCacheWrittenDuringAnalysis(AssertionError):
+    """The defect pinned below, and only it: the first inline analysis wrote, and wrote
+    nothing but the compile cache."""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AnalysisModelLoadError,
+    reason="defect: with no writable compile cache a worker fails to load",
+)
+def test_with_no_writable_compile_cache_a_worker_becomes_ready(served: Served) -> None:
     load = served.load_of("no-writable-cache")
-    with pytest.raises(AnalysisModelLoadError):
+    try:
         finish_load(load)
-    refused = writes(served.watch.probe.read_text(encoding="utf-8"), load.worker_pid)
-    assert refused, "the worker was refused no write"
-    assert all(
-        w.paths and all(is_compile_cache_path(p, served.watch.cache_home) for p in w.paths)
-        for w in refused
-    )
+    except AnalysisModelLoadError:
+        refused = writes(served.watch.probe.read_text(encoding="utf-8"), load.worker_pid)
+        assert refused, "the worker was refused no write"
+        assert outside_compile_cache(refused, served.watch.cache_home) == []
+        raise
 
 
 _FIRST_INLINE = """
@@ -147,13 +156,15 @@ print(loaded, time.monotonic_ns(), record["status"])
 """
 
 
-def test_a_first_inline_analysis_writes_the_compile_cache_today(
-    models: Models, tmp_path: Path
-) -> None:
-    """Pins what happens today, a defect reported to the analyser's owner: an inline
-    analyser imports the feature stack on its first analysis, not at load, so the
-    compile cache is written during that analysis, and with a cold cache that analysis
-    can outlast its own deadline."""
+@pytest.mark.xfail(
+    strict=True,
+    raises=CompileCacheWrittenDuringAnalysis,
+    reason="defect: an inline analyser writes the compile cache during its first analysis",
+)
+def test_a_first_inline_analysis_writes_nothing(models: Models, tmp_path: Path) -> None:
+    """An inline analyser imports the feature stack on its first analysis, not at load,
+    so today the compile cache is written during that analysis, and with a cold cache
+    that analysis can outlast its own deadline."""
     probe = tmp_path / "probe.txt"
     probe.touch()
     result = subprocess.run(
@@ -167,7 +178,8 @@ def test_a_first_inline_analysis_writes_the_compile_cache_today(
     loaded, analysed, status = result.stdout.split()
     pid = int(probe_lines(probe.read_text(), "START")[0].split()[1])
     during = [w for w in writes(probe.read_text(), pid) if int(loaded) <= w.ns <= int(analysed)]
-    print(f"U5 first inline analysis: {len(during)} compile cache writes")
+    print(f"U5 first inline analysis: {len(during)} writes")
     assert status == "ok"
-    assert during, "the first inline analysis wrote nothing: update ADR 0001 and this test"
     assert outside_compile_cache(during, user_cache_home()) == []
+    if during:
+        raise CompileCacheWrittenDuringAnalysis(f"{len(during)} compile cache writes")
