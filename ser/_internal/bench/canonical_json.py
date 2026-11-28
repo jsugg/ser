@@ -17,7 +17,6 @@ import json
 import math
 import re
 from collections.abc import Iterable
-from decimal import Decimal
 from fractions import Fraction
 from typing import Final, cast
 
@@ -135,7 +134,9 @@ def loads_strict(data: bytes, *, mark_inexact: bool = False) -> JsonValue:
     With ``mark_inexact``, a token with a fraction or an exponent whose decimal value
     differs from that of the float's shortest round-trip ``repr`` is read as an
     ``InexactFloat``, so a caller can refuse a number that only rounds to a value.
-    The test compares two ``Decimal`` values, so no exponent is ever expanded.
+    The test compares the significant digits and decimal exponents of the token and of
+    that ``repr``, so no value is built from the token's exponent. An integer token of
+    more than 4300 digits, and nesting deeper than the interpreter can parse, are refused.
 
     Raises:
         ValueError: Any of the above, or malformed JSON.
@@ -146,15 +147,19 @@ def loads_strict(data: bytes, *, mark_inexact: bool = False) -> JsonValue:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("JSON input is not valid UTF-8") from None
-    value = cast(
-        JsonValue,
-        json.loads(
-            text,
-            object_pairs_hook=_unique_object,
-            parse_constant=_refuse_constant,
-            parse_float=_marked_float if mark_inexact else _finite_float,
-        ),
-    )
+    try:
+        value = cast(
+            JsonValue,
+            json.loads(
+                text,
+                object_pairs_hook=_unique_object,
+                parse_constant=_refuse_constant,
+                parse_float=_marked_float if mark_inexact else _finite_float,
+                parse_int=_integer,
+            ),
+        )
+    except RecursionError:
+        raise ValueError("JSON input is nested too deeply") from None
     _refuse_surrogates(value)
     return value
 
@@ -192,9 +197,44 @@ def _finite_float(text: str) -> float:
     return number
 
 
+def _integer(text: str) -> int:
+    if len(text) - text.startswith("-") > _MAX_INTEGER_DIGITS:
+        raise ValueError("JSON integer has too many digits")
+    return int(text)
+
+
+_NUMBER: Final = re.compile(r"-?([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?)([0-9]+))?")
+_EXPONENT_DIGITS: Final = 20
+"""An exponent with more significant digits than this puts a nonzero token's value far
+outside binary64 whatever its coefficient, which a file within the read budget cannot
+offset."""
+_MAX_INTEGER_DIGITS: Final = 4300
+"""The longest integer token read; longer is refused whatever the interpreter allows."""
+
+
+def _decimal_parts(text: str) -> tuple[str, int] | None | bool:
+    """``(digits, exponent)`` with ``value == ±int(digits) * 10**exponent`` and no
+    trailing zero in ``digits``; ``None`` for a zero; ``False`` for a nonzero value whose
+    exponent is too large to compare. No value is built from the token's exponent."""
+    match = _NUMBER.fullmatch(text)
+    if match is None:
+        raise ValueError("JSON number is malformed")
+    whole, fraction, sign, exponent = match.groups(default="")
+    digits = (whole + fraction).lstrip("0")
+    if not digits:
+        return None
+    significant = exponent.lstrip("0")
+    if len(significant) > _EXPONENT_DIGITS:
+        return False
+    stripped = digits.rstrip("0")
+    power = int(significant or "0") * (-1 if sign == "-" else 1)
+    return stripped, power - len(fraction) + len(digits) - len(stripped)
+
+
 def _marked_float(text: str) -> float:
     number = _finite_float(text)
-    if Decimal(text) == Decimal(repr(number)):
+    parts = _decimal_parts(text)
+    if parts is None or parts == _decimal_parts(repr(number)):
         return number
     marked = InexactFloat(number)
     marked.token = text

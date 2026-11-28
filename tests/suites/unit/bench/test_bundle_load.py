@@ -807,6 +807,101 @@ def test_a_huge_exponent_in_a_call_number_is_refused_promptly(tmp_path: Path) ->
     assert (outcome[0].code, outcome[0].check) == ("bundle_invalid", "L2")
 
 
+_NINES = "9" * 1000
+_ZEROS = "0" * 1000
+_PIN_PLACES = {
+    "version": (_VERSION, b'"version": %s\n', "1"),
+    "timeout": (b'"timeout_seconds": 120\n', b'"timeout_seconds": %s\n', "120"),
+}
+
+
+def _load_promptly(root: Path) -> object:
+    """``load_bundle`` in a thread given five seconds: the bundle, or the exception raised."""
+    outcome: list[object] = []
+
+    def load() -> None:
+        try:
+            outcome.append(load_bundle(root))
+        except BaseException as error:  # noqa: BLE001 - reported to the test thread
+            outcome.append(error)
+
+    loader = threading.Thread(target=load, daemon=True)
+    loader.start()
+    loader.join(timeout=5)
+    assert not loader.is_alive(), "the load built a value whose size the token controls"
+    return outcome[0]
+
+
+@pytest.mark.parametrize("place", list(_PIN_PLACES))
+@pytest.mark.parametrize(
+    ("token", "outcome"),
+    [
+        ("6e-999999999999999999999", "off-pin"),
+        ("-6e-999999999999999999999", "off-pin"),
+        ("0e999999999999999999999", "off-pin"),
+        ("-0e-999999999999999999999", "off-pin"),
+        ("1e-999999999999999999", "off-pin"),
+        ("1e-1000000000000000000", "off-pin"),
+        (f"1e-{_NINES}", "off-pin"),
+        (f"0e{_NINES}", "off-pin"),
+        ("1e999999999999999999", "unreadable"),
+        ("1e1000000000000000000", "unreadable"),
+        (f"1e{_NINES}", "unreadable"),
+        (f"-1e{_NINES}", "unreadable"),
+        ("1" * 1000, "off-pin"),
+        ("1" * 5000, "unreadable"),
+        (f"{_NINES}e-{_NINES}", "off-pin"),
+        ("pin+1000-zeros", "loads"),
+        ("pin+1000-zeros+1", "off-pin"),
+    ],
+)
+def test_a_number_token_of_any_size_at_a_pin_is_exact_or_refused_promptly(
+    tmp_path: Path, place: str, token: str, outcome: str
+) -> None:
+    old, form, pin = _PIN_PLACES[place]
+    if token == "pin+1000-zeros":
+        token = f"{pin}{_ZEROS}e-1000"
+    elif token == "pin+1000-zeros+1":
+        token = f"{pin}{_ZEROS[1:]}1e-1000"
+    edit = _raw_manifest((old, form % token.encode()))
+    result = _load_promptly(_write(tmp_path, synth.clean_spec(), edit).root)
+    if outcome == "loads":
+        assert not isinstance(result, BaseException), repr(result)
+        return
+    assert isinstance(result, BundleError), repr(result)
+    if outcome == "unreadable":
+        assert (result.code, result.check) == ("bundle_unreadable", "files")
+    elif place == "version":
+        assert (result.code, result.check) == ("protocol_mismatch", "L1")
+    else:
+        assert (result.code, result.check) == ("bundle_invalid", "L2")
+
+
+_SILENCE = b'"silence_rms_dbfs": -60.0'
+
+
+@pytest.mark.parametrize(
+    ("token", "loads"),
+    [
+        ("-6e-999999999999999999999", False),
+        (f"-1e-{_NINES}", False),
+        ("-0e999999999999999999999", True),
+        (f"-0.0e{_NINES}", True),
+        (f"-6{_ZEROS}e-999", True),
+    ],
+)
+def test_a_tiny_token_where_zero_is_allowed_is_refused_unless_exact(
+    tmp_path: Path, token: str, loads: bool
+) -> None:
+    edit = _raw_manifest((_SILENCE, b'"silence_rms_dbfs": ' + token.encode()))
+    result = _load_promptly(_write(tmp_path, synth.clean_spec(), edit).root)
+    if loads:
+        assert not isinstance(result, BaseException), repr(result)
+    else:
+        assert isinstance(result, BundleError), repr(result)
+        assert (result.code, result.check) == ("bundle_invalid", "L2")
+
+
 def test_a_boolean_protocol_version_is_another_protocol(tmp_path: Path) -> None:
     def change(manifest: dict[str, object]) -> None:
         manifest["protocol"] = {**synth.PROTOCOL, "version": True}

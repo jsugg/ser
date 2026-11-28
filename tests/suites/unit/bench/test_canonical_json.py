@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from fractions import Fraction
 from typing import cast
 
@@ -162,3 +163,101 @@ def test_a_token_that_only_rounds_to_its_float_is_marked_when_asked() -> None:
     ]
     assert cast(InexactFloat, marked[0]).token == "1.00000000000000001"
     assert not any(isinstance(v, InexactFloat) for v in cast(list[object], loads_strict(data)))
+
+
+_DECIMAL_EMAX = "999999999999999999"
+_BEYOND_DECIMAL_EMAX = "1000000000000000000"
+_NINES = "9" * 1000
+_ZEROS = "0" * 1000
+
+_EXACT = "exact"
+_INEXACT = "inexact"
+_REFUSED = "refused"
+
+_TOKENS: list[tuple[str, str, float | None]] = [
+    ("6e-999999999999999999999", _INEXACT, 0.0),
+    ("0e999999999999999999999", _EXACT, 0.0),
+    ("1.7976931348623157e308", _EXACT, 1.7976931348623157e308),
+    ("-1.7976931348623157e308", _EXACT, -1.7976931348623157e308),
+    ("1e309", _REFUSED, None),
+    ("-1e309", _REFUSED, None),
+    ("5e-324", _EXACT, 5e-324),
+    ("-5e-324", _EXACT, -5e-324),
+    ("3e-324", _INEXACT, 5e-324),
+    ("1e-400", _INEXACT, 0.0),
+    ("-1e-400", _INEXACT, -0.0),
+    ("0e-400", _EXACT, 0.0),
+    ("-0e400", _EXACT, -0.0),
+    *[
+        case
+        for exponent in (_DECIMAL_EMAX, _BEYOND_DECIMAL_EMAX, _NINES)
+        for case in (
+            (f"1e{exponent}", _REFUSED, None),
+            (f"1E+{exponent}", _REFUSED, None),
+            (f"-1e{exponent}", _REFUSED, None),
+            (f"1e-{exponent}", _INEXACT, 0.0),
+            (f"-1e-{exponent}", _INEXACT, -0.0),
+            (f"0e{exponent}", _EXACT, 0.0),
+            (f"0e-{exponent}", _EXACT, 0.0),
+            (f"-0.0e{exponent}", _EXACT, -0.0),
+        )
+    ],
+    (f"1{_ZEROS}e-1000", _EXACT, 1.0),
+    (f"1.{_ZEROS}", _EXACT, 1.0),
+    (f"0.{_ZEROS}", _EXACT, 0.0),
+    (f"0.{_ZEROS}e{_NINES}", _EXACT, 0.0),
+    (f"1{_ZEROS[1:]}1e-1000", _INEXACT, 1.0),
+    (f"0.{_ZEROS[1:]}1", _INEXACT, 0.0),
+    (f"1{_ZEROS}e-{_NINES}", _INEXACT, 0.0),
+    (f"-{_NINES}.0", _REFUSED, None),
+    (f"{_NINES}e-{_NINES}", _INEXACT, 0.0),
+    ("1" * 1000, _EXACT, None),
+    ("1" * 5000, _REFUSED, None),
+]
+
+
+def _parse_promptly(data: bytes, *, mark_inexact: bool) -> object:
+    """``loads_strict`` in a thread given five seconds: a value, or the exception raised."""
+    outcome: list[object] = []
+
+    def parse() -> None:
+        try:
+            outcome.append(loads_strict(data, mark_inexact=mark_inexact))
+        except BaseException as error:  # noqa: BLE001 - reported to the test thread
+            outcome.append(error)
+
+    parser = threading.Thread(target=parse, daemon=True)
+    parser.start()
+    parser.join(timeout=5)
+    assert not parser.is_alive(), "the parser built a value whose size the token controls"
+    return outcome[0]
+
+
+@pytest.mark.parametrize(
+    ("token", "kind", "value"),
+    _TOKENS,
+    ids=[f"{token[:12]}..{token[-6:]}-{len(token)}" for token, _, _ in _TOKENS],
+)
+@pytest.mark.parametrize("mark_inexact", [True, False], ids=["marked", "plain"])
+def test_every_number_token_is_exact_marked_or_refused_promptly(
+    token: str, kind: str, value: float | None, mark_inexact: bool
+) -> None:
+    result = _parse_promptly(token.encode(), mark_inexact=mark_inexact)
+    if kind == _REFUSED:
+        assert type(result) is ValueError
+        return
+    assert not isinstance(result, BaseException), repr(result)
+    if value is None:
+        assert type(result) is int
+        assert result == int(token)
+        return
+    expected_type = InexactFloat if kind == _INEXACT and mark_inexact else float
+    assert type(result) is expected_type
+    assert result == value and math.copysign(1, result) == math.copysign(1, value)
+    if expected_type is InexactFloat:
+        assert cast(InexactFloat, result).token == token
+
+
+def test_nesting_too_deep_to_parse_is_refused_as_malformed() -> None:
+    with pytest.raises(ValueError):
+        loads_strict(b"[" * 100_000 + b"]" * 100_000)
