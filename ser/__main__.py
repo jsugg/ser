@@ -191,6 +191,11 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
         help="Path to the audio file for emotion prediction",
     )
     parser.add_argument(
+        "--allow-legacy-baseline",
+        action="store_true",
+        help="Load trusted legacy pickle models.",
+    )
+    parser.add_argument(
         "--language",
         type=str,
         default=settings.default_language,
@@ -532,6 +537,10 @@ def main() -> None:
         disable_timeouts=bool(args.disable_timeouts),
     )
     active_settings = _apply_dataset_recipe_override(active_settings, args)
+    if args.allow_legacy_baseline:
+        active_settings = replace(
+            active_settings, models=replace(active_settings.models, allow_legacy_baseline=True)
+        )
     preflight_mode = parse_preflight_mode(str(args.preflight))
     training_scope: AbstractContextManager[object] = (
         cast(

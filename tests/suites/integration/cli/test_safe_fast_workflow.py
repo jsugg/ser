@@ -1,0 +1,316 @@
+"""Train and score a fast model using generated audio."""
+
+from __future__ import annotations
+
+import json
+import os
+import pickle
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+from sklearn.neural_network import MLPClassifier
+
+from ser._internal.data import Utterance
+from ser._internal.data.manifest import SplitName
+from ser._internal.models.artifact_envelope import build_model_artifact
+from ser._internal.models.emotion_model import predict_emotions_detailed
+from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
+from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
+from ser.config import reload_settings
+
+_REFUSAL = (
+    "Legacy pickle models require --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. "
+    "For a trusted fast model, run `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`."
+)
+_WARNING = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
+
+
+def _cli(
+    root: Path, *args: str, use_worker: bool = False, **options: str
+) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SER_")}
+    env.update(
+        SER_DATA_DIR=str(root),
+        SER_TMP_DIR=str(root / "tmp"),
+        SER_ENABLE_PROFILE_PIPELINE=str(use_worker).lower(),
+        SER_FAST_PROCESS_ISOLATION=str(use_worker).lower(),
+        SER_DATASET_MANIFESTS=str(root / "samples.jsonl"),
+        SER_MAX_WORKERS="1",
+        PYTHONPATH=str(root),
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        NUMBA_NUM_THREADS="1",
+        CUDA_VISIBLE_DEVICES="",
+        **options,
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "ser", *args],
+        cwd=root,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=90,
+        check=False,
+    )
+    printable = [os.path.relpath(arg, root) if arg.startswith(str(root)) else arg for arg in args]
+    print(f"$ ser {' '.join(printable)} (worker={use_worker})")
+    print(result.stdout.replace(str(root), "."))
+    print(result.stderr.replace(str(root), "."))
+    print(f"exit={result.returncode}")
+    return result
+
+
+def _tone(path: Path, frequency: int = 400, rate: int = 24_000, seconds: float = 0.65) -> None:
+    t = np.arange(round(rate * seconds)) / rate
+    sf.write(path, 0.2 * np.sin(2 * np.pi * frequency * t), rate)
+
+
+def _generated_corpus(root: Path) -> Path:
+    manifest = []
+    splits: tuple[SplitName, ...] = ("train", "train", "dev", "test")
+    for speaker, split in enumerate(splits):
+        for index, label in enumerate(("happy", "sad")):
+            path = root / f"{speaker}-{label}.wav"
+            _tone(path, 280 + 130 * index + 10 * speaker)
+            row = Utterance(
+                1,
+                path.stem,
+                "generated",
+                path,
+                label,
+                speaker_id=f"generated:{speaker}",
+                split=split,
+                dataset_policy_id="open",
+                dataset_license_id="CC0-1.0",
+                source_url="https://example.org/generated",
+            )
+            manifest.append(json.dumps(row.to_record(base_dir=root)))
+    (root / "samples.jsonl").write_text("\n".join(manifest) + "\n")
+    return root / "3-sad.wav"
+
+
+def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
+    tmp_path: Path,
+) -> None:
+    sample = _generated_corpus(tmp_path)
+    events = tmp_path / "pickle-events"
+    (tmp_path / "sitecustomize.py").write_text(
+        "import sys\n"
+        "def audit(event, args):\n"
+        "    if event == 'pickle.find_class':\n"
+        f"        with open({str(events)!r}, 'a') as stream:\n"
+        "            print(*args, file=stream)\n"
+        "sys.addaudithook(audit)\n"
+    )
+    trained = _cli(tmp_path, "--train", "--preflight", "off")
+    assert trained.returncode == 0, trained.stderr
+    path = tmp_path / "models" / "ser_model.ser"
+    assert path.is_file(), trained.stderr
+    assert not list(path.parent.glob("*.pkl"))
+    assert not list(path.parent.glob("*.skops"))
+
+    shown = _cli(tmp_path, "models", "show", str(path))
+    assert shown.returncode == 0, shown.stderr
+    manifest = json.loads(shown.stdout)["manifest"]
+    assert manifest["provenance"]["datasets"] == [
+        {
+            "name": "generated",
+            "licence": "CC0-1.0",
+            "licence_class": "open",
+            "source": "https://example.org/generated",
+        }
+    ]
+    assert manifest["provenance"]["encoder"] == "none"
+    assert manifest["provenance"]["ser_version"]
+    report = json.loads((path.parent / "training_report.json").read_text())
+    assert manifest["provenance"]["split_ledger_digest"] == report["data_controls"]["split_digest"]
+    assert report["model_artifacts"] == {"safe": str(path)}
+    assert manifest["features"]["training_audio"] == {
+        "sample_rate_hz": 16_000,
+        "channels": 1,
+        "canonical_conversion": True,
+    }
+    assert set(manifest["features"]["enabled"]) == {"mfcc", "chroma", "mel", "contrast", "tonnetz"}
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        assert analyzer.analyze(sample)["status"] == "ok"
+
+    for worker in (False, True):
+        predicted = _cli(
+            tmp_path,
+            "--file",
+            str(sample),
+            "--no-transcript",
+            "--preflight",
+            "off",
+            use_worker=worker,
+        )
+        assert predicted.returncode == 0, predicted.stderr
+        assert any(label in predicted.stdout.lower() for label in ("happy", "sad")), predicted
+    pickle_events = events.read_text().splitlines() if events.exists() else []
+    model_events = [event for event in pickle_events if event.startswith("sklearn.")]
+    print(f"model unpickle events={len(model_events)}")
+    other_events = [event for event in pickle_events if event not in model_events]
+    print(f"other pickle audit events={len(other_events)}")
+    print(f"other pickle audit classes={sorted(set(other_events))}")
+    assert model_events == []
+    assert "ser._internal.runtime.fast_public_boundary FastProcessPayload" in pickle_events
+
+
+@pytest.fixture
+def legacy_model(tmp_path: Path) -> tuple[Path, Path]:
+    sample = tmp_path / "sample.wav"
+    _tone(sample, seconds=3.25)
+    model_folder = tmp_path / "models"
+    model_folder.mkdir()
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=42)
+    x = np.random.default_rng(42).normal(size=(12, 193))
+    y = ["happy", "sad"] * 6
+    model.fit(x, y)
+    path = model_folder / "ser_model.pkl"
+    path.write_bytes(pickle.dumps(build_model_artifact(model, 193, len(y), y)))
+    return path, sample
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["default", "worker"])
+def test_pickle_requires_explicit_trust(legacy_model: tuple[Path, Path], worker: bool) -> None:
+    legacy, sample = legacy_model
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    refused = _cli(legacy.parent.parent, *args, use_worker=worker)
+    assert refused.returncode == 2, refused
+    assert _REFUSAL in refused.stderr
+    assert str(legacy) not in refused.stderr
+    for options, flags in (
+        ({}, ("--allow-legacy-baseline", "--log-level", "DEBUG")),
+        ({"SER_ALLOW_LEGACY_BASELINE": "true"}, ()),
+    ):
+        accepted = _cli(legacy.parent.parent, *args, *flags, use_worker=worker, **options)
+        assert accepted.returncode == 0, accepted.stderr
+        assert accepted.stderr.count(_WARNING) == 1
+        assert str(legacy) not in accepted.stderr
+        assert str(sample) not in accepted.stderr
+        assert accepted.stdout.splitlines() == [
+            "Time EmotionSpeech",
+            "0.00s Happy         ",
+            "3.25s Happy         ",
+        ]
+
+
+def test_library_infer_refuses_pickle_before_deserialization(
+    legacy_model: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, sample = legacy_model
+    settings = reload_settings()
+    settings = replace(settings, models=replace(settings.models, folder=legacy.parent))
+    monkeypatch.setattr(pickle, "load", lambda *_: pytest.fail("unpickled the legacy model"))
+    monkeypatch.setattr(pickle, "loads", lambda *_: pytest.fail("unpickled the legacy model"))
+    with pytest.raises(RuntimeError) as refused:
+        infer(str(sample), include_transcript=False, settings=settings)
+    assert str(refused.value) == _REFUSAL
+
+
+@pytest.fixture
+def converted_model(legacy_model: tuple[Path, Path]) -> tuple[Path, Path]:
+    legacy, sample = legacy_model
+    safe = legacy.with_suffix(".ser")
+    provenance = legacy.parent / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "datasets": [
+                    {
+                        "name": "generated",
+                        "licence": "CC0-1.0",
+                        "licence_class": "open",
+                        "source": "generated",
+                    }
+                ],
+                "training_audio": {
+                    "sample_rate_hz": 16_000,
+                    "channels": 1,
+                    "canonical_conversion": True,
+                },
+            }
+        )
+    )
+    converted = _cli(
+        legacy.parent.parent,
+        "models",
+        "convert",
+        "--trust-pickle",
+        "--provenance",
+        str(provenance),
+        str(legacy),
+        str(safe),
+    )
+    assert converted.returncode == 0, converted.stderr
+    legacy.unlink()
+    return safe, sample
+
+
+@pytest.mark.parametrize("discovered", [True, False], ids=["discovered", "configured"])
+def test_old_prediction_uses_same_exact_frame_scores_as_analyzer(
+    converted_model: tuple[Path, Path],
+    discovered: bool,
+) -> None:
+    safe, sample = converted_model
+    selected = safe.with_name("ser_model_converted.ser" if discovered else "configured.pkl")
+    safe.rename(selected)
+    base = reload_settings()
+    model_file_name = base.models.model_file_name if discovered else selected.name
+    settings = replace(
+        base, models=replace(base.models, folder=safe.parent, model_file_name=model_file_name)
+    )
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=selected, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        record = analyzer.analyze(sample)
+    assert record["frames"]
+    result = predict_emotions_detailed(str(sample), settings=settings)
+    assert [frame.probabilities for frame in result.frames] == [
+        frame["labels"] for frame in record["frames"]
+    ]
+
+
+def test_release_gate_uses_the_analyzers_utterance_label(
+    converted_model: tuple[Path, Path],
+) -> None:
+    safe, sample = converted_model
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=safe.parent))
+    predict = _build_fast_predictor(
+        model_file_name=safe.name,
+        secure_model_file_name=settings.models.secure_model_file_name,
+        training_report_file_name=settings.models.training_report_file_name,
+        settings=settings,
+    )
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=safe, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        record = analyzer.analyze(sample)
+    segments = predict(str(sample))
+    assert record["status"] == "ok"
+    assert [segment.emotion for segment in segments] == [record["top_label"]]
+    assert segments[0].start_seconds == 0
+    assert segments[0].end_seconds == record["audio"]["duration_s"]
+
+
+def test_safe_slot_rejects_pickle_even_with_legacy_opt_in(
+    legacy_model: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, sample = legacy_model
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=legacy.parent))
+    settings.models.model_file.write_bytes(legacy.read_bytes())
+    settings = replace(settings, models=replace(settings.models, allow_legacy_baseline=True))
+    monkeypatch.setattr(pickle, "load", lambda *_: pytest.fail("unpickled from the safe slot"))
+    with pytest.raises(RuntimeError, match="safe model format"):
+        predict_emotions_detailed(str(sample), settings=settings)

@@ -10,6 +10,7 @@ from typing import Generic, Protocol, TypeVar, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.analysis.legacy import LegacyModelOptInRequired
 from ser._internal.runtime.accurate_retry_operation import (
     run_accurate_retry_operation as _run_accurate_retry_operation_impl,
 )
@@ -195,7 +196,9 @@ def prepare_in_process_operation(
             raise model_unavailable_error_factory(str(err)) from err
         except ValueError as err:
             raise model_load_error_factory(
-                "Failed to load accurate-profile model artifact from configured paths."
+                str(err)
+                if isinstance(err, LegacyModelOptInRequired)
+                else "Failed to load accurate-profile model artifact from configured paths."
             ) from err
     else:
         active_loaded_model = loaded_model
@@ -235,7 +238,9 @@ def prepare_process_operation(
         raise model_unavailable_error_factory(str(err)) from err
     except ValueError as err:
         raise model_load_error_factory(
-            "Failed to load accurate-profile model artifact from configured paths."
+            str(err)
+            if isinstance(err, LegacyModelOptInRequired)
+            else "Failed to load accurate-profile model artifact from configured paths."
         ) from err
 
     validate_loaded_model(loaded_model, payload)

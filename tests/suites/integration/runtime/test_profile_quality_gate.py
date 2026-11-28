@@ -360,10 +360,7 @@ def test_build_fast_predictor_checks_contract_and_loads_once(
     if canonical:
         with pytest.raises(
             RuntimeError,
-            match=re.escape(
-                "This fast model was trained on canonical audio. "
-                "This command path does not score it yet."
-            ),
+            match=re.escape("This fast pickle records a feature contract."),
         ):
             build_predictor()
         assert len(loaded_calls) == 1

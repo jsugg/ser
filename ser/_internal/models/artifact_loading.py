@@ -12,6 +12,8 @@ from typing import Literal, Protocol, TypeVar, cast
 
 from sklearn.exceptions import InconsistentVersionWarning
 
+from ser._internal.analysis.legacy import LegacyModelOptInRequired
+
 type ArtifactFormat = Literal["pickle", "skops"]
 
 _LOGGER = logging.getLogger(__name__)
@@ -188,10 +190,9 @@ def report_sklearn_version_mismatch(
     _REPORTED_VERSION_MISMATCHES.add(key)
     estimators = sorted({mismatch.estimator_name for mismatch in mismatches})
     logger.warning(
-        "Model artifact %s was saved with scikit-learn %s and is loaded with %s "
+        "Model artifact was saved with scikit-learn %s and is loaded with %s "
         "(estimators: %s). Predictions are not guaranteed to match; re-train with "
         "`ser --train` or re-save the artifact under scikit-learn %s to remove this warning.",
-        candidate_path,
         saved_version,
         running_version,
         ", ".join(estimators),
@@ -349,13 +350,11 @@ def resolve_model_for_loading(
         candidate for candidate in candidates if candidate.path.exists()
     ]
     if not existing_candidates:
-        candidate_list = ", ".join(str(candidate.path) for candidate in candidates)
-        raise FileNotFoundError(
-            "Model not found. Checked: " f"{candidate_list}. Train it first with `ser --train`."
-        )
+        raise FileNotFoundError("Model not found. Train it first with `ser --train`.")
 
     last_error: Exception | None = None
-    rejected_candidates: list[str] = []
+    rejected_candidate = False
+    refused_legacy = False
     for candidate in existing_candidates:
         try:
             loaded_model: LoadedModelT = (
@@ -373,17 +372,18 @@ def resolve_model_for_loading(
                 expected_backend_model_id=expected_backend_model_id,
             ):
                 return candidate, loaded_model
-            rejected_candidates.append(str(candidate.path))
+            rejected_candidate = True
+        except LegacyModelOptInRequired:
+            refused_legacy = True
+        except MemoryError:
+            raise
         except Exception as err:
             last_error = err
-            logger.debug(
-                "Failed to load %s model artifact at %s: %s",
-                candidate.artifact_format,
-                candidate.path,
-                err,
-            )
+            logger.debug("Failed to load %s model artifact.", candidate.artifact_format)
 
-    if rejected_candidates:
+    if refused_legacy:
+        raise LegacyModelOptInRequired()
+    if rejected_candidate:
         expected_constraints: list[str] = []
         if expected_backend_id is not None:
             expected_constraints.append(f"backend_id={expected_backend_id!r}")
@@ -392,17 +392,12 @@ def resolve_model_for_loading(
         if expected_backend_model_id is not None:
             expected_constraints.append(f"backend_model_id={expected_backend_model_id!r}")
         constraint_text = ", ".join(expected_constraints)
-        checked = ", ".join(rejected_candidates)
         raise FileNotFoundError(
-            "No compatible model artifact is available for "
-            f"{constraint_text}. Checked: {checked}. "
+            f"No compatible model artifact is available for {constraint_text}. "
             "Train/select a matching artifact and retry."
         )
 
-    candidate_list = ", ".join(str(candidate.path) for candidate in existing_candidates)
-    raise ValueError(
-        f"Failed to deserialize model from any candidate path: {candidate_list}."
-    ) from last_error
+    raise ValueError("Failed to deserialize model from any candidate path.") from last_error
 
 
 def load_model_with_resolution(
@@ -425,13 +420,12 @@ def load_model_with_resolution(
             expected_backend_model_id=expected_backend_model_id,
         )
         logger.info(
-            "Model loaded from %s (%s).",
-            candidate.path,
+            "Model loaded (%s).",
             candidate.artifact_format,
         )
         return loaded_model
-    except FileNotFoundError:
+    except (FileNotFoundError, LegacyModelOptInRequired, MemoryError):
         raise
     except Exception as err:
-        logger.error("Failed to load model: %s", err)
+        logger.error("Failed to load model from configured locations.")
         raise ValueError("Failed to load model from configured locations.") from err

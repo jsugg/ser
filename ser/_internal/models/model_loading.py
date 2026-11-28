@@ -8,6 +8,7 @@ from contextlib import AbstractContextManager
 from functools import partial
 from typing import Protocol, cast
 
+from ser._internal.analysis.legacy import LegacyModelOptInRequired, warn_legacy_pickle
 from ser._internal.models.artifact_envelope import LoadedModel
 from ser._internal.models.training_support import ModelCandidate
 from ser._internal.runtime.environment_plan import ProcessEnvDelta
@@ -63,6 +64,17 @@ def resolve_model_for_loading_from_public_boundary(
 ) -> ResolveModelFn:
     """Builds the public-boundary model resolver from injected collaborators."""
 
+    warned = False
+
+    def load_trusted_pickle(candidate: ModelCandidate) -> LoadedModel:
+        nonlocal warned
+        if not settings.models.allow_legacy_baseline:
+            raise LegacyModelOptInRequired()
+        if not warned:
+            warn_legacy_pickle()
+            warned = True
+        return load_pickle_model_fn(candidate)
+
     return cast(
         ResolveModelFn,
         partial(
@@ -72,7 +84,7 @@ def resolve_model_for_loading_from_public_boundary(
             model_file=settings.models.model_file,
             candidate_factory=ModelCandidate,
             load_secure_model_for_settings=load_secure_model_for_settings_fn,
-            load_pickle_model=load_pickle_model_fn,
+            load_pickle_model=load_trusted_pickle,
             logger=logger,
         ),
     )

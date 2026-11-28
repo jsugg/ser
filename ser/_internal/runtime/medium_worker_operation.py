@@ -10,6 +10,7 @@ from typing import Generic, Protocol, TypeVar
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.analysis.legacy import LegacyModelOptInRequired
 from ser._internal.runtime.retry_scaffold import (
     finalize_in_process_setup as _finalize_in_process_setup_impl,
 )
@@ -222,7 +223,9 @@ def prepare_process_operation(
         raise model_unavailable_error_factory(str(err)) from err
     except ValueError as err:
         raise model_load_error_factory(
-            "Failed to load medium-profile model artifact from configured paths."
+            str(err)
+            if isinstance(err, LegacyModelOptInRequired)
+            else "Failed to load medium-profile model artifact from configured paths."
         ) from err
     ensure_medium_compatible_model(loaded_model, payload.expected_backend_model_id)
     runtime_policy = resolve_runtime_policy(settings)
@@ -278,7 +281,9 @@ def prepare_in_process_operation(
             raise model_unavailable_error_factory(str(err)) from err
         except ValueError as err:
             raise model_load_error_factory(
-                "Failed to load medium-profile model artifact from configured paths."
+                str(err)
+                if isinstance(err, LegacyModelOptInRequired)
+                else "Failed to load medium-profile model artifact from configured paths."
             ) from err
     else:
         active_loaded_model = loaded_model

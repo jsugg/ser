@@ -80,6 +80,7 @@ class ResolvedSettingsInputs:
     use_demucs: bool
     use_vad: bool
     model_file_name: str
+    allow_legacy_baseline: bool
     secure_model_file_name: str
     training_report_file_name: str
     cache_root: Path
@@ -451,6 +452,7 @@ def resolve_settings_inputs(deps: SettingsInputDeps) -> ResolvedSettingsInputs:
         use_demucs=use_demucs,
         use_vad=use_vad,
         model_file_name=model_file_name,
+        allow_legacy_baseline=deps.read_bool_env("SER_ALLOW_LEGACY_BASELINE", False),
         secure_model_file_name=secure_model_file_name,
         training_report_file_name=training_report_file_name,
         cache_root=cache_root,

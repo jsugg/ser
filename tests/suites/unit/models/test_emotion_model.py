@@ -89,6 +89,7 @@ def _set_model_settings(
                 folder=model_path.parent,
                 model_file=model_path,
                 model_file_name=model_path.name,
+                allow_legacy_baseline=True,
                 huggingface_cache_root=model_cache_root / "huggingface",
                 modelscope_cache_root=model_cache_root / "modelscope" / "hub",
                 secure_model_file=resolved_secure_path,

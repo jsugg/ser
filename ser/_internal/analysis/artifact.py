@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import stat
-import warnings
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -226,11 +225,9 @@ def open_model(
             "The legacy model requires baseline opt-in."
         ) from None
     if legacy:
-        warnings.warn(
-            "Loading a legacy pickle analysis model is deprecated; use a safe model artifact.",
-            FutureWarning,
-            stacklevel=4,
-        )
+        from ser._internal.analysis.legacy import warn_legacy_pickle
+
+        warn_legacy_pickle(stacklevel=4)
         try:
             opened = artifact_format.open(data)
         except MemoryError:
