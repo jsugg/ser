@@ -234,7 +234,8 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
     report_text = out_path.read_text(encoding="utf-8")
     assert report_text == result.stdout
     assert "too few to conclude" in result.stdout
-    assert "unreadable rows: 4" in result.stdout.lower()
+    assert "Invalid sheet rows: 2\n" in result.stdout
+    assert "Unreadable recordings: 2\n" in result.stdout
     _read_status(status_path)
 
     combined = "\n".join(
@@ -433,12 +434,47 @@ def test_wrong_audio_dir_fails_with_no_status(tmp_path: Path, stand_in_model: Pa
     assert (result.returncode, produced) == (1, None)
     assert result.stdout == ""
     assert (
-        result.stderr.splitlines()[-1] == "error: no recordings could be read (2 unreadable rows)."
+        result.stderr.splitlines()[-1]
+        == "error: no recordings could be read (unreadable recordings: 2)."
     )
     assert "LEAK_MARKER" not in result.stderr
 
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+def test_sheet_errors_and_unreadable_recordings_are_counted_apart(
+    tmp_path: Path, stand_in_model: Path
+) -> None:
+    audio_dir = tmp_path / "audio"
+    write_wav(audio_dir / "good.wav", tone(1.2))
+    faulty_rows = "bad-label.wav,en,not-a-label\nabsent.wav,en,sad\n"
+
+    def run(rows: str) -> subprocess.CompletedProcess[str]:
+        return _run_eval(
+            "--csv",
+            str(_write_labels(tmp_path, rows)),
+            "--audio-dir",
+            str(audio_dir),
+            "--model",
+            str(stand_in_model),
+            "--allow-legacy-baseline",
+            "--isolation",
+            "inline",
+        )
+
+    mixed = run("good.wav,en,calm\n" + faulty_rows)
+    assert mixed.returncode == 0, mixed.stderr
+    assert "Invalid sheet rows: 1\n" in mixed.stdout
+    assert "Unreadable recordings: 1\n" in mixed.stdout
+    assert "Unreadable rows" not in mixed.stdout
+
+    nothing_read = run(faulty_rows)
+    assert nothing_read.returncode == 1
+    assert (
+        nothing_read.stderr.splitlines()[-1]
+        == "error: no recordings could be read (unreadable recordings: 1)."
+    )
+
+
 def test_stdout_write_failure_exits_one(tmp_path: Path, stand_in_model: Path) -> None:
     write_wav(tmp_path / "LEAK_MARKER.wav", tone(1.2))
     labels = _write_labels(tmp_path, "LEAK_MARKER.wav,en,calm\n")

@@ -109,7 +109,7 @@ Coarse axis mapping from SER's 8 labels:
 Benchmark status export (--status-output):
   Lists en, es, and pt. Turns count only recordings that were read and scored.
   A language with no scored turns is not_recorded: 0 if it had rows, null otherwise.
-  Unreadable recordings are counted separately and excluded from statistics.
+  Invalid sheet rows and unreadable recordings are counted apart; neither enters a statistic.
   A previous export is removed before evaluation; a failed run leaves no new export.
   Use --model and --expected-sha256 to match the benchmark candidate artifact.
 """
@@ -176,10 +176,10 @@ def _parse_optional_axis(raw: str | None, allowed: frozenset[str]) -> tuple[bool
 
 
 def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
-    """Reads and validates CSV rows, counting unreadable rows without echoing them."""
+    """Reads and validates CSV rows, counting invalid rows without echoing them."""
     valid_labels = frozenset(SER_LABELS) | {"unsure"}
     rows: list[CsvRow] = []
-    unreadable_rows = 0
+    invalid_rows = 0
     languages_in_sheet: set[LanguageHint] = set()
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -214,7 +214,7 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
                 or not energy_ok
                 or not pleasant_ok
             ):
-                unreadable_rows += 1
+                invalid_rows += 1
                 continue
             rows.append(
                 CsvRow(
@@ -225,7 +225,7 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
                     pleasantness=pleasantness,
                 )
             )
-    return rows, unreadable_rows, languages_in_sheet
+    return rows, invalid_rows, languages_in_sheet
 
 
 def _bootstrap_rate_ci(
@@ -326,7 +326,8 @@ def _format_report(
     *,
     profile: ProfileName,
     model_id: str,
-    unreadable_rows: int,
+    invalid_sheet_rows: int,
+    unreadable_recordings: int,
     accumulators: Mapping[LanguageHint, LanguageAccumulator],
     seed: int,
     bootstrap_samples: int,
@@ -336,7 +337,8 @@ def _format_report(
         "Own-Recordings Evaluation Report",
         f"Profile: {profile}",
         f"Model ID: {model_id}",
-        f"Unreadable rows: {unreadable_rows}",
+        f"Invalid sheet rows: {invalid_sheet_rows}",
+        f"Unreadable recordings: {unreadable_recordings}",
     ]
     languages_present: list[LanguageHint] = [
         lang for lang in SUPPORTED_LANGUAGES if lang in accumulators
@@ -578,7 +580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _error_exit("bootstrap-samples must be at least 1.")
 
     try:
-        rows, unreadable_rows, languages_in_sheet = _load_csv(args.csv)
+        rows, invalid_sheet_rows, languages_in_sheet = _load_csv(args.csv)
     except OSError:
         return _error_exit("could not read the input CSV.")
     except (ValueError, csv.Error):
@@ -615,6 +617,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     accumulators: dict[LanguageHint, LanguageAccumulator] = {}
     read_any = False
+    unreadable_recordings = 0
     with analyzer:
         model_id = analyzer.model_manifest.identity.model_id
         for row in rows:
@@ -627,7 +630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             record = analyzer.analyze(audio_path, language=row.language)
             status = record["status"]
             if status == "unreadable":
-                unreadable_rows += 1
+                unreadable_recordings += 1
                 continue
             acc = accumulators.setdefault(row.language, LanguageAccumulator())
             acc.total_rows += 1
@@ -653,12 +656,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
     if not read_any:
-        return _error_exit(f"no recordings could be read ({unreadable_rows} unreadable rows).")
+        return _error_exit(
+            f"no recordings could be read (unreadable recordings: {unreadable_recordings})."
+        )
 
     report = _format_report(
         profile=profile,
         model_id=model_id,
-        unreadable_rows=unreadable_rows,
+        invalid_sheet_rows=invalid_sheet_rows,
+        unreadable_recordings=unreadable_recordings,
         accumulators=accumulators,
         seed=args.seed,
         bootstrap_samples=args.bootstrap_samples,
