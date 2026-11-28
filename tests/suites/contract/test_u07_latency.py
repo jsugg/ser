@@ -5,7 +5,7 @@ The limits are the plan's (section 2.3), not the implementation's targets. The p
 over 2-30 s clips on the reference machine is a release check (``release_pending``)
 until the performance harness of brief C7-1 produces it. Here every sampled clip
 length of that range, analysed by the two-thread worker of this machine, must stay
-within the same ratio.
+within the same ratio; every even length from 2 s to 30 s is sampled.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from tests.suites.contract.conftest import Served
 
 FIRST_CALL_LIMIT_S = 20.0
 REAL_TIME_FACTOR_LIMIT = 0.5
-CLIP_LENGTHS_S = (2.0, 10.0, 20.0, 30.0)
+CLIP_LENGTHS_S = tuple(float(seconds) for seconds in range(2, 31, 2))
 
 
 def test_the_first_call_after_start_returns_within_twenty_seconds(served: Served) -> None:
@@ -28,6 +28,7 @@ def test_the_first_call_after_start_returns_within_twenty_seconds(served: Served
 
 
 def test_clips_of_two_to_thirty_seconds_take_at_most_half_their_length(served: Served) -> None:
+    served.settle()
     factors: dict[float, float] = {}
     for seconds in CLIP_LENGTHS_S:
         samples = noise(seconds, seed=int(seconds))

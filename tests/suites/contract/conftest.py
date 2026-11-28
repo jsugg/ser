@@ -120,6 +120,12 @@ class Served:
         pending = self._pending[name]
         return finish_load(pending), pending.worker_pid
 
+    def settle(self) -> None:
+        """Waits until every background analyser has finished loading, so that nothing
+        of the suite's own start-up competes with a timed call."""
+        for name in self._pending:
+            self.load_of(name)
+
     def load_of(self, name: str) -> PendingLoad:
         self._pending[name].thread.join(SPAWN_WAIT_S)
         return self._pending[name]
