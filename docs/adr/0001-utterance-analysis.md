@@ -508,7 +508,7 @@ Programming errors and unusable models raise. All exceptions derive from `Analys
 | `AnalysisClosedError`, a subclass of `AnalysisUsageError` | a call made, or still queued, when `close()` began (D3) |
 | `AnalysisModelUnavailableError` | no model is configured, or the file is missing. SER never downloads one |
 | `AnalysisModelLoadError` | the model cannot be read or started, or does not match its profile |
-| `AnalysisModelNotConformingError`, a subclass of `AnalysisModelLoadError` | the cases in D4 and D6 |
+| `AnalysisModelNotConformingError`, a subclass of `AnalysisModelLoadError` | the cases in D4 and D6, or a safe model that records no feature subset. The latter is refused even with the opt-in. |
 
 Errors are raised `from None`, and their messages contain no caller paths. A traceback therefore
 reveals nothing through `__cause__`.

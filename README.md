@@ -87,9 +87,8 @@ encoders are not substitutes for a trained SER classifier.
 | `accurate` | Frozen Whisper large-v3 encoder, pooled embeddings, and a classifier | None documented | Select `accurate` and train it. Install the `medium` or `full` extra for Transformers; no backend consent required. |
 | `accurate-research` | emotion2vec+ large embeddings via FunASR and a classifier | None documented | Select `accurate-research` and train it. Install the `full` extra for FunASR and ModelScope, and explicitly opt in to the restricted backend. |
 
-The only reported result on real data is for acted English speech. SER's emotion
-pipeline does not resample input audio to the training sample rate (48 kHz for
-that `fast` model); results at other sample rates are unvalidated.
+The only reported result on real data is for acted English speech. The historical
+`fast` model used 48 kHz audio. Its results at other sample rates are unvalidated.
 
 Darwin Intel policy shorthand:
 - `darwin-x86_64-macos13-python3.12` -> full-profile support.
@@ -100,7 +99,7 @@ GitHub-hosted macOS validation uses `macos-15` and `macos-15-intel` runners.
 ### 3) Predict
 Illustrative: run with an artifact trained for the same profile and backend.
 `sample.wav` is included in the source checkout. It is a 16 kHz smoke-test
-input, not a way to evaluate the 48 kHz `fast` model.
+input for the canonical `fast` workflow.
 
 ```bash
 ser --file sample.wav --profile fast --no-transcript
@@ -118,6 +117,19 @@ ser --train --profile medium
 ser --train --profile accurate
 ser --train --profile accurate-research --accept-restricted-backends
 ```
+
+Fast training writes `ser_model.ser` in the models directory. The file records
+the dataset licences, feature subset, canonical 16 kHz mono audio and split
+digest. Inspect it with `ser models show ser_model.ser` from that directory.
+
+For an existing trusted pickle, pass `--allow-legacy-baseline` when predicting
+or set `SER_ALLOW_LEGACY_BASELINE=true`. Python callers can set
+`ModelsConfig.allow_legacy_baseline` in the settings passed to `infer`.
+Retrain to replace an older fast model with one for canonical audio. If you have
+verified provenance that the old model already used canonical audio, convert it
+with `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`.
+Medium and accurate training still write pickle artifacts. Use the same opt-in
+when loading those files.
 
 After `make setup`, prefix `ser` commands with `uv run --no-sync` if the checkout's
 environment is not activated.

@@ -45,6 +45,11 @@ after its first published distribution.
 
 ### Changed
 
+- Fast training writes `ser_model.ser` with verified provenance. Fast prediction
+  and the release quality gate score it with the canonical analysis backend.
+- **Breaking:** Prediction loads legacy pickle only with
+  `--allow-legacy-baseline`, `SER_ALLOW_LEGACY_BASELINE=true` or
+  `ModelsConfig.allow_legacy_baseline`.
 - **Breaking:** A plain install now provides the CPU-only `fast` core.
   Install `ser[transcript]` and put `ffmpeg` on `PATH` for transcription.
   The `medium` and `accurate` profiles need `ser[medium]`. The
