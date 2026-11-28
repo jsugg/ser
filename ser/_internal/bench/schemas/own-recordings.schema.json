@@ -1,0 +1,75 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.own-recordings/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "languages": {
+      "items": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "turns": {
+              "type": "null"
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "status": {
+              "const": "recorded"
+            }
+          }
+        },
+        "properties": {
+          "language": {
+            "enum": [
+              "en",
+              "es",
+              "pt"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "recorded",
+              "not_recorded"
+            ],
+            "type": "string"
+          },
+          "turns": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "language",
+          "status",
+          "turns"
+        ],
+        "then": {
+          "properties": {
+            "turns": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        },
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "schema": {
+      "const": "ser.bench.own-recordings/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "languages"
+  ],
+  "title": "Own-recordings check status (counts only)",
+  "type": "object"
+}

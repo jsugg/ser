@@ -1,0 +1,248 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.comparison/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "a": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "card_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "predictions_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "report_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_sha256",
+        "card_sha256",
+        "report_sha256",
+        "predictions_sha256"
+      ],
+      "type": "object"
+    },
+    "b": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "card_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "predictions_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "report_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_sha256",
+        "card_sha256",
+        "report_sha256",
+        "predictions_sha256"
+      ],
+      "type": "object"
+    },
+    "basis": {
+      "enum": [
+        "reference",
+        "common"
+      ],
+      "type": "string"
+    },
+    "datasets": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string"
+          },
+          "delta_uar": {
+            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flags": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "interval": {
+            "additionalProperties": false,
+            "properties": {
+              "lower": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": "string"
+              },
+              "upper": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "lower",
+              "upper"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "scored_labels": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dataset",
+          "scored_labels",
+          "delta_uar",
+          "interval",
+          "flags"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "descriptive": {
+      "const": true
+    },
+    "files": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+            "type": "string"
+          },
+          "role": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "languages": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "cohort": {
+            "items": {
+              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "delta_uar": {
+            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flags": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "interval": {
+            "additionalProperties": false,
+            "properties": {
+              "lower": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": "string"
+              },
+              "upper": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "lower",
+              "upper"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "language": {
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "language",
+          "cohort",
+          "delta_uar",
+          "interval",
+          "flags"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "plan_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema": {
+      "const": "ser.bench.comparison/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "descriptive",
+    "basis",
+    "a",
+    "b",
+    "plan_sha256",
+    "files",
+    "datasets",
+    "languages"
+  ],
+  "title": "Descriptive comparison of two runs (protocol 10.2)",
+  "type": "object"
+}

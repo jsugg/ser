@@ -1,0 +1,335 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.bundle/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bundle_id": {
+      "pattern": "^[a-z0-9][a-z0-9.-]*$",
+      "type": "string"
+    },
+    "contracts": {
+      "additionalProperties": false,
+      "properties": {
+        "audio_hash": {
+          "const": "pcm16k-s16le-v1"
+        },
+        "dataset_card": {
+          "const": "ser.bench.dataset-card/v1"
+        },
+        "identity_ledger": {
+          "const": "ser.bench.identity-ledger/v1"
+        },
+        "preprocessing": {
+          "const": "ser-preproc-v1"
+        },
+        "rows": {
+          "const": "ser.bench.bundle-rows/v1"
+        },
+        "split_ledger": {
+          "const": "ser.bench.split-ledger/v1"
+        }
+      },
+      "required": [
+        "preprocessing",
+        "audio_hash",
+        "rows",
+        "split_ledger",
+        "identity_ledger",
+        "dataset_card"
+      ],
+      "type": "object"
+    },
+    "datasets": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "card_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string"
+          },
+          "label_set_id": {
+            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "language": {
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "type": "string"
+          },
+          "qualification_record_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "enum": [
+              "train_dev_test",
+              "test_only",
+              "training_only"
+            ],
+            "type": "string"
+          },
+          "speaker_identity": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "language",
+          "role",
+          "label_set_id",
+          "speaker_identity",
+          "card_sha256",
+          "qualification_record_sha256"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "identity_ledger_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "label_sets": {
+      "additionalProperties": {
+        "items": {
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "type": "string"
+        },
+        "minItems": 1,
+        "type": "array"
+      },
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "preprocessing": {
+      "additionalProperties": false,
+      "properties": {
+        "call": {
+          "additionalProperties": false,
+          "properties": {
+            "analysis_config": {
+              "additionalProperties": false,
+              "properties": {
+                "isolation": {
+                  "const": "worker"
+                },
+                "max_duration_s": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "max_threads": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "min_duration_s": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "silence_rms_dbfs": {
+                  "type": "number"
+                },
+                "timeout_floor_s": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "timeout_per_audio_second": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "worker_nice": {
+                  "maximum": 19,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "worker_start_timeout_s": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "min_duration_s",
+                "max_duration_s",
+                "timeout_floor_s",
+                "timeout_per_audio_second",
+                "silence_rms_dbfs",
+                "isolation",
+                "max_threads",
+                "worker_nice",
+                "worker_start_timeout_s"
+              ],
+              "type": "object"
+            },
+            "language": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "language",
+            "analysis_config"
+          ],
+          "type": "object"
+        },
+        "contract": {
+          "const": "ser-preproc-v1"
+        },
+        "decoder": {
+          "additionalProperties": false,
+          "properties": {
+            "components": {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "name": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "version": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "components"
+          ],
+          "type": "object"
+        },
+        "resampler": {
+          "additionalProperties": false,
+          "properties": {
+            "components": {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "name": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "options": {
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "integer",
+                  "number",
+                  "boolean",
+                  "null"
+                ]
+              },
+              "propertyNames": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "version": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "components",
+            "options"
+          ],
+          "type": "object"
+        },
+        "target_sample_rate_hz": {
+          "const": 16000
+        },
+        "timeout_seconds": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "contract",
+        "decoder",
+        "resampler",
+        "target_sample_rate_hz",
+        "timeout_seconds",
+        "call"
+      ],
+      "type": "object"
+    },
+    "protocol": {
+      "additionalProperties": false,
+      "properties": {
+        "document_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "id": {
+          "const": "ser-bench-protocol"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "document_sha256"
+      ],
+      "type": "object"
+    },
+    "rows_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "schema": {
+      "const": "ser.bench.bundle/v1"
+    },
+    "split_ledger_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "split_seed": {
+      "const": 17
+    }
+  },
+  "required": [
+    "schema",
+    "bundle_id",
+    "protocol",
+    "contracts",
+    "preprocessing",
+    "split_seed",
+    "rows_sha256",
+    "split_ledger_sha256",
+    "identity_ledger_sha256",
+    "label_sets",
+    "datasets"
+  ],
+  "title": "Benchmark bundle manifest",
+  "type": "object"
+}

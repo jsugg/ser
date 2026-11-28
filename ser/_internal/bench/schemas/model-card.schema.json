@@ -1,0 +1,193 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.model-card/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "artifact": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_legacy_baseline": {
+          "type": "boolean"
+        },
+        "path": {
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+          "type": "string"
+        },
+        "profile": {
+          "enum": [
+            "fast",
+            "medium",
+            "accurate",
+            "accurate-research"
+          ],
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "profile",
+        "allow_legacy_baseline"
+      ],
+      "type": "object"
+    },
+    "distribution": {
+      "enum": [
+        "public",
+        "private"
+      ],
+      "type": "string"
+    },
+    "label_set": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+          "type": "string"
+        },
+        "labels": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "labels"
+      ],
+      "type": "object"
+    },
+    "model_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "provenance": {
+      "additionalProperties": false,
+      "properties": {
+        "calibrator_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inventory": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "minLength": 1,
+              "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "sha256"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "level": {
+          "enum": [
+            "verified",
+            "declared",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "named": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "publisher_list": {
+          "additionalProperties": false,
+          "properties": {
+            "quote": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "url": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "url",
+            "quote"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "stages": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "all_rows_known": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_collections": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "source_collections",
+              "all_rows_known"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "level",
+        "inventory",
+        "publisher_list",
+        "stages",
+        "named",
+        "calibrator_sha256"
+      ],
+      "type": "object"
+    },
+    "schema": {
+      "const": "ser.bench.model-card/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "model_id",
+    "artifact",
+    "label_set",
+    "distribution",
+    "provenance"
+  ],
+  "title": "Model card read by --model and --comparator",
+  "type": "object"
+}

@@ -1,0 +1,2897 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.report/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "acceptance": {
+      "additionalProperties": false,
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "comparator_frozen": {
+          "type": "boolean"
+        },
+        "label_set_is_reference": {
+          "type": "boolean"
+        },
+        "languages": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "chance": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "comparator_uar": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "conditions": {
+                "additionalProperties": false,
+                "properties": {
+                  "ece": {
+                    "type": "boolean"
+                  },
+                  "no_failed_rows": {
+                    "type": "boolean"
+                  },
+                  "own_recordings": {
+                    "type": "boolean"
+                  },
+                  "uar_vs_chance": {
+                    "type": "boolean"
+                  },
+                  "uar_vs_comparator": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "uar_vs_chance",
+                  "uar_vs_comparator",
+                  "ece",
+                  "no_failed_rows",
+                  "own_recordings"
+                ],
+                "type": "object"
+              },
+              "ece": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "language": {
+                "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+                "type": "string"
+              },
+              "model_flags_on_required": {
+                "items": {
+                  "enum": [
+                    "ci_undefined",
+                    "degenerate_label_set",
+                    "majority_from_test",
+                    "overlap_unverified",
+                    "provenance_declared",
+                    "provenance_unknown",
+                    "separation_unverified",
+                    "test_overlap"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "n_failed": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "own_recordings_turns": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "uar": {
+                "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "language",
+              "uar",
+              "chance",
+              "comparator_uar",
+              "ece",
+              "n_failed",
+              "own_recordings_turns",
+              "model_flags_on_required",
+              "conditions"
+            ],
+            "type": "object"
+          },
+          "minItems": 2,
+          "type": "array"
+        },
+        "portuguese_own_recordings": {
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": [
+                "recorded",
+                "not_recorded",
+                null
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "turns": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "turns"
+          ],
+          "type": "object"
+        },
+        "selection_plan_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "selection_plan_sha256",
+        "comparator_frozen",
+        "label_set_is_reference",
+        "languages",
+        "portuguese_own_recordings",
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "audit": {
+      "additionalProperties": false,
+      "properties": {
+        "result": {
+          "const": "PASS"
+        },
+        "text": {
+          "pattern": "^ser-bench leakage-audit protocol=1 bundle=",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result",
+        "text"
+      ],
+      "type": "object"
+    },
+    "bundle": {
+      "additionalProperties": false,
+      "properties": {
+        "contracts": {
+          "additionalProperties": false,
+          "properties": {
+            "audio_hash": {
+              "const": "pcm16k-s16le-v1"
+            },
+            "dataset_card": {
+              "const": "ser.bench.dataset-card/v1"
+            },
+            "identity_ledger": {
+              "const": "ser.bench.identity-ledger/v1"
+            },
+            "preprocessing": {
+              "const": "ser-preproc-v1"
+            },
+            "rows": {
+              "const": "ser.bench.bundle-rows/v1"
+            },
+            "split_ledger": {
+              "const": "ser.bench.split-ledger/v1"
+            }
+          },
+          "required": [
+            "preprocessing",
+            "audio_hash",
+            "rows",
+            "split_ledger",
+            "identity_ledger",
+            "dataset_card"
+          ],
+          "type": "object"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "identity_ledger_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "split_ledger_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "manifest_sha256",
+        "split_ledger_sha256",
+        "identity_ledger_sha256",
+        "contracts"
+      ],
+      "type": "object"
+    },
+    "code": {
+      "additionalProperties": false,
+      "properties": {
+        "clean_tree": {
+          "type": "boolean"
+        },
+        "commit": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "numpy_version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "python_version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "ser_version": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "clean_tree",
+        "ser_version",
+        "numpy_version",
+        "python_version"
+      ],
+      "type": "object"
+    },
+    "comparator": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "card_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "distribution": {
+          "enum": [
+            "public",
+            "private"
+          ],
+          "type": "string"
+        },
+        "label_set_id": {
+          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+          "type": "string"
+        },
+        "labels": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "model_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "profile": {
+          "enum": [
+            "fast",
+            "medium",
+            "accurate",
+            "accurate-research"
+          ],
+          "type": "string"
+        },
+        "provenance": {
+          "enum": [
+            "verified",
+            "declared",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "training_inventory_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "artifact_sha256",
+        "model_id",
+        "label_set_id",
+        "labels",
+        "profile",
+        "provenance",
+        "distribution",
+        "card_sha256",
+        "training_inventory_sha256"
+      ],
+      "type": "object"
+    },
+    "configurations": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "call": {
+            "additionalProperties": false,
+            "properties": {
+              "analysis_config": {
+                "additionalProperties": false,
+                "properties": {
+                  "isolation": {
+                    "const": "worker"
+                  },
+                  "max_duration_s": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "max_threads": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "min_duration_s": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "silence_rms_dbfs": {
+                    "type": "number"
+                  },
+                  "timeout_floor_s": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "timeout_per_audio_second": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "worker_nice": {
+                    "maximum": 19,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "worker_start_timeout_s": {
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "min_duration_s",
+                  "max_duration_s",
+                  "timeout_floor_s",
+                  "timeout_per_audio_second",
+                  "silence_rms_dbfs",
+                  "isolation",
+                  "max_threads",
+                  "worker_nice",
+                  "worker_start_timeout_s"
+                ],
+                "type": "object"
+              },
+              "language": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "language",
+              "analysis_config"
+            ],
+            "type": "object"
+          },
+          "code_revision": {
+            "pattern": "^[0-9a-f]{40}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flags": {
+            "items": {
+              "enum": [
+                "confounded_code_revision"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "enum": [
+              "model",
+              "fast@16k",
+              "fast@native"
+            ],
+            "type": "string"
+          },
+          "input_rate": {
+            "enum": [
+              "16k",
+              "native"
+            ],
+            "type": "string"
+          },
+          "predictions_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "sample_rates_fed_hz": {
+            "items": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "timeout_seconds": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "artifact_sha256",
+          "input_rate",
+          "call",
+          "timeout_seconds",
+          "code_revision",
+          "sample_rates_fed_hz",
+          "predictions_sha256",
+          "flags"
+        ],
+        "type": "object"
+      },
+      "minItems": 3,
+      "type": "array"
+    },
+    "datasets": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "flags": {
+            "items": {
+              "enum": [
+                "ci_utterance_unit",
+                "degenerate_label_set",
+                "identity_unresolved",
+                "source_in_training",
+                "underpowered"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string"
+          },
+          "label_set_id": {
+            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+            "type": "string"
+          },
+          "labels_without_test_rows": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "language": {
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "type": "string"
+          },
+          "n_speakers": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "n_units": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reference_labels": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resampling_unit": {
+            "enum": [
+              "speaker_group",
+              "row"
+            ],
+            "type": "string"
+          },
+          "results": {
+            "additionalProperties": false,
+            "properties": {
+              "chance": {
+                "additionalProperties": false,
+                "properties": {
+                  "accuracy": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "confusion": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "columns": {
+                        "items": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "type": "array"
+                      },
+                      "rows": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "counts": {
+                              "items": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "minItems": 2,
+                              "type": "array"
+                            },
+                            "label": {
+                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "label",
+                            "counts"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "columns",
+                      "rows"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece_bins": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "accuracy": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "bin": {
+                          "maximum": 10,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "confidence": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lower": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "upper": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "bin",
+                        "lower",
+                        "upper",
+                        "count",
+                        "accuracy",
+                        "confidence"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 10,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_undefined",
+                        "degenerate_label_set",
+                        "majority_from_test",
+                        "overlap_unverified",
+                        "provenance_declared",
+                        "provenance_unknown",
+                        "separation_unverified",
+                        "test_overlap"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mean_out_of_set_mass": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "per_class": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "f1": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "label": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "precision": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "recall": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "support": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "support",
+                        "recall",
+                        "precision",
+                        "f1"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "rows_label_not_in_model": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scored_labels": {
+                    "items": {
+                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "scored_labels",
+                  "rows_label_not_in_model",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "mean_out_of_set_mass",
+                  "uar",
+                  "macro_f1",
+                  "accuracy",
+                  "ece",
+                  "per_class",
+                  "confusion",
+                  "ece_bins",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "fast@16k": {
+                "additionalProperties": false,
+                "properties": {
+                  "accuracy": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "confusion": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "columns": {
+                        "items": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "type": "array"
+                      },
+                      "rows": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "counts": {
+                              "items": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "minItems": 2,
+                              "type": "array"
+                            },
+                            "label": {
+                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "label",
+                            "counts"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "columns",
+                      "rows"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece_bins": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "accuracy": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "bin": {
+                          "maximum": 10,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "confidence": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lower": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "upper": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "bin",
+                        "lower",
+                        "upper",
+                        "count",
+                        "accuracy",
+                        "confidence"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 10,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_undefined",
+                        "degenerate_label_set",
+                        "majority_from_test",
+                        "overlap_unverified",
+                        "provenance_declared",
+                        "provenance_unknown",
+                        "separation_unverified",
+                        "test_overlap"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mean_out_of_set_mass": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "per_class": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "f1": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "label": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "precision": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "recall": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "support": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "support",
+                        "recall",
+                        "precision",
+                        "f1"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "rows_label_not_in_model": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scored_labels": {
+                    "items": {
+                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "scored_labels",
+                  "rows_label_not_in_model",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "mean_out_of_set_mass",
+                  "uar",
+                  "macro_f1",
+                  "accuracy",
+                  "ece",
+                  "per_class",
+                  "confusion",
+                  "ece_bins",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "fast@native": {
+                "additionalProperties": false,
+                "properties": {
+                  "accuracy": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "confusion": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "columns": {
+                        "items": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "type": "array"
+                      },
+                      "rows": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "counts": {
+                              "items": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "minItems": 2,
+                              "type": "array"
+                            },
+                            "label": {
+                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "label",
+                            "counts"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "columns",
+                      "rows"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece_bins": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "accuracy": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "bin": {
+                          "maximum": 10,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "confidence": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lower": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "upper": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "bin",
+                        "lower",
+                        "upper",
+                        "count",
+                        "accuracy",
+                        "confidence"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 10,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_undefined",
+                        "degenerate_label_set",
+                        "majority_from_test",
+                        "overlap_unverified",
+                        "provenance_declared",
+                        "provenance_unknown",
+                        "separation_unverified",
+                        "test_overlap"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mean_out_of_set_mass": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "per_class": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "f1": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "label": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "precision": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "recall": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "support": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "support",
+                        "recall",
+                        "precision",
+                        "f1"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "rows_label_not_in_model": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scored_labels": {
+                    "items": {
+                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "scored_labels",
+                  "rows_label_not_in_model",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "mean_out_of_set_mass",
+                  "uar",
+                  "macro_f1",
+                  "accuracy",
+                  "ece",
+                  "per_class",
+                  "confusion",
+                  "ece_bins",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "majority": {
+                "additionalProperties": false,
+                "properties": {
+                  "accuracy": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "confusion": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "columns": {
+                        "items": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "type": "array"
+                      },
+                      "rows": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "counts": {
+                              "items": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "minItems": 2,
+                              "type": "array"
+                            },
+                            "label": {
+                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "label",
+                            "counts"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "columns",
+                      "rows"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece_bins": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "accuracy": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "bin": {
+                          "maximum": 10,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "confidence": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lower": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "upper": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "bin",
+                        "lower",
+                        "upper",
+                        "count",
+                        "accuracy",
+                        "confidence"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 10,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_undefined",
+                        "degenerate_label_set",
+                        "majority_from_test",
+                        "overlap_unverified",
+                        "provenance_declared",
+                        "provenance_unknown",
+                        "separation_unverified",
+                        "test_overlap"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mean_out_of_set_mass": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "per_class": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "f1": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "label": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "precision": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "recall": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "support": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "support",
+                        "recall",
+                        "precision",
+                        "f1"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "rows_label_not_in_model": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scored_labels": {
+                    "items": {
+                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "scored_labels",
+                  "rows_label_not_in_model",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "mean_out_of_set_mass",
+                  "uar",
+                  "macro_f1",
+                  "accuracy",
+                  "ece",
+                  "per_class",
+                  "confusion",
+                  "ece_bins",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "model": {
+                "additionalProperties": false,
+                "properties": {
+                  "accuracy": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "confusion": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "columns": {
+                        "items": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "type": "array"
+                      },
+                      "rows": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "counts": {
+                              "items": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "minItems": 2,
+                              "type": "array"
+                            },
+                            "label": {
+                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "label",
+                            "counts"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "columns",
+                      "rows"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece_bins": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "accuracy": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "bin": {
+                          "maximum": 10,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "confidence": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "lower": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "upper": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "bin",
+                        "lower",
+                        "upper",
+                        "count",
+                        "accuracy",
+                        "confidence"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 10,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_undefined",
+                        "degenerate_label_set",
+                        "majority_from_test",
+                        "overlap_unverified",
+                        "provenance_declared",
+                        "provenance_unknown",
+                        "separation_unverified",
+                        "test_overlap"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mean_out_of_set_mass": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "per_class": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "f1": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "label": {
+                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "type": "string"
+                        },
+                        "precision": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "recall": {
+                          "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                          "type": "string"
+                        },
+                        "support": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "support",
+                        "recall",
+                        "precision",
+                        "f1"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "rows_label_not_in_model": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scored_labels": {
+                    "items": {
+                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "scored_labels",
+                  "rows_label_not_in_model",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "mean_out_of_set_mass",
+                  "uar",
+                  "macro_f1",
+                  "accuracy",
+                  "ece",
+                  "per_class",
+                  "confusion",
+                  "ece_bins",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "chance",
+              "fast@16k",
+              "fast@native",
+              "majority",
+              "model"
+            ],
+            "type": "object"
+          },
+          "role": {
+            "enum": [
+              "train_dev_test",
+              "test_only"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "language",
+          "role",
+          "label_set_id",
+          "flags",
+          "resampling_unit",
+          "n_units",
+          "n_speakers",
+          "reference_labels",
+          "labels_without_test_rows",
+          "results"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "languages": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "chance": {
+            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flags": {
+            "items": {
+              "enum": [
+                "ci_mixed_units",
+                "ci_undefined",
+                "ci_unavailable_shared_groups"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "language": {
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "type": "string"
+          },
+          "required_datasets": {
+            "items": {
+              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "results": {
+            "additionalProperties": false,
+            "properties": {
+              "fast@16k": {
+                "additionalProperties": false,
+                "properties": {
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_mixed_units",
+                        "ci_undefined",
+                        "ci_unavailable_shared_groups"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "uar",
+                  "macro_f1",
+                  "ece",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "fast@native": {
+                "additionalProperties": false,
+                "properties": {
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_mixed_units",
+                        "ci_undefined",
+                        "ci_unavailable_shared_groups"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "uar",
+                  "macro_f1",
+                  "ece",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "majority": {
+                "additionalProperties": false,
+                "properties": {
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_mixed_units",
+                        "ci_undefined",
+                        "ci_unavailable_shared_groups"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "uar",
+                  "macro_f1",
+                  "ece",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              },
+              "model": {
+                "additionalProperties": false,
+                "properties": {
+                  "coverage": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ece": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "items": {
+                      "enum": [
+                        "ci_mixed_units",
+                        "ci_undefined",
+                        "ci_unavailable_shared_groups"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "intervals": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ece": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "macro_f1": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "uar": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "lower": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          },
+                          "upper": {
+                            "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "lower",
+                          "upper"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "uar",
+                      "macro_f1",
+                      "ece"
+                    ],
+                    "type": "object"
+                  },
+                  "macro_f1": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "n_failed": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "n_rows": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "uar": {
+                    "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "uar",
+                  "macro_f1",
+                  "ece",
+                  "n_rows",
+                  "n_failed",
+                  "coverage",
+                  "intervals",
+                  "flags"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "fast@16k",
+              "fast@native",
+              "majority",
+              "model"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "language",
+          "required_datasets",
+          "chance",
+          "flags",
+          "results"
+        ],
+        "type": "object"
+      },
+      "minItems": 2,
+      "type": "array"
+    },
+    "model": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "card_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "distribution": {
+          "enum": [
+            "public",
+            "private"
+          ],
+          "type": "string"
+        },
+        "label_set_id": {
+          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+          "type": "string"
+        },
+        "labels": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "model_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "profile": {
+          "enum": [
+            "fast",
+            "medium",
+            "accurate",
+            "accurate-research"
+          ],
+          "type": "string"
+        },
+        "provenance": {
+          "enum": [
+            "verified",
+            "declared",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "training_inventory_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "artifact_sha256",
+        "model_id",
+        "label_set_id",
+        "labels",
+        "profile",
+        "provenance",
+        "distribution",
+        "card_sha256",
+        "training_inventory_sha256"
+      ],
+      "type": "object"
+    },
+    "protocol": {
+      "additionalProperties": false,
+      "properties": {
+        "document_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "id": {
+          "const": "ser-bench-protocol"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "document_sha256"
+      ],
+      "type": "object"
+    },
+    "replay_manifest_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "schema": {
+      "const": "ser.bench.report/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "protocol",
+    "bundle",
+    "code",
+    "model",
+    "comparator",
+    "configurations",
+    "audit",
+    "datasets",
+    "languages",
+    "acceptance",
+    "replay_manifest_sha256"
+  ],
+  "title": "Benchmark report",
+  "type": "object"
+}

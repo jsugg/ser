@@ -1,0 +1,291 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.selection-plan/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bundle": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "split_ledger_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "manifest_sha256",
+        "split_ledger_sha256"
+      ],
+      "type": "object"
+    },
+    "candidates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "card_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "label_set_id": {
+            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+            "type": "string"
+          },
+          "provenance": {
+            "enum": [
+              "verified",
+              "declared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_sha256",
+          "card_sha256",
+          "label_set_id",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "comparator": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "call": {
+          "additionalProperties": false,
+          "properties": {
+            "analysis_config": {
+              "additionalProperties": false,
+              "properties": {
+                "isolation": {
+                  "const": "worker"
+                },
+                "max_duration_s": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "max_threads": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "min_duration_s": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "silence_rms_dbfs": {
+                  "type": "number"
+                },
+                "timeout_floor_s": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "timeout_per_audio_second": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "worker_nice": {
+                  "maximum": 19,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "worker_start_timeout_s": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "min_duration_s",
+                "max_duration_s",
+                "timeout_floor_s",
+                "timeout_per_audio_second",
+                "silence_rms_dbfs",
+                "isolation",
+                "max_threads",
+                "worker_nice",
+                "worker_start_timeout_s"
+              ],
+              "type": "object"
+            },
+            "language": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "language",
+            "analysis_config"
+          ],
+          "type": "object"
+        },
+        "card_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "code_revision": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "artifact_sha256",
+        "card_sha256",
+        "call",
+        "timeout_seconds",
+        "code_revision"
+      ],
+      "type": "object"
+    },
+    "cost_evidence_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "familywise": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate_pairs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "m": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "required_contrasts": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "candidate_pairs",
+        "required_contrasts",
+        "m"
+      ],
+      "type": "object"
+    },
+    "languages": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "language": {
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "type": "string"
+          },
+          "required_datasets": {
+            "items": {
+              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scored_labels": {
+            "additionalProperties": {
+              "items": {
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "language",
+          "required_datasets",
+          "scored_labels"
+        ],
+        "type": "object"
+      },
+      "minItems": 2,
+      "type": "array"
+    },
+    "protocol": {
+      "additionalProperties": false,
+      "properties": {
+        "document_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "id": {
+          "const": "ser-bench-protocol"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "document_sha256"
+      ],
+      "type": "object"
+    },
+    "schema": {
+      "const": "ser.bench.selection-plan/v1"
+    },
+    "thresholds": {
+      "additionalProperties": false,
+      "properties": {
+        "chance_multiple": {
+          "const": "2"
+        },
+        "comparator_margin": {
+          "const": "0.10"
+        },
+        "decimal_places": {
+          "const": 6
+        },
+        "ece_max": {
+          "const": "0.10"
+        },
+        "own_recordings_min_turns": {
+          "const": 100
+        }
+      },
+      "required": [
+        "chance_multiple",
+        "comparator_margin",
+        "ece_max",
+        "own_recordings_min_turns",
+        "decimal_places"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema",
+    "protocol",
+    "bundle",
+    "candidates",
+    "comparator",
+    "languages",
+    "thresholds",
+    "familywise",
+    "cost_evidence_sha256"
+  ],
+  "title": "Selection plan (protocol 10.5)",
+  "type": "object"
+}

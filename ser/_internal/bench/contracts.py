@@ -1,0 +1,755 @@
+"""Identifiers, fixed file names and typed shapes of every benchmark file (ADR 0002).
+
+Every key of every shape is always present; a value that does not exist is JSON
+``null``, never a missing key. The JSON Schemas in ``schemas/`` are the machine-checked
+form of these shapes.
+"""
+
+from __future__ import annotations
+
+from typing import Final, Literal, TypedDict
+
+from ser.profiles import ProfileName
+from ser.runtime.schema import UtteranceStatus
+
+PROTOCOL_ID: Final = "ser-bench-protocol"
+PROTOCOL_VERSION: Final = 1
+PROTOCOL_DOCUMENT_SHA256: Final = "6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797"
+"""SHA-256 of ``docs/benchmark-protocol.md`` this harness implements; a bundle naming
+another protocol document is refused (``protocol_mismatch``)."""
+
+SCHEMA_BUNDLE: Final = "ser.bench.bundle/v1"
+SCHEMA_BUNDLE_ROWS: Final = "ser.bench.bundle-rows/v1"
+SCHEMA_SPLIT_LEDGER: Final = "ser.bench.split-ledger/v1"
+SCHEMA_IDENTITY_LEDGER: Final = "ser.bench.identity-ledger/v1"
+SCHEMA_DATASET_CARD: Final = "ser.bench.dataset-card/v1"
+SCHEMA_MODEL_CARD: Final = "ser.bench.model-card/v1"
+SCHEMA_TRAINING_INVENTORY: Final = "ser.bench.training-inventory/v1"
+SCHEMA_PREDICTIONS: Final = "ser.bench.predictions/v1"
+SCHEMA_REPORT: Final = "ser.bench.report/v1"
+SCHEMA_REPLAY_MANIFEST: Final = "ser.bench.replay-manifest/v1"
+SCHEMA_SELECTION_PLAN: Final = "ser.bench.selection-plan/v1"
+SCHEMA_SELECTION: Final = "ser.bench.selection/v1"
+SCHEMA_COMPARISON: Final = "ser.bench.comparison/v1"
+SCHEMA_OWN_RECORDINGS: Final = "ser.bench.own-recordings/v1"
+SCHEMA_COST_EVIDENCE: Final = "ser.bench.cost-evidence/v1"
+
+type SchemaId = Literal[
+    "ser.bench.bundle/v1",
+    "ser.bench.bundle-rows/v1",
+    "ser.bench.comparison/v1",
+    "ser.bench.cost-evidence/v1",
+    "ser.bench.dataset-card/v1",
+    "ser.bench.identity-ledger/v1",
+    "ser.bench.model-card/v1",
+    "ser.bench.own-recordings/v1",
+    "ser.bench.predictions/v1",
+    "ser.bench.replay-manifest/v1",
+    "ser.bench.report/v1",
+    "ser.bench.selection/v1",
+    "ser.bench.selection-plan/v1",
+    "ser.bench.split-ledger/v1",
+    "ser.bench.training-inventory/v1",
+]
+
+PREPROCESSING_CONTRACT: Final = "ser-preproc-v1"
+AUDIO_HASH_CONTRACT: Final = "pcm16k-s16le-v1"
+REFERENCE_LABEL_SET_ID: Final = "ser-8-v1"
+TARGET_SAMPLE_RATE_HZ: Final = 16_000
+SPLIT_SEED: Final = 17
+BOOTSTRAP_RESAMPLES: Final = 10_000
+DECIMAL_PLACES: Final = 6
+NO_PREDICTION: Final = "no_prediction"
+BENCHMARK_LANGUAGES: Final[tuple[str, ...]] = ("en", "es")
+
+BUNDLE_MANIFEST_FILE: Final = "manifest.json"
+BUNDLE_ROWS_FILE: Final = "manifest-rows.jsonl"
+SPLIT_LEDGER_FILE: Final = "split-ledger.jsonl"
+IDENTITY_LEDGER_FILE: Final = "identity-ledger.jsonl"
+CARDS_DIR: Final = "cards"
+AUDIO_DIR: Final = "audio"
+
+REPORT_FILE: Final = "report.json"
+REPORT_MARKDOWN_FILE: Final = "report.md"
+REPLAY_MANIFEST_FILE: Final = "replay.json"
+PREDICTIONS_DIR: Final = "predictions"
+INPUTS_DIR: Final = "inputs"
+STAGING_SUFFIX: Final = ".incomplete"
+
+type Configuration = Literal["model", "fast@16k", "fast@native"]
+type Baseline = Literal["chance", "majority"]
+type ResultKey = Literal["chance", "fast@16k", "fast@native", "majority", "model"]
+CONFIGURATIONS: Final[tuple[Configuration, ...]] = ("model", "fast@16k", "fast@native")
+PREDICTIONS_FILES: Final[dict[Configuration, str]] = {
+    "model": "predictions/model.jsonl",
+    "fast@16k": "predictions/fast-16k.jsonl",
+    "fast@native": "predictions/fast-native.jsonl",
+}
+
+type DatasetRole = Literal["train_dev_test", "test_only", "training_only"]
+type Split = Literal["train", "dev", "test", "excluded"]
+type LedgerReason = Literal[
+    "assigned",
+    "decode_invalid",
+    "duplicate_conflicting_label",
+    "duplicate_identity_conflict",
+    "duplicate_same_label",
+    "empty_partition",
+    "identity_quarantined",
+    "label_not_from_source",
+    "label_not_scored",
+    "native_speaker_disjoint_split",
+    "no_speaker_identity",
+    "speaker_in_training_partition",
+    "test_only_dataset",
+    "too_few_speaker_groups",
+    "training_only_dataset",
+]
+type ProvenanceLevel = Literal["verified", "declared", "unknown"]
+type AuditProvenance = Literal["verified", "declared", "unknown", "not_checked"]
+type Distribution = Literal["public", "private"]
+type Outcome = Literal["returned", "raised", "non_finite"]
+type InputRate = Literal["16k", "native"]
+type ResamplingUnit = Literal["speaker_group", "row"]
+type DatasetFlag = Literal[
+    "ci_utterance_unit",
+    "degenerate_label_set",
+    "identity_unresolved",
+    "source_in_training",
+    "underpowered",
+]
+type ResultFlag = Literal[
+    "ci_undefined",
+    "degenerate_label_set",
+    "majority_from_test",
+    "overlap_unverified",
+    "provenance_declared",
+    "provenance_unknown",
+    "separation_unverified",
+    "test_overlap",
+]
+type LanguageFlag = Literal["ci_mixed_units", "ci_undefined", "ci_unavailable_shared_groups"]
+type ConfigurationFlag = Literal["confounded_code_revision"]
+
+
+class ProtocolRef(TypedDict):
+    id: Literal["ser-bench-protocol"]
+    version: Literal[1]
+    document_sha256: str
+
+
+class Codec(TypedDict):
+    """A decoder or resampler: package name and version, plus native libraries."""
+
+    name: str
+    version: str
+    components: dict[str, str]
+
+
+class Resampler(Codec):
+    options: dict[str, str | int | float | bool | None]
+
+
+class AnalysisCallConfig(TypedDict):
+    """Every ``AnalysisConfig`` field the harness sets; ``targets`` stay default."""
+
+    min_duration_s: float
+    max_duration_s: float
+    timeout_floor_s: float
+    timeout_per_audio_second: float
+    silence_rms_dbfs: float
+    isolation: Literal["worker"]
+    max_threads: int
+    worker_nice: int
+    worker_start_timeout_s: float
+
+
+class CallOptions(TypedDict):
+    language: None
+    analysis_config: AnalysisCallConfig
+
+
+class Preprocessing(TypedDict):
+    contract: Literal["ser-preproc-v1"]
+    decoder: Codec
+    resampler: Resampler
+    target_sample_rate_hz: Literal[16000]
+    timeout_seconds: float
+    call: CallOptions
+
+
+class Contracts(TypedDict):
+    preprocessing: Literal["ser-preproc-v1"]
+    audio_hash: Literal["pcm16k-s16le-v1"]
+    rows: Literal["ser.bench.bundle-rows/v1"]
+    split_ledger: Literal["ser.bench.split-ledger/v1"]
+    identity_ledger: Literal["ser.bench.identity-ledger/v1"]
+    dataset_card: Literal["ser.bench.dataset-card/v1"]
+
+
+class BundleDataset(TypedDict):
+    id: str
+    language: str
+    role: DatasetRole
+    label_set_id: str | None
+    speaker_identity: bool
+    card_sha256: str
+    qualification_record_sha256: str | None
+
+
+class BundleManifest(TypedDict):
+    """``manifest.json`` of a bundle (ADR 0002, decision 1)."""
+
+    schema: Literal["ser.bench.bundle/v1"]
+    bundle_id: str
+    protocol: ProtocolRef
+    contracts: Contracts
+    preprocessing: Preprocessing
+    split_seed: Literal[17]
+    rows_sha256: str
+    split_ledger_sha256: str
+    identity_ledger_sha256: str
+    label_sets: dict[str, list[str]]
+    datasets: list[BundleDataset]
+
+
+class Segment(TypedDict):
+    start: int
+    end: int
+
+
+class BundleRow(TypedDict):
+    """One line of ``manifest-rows.jsonl``."""
+
+    sample_id: str
+    dataset: str
+    audio_path: str | None
+    segment: Segment | None
+    source_sha256: str | None
+    native_sample_rate_hz: int | None
+    official_split: Literal["train", "dev", "test"] | None
+
+
+class SplitLedgerEntry(TypedDict):
+    """One line of the split ledger, exactly protocol section 5.5."""
+
+    audio_sha256: str | None
+    dataset: str
+    label: str | None
+    language: str
+    reason: LedgerReason
+    sample_id: str
+    speaker_group: str | None
+    split: Split
+
+
+class IdentityRowEntry(TypedDict):
+    kind: Literal["row"]
+    dataset: str
+    sample_id: str
+    nodes: list[str]
+
+
+class IdentityAliasEntry(TypedDict):
+    kind: Literal["alias"]
+    nodes: list[str]
+    card: str
+
+
+class IdentityPairEntry(TypedDict):
+    kind: Literal["pair"]
+    datasets: list[str]
+    shares: list[Literal["recordings", "speakers"]]
+    status: Literal["resolved", "unresolved"]
+
+
+type IdentityLedgerEntry = IdentityRowEntry | IdentityAliasEntry | IdentityPairEntry
+
+
+class OfficialSplit(TypedDict):
+    exists: bool
+    speaker_disjoint: bool
+
+
+class MayShare(TypedDict):
+    dataset: str
+    shares: list[Literal["recordings", "speakers"]]
+
+
+class DatasetCard(TypedDict):
+    """``cards/<dataset>.json``: protocol section 3, plus what sections 5 and 6 read."""
+
+    schema: Literal["ser.bench.dataset-card/v1"]
+    dataset: str
+    source_url: str
+    revision: str
+    licence_id: str
+    catalogue_policy: str
+    native_sample_rates_hz: list[int]
+    row_count: int
+    speaker_identity: bool
+    official_split: OfficialSplit
+    source_collections: list[str]
+    may_share: list[MayShare]
+    same_identity: list[list[str]]
+
+
+class ArtifactRef(TypedDict):
+    path: str
+    sha256: str
+    profile: ProfileName
+    allow_legacy_baseline: bool
+
+
+class LabelSetRef(TypedDict):
+    id: str
+    labels: list[str]
+
+
+class FileRef(TypedDict):
+    path: str
+    sha256: str
+
+
+class PublisherList(TypedDict):
+    url: str
+    quote: str
+
+
+class TrainingStage(TypedDict):
+    name: str
+    source_collections: list[str]
+    all_rows_known: bool
+
+
+class Provenance(TypedDict):
+    level: ProvenanceLevel
+    inventory: FileRef | None
+    publisher_list: PublisherList | None
+    stages: list[TrainingStage]
+    named: list[str]
+    calibrator_sha256: str | None
+
+
+class ModelCard(TypedDict):
+    """What ``--model`` and ``--comparator`` name (ADR 0002, decision 3)."""
+
+    schema: Literal["ser.bench.model-card/v1"]
+    model_id: str
+    artifact: ArtifactRef
+    label_set: LabelSetRef
+    distribution: Distribution
+    provenance: Provenance
+
+
+class TrainingInventoryEntry(TypedDict):
+    """One known training row: a bundle ``sample_id`` or an external ``audio_sha256``."""
+
+    stage: str
+    sample_id: str | None
+    audio_sha256: str | None
+
+
+class CodeVersion(TypedDict):
+    commit: str | None
+    clean_tree: bool
+    ser_version: str
+    numpy_version: str
+    python_version: str
+
+
+class ModelIdentityRef(TypedDict):
+    artifact_sha256: str
+    model_id: str
+    label_set_id: str
+    labels: list[str]
+    profile: ProfileName
+
+
+class PredictionsHeader(TypedDict):
+    """First line of a predictions archive."""
+
+    schema: Literal["ser.bench.predictions/v1"]
+    configuration: Configuration
+    bundle_id: str
+    manifest_sha256: str
+    split_ledger_sha256: str
+    model: ModelIdentityRef
+    input_rate: InputRate
+    call: CallOptions
+    timeout_seconds: float
+    code: CodeVersion
+    rows: int
+
+
+class PredictionRow(TypedDict):
+    """Every later line: one observation, probabilities as ``repr(float)`` strings."""
+
+    dataset: str
+    sample_id: str
+    outcome: Outcome
+    status: UtteranceStatus | None
+    error: str | None
+    probabilities: dict[str, str] | None
+
+
+class Interval(TypedDict):
+    lower: str
+    upper: str
+
+
+class Intervals(TypedDict):
+    uar: Interval | None
+    macro_f1: Interval | None
+    ece: Interval | None
+
+
+class PerClass(TypedDict):
+    label: str
+    support: int
+    recall: str
+    precision: str
+    f1: str
+
+
+class ConfusionRow(TypedDict):
+    label: str
+    counts: list[int]
+
+
+class Confusion(TypedDict):
+    columns: list[str]
+    rows: list[ConfusionRow]
+
+
+class EceBin(TypedDict):
+    bin: int
+    lower: str
+    upper: str
+    count: int
+    accuracy: str | None
+    confidence: str | None
+
+
+class DatasetResult(TypedDict):
+    scored_labels: list[str]
+    rows_label_not_in_model: int
+    n_rows: int
+    n_failed: int | None
+    coverage: str | None
+    mean_out_of_set_mass: str | None
+    uar: str | None
+    macro_f1: str | None
+    accuracy: str | None
+    ece: str | None
+    per_class: list[PerClass]
+    confusion: Confusion | None
+    ece_bins: list[EceBin] | None
+    intervals: Intervals
+    flags: list[ResultFlag]
+
+
+class ReportDataset(TypedDict):
+    id: str
+    language: str
+    role: DatasetRole
+    label_set_id: str
+    flags: list[DatasetFlag]
+    resampling_unit: ResamplingUnit
+    n_units: int
+    n_speakers: int | None
+    reference_labels: list[str]
+    labels_without_test_rows: list[str]
+    results: dict[str, DatasetResult]
+
+
+class LanguageResult(TypedDict):
+    uar: str | None
+    macro_f1: str | None
+    ece: str | None
+    n_rows: int | None
+    n_failed: int | None
+    coverage: str | None
+    intervals: Intervals
+    flags: list[LanguageFlag]
+
+
+class ReportLanguage(TypedDict):
+    language: str
+    required_datasets: list[str]
+    chance: str | None
+    flags: list[LanguageFlag]
+    results: dict[str, LanguageResult]
+
+
+class AcceptanceConditions(TypedDict):
+    uar_vs_chance: bool
+    uar_vs_comparator: bool
+    ece: bool
+    no_failed_rows: bool
+    own_recordings: bool
+
+
+class AcceptanceLanguage(TypedDict):
+    language: str
+    uar: str | None
+    chance: str | None
+    comparator_uar: str | None
+    ece: str | None
+    n_failed: int | None
+    own_recordings_turns: int | None
+    model_flags_on_required: list[ResultFlag]
+    conditions: AcceptanceConditions
+
+
+class OwnRecordingsStatus(TypedDict):
+    status: Literal["recorded", "not_recorded"] | None
+    turns: int | None
+
+
+class Acceptance(TypedDict):
+    selection_plan_sha256: str | None
+    comparator_frozen: bool
+    label_set_is_reference: bool
+    languages: list[AcceptanceLanguage]
+    portuguese_own_recordings: OwnRecordingsStatus
+    accepted: bool
+
+
+class ReportBundle(TypedDict):
+    id: str
+    manifest_sha256: str
+    split_ledger_sha256: str
+    identity_ledger_sha256: str
+    contracts: Contracts
+
+
+class ReportModel(ModelIdentityRef):
+    provenance: ProvenanceLevel
+    distribution: Distribution
+    card_sha256: str
+    training_inventory_sha256: str | None
+
+
+class ReportConfiguration(TypedDict):
+    id: Configuration
+    artifact_sha256: str
+    input_rate: InputRate
+    call: CallOptions
+    timeout_seconds: float
+    code_revision: str | None
+    sample_rates_fed_hz: list[int]
+    predictions_sha256: str
+    flags: list[ConfigurationFlag]
+
+
+class ReportAudit(TypedDict):
+    result: Literal["PASS"]
+    text: str
+
+
+class Report(TypedDict):
+    """``report.json`` (ADR 0002, decision 5)."""
+
+    schema: Literal["ser.bench.report/v1"]
+    protocol: ProtocolRef
+    bundle: ReportBundle
+    code: CodeVersion
+    model: ReportModel
+    comparator: ReportModel
+    configurations: list[ReportConfiguration]
+    audit: ReportAudit
+    datasets: list[ReportDataset]
+    languages: list[ReportLanguage]
+    acceptance: Acceptance
+    replay_manifest_sha256: str
+
+
+class BoundFile(TypedDict):
+    """A file a run read or wrote, by its name inside the run directory."""
+
+    name: str
+    role: str
+    sha256: str
+
+
+class ReplayBundle(TypedDict):
+    id: str
+    manifest_sha256: str
+    rows_sha256: str
+    split_ledger_sha256: str
+    identity_ledger_sha256: str
+    dataset_cards: dict[str, str]
+
+
+class ReplayEnvironment(TypedDict):
+    decoder: Codec
+    resampler: Codec
+    platform: str
+
+
+class ReplayManifest(TypedDict):
+    """``replay.json``: every score-affecting input, by SHA-256 (decision 7)."""
+
+    schema: Literal["ser.bench.replay-manifest/v1"]
+    protocol: ProtocolRef
+    bundle: ReplayBundle
+    files: list[BoundFile]
+    observation_code: CodeVersion
+    environment: ReplayEnvironment
+    split_seed: Literal[17]
+    bootstrap_resamples: Literal[10000]
+
+
+class PlanCandidate(TypedDict):
+    artifact_sha256: str
+    card_sha256: str
+    label_set_id: str
+    provenance: ProvenanceLevel
+
+
+class PlanComparator(TypedDict):
+    artifact_sha256: str
+    card_sha256: str
+    call: CallOptions
+    timeout_seconds: float
+    code_revision: str
+
+
+class PlanLanguage(TypedDict):
+    language: str
+    required_datasets: list[str]
+    scored_labels: dict[str, list[str]]
+
+
+class PlanThresholds(TypedDict):
+    chance_multiple: str
+    comparator_margin: str
+    ece_max: str
+    own_recordings_min_turns: int
+    decimal_places: int
+
+
+class Familywise(TypedDict):
+    candidate_pairs: int
+    required_contrasts: int
+    m: int
+
+
+class SelectionPlan(TypedDict):
+    """``ser.bench.selection-plan/v1``, committed before any score (protocol 10.5)."""
+
+    schema: Literal["ser.bench.selection-plan/v1"]
+    protocol: ProtocolRef
+    bundle: dict[str, str]
+    candidates: list[PlanCandidate]
+    comparator: PlanComparator
+    languages: list[PlanLanguage]
+    thresholds: PlanThresholds
+    familywise: Familywise
+    cost_evidence_sha256: str
+
+
+class Contrast(TypedDict):
+    basis: Literal["language", "dataset"]
+    id: str
+    lower: str | None
+    upper: str | None
+
+
+class PairComparison(TypedDict):
+    a: str
+    b: str
+    contrasts: list[Contrast]
+    a_beats_b: bool
+    b_beats_a: bool
+
+
+class SelectionCandidate(TypedDict):
+    artifact_sha256: str
+    report_sha256: str
+    predictions_sha256: str
+    eligible: bool
+    ineligible_because: list[
+        Literal["label_set", "provenance", "model_flags", "acceptance", "missing_run"]
+    ]
+    wins: int
+
+
+class Selection(TypedDict):
+    """``ser.bench.selection/v1``: confirmatory comparisons and the selected candidate."""
+
+    schema: Literal["ser.bench.selection/v1"]
+    plan_sha256: str
+    cost_evidence_sha256: str
+    files: list[BoundFile]
+    tail_levels: list[str]
+    candidates: list[SelectionCandidate]
+    comparisons: list[PairComparison]
+    selected: str | None
+    tie_break: list[str]
+
+
+class ComparedRun(TypedDict):
+    artifact_sha256: str
+    card_sha256: str
+    report_sha256: str
+    predictions_sha256: str
+
+
+class ComparisonDataset(TypedDict):
+    dataset: str
+    scored_labels: list[str]
+    delta_uar: str | None
+    interval: Interval | None
+    flags: list[str]
+
+
+class ComparisonLanguage(TypedDict):
+    language: str
+    cohort: list[str]
+    delta_uar: str | None
+    interval: Interval | None
+    flags: list[str]
+
+
+class Comparison(TypedDict):
+    """``ser.bench.comparison/v1``: a descriptive comparison; it decides nothing."""
+
+    schema: Literal["ser.bench.comparison/v1"]
+    descriptive: Literal[True]
+    basis: Literal["reference", "common"]
+    a: ComparedRun
+    b: ComparedRun
+    plan_sha256: str | None
+    files: list[BoundFile]
+    datasets: list[ComparisonDataset]
+    languages: list[ComparisonLanguage]
+
+
+class OwnRecordingsLanguage(TypedDict):
+    language: Literal["en", "es", "pt"]
+    status: Literal["recorded", "not_recorded"]
+    turns: int | None
+
+
+class OwnRecordings(TypedDict):
+    """Status file of the own-recordings kit (E3-4): counts only, no content."""
+
+    schema: Literal["ser.bench.own-recordings/v1"]
+    languages: list[OwnRecordingsLanguage]
+
+
+class CostCandidate(TypedDict):
+    artifact_sha256: str
+    p95_seconds_per_audio_second: str
+    peak_memory_bytes: int
+    model_file_bytes: int
+
+
+class CostEvidence(TypedDict):
+    """Cost evidence of protocol 10.3, measured by the CPU performance harness."""
+
+    schema: Literal["ser.bench.cost-evidence/v1"]
+    machine_class: str
+    candidates: list[CostCandidate]

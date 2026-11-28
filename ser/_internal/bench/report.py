@@ -1,0 +1,66 @@
+"""Builds ``report.json`` (``ser.bench.report/v1``) from archived observations only.
+
+Pure: every input is bytes or a parsed object already checked. The same inputs give the
+same bytes, so a replay of a run's ``inputs/`` and ``predictions/`` reproduces it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from ser._internal.bench.audit import AuditResult
+from ser._internal.bench.bundle import LoadedBundle
+from ser._internal.bench.contracts import (
+    CodeVersion,
+    Configuration,
+    OwnRecordings,
+    ReplayManifest,
+    Report,
+    SelectionPlan,
+)
+from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.predictions import PredictionsArchive
+from ser._internal.bench.provenance import LoadedModelCard, ProvenanceAssessment
+
+
+@dataclass(frozen=True, slots=True)
+class ScoringInputs:
+    """Everything a report depends on; nothing else is read."""
+
+    bundle: LoadedBundle
+    audit: AuditResult
+    model: LoadedModelCard
+    model_assessment: ProvenanceAssessment
+    comparator: LoadedModelCard
+    comparator_assessment: ProvenanceAssessment
+    archives: Mapping[Configuration, PredictionsArchive]
+    archive_sha256: Mapping[Configuration, str]
+    selection_plan: SelectionPlan | None
+    selection_plan_sha256: str | None
+    own_recordings: OwnRecordings | None
+    code: CodeVersion
+
+
+def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
+    """Every value of protocol 8.2, 8.4, 9 and 10.4, as decimal strings and integers.
+
+    ``datasets`` are the bundle's train/dev/test and test-only datasets in code-point
+    order; each has results ``model``, ``fast@16k``, ``fast@native``, ``chance`` and
+    ``majority``. The model and ``fast@native`` are scored on their own ``K``; ``fast@16k``
+    on ``K*_d`` when its label set allows, as frozen by the selection plan.
+    """
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
+def build_replay_manifest(inputs: ScoringInputs) -> ReplayManifest:
+    """Binds every input file of ``inputs`` by name and SHA-256 (``replay.json``)."""
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
+def serialise_report(report: Report) -> bytes:
+    """``canonical_json.dumps_document(report)``."""
+    raise NotImplementedError(NOT_IMPLEMENTED)
+
+
+__all__ = ["ScoringInputs", "build_replay_manifest", "build_report", "serialise_report"]

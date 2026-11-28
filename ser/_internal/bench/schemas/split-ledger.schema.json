@@ -1,0 +1,81 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.split-ledger/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "audio_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dataset": {
+      "pattern": "^[a-z0-9][a-z0-9-]*$",
+      "type": "string"
+    },
+    "label": {
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "language": {
+      "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+      "type": "string"
+    },
+    "reason": {
+      "enum": [
+        "assigned",
+        "decode_invalid",
+        "duplicate_conflicting_label",
+        "duplicate_identity_conflict",
+        "duplicate_same_label",
+        "empty_partition",
+        "identity_quarantined",
+        "label_not_from_source",
+        "label_not_scored",
+        "native_speaker_disjoint_split",
+        "no_speaker_identity",
+        "speaker_in_training_partition",
+        "test_only_dataset",
+        "too_few_speaker_groups",
+        "training_only_dataset"
+      ],
+      "type": "string"
+    },
+    "sample_id": {
+      "pattern": "^[a-z0-9][a-z0-9-]*(:[^#]+(#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))$",
+      "type": "string"
+    },
+    "speaker_group": {
+      "minLength": 1,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "split": {
+      "enum": [
+        "train",
+        "dev",
+        "test",
+        "excluded"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "audio_sha256",
+    "dataset",
+    "label",
+    "language",
+    "reason",
+    "sample_id",
+    "speaker_group",
+    "split"
+  ],
+  "title": "One line of split-ledger.jsonl (protocol 5.5)",
+  "type": "object"
+}

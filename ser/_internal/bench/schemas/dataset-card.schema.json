@@ -1,0 +1,130 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.dataset-card/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "catalogue_policy": {
+      "enum": [
+        "open",
+        "noncommercial",
+        "share_alike",
+        "research_only",
+        "academic_only"
+      ],
+      "type": "string"
+    },
+    "dataset": {
+      "pattern": "^[a-z0-9][a-z0-9-]*$",
+      "type": "string"
+    },
+    "licence_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "may_share": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string"
+          },
+          "shares": {
+            "items": {
+              "enum": [
+                "recordings",
+                "speakers"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "dataset",
+          "shares"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "native_sample_rates_hz": {
+      "items": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "official_split": {
+      "additionalProperties": false,
+      "properties": {
+        "exists": {
+          "type": "boolean"
+        },
+        "speaker_disjoint": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "exists",
+        "speaker_disjoint"
+      ],
+      "type": "object"
+    },
+    "revision": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "row_count": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "same_identity": {
+      "items": {
+        "items": {
+          "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$",
+          "type": "string"
+        },
+        "minItems": 2,
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "schema": {
+      "const": "ser.bench.dataset-card/v1"
+    },
+    "source_collections": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "source_url": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "speaker_identity": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema",
+    "dataset",
+    "source_url",
+    "revision",
+    "licence_id",
+    "catalogue_policy",
+    "native_sample_rates_hz",
+    "row_count",
+    "speaker_identity",
+    "official_split",
+    "source_collections",
+    "may_share",
+    "same_identity"
+  ],
+  "title": "Dataset card (protocol 3)",
+  "type": "object"
+}
