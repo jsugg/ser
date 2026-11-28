@@ -312,6 +312,7 @@ _TIER_ONE_PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "TranscriptWord",
         "TranscriptionConfig",
         "UTTERANCE_SCHEMA_VERSION",
+        "UnacceptedModelOutput",
         "UtteranceAnalyzer",
         "UtteranceAudio",
         "UtteranceFrame",

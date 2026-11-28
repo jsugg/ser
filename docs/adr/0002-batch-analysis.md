@@ -9,7 +9,9 @@ Relative paths are relative to the manifest's directory. Other fields are ignore
 by filename, using the full filename including extension as the ID. It follows
 symlinked `.wav` files and skips symlink loops.
 
-Each output line is `{"id": <input ID>, "record": <unchanged ser.utterance/v1 record>}`.
+Each output line is `{"id": <input ID>, "record": <unchanged ser.utterance/v2 record>}`.
+The batch command does not supply a language hint. A model with a proven-language set
+therefore returns `language_unproven` if scoring succeeds.
 Rows are written in input order. Missing, corrupt and other per-file analysis
 failures get their normal analysis status and count as completed. Malformed input
 rows and duplicate IDs cannot be mapped unambiguously to results: the entire input
@@ -20,6 +22,7 @@ list is validated before writing anything.
 Resume from a checkpoint produced by this command. Existing output must be a
 complete, newline-terminated prefix of the current input IDs in order. Those IDs
 are done, regardless of record status. Resume with unchanged inputs and options.
+Checkpoints must use the current record version; start a new output for older versions.
 SER does not hash the audio or verify the source path for an existing ID. Use a
 fresh output when files change or to retry a terminal status. If there is
 unfinished work, the first record's model digest pins the
@@ -45,7 +48,7 @@ SER removes only regular files whose entire name matches this output’s staging
 name. It checks the directory entry without following symlinks and leaves
 directories, symlinks, lock files and other outputs’ staging files in place.
 SER reserves `.<output name>.lock` and the exact staging name form above for
-every output. Using either form as `--out` exits 2 before any files are written.
+every output, case-insensitively. Using either form as `--out` exits 2 before any files are written.
 The durability guarantee covers process
 crashes. Put the output in an existing directory separate from the input audio
 directories. SER refuses an `--out` symlink.

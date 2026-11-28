@@ -40,9 +40,14 @@ scikit-learn versions. A change to these operations must re-run the parity
 tests.
 
 Version 1 rejects unknown versions, including newer ones, and malformed
-or inconsistent state. The manifest must include a `required` list. It is empty today.
-Readers reject unknown entries. M5-2 adds `"calibration"` to this list
-when it includes a calibration block, so older readers refuse that file.
+or inconsistent state. The manifest must include a `required` list. Readers reject
+unknown entries. A manifest with `confidence_floor` (a number in `[0, 1]`) or
+`proven_language_set` (an object with a nonempty, whitespace-free `id` and a
+nonempty `languages` list of unique `en`, `es`, or `pt` codes) must list that key
+in `required` exactly once. Required extensions must be present and valid; omit
+undeclared extensions rather than setting them to null. An older reader refuses
+these files rather than silently ignoring the model's policy. M5-2 adds
+`"calibration"` to this list when it includes a calibration block.
 
 The reader verifies `label_set_id` as `labels:` followed by the SHA-256
 of the sorted labels encoded as compact ASCII-escaped JSON.
@@ -57,7 +62,8 @@ trusted legacy envelope, and `ser models show NEW.ser` to inspect it.
 
 The provenance JSON contains `datasets` (an array of records with `name`,
 `licence`, `licence_class` and `source`) and `training_audio` (an object
-with `sample_rate_hz`, `channels` and `canonical_conversion`). Conversion
+with `sample_rate_hz`, `channels` and `canonical_conversion`). It may also include
+the two policy keys above; the converter adds their `required` entries. Conversion
 without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
 the ADR 0001 three-second frames and one-second stride.

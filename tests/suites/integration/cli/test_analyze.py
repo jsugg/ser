@@ -64,10 +64,15 @@ def _argv(*args: str | Path) -> list[str]:
 @pytest.fixture(scope="module")
 def safe_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path) -> Path:
     directory: Path = tmp_path_factory.mktemp("safe-batch-model")
+    return _convert_batch_model(directory, batch_model, {})
+
+
+def _convert_batch_model(directory: Path, batch_model: Path, policy: dict[str, object]) -> Path:
     provenance = directory / "provenance.json"
     provenance.write_text(
         json.dumps(
             {
+                **policy,
                 "training_audio": {
                     "sample_rate_hz": CANONICAL_RATE_HZ,
                     "channels": 1,
@@ -95,6 +100,38 @@ def safe_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path
     ]
     assert run_models_command(argv) == 0
     return safe
+
+
+@pytest.mark.parametrize(
+    ("policy", "status"),
+    [
+        ({"confidence_floor": 1.0}, "low_confidence"),
+        ({"proven_language_set": {"id": "fixture/v1", "languages": ["en"]}}, "language_unproven"),
+    ],
+)
+def test_batch_writes_and_resumes_no_reading_status(
+    tmp_path: Path, batch_model: Path, policy: dict[str, object], status: str
+) -> None:
+    model = _convert_batch_model(tmp_path, batch_model, policy)
+    audio = write_wav(tmp_path / "audio" / "tone.wav", tone(0.35))
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(json.dumps({"id": "clip", "path": str(audio.relative_to(tmp_path))}) + "\n")
+    out = tmp_path / "out.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", model, "--summary")
+
+    for analyzed in (1, 0):
+        result = _run(*args)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stderr) == {
+            "read": 1,
+            "analyzed": analyzed,
+            "skipped": 1 - analyzed,
+            "statuses": {status: 1},
+        }
+        (row,) = _rows(out)
+        assert row["record"]["status"] == status
+        assert validate(row["record"], utterance_record_json_schema()) == []
+        assert row["record"]["unaccepted_model_output"]["language"] is None
 
 
 def _run(*args: str | Path, python_warnings: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -143,7 +180,7 @@ def test_batch_records_failures_and_summarizes_resume(tmp_path: Path, batch_mode
     assert [row["id"] for row in rows] == ["opaque\né", "second"]
     for row in rows:
         assert row.keys() == {"id", "record"}
-        assert validate(row["record"], utterance_record_json_schema("ser.utterance/v1")) == []
+        assert validate(row["record"], utterance_record_json_schema()) == []
     with UtteranceAnalyzer.load(
         profile="fast",
         model_path=batch_model,
@@ -345,6 +382,8 @@ def test_batch_cleans_staging_after_kill_before_rename(tmp_path: Path, batch_mod
         prefix + "x.ser-batch-abcd1234",
         prefix + "x.lock",
         prefix + "notes.txt",
+        prefix + "abcd1234.bak",
+        prefix + "abcd12345",
         prefix + "ABCd1234",
         prefix + "abc",
         prefix,
