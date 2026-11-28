@@ -31,12 +31,12 @@
                   "additionalProperties": false,
                   "properties": {
                     "dataset": {
-                      "pattern": "^[a-z0-9][a-z0-9-]*$",
+                      "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
                       "type": "string"
                     },
                     "scored_labels": {
                       "items": {
-                        "pattern": "^[a-z][a-z0-9_]*$",
+                        "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                         "type": "string"
                       },
                       "type": "array"
@@ -101,7 +101,7 @@
                 ]
               },
               "language": {
-                "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+                "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$(?!\\n)",
                 "type": "string"
               },
               "model_flags_on_required": {
@@ -188,7 +188,9 @@
           "type": "object"
         },
         "selection_plan_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": [
             "string",
             "null"
@@ -258,19 +260,25 @@
           "type": "object"
         },
         "id": {
-          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9.-]*$(?!\\n)",
           "type": "string"
         },
         "identity_ledger_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "manifest_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "split_ledger_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         }
       },
@@ -290,7 +298,9 @@
           "type": "boolean"
         },
         "commit": {
-          "pattern": "^[0-9a-f]{40}$",
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
           "type": [
             "string",
             "null"
@@ -322,11 +332,15 @@
       "additionalProperties": false,
       "properties": {
         "artifact_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "card_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "distribution": {
@@ -337,12 +351,12 @@
           "type": "string"
         },
         "label_set_id": {
-          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
           "type": "string"
         },
         "labels": {
           "items": {
-            "pattern": "^[a-z][a-z0-9_]*$",
+            "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
             "type": "string"
           },
           "minItems": 1,
@@ -370,11 +384,13 @@
           "type": "string"
         },
         "public_label_set_id": {
-          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$",
+          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",
           "type": "string"
         },
         "training_inventory_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": [
             "string",
             "null"
@@ -400,7 +416,9 @@
         "additionalProperties": false,
         "properties": {
           "artifact_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "call": {
@@ -469,7 +487,9 @@
             "type": "object"
           },
           "code_revision": {
-            "pattern": "^[0-9a-f]{40}$",
+            "maxLength": 40,
+            "minLength": 40,
+            "pattern": "^[0-9a-f]{40}$(?!\\n)",
             "type": [
               "string",
               "null"
@@ -500,7 +520,9 @@
             "type": "string"
           },
           "predictions_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "sample_rates_fed_hz": {
@@ -549,22 +571,22 @@
             "type": "array"
           },
           "id": {
-            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
             "type": "string"
           },
           "label_set_id": {
-            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
             "type": "string"
           },
           "labels_without_test_rows": {
             "items": {
-              "pattern": "^[a-z][a-z0-9_]*$",
+              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
               "type": "string"
             },
             "type": "array"
           },
           "language": {
-            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$(?!\\n)",
             "type": "string"
           },
           "n_speakers": {
@@ -580,7 +602,7 @@
           },
           "reference_labels": {
             "items": {
-              "pattern": "^[a-z][a-z0-9_]*$",
+              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
               "type": "string"
             },
             "type": "array"
@@ -610,7 +632,7 @@
                     "properties": {
                       "columns": {
                         "items": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "minItems": 2,
@@ -629,7 +651,7 @@
                               "type": "array"
                             },
                             "label": {
-                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                               "type": "string"
                             }
                           },
@@ -841,7 +863,7 @@
                           "type": "string"
                         },
                         "label": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "precision": {
@@ -874,7 +896,7 @@
                   },
                   "scored_labels": {
                     "items": {
-                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                       "type": "string"
                     },
                     "type": "array"
@@ -921,7 +943,7 @@
                     "properties": {
                       "columns": {
                         "items": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "minItems": 2,
@@ -940,7 +962,7 @@
                               "type": "array"
                             },
                             "label": {
-                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                               "type": "string"
                             }
                           },
@@ -1152,7 +1174,7 @@
                           "type": "string"
                         },
                         "label": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "precision": {
@@ -1185,7 +1207,7 @@
                   },
                   "scored_labels": {
                     "items": {
-                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                       "type": "string"
                     },
                     "type": "array"
@@ -1232,7 +1254,7 @@
                     "properties": {
                       "columns": {
                         "items": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "minItems": 2,
@@ -1251,7 +1273,7 @@
                               "type": "array"
                             },
                             "label": {
-                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                               "type": "string"
                             }
                           },
@@ -1463,7 +1485,7 @@
                           "type": "string"
                         },
                         "label": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "precision": {
@@ -1496,7 +1518,7 @@
                   },
                   "scored_labels": {
                     "items": {
-                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                       "type": "string"
                     },
                     "type": "array"
@@ -1543,7 +1565,7 @@
                     "properties": {
                       "columns": {
                         "items": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "minItems": 2,
@@ -1562,7 +1584,7 @@
                               "type": "array"
                             },
                             "label": {
-                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                               "type": "string"
                             }
                           },
@@ -1774,7 +1796,7 @@
                           "type": "string"
                         },
                         "label": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "precision": {
@@ -1807,7 +1829,7 @@
                   },
                   "scored_labels": {
                     "items": {
-                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                       "type": "string"
                     },
                     "type": "array"
@@ -1854,7 +1876,7 @@
                     "properties": {
                       "columns": {
                         "items": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "minItems": 2,
@@ -1873,7 +1895,7 @@
                               "type": "array"
                             },
                             "label": {
-                              "pattern": "^[a-z][a-z0-9_]*$",
+                              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                               "type": "string"
                             }
                           },
@@ -2085,7 +2107,7 @@
                           "type": "string"
                         },
                         "label": {
-                          "pattern": "^[a-z][a-z0-9_]*$",
+                          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                           "type": "string"
                         },
                         "precision": {
@@ -2118,7 +2140,7 @@
                   },
                   "scored_labels": {
                     "items": {
-                      "pattern": "^[a-z][a-z0-9_]*$",
+                      "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
                       "type": "string"
                     },
                     "type": "array"
@@ -2208,12 +2230,12 @@
             "type": "array"
           },
           "language": {
-            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$(?!\\n)",
             "type": "string"
           },
           "required_datasets": {
             "items": {
-              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
               "type": "string"
             },
             "type": "array"
@@ -2819,11 +2841,15 @@
       "additionalProperties": false,
       "properties": {
         "artifact_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "card_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "distribution": {
@@ -2834,12 +2860,12 @@
           "type": "string"
         },
         "label_set_id": {
-          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+          "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
           "type": "string"
         },
         "labels": {
           "items": {
-            "pattern": "^[a-z][a-z0-9_]*$",
+            "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
             "type": "string"
           },
           "minItems": 1,
@@ -2867,11 +2893,13 @@
           "type": "string"
         },
         "public_label_set_id": {
-          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$",
+          "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",
           "type": "string"
         },
         "training_inventory_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": [
             "string",
             "null"
@@ -2896,7 +2924,9 @@
       "additionalProperties": false,
       "properties": {
         "document_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "id": {
@@ -2914,7 +2944,9 @@
       "type": "object"
     },
     "replay_manifest_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "schema": {

@@ -35,8 +35,8 @@ class RunRequest:
     native_archive: Path | None = None
     """``--native-archive``: the ``fast@native`` archive of the protocol 9 fallback."""
     attempt: str | None = None
-    """``--attempt``: the 32 lowercase hexadecimal digits of the attempt's log line
-    (decision 10), recorded as ``replay.json``'s ``attempt``."""
+    """``--attempt``: exactly the 32 lowercase hexadecimal digits of the attempt's log
+    line, nothing after them (decision 10), recorded as ``replay.json``'s ``attempt``."""
 
 
 @dataclass(frozen=True, slots=True)

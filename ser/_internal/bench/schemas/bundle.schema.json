@@ -4,7 +4,7 @@
   "additionalProperties": false,
   "properties": {
     "bundle_id": {
-      "pattern": "^[a-z0-9][a-z0-9.-]*$",
+      "pattern": "^[a-z0-9][a-z0-9.-]*$(?!\\n)",
       "type": "string"
     },
     "contracts": {
@@ -44,26 +44,30 @@
         "additionalProperties": false,
         "properties": {
           "card_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "id": {
-            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
             "type": "string"
           },
           "label_set_id": {
-            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
             "type": [
               "string",
               "null"
             ]
           },
           "language": {
-            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$(?!\\n)",
             "type": "string"
           },
           "qualification_record_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": [
               "string",
               "null"
@@ -78,7 +82,9 @@
             "type": "string"
           },
           "source_listing_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "speaker_identity": {
@@ -101,13 +107,15 @@
       "type": "array"
     },
     "identity_ledger_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "label_sets": {
       "additionalProperties": {
         "items": {
-          "pattern": "^[a-z][a-z0-9_]*$",
+          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
           "type": "string"
         },
         "minItems": 1,
@@ -115,7 +123,7 @@
       },
       "minProperties": 1,
       "propertyNames": {
-        "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+        "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
         "type": "string"
       },
       "type": "object"
@@ -285,7 +293,9 @@
       "additionalProperties": false,
       "properties": {
         "document_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "id": {
@@ -303,14 +313,18 @@
       "type": "object"
     },
     "rows_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "schema": {
       "const": "ser.bench.bundle/v1"
     },
     "split_ledger_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "split_seed": {

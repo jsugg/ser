@@ -70,25 +70,27 @@
   },
   "properties": {
     "audio_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": [
         "string",
         "null"
       ]
     },
     "dataset": {
-      "pattern": "^[a-z0-9][a-z0-9-]*$",
+      "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
       "type": "string"
     },
     "label": {
-      "pattern": "^[a-z][a-z0-9_]*$",
+      "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
       "type": [
         "string",
         "null"
       ]
     },
     "language": {
-      "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+      "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$(?!\\n)",
       "type": "string"
     },
     "reason": {

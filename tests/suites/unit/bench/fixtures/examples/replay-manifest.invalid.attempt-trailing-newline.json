@@ -1,0 +1,80 @@
+{
+  "attempt": "3f9c1e2a7b4d6e8f0a1b2c3d4e5f6a7b\n",
+  "bootstrap_resamples": 10000,
+  "bundle": {
+    "dataset_cards": {
+      "synth-alpha": "bcbcd0e08237a023609f00c5590105199dae2bf88ab03975197285276889aa99",
+      "synth-gamma": "8afda738cc98563604ce00de5de3b4be2c51adecb8730e614b930a383ccef1a7"
+    },
+    "id": "synth-v1",
+    "identity_ledger_sha256": "689f6a627384c7dcb2dcc1487e540223e77bdf9dcd0d8be8a326eda65b0ce9a4",
+    "manifest_sha256": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a",
+    "rows_sha256": "bc51e9e65d79e1c90ba544ab2eae1044ccdf8c1af7a559ba375cba4276f7d99e",
+    "split_ledger_sha256": "fe14010b4fe83303852f0467c919ef9a7ca089b91e96e3aad7d426dd87079297"
+  },
+  "environment": {
+    "decoder": {
+      "components": {
+        "libsndfile": "1.2.2"
+      },
+      "name": "soundfile",
+      "version": "0.13.1"
+    },
+    "platform": "Linux-x86_64",
+    "resampler": {
+      "components": {
+        "soxr": "0.5.0.post1"
+      },
+      "name": "librosa",
+      "version": "0.11.0"
+    }
+  },
+  "files": [
+    {
+      "name": "inputs/model-card.json",
+      "role": "model_card",
+      "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+    },
+    {
+      "name": "inputs/model-inventory.jsonl",
+      "role": "model_inventory",
+      "sha256": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"
+    },
+    {
+      "name": "inputs/comparator-card.json",
+      "role": "comparator_card",
+      "sha256": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6"
+    },
+    {
+      "name": "predictions/fast-16k.jsonl",
+      "role": "predictions",
+      "sha256": "18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4"
+    },
+    {
+      "name": "predictions/fast-native.jsonl",
+      "role": "predictions",
+      "sha256": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea"
+    },
+    {
+      "name": "predictions/model.jsonl",
+      "role": "predictions",
+      "sha256": "252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111"
+    }
+  ],
+  "observation_code": {
+    "clean_tree": true,
+    "commit": "9505cacb7c710ed17125fcc6cb3669e8ddca6c8c",
+    "numpy_version": "2.2.6",
+    "python_version": "3.12.11",
+    "ser_version": "0.0.0"
+  },
+  "protocol": {
+    "document_sha256": "6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797",
+    "id": "ser-bench-protocol",
+    "version": 1
+  },
+  "schema": "ser.bench.replay-manifest/v1",
+  "scoring_code_sha256": "b1576514461d6e4351be094e7894702057e42e907e0e0f67b189e0b271686271",
+  "selection_plan": null,
+  "split_seed": 17
+}

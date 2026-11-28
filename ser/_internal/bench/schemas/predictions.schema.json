@@ -46,11 +46,11 @@
     },
     "properties": {
       "dataset": {
-        "pattern": "^[a-z0-9][a-z0-9-]*$",
+        "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
         "type": "string"
       },
       "error": {
-        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$(?!\\n)",
         "type": [
           "string",
           "null"
@@ -70,7 +70,7 @@
           "type": "string"
         },
         "propertyNames": {
-          "pattern": "^[a-z][a-z0-9_]*$",
+          "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
           "type": "string"
         },
         "type": [
@@ -131,7 +131,7 @@
     "additionalProperties": false,
     "properties": {
       "bundle_id": {
-        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9.-]*$(?!\\n)",
         "type": "string"
       },
       "call": {
@@ -206,7 +206,9 @@
             "type": "boolean"
           },
           "commit": {
-            "pattern": "^[0-9a-f]{40}$",
+            "maxLength": 40,
+            "minLength": 40,
+            "pattern": "^[0-9a-f]{40}$(?!\\n)",
             "type": [
               "string",
               "null"
@@ -250,23 +252,27 @@
         "type": "string"
       },
       "manifest_sha256": {
-        "pattern": "^[0-9a-f]{64}$",
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$(?!\\n)",
         "type": "string"
       },
       "model": {
         "additionalProperties": false,
         "properties": {
           "artifact_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "label_set_id": {
-            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$",
+            "pattern": "^[a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+$(?!\\n)",
             "type": "string"
           },
           "labels": {
             "items": {
-              "pattern": "^[a-z][a-z0-9_]*$",
+              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
               "type": "string"
             },
             "minItems": 1,
@@ -286,7 +292,7 @@
             "type": "string"
           },
           "public_label_set_id": {
-            "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$",
+            "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",
             "type": "string"
           }
         },
@@ -308,7 +314,9 @@
         "const": "ser.bench.predictions/v1"
       },
       "split_ledger_sha256": {
-        "pattern": "^[0-9a-f]{64}$",
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$(?!\\n)",
         "type": "string"
       },
       "timeout_seconds": {

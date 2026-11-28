@@ -33,7 +33,8 @@ class RunLogLine(TypedDict):
     """One line of ``ser.bench.run-log/v1``: what one attempt scores, and under which plan."""
 
     attempt: str
-    """32 lowercase hexadecimal digits drawn from a cryptographic random source when the
+    """Exactly 32 lowercase hexadecimal digits and nothing after them, not even a
+    newline (decision 5), drawn from a cryptographic random source when the
     attempt starts and passed to the run as ``--attempt``, which records it as
     ``replay.json``'s ``attempt``. No two lines of a log have the same one."""
     bundle: LoggedBundle

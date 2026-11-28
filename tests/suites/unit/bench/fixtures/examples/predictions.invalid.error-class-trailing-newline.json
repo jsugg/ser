@@ -1,0 +1,8 @@
+{
+  "dataset": "toy",
+  "error": "AnalysisModelError\n",
+  "outcome": "raised",
+  "probabilities": null,
+  "sample_id": "synth-alpha:s01/take-1.wav",
+  "status": null
+}

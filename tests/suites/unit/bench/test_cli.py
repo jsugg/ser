@@ -109,6 +109,7 @@ def test_the_usage_text_is_pinned() -> None:
             "o",
         ),
         ("run", "--bundle", "b", "--model", "m", "--attempt", "3F9C1E2A", "--out", "o"),
+        ("run", "--bundle", "b", "--model", "m", "--attempt", "0f" * 16 + "\n", "--out", "o"),
     ],
     ids=[
         "unknown-flag",
@@ -121,6 +122,7 @@ def test_the_usage_text_is_pinned() -> None:
         "plan-file-not-a-reference",
         "plan-ref-name-not-a-commit",
         "attempt-not-32-hex-digits",
+        "attempt-with-trailing-newline",
     ],
 )
 def test_a_usage_error_prints_the_usage_then_one_error_line(argv: tuple[str, ...]) -> None:

@@ -7,7 +7,7 @@
       "properties": {
         "datasets": {
           "items": {
-            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
             "type": "string"
           },
           "minItems": 2,
@@ -54,7 +54,7 @@
       "additionalProperties": false,
       "properties": {
         "card": {
-          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
           "type": "string"
         },
         "kind": {
@@ -62,7 +62,7 @@
         },
         "nodes": {
           "items": {
-            "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$",
+            "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$(?!\\n)",
             "type": "string"
           },
           "minItems": 2,
@@ -101,7 +101,7 @@
     "additionalProperties": false,
     "properties": {
       "dataset": {
-        "pattern": "^[a-z0-9][a-z0-9-]*$",
+        "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
         "type": "string"
       },
       "kind": {
@@ -109,7 +109,7 @@
       },
       "nodes": {
         "items": {
-          "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$",
+          "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$(?!\\n)",
           "type": "string"
         },
         "type": "array"

@@ -8,7 +8,9 @@
         "additionalProperties": false,
         "properties": {
           "artifact_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "model_file_bytes": {

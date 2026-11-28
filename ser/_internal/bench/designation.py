@@ -28,7 +28,9 @@ def parse_plan_ref(text: str) -> PlanRef:
     ``commit`` is exactly 40 lowercase hexadecimal digits (an abbreviation or a ref
     name is refused: a designation is an object, not a name that can move); ``path``
     is non-empty, relative, ``/``-separated, without an empty, ``.`` or ``..``
-    component, a backslash or a control character.
+    component, a backslash or a control character. The whole text is matched
+    (``re.fullmatch``, never a ``$`` anchor): a trailing newline after the commit or
+    the path is refused.
 
     Raises:
         ValueError: Any other text; the command line reports it as ``usage``.

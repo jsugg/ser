@@ -54,3 +54,33 @@ def test_invalid_examples_are_rejected(example: Path) -> None:
     with pytest.raises(SchemaValidationError) as caught:
         validate(_schema_id(example), json.loads(example.read_bytes()))
     assert caught.value.schema_id == _schema_id(example)
+
+
+def _newline_pointers(value: object, pointer: str = "") -> list[str]:
+    if isinstance(value, dict):
+        return [
+            p for key, item in value.items() for p in _newline_pointers(item, f"{pointer}/{key}")
+        ]
+    if isinstance(value, list):
+        return [
+            p for i, item in enumerate(value) for p in _newline_pointers(item, f"{pointer}/{i}")
+        ]
+    return [pointer] if isinstance(value, str) and value.endswith("\n") else []
+
+
+TRAILING_NEWLINE = sorted(EXAMPLES.glob("*.invalid.*-trailing-newline.json"))
+
+
+@PENDING
+@pytest.mark.parametrize("example", TRAILING_NEWLINE, ids=lambda p: p.name)
+def test_an_identifier_or_digest_with_a_trailing_newline_is_rejected(example: Path) -> None:
+    """Each is a valid example with one identifier or digest followed by LF, which
+    Python's ``re``, as a standard Draft 2020-12 validator uses it, lets ``$`` match."""
+    document = json.loads(example.read_bytes())
+    (pointer,) = _newline_pointers(document)
+    with pytest.raises(SchemaValidationError) as caught:
+        validate(_schema_id(example), document)
+    assert (caught.value.pointer, caught.value.keyword) in {
+        (pointer, "pattern"),
+        (pointer, "maxLength"),
+    }

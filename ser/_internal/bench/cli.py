@@ -36,7 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     than ``--run`` of ``select``), an unknown flag, a missing required flag or a stray
     argument is a usage error, and so is a ``COMMIT:PATH`` (``--selection-plan``,
     ``--plan``, ``--run-log``) that ``designation.parse_plan_ref`` refuses, or an
-    ``--attempt`` other than 32 lowercase hexadecimal digits.
+    ``--attempt`` other than exactly 32 lowercase hexadecimal digits (checked with
+    ``re.fullmatch``, never a ``$`` anchor, so a trailing newline is refused).
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

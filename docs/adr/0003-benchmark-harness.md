@@ -385,12 +385,16 @@ command; the registration lands with the code it calls.
 **Rule**
 
 Sixteen JSON Schemas (draft 2020-12, restricted to `$schema`, `$id`, `title`, `type`, `const`, `enum`, `required`,
-`properties`, `additionalProperties`, `minProperties`, `propertyNames`, `minLength`, `pattern`, `minimum`,
-`maximum`, `minItems`, single-schema `items`, and `if`/`then`/`else`; no `$ref`) live in
+`properties`, `additionalProperties`, `minProperties`, `propertyNames`, `minLength`, `maxLength`, `pattern`,
+`minimum`, `maximum`, `minItems`, single-schema `items`, and `if`/`then`/`else`; no `$ref`) live in
 `ser/_internal/bench/schemas/<name>.schema.json` and ship as package data. Each `$id` is
 `schemas.schema_uri(<wire id>)`, `https://github.com/jsugg/ser/schemas/` followed by the short id. `schemas.validate`
 runs them on every input; patterns are anchored and `$` matches only at the end of the string; path and
-`sample_id` patterns refuse control characters and drive prefixes. Every object lists every key in `required`: a
+`sample_id` patterns refuse control characters and drive prefixes. Every identifier and digest has an exact form
+that no validator lets match a trailing newline: its pattern ends `$(?!\n)` (Python's `re`, which standard
+validators use, lets `$` match before a final newline), and a fixed-length one (SHA-256, commit id, attempt id)
+has `minLength` and `maxLength` equal to its length (sixth review). Every copy of the bundle id has the bundle's
+own pattern. Every object lists every key in `required`: a
 value that does not exist is `null`, never a missing key. `fixtures/examples/` holds valid and invalid examples of
 each.
 

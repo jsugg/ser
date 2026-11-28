@@ -39,6 +39,8 @@ def test_a_plan_reference_is_a_full_commit_id_and_a_relative_path() -> None:
         f"{COMMIT}:bench//plan.json",
         f"{COMMIT}:bench\\plan.json",
         f"{COMMIT}:bench/plan\n.json",
+        f"{COMMIT}\n:bench/plan.json",
+        f"{COMMIT}:bench/plan.json\n",
     ],
 )
 def test_a_reference_that_does_not_name_one_object_is_refused(text: str) -> None:

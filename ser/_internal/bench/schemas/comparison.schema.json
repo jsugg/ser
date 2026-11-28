@@ -7,19 +7,27 @@
       "additionalProperties": false,
       "properties": {
         "artifact_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "card_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "predictions_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "report_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         }
       },
@@ -35,19 +43,27 @@
       "additionalProperties": false,
       "properties": {
         "artifact_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "card_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "predictions_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         },
         "report_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         }
       },
@@ -71,7 +87,7 @@
         "additionalProperties": false,
         "properties": {
           "dataset": {
-            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
             "type": "string"
           },
           "delta_uar": {
@@ -111,7 +127,7 @@
           },
           "scored_labels": {
             "items": {
-              "pattern": "^[a-z][a-z0-9_]*$",
+              "pattern": "^[a-z][a-z0-9_]*$(?!\\n)",
               "type": "string"
             },
             "type": "array"
@@ -145,7 +161,9 @@
             "type": "string"
           },
           "sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           }
         },
@@ -165,7 +183,7 @@
         "properties": {
           "cohort": {
             "items": {
-              "pattern": "^[a-z0-9][a-z0-9-]*$",
+              "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
               "type": "string"
             },
             "type": "array"
@@ -206,7 +224,7 @@
             ]
           },
           "language": {
-            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$(?!\\n)",
             "type": "string"
           }
         },
@@ -222,14 +240,18 @@
       "type": "array"
     },
     "plan_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": [
         "string",
         "null"
       ]
     },
     "run_log_commit": {
-      "pattern": "^[0-9a-f]{40}$",
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$(?!\\n)",
       "type": "string"
     },
     "run_log_path": {
@@ -238,7 +260,9 @@
       "type": "string"
     },
     "run_log_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "schema": {

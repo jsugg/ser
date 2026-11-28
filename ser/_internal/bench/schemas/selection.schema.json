@@ -8,7 +8,9 @@
         "additionalProperties": false,
         "properties": {
           "artifact_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "eligible": {
@@ -28,14 +30,18 @@
             "type": "array"
           },
           "predictions_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": [
               "string",
               "null"
             ]
           },
           "report_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": [
               "string",
               "null"
@@ -64,14 +70,18 @@
         "additionalProperties": false,
         "properties": {
           "a": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "a_beats_b": {
             "type": "boolean"
           },
           "b": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
           "b_beats_a": {
@@ -130,7 +140,9 @@
       "type": "array"
     },
     "cost_evidence_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "files": {
@@ -147,7 +159,9 @@
             "type": "string"
           },
           "sha256": {
-            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           }
         },
@@ -162,7 +176,9 @@
       "type": "array"
     },
     "plan_commit": {
-      "pattern": "^[0-9a-f]{40}$",
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$(?!\\n)",
       "type": "string"
     },
     "plan_path": {
@@ -171,11 +187,15 @@
       "type": "string"
     },
     "plan_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "run_log_commit": {
-      "pattern": "^[0-9a-f]{40}$",
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$(?!\\n)",
       "type": "string"
     },
     "run_log_path": {
@@ -184,14 +204,18 @@
       "type": "string"
     },
     "run_log_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "schema": {
       "const": "ser.bench.selection/v1"
     },
     "selected": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": [
         "string",
         "null"
@@ -207,7 +231,9 @@
     },
     "tie_break": {
       "items": {
-        "pattern": "^[0-9a-f]{64}$",
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$(?!\\n)",
         "type": "string"
       },
       "type": "array"

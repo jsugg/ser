@@ -4,18 +4,22 @@
   "additionalProperties": false,
   "properties": {
     "attempt": {
-      "pattern": "^[0-9a-f]{32}$",
+      "maxLength": 32,
+      "minLength": 32,
+      "pattern": "^[0-9a-f]{32}$(?!\\n)",
       "type": "string"
     },
     "bundle": {
       "additionalProperties": false,
       "properties": {
         "id": {
-          "pattern": "^[a-z0-9][a-z0-9.-]*$",
+          "pattern": "^[a-z0-9][a-z0-9.-]*$(?!\\n)",
           "type": "string"
         },
         "manifest_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
           "type": "string"
         }
       },
@@ -32,7 +36,9 @@
           "type": "boolean"
         },
         "commit": {
-          "pattern": "^[0-9a-f]{40}$",
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
           "type": [
             "string",
             "null"
@@ -46,18 +52,24 @@
       "type": "object"
     },
     "comparator_artifact_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "model_artifact_sha256": {
-      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
       "type": "string"
     },
     "selection_plan": {
       "additionalProperties": false,
       "properties": {
         "commit": {
-          "pattern": "^[0-9a-f]{40}$",
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
           "type": "string"
         },
         "path": {

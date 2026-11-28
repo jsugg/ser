@@ -4,8 +4,8 @@ The schemas live next to this module in ``schemas/<name>.schema.json``, one per 
 id, and ship in the wheel. They use only the JSON Schema keywords the in-repo validator
 supports (ADR 0003, decision 5): ``$schema``, ``$id``, ``title``, ``type``, ``const``,
 ``enum``, ``required``, ``properties``, ``additionalProperties``, ``minProperties``,
-``propertyNames``, ``minLength``, ``pattern``, ``minimum``, ``maximum``, ``minItems``,
-``items`` (a single schema) and ``if``/``then``/``else``. No ``$ref``.
+``propertyNames``, ``minLength``, ``maxLength``, ``pattern``, ``minimum``, ``maximum``,
+``minItems``, ``items`` (a single schema) and ``if``/``then``/``else``. No ``$ref``.
 """
 
 from __future__ import annotations
@@ -72,7 +72,10 @@ def validate(schema_id: SchemaId, instance: object) -> None:
     and ``$`` matches only at the end of the string, so ``"synth-alpha\n"`` does not
     match ``^[a-z0-9][a-z0-9-]*$`` (Python's ``re`` would accept it; the validator
     compiles each ``$`` anchor as ``\Z``). Path and ``sample_id`` patterns also refuse
-    every control character.
+    every control character. Every identifier and digest pattern also ends ``$(?!\n)``,
+    so that a standard Draft 2020-12 validator, whose ``$`` may match before a final
+    newline, refuses one as well; a fixed-length digest or id also has ``minLength``
+    and ``maxLength`` equal to its length.
 
     Raises:
         SchemaValidationError: The first violation, in document order.
