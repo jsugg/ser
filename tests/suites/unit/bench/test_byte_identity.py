@@ -146,7 +146,7 @@ def test_a_consistently_rehashed_archive_missing_a_row_is_refused(tmp_path: Path
     header = json.loads(lines[0])
     header["rows"] -= 1
     archive.write_bytes(synth.dumps_line(header) + b"".join(lines[1:-1]))
-    _runs.rebind(run_dir, bundle)
+    _runs.rebind(run_dir)
     with pytest.raises(RunIntegrityError):
         replay_run(bundle.root, run_dir, tmp_path / "out")
     assert not (tmp_path / "out").exists()
@@ -156,7 +156,7 @@ def test_a_consistently_rehashed_archive_missing_a_row_is_refused(tmp_path: Path
 def test_an_extra_bound_file_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     (run_dir / "inputs" / "notes.txt").write_bytes(b"x\n")
-    _runs.rebind(run_dir, bundle)
+    _runs.rebind(run_dir)
     with pytest.raises(RunIntegrityError):
         replay_run(bundle.root, run_dir, tmp_path / "out")
 
@@ -255,7 +255,7 @@ def test_a_changed_and_rebound_prediction_changes_exactly_its_cell(tmp_path: Pat
     row["probabilities"] = {k: "0.55" if k == new_top else "0.15" for k in synth.SYNTH_LABELS}
     rows[index] = row
     archive.write_bytes(lines[0] + b"".join(synth.dumps_line(r) for r in rows))
-    _runs.rebind(run_dir, bundle)
+    _runs.rebind(run_dir)
     replay_run(bundle.root, run_dir, tmp_path / "after")
     before = _dataset(_report(tmp_path / "before"), "synth-alpha")["results"]["model"]["confusion"]
     after = _dataset(_report(tmp_path / "after"), "synth-alpha")["results"]["model"]["confusion"]

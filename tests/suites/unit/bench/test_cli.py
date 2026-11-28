@@ -12,23 +12,26 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.cli import USAGE, run_bench_command
+from ser._internal.bench.designation import GitRepository
 from ser._internal.bench.run import RunRequest, run_benchmark
 
 USAGE_TEXT = (
     "usage: ser bench audit --bundle DIR\n"
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
-    " [--selection-plan FILE] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
+    " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
     " --basis {reference,common} --out DIR\n"
-    "       ser bench select --bundle DIR --plan FILE --cost-evidence FILE"
+    "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
     " --run DIR [--run DIR ...] --out DIR\n"
 )
 
 
-def _call(*argv: str | Path) -> tuple[int, str, str]:
+def _call(*argv: str | Path, repository: GitRepository | None = None) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
-    status = run_bench_command([str(a) for a in argv], stdout=stdout, stderr=stderr)
+    status = run_bench_command(
+        [str(a) for a in argv], stdout=stdout, stderr=stderr, repository=repository
+    )
     return status, stdout.getvalue(), stderr.getvalue()
 
 
@@ -80,6 +83,30 @@ def test_the_usage_text_is_pinned() -> None:
         ("run", "--bundle", "b", "--out", "o"),
         ("verify", "--bundle", "b"),
         (),
+        (
+            "run",
+            "--bundle",
+            "b",
+            "--model",
+            "m",
+            "--selection-plan",
+            "plan.json",
+            "--out",
+            "o",
+        ),
+        (
+            "select",
+            "--bundle",
+            "b",
+            "--plan",
+            "HEAD:plan.json",
+            "--cost-evidence",
+            "c",
+            "--run",
+            "r",
+            "--out",
+            "o",
+        ),
     ],
     ids=[
         "unknown-flag",
@@ -89,6 +116,8 @@ def test_the_usage_text_is_pinned() -> None:
         "run-without-model",
         "unknown-command",
         "empty",
+        "plan-file-not-a-reference",
+        "plan-ref-name-not-a-commit",
     ],
 )
 def test_a_usage_error_prints_the_usage_then_one_error_line(argv: tuple[str, ...]) -> None:
@@ -232,7 +261,7 @@ def test_every_writing_command_refuses_an_existing_output_first(
             "--bundle",
             absent,
             "--plan",
-            absent,
+            f"{'0' * 40}:plan.json",
             "--cost-evidence",
             absent,
             "--run",
@@ -275,7 +304,7 @@ def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_a = _full_run(tmp_path, "a", bundle)
     examples = Path(__file__).parent / "fixtures/examples"
-    plan, cost = tmp_path / "plan.json", tmp_path / "cost.json"
+    cost = tmp_path / "cost.json"
     cost.write_bytes((examples / "cost-evidence.valid.json").read_bytes())
     document = json.loads((examples / "selection-plan.valid.json").read_bytes())
     document["bundle"] = {
@@ -283,18 +312,20 @@ def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
         "manifest_sha256": bundle.manifest_sha256,
         "split_ledger_sha256": bundle.split_ledger_sha256,
     }
-    plan.write_bytes(synth.dumps_document(document))
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    plan = repo.commit_plan(synth.dumps_document(document))
     assert _call(
         "select",
         "--bundle",
         bundle.root,
         "--plan",
-        plan,
+        f"{plan.commit}:{plan.path}",
         "--cost-evidence",
         cost,
         "--run",
         run_a,
         "--out",
         tmp_path / "sel",
+        repository=repo.repository,
     ) == (1, "", "ser-bench: error: plan_mismatch\n")
     assert not (tmp_path / "sel").exists()

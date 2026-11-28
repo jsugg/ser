@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,10 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
-from ser._internal.bench.errors import PlanError, RunIntegrityError
+from ser._internal.bench.designation import PlanRef
+from ser._internal.bench.errors import BenchError, PlanError, RunIntegrityError
 from ser._internal.bench.provenance import load_model_card
-from ser._internal.bench.replay import select_candidates
+from ser._internal.bench.replay import replay_run, select_candidates
 from ser._internal.bench.run import RunRequest, run_benchmark
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
@@ -28,10 +30,53 @@ def _reference_labels(written: synth.WrittenBundle, dataset: str) -> list[str]:
 OWN_PT = {"language": "pt", "status": "recorded", "turns": 12}
 
 
-def _setup(
-    tmp_path: Path, pt: dict[str, Any] | None = OWN_PT
-) -> tuple[synth.WrittenBundle, dict[str, Path], Path, Path, Path]:
+@dataclass(frozen=True)
+class Cohort:
+    """Two candidate runs made under one designated plan (decision 10)."""
+
+    written: synth.WrittenBundle
+    runs: dict[str, Path]
+    plan: PlanRef
+    plan_bytes: bytes
+    cost: Path
+    own: Path
+    repo: _runs.PlanRepository
+    cards: dict[str, Path]
+    comparator: Path
+
+
+def _run_candidate(cohort: Cohort, model_id: str, plan: PlanRef, out: Path) -> Path:
+    truth = {r.sample_id: r.label for r in cohort.written.rows if r.label is not None}
+    run_benchmark(
+        RunRequest(
+            bundle=cohort.written.root,
+            model=cohort.cards[model_id],
+            comparator=cohort.comparator,
+            out=out,
+            selection_plan=plan,
+            own_recordings=cohort.own,
+        ),
+        observer_factory=_runs.RecordingFactory(respond=_runs.perfect(truth)),
+        code_version_provider=cohort.repo.code,
+        repository=cohort.repo.repository,
+    )
+    return out
+
+
+def _select(cohort: Cohort, runs: list[Path], out: Path, plan: PlanRef | None = None) -> str:
+    return select_candidates(
+        cohort.written.root,
+        cohort.plan if plan is None else plan,
+        cohort.cost,
+        runs,
+        out,
+        repository=cohort.repo.repository,
+    )
+
+
+def _setup(tmp_path: Path, pt: dict[str, Any] | None = OWN_PT) -> Cohort:
     written = synth.write_bundle(synth.three_dataset_spec(), tmp_path / "bundle")
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
     models = tmp_path / "models"
     cards = {
         model_id: _runs.write_model(
@@ -82,7 +127,7 @@ def _setup(
             "artifact_sha256": comparator_card.card["artifact"]["sha256"],
             "call": synth.CALL,
             "card_sha256": comparator_card.card_sha256,
-            "code_revision": _runs.CODE["commit"],
+            "code_revision": repo.scoring,
             "timeout_seconds": 120,
         },
         "cost_evidence_sha256": synth.sha256_hex(cost_path.read_bytes()),
@@ -107,8 +152,8 @@ def _setup(
             "thresholds"
         ],
     }
-    plan_path = tmp_path / "plan.json"
-    plan_path.write_bytes(synth.dumps_document(plan))
+    plan_bytes = synth.dumps_document(plan)
+    ref = repo.commit_plan(plan_bytes)
     own = tmp_path / "own.json"
     own.write_bytes(
         synth.dumps_document(
@@ -122,42 +167,34 @@ def _setup(
             }
         )
     )
-    runs = {}
-    truth = {r.sample_id: r.label for r in written.rows if r.label is not None}
-    for model_id, card in cards.items():
-        out = tmp_path / "runs" / model_id
-        run_benchmark(
-            RunRequest(
-                bundle=written.root,
-                model=card,
-                comparator=comparator,
-                out=out,
-                selection_plan=plan_path,
-                own_recordings=own,
-            ),
-            observer_factory=_runs.RecordingFactory(respond=_runs.perfect(truth)),
-            code_version_provider=lambda: _runs.CODE,
-            committed_file_reader=_runs.committed(plan_path),
-        )
-        runs[loaded[model_id].card["artifact"]["sha256"]] = out
-    return written, runs, plan_path, cost_path, own
+    cohort = Cohort(written, {}, ref, plan_bytes, cost_path, own, repo, cards, comparator)
+    for model_id in cards:
+        sha = loaded[model_id].card["artifact"]["sha256"]
+        cohort.runs[sha] = _run_candidate(cohort, model_id, ref, tmp_path / "runs" / model_id)
+    return cohort
 
 
 @PENDING
 def test_two_tied_candidates_are_ordered_by_cost(tmp_path: Path) -> None:
-    written, runs, plan, cost, _ = _setup(tmp_path)
+    cohort = _setup(tmp_path)
+    runs = cohort.runs
     a, b = sorted(runs)
     for run in runs.values():
         report = json.loads((run / "report.json").read_bytes())
         assert report["acceptance"]["accepted"] is True
         assert report["acceptance"]["comparator_frozen"] is True
-        assert report["acceptance"]["selection_plan_sha256"] == synth.sha256_hex(plan.read_bytes())
+        assert report["acceptance"]["selection_plan_sha256"] == synth.sha256_hex(cohort.plan_bytes)
         es = next(x for x in report["languages"] if x["language"] == "es")
         assert es["flags"] == ["ci_mixed_units"]
-    digest = select_candidates(written.root, plan, cost, [runs[b], runs[a]], tmp_path / "sel")
+    digest = _select(cohort, [runs[b], runs[a]], tmp_path / "sel")
     data = (tmp_path / "sel" / "selection.json").read_bytes()
     assert digest == synth.sha256_hex(data)
     selection = json.loads(data)
+    assert (selection["plan_commit"], selection["plan_path"], selection["plan_sha256"]) == (
+        cohort.plan.commit,
+        cohort.plan.path,
+        synth.sha256_hex(cohort.plan_bytes),
+    )
     assert [c["artifact_sha256"] for c in selection["candidates"]] == [a, b]
     assert [(c["eligible"], c["wins"]) for c in selection["candidates"]] == [(True, 0), (True, 0)]
     assert selection["tail_levels"] == ["1/120", "119/120"]
@@ -193,10 +230,10 @@ def test_two_tied_candidates_are_ordered_by_cost(tmp_path: Path) -> None:
 
 @PENDING
 def test_selection_bytes_do_not_depend_on_the_order_of_runs(tmp_path: Path) -> None:
-    written, runs, plan, cost, _ = _setup(tmp_path)
-    a, b = sorted(runs)
-    select_candidates(written.root, plan, cost, [runs[a], runs[b]], tmp_path / "one")
-    select_candidates(written.root, plan, cost, [runs[b], runs[a]], tmp_path / "two")
+    cohort = _setup(tmp_path)
+    a, b = sorted(cohort.runs)
+    _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "one")
+    _select(cohort, [cohort.runs[b], cohort.runs[a]], tmp_path / "two")
     one, two = _runs.tree(tmp_path / "one"), _runs.tree(tmp_path / "two")
     assert sorted(one) == sorted(two) == ["selection.json"]
     assert one == two
@@ -215,8 +252,7 @@ def test_selection_bytes_do_not_depend_on_the_order_of_runs(tmp_path: Path) -> N
 def test_the_portuguese_entry_decides_acceptance_by_presence_only(
     tmp_path: Path, pt: dict[str, Any] | None, accepted: bool
 ) -> None:
-    _, runs, _, _, _ = _setup(tmp_path, pt)
-    for run in runs.values():
+    for run in _setup(tmp_path, pt).runs.values():
         report = json.loads((run / "report.json").read_bytes())
         assert report["acceptance"]["accepted"] is accepted
         expected = (None, None) if pt is None else (pt["status"], pt["turns"])
@@ -226,26 +262,83 @@ def test_the_portuguese_entry_decides_acceptance_by_presence_only(
 
 @PENDING
 def test_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
-    written, runs, plan, cost, _ = _setup(tmp_path, None)
+    cohort = _setup(tmp_path, None)
+    runs = cohort.runs
     a, b = sorted(runs)
     report = json.loads((runs[a] / "report.json").read_bytes())
     assert report["acceptance"]["accepted"] is False
     report["acceptance"]["accepted"] = True
     (runs[a] / "report.json").write_bytes(synth.dumps_document(report))
     with pytest.raises(RunIntegrityError) as caught:
-        select_candidates(written.root, plan, cost, [runs[a], runs[b]], tmp_path / "sel")
+        _select(cohort, [runs[a], runs[b]], tmp_path / "sel")
     assert caught.value.code == "run_invalid"
     assert not (tmp_path / "sel").exists()
 
 
 @PENDING
-def test_a_run_whose_archived_plan_is_not_the_supplied_plan_is_refused(tmp_path: Path) -> None:
-    written, runs, plan, cost, _ = _setup(tmp_path)
+def test_a_run_whose_archived_plan_is_not_the_designated_blob_is_refused(tmp_path: Path) -> None:
+    cohort = _setup(tmp_path)
+    runs = cohort.runs
     a, b = sorted(runs)
     archived = runs[a] / "inputs/selection-plan.json"
     archived.write_bytes(archived.read_bytes() + b"\n")
-    _runs.rebind(runs[a], written)
+    _runs.rebind(runs[a])
     with pytest.raises(PlanError) as caught:
-        select_candidates(written.root, plan, cost, [runs[a], runs[b]], tmp_path / "sel")
+        _select(cohort, [runs[a], runs[b]], tmp_path / "sel")
     assert caught.value.code == "plan_mismatch"
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_a_run_made_under_another_designation_is_refused(tmp_path: Path) -> None:
+    """A plan committed after a score of its cohort exists: the earlier run was made under
+    the first designation, so nothing shows it was made after the second."""
+    cohort = _setup(tmp_path)
+    a, b = sorted(cohort.runs)
+    later = cohort.repo.commit_plan(cohort.plan_bytes, message="the same plan, committed again")
+    assert later.commit != cohort.plan.commit
+    model_b = next(m for m, c in cohort.cards.items() if cohort.runs[b].name == m)
+    rerun = _run_candidate(cohort, model_b, later, tmp_path / "rerun")
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [cohort.runs[a], rerun], tmp_path / "sel", plan=later)
+    assert caught.value.code == "plan_mismatch"
+    assert not (tmp_path / "sel").exists()
+
+
+def _regenerated(cohort: Cohort, run: Path, out: Path) -> None:
+    """Rewrites ``run``'s report as a replay that accepted it would: a consistent forgery.
+    A replay that refuses it leaves the old report, which ``select`` must refuse anyway."""
+    try:
+        replay_run(cohort.written.root, run, out, repository=cohort.repo.repository)
+    except BenchError:
+        return
+    (run / "report.json").write_bytes((out / "report.json").read_bytes())
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("archives", "whole_run", "code"),
+    [
+        (["predictions/fast-16k.jsonl"], False, "run_invalid"),
+        (["predictions/fast-native.jsonl"], False, "run_invalid"),
+        (list(_runs.CONFIGURATION_FILES.values()), True, "plan_mismatch"),
+    ],
+    ids=["fast-16k", "fast-native", "whole-run"],
+)
+def test_a_rebound_archive_from_another_clean_revision_is_refused(
+    tmp_path: Path, archives: list[str], whole_run: bool, code: str
+) -> None:
+    """Same bundle, artifact and call, observed at ``earlier``, a clean revision the plan
+    commit descends from; every digest rebound and the report regenerated."""
+    cohort = _setup(tmp_path)
+    a, b = sorted(cohort.runs)
+    run = cohort.runs[a]
+    earlier = cohort.repo.earlier
+    _runs.observed_at(run, archives, earlier)
+    fields = {"observation_code": cohort.repo.code(earlier)} if whole_run else {}
+    _runs.rebind(run, **fields)
+    _regenerated(cohort, run, tmp_path / "regenerated")
+    with pytest.raises(BenchError) as caught:
+        _select(cohort, [run, cohort.runs[b]], tmp_path / "sel")
+    assert caught.value.code == code
     assert not (tmp_path / "sel").exists()

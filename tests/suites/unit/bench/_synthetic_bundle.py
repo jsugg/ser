@@ -479,6 +479,31 @@ def malformed_bounds_spec() -> BundleSpec:
     return spec
 
 
+EQUAL_MALFORMED_BOUNDS = b"8000-"
+
+
+def equal_malformed_bounds_spec() -> BundleSpec:
+    """``clean_spec`` plus two ``synth-beta`` rows with the same unwritable bound record on
+    the segment row's file: two equal listing lines, two source rows ``synth-beta!<n>``."""
+    spec = clean_spec()
+    spec.bundle_id = "synth-equal-bounds-v1"
+    long_file = next(r for r in spec.rows if r.sample_id == SEGMENT_SAMPLE_ID)
+    spec.rows += [
+        Row(
+            "synth-beta",
+            long_file.path,
+            "neutral",
+            "b",
+            long_file.audio,
+            split="excluded",
+            reason="decode_invalid",
+            bounds_record=EQUAL_MALFORMED_BOUNDS,
+        )
+        for _ in range(2)
+    ]
+    return spec
+
+
 def three_dataset_spec() -> BundleSpec:
     """``synth-alpha`` (en) and two Spanish test-only datasets: ``es`` mixes units."""
     return BundleSpec(
@@ -631,13 +656,14 @@ def _rows_line(r: Row) -> dict[str, Any]:
 def listing(rows: Sequence[Row], dataset: str) -> bytes:
     """``listings/<dataset>.txt``: one record per source row, lines sorted by their bytes.
 
-    Sets ``source_index`` of every ``bounds_record`` row to its line index.
+    Sets ``source_index`` of every ``bounds_record`` row to its line index; equal lines
+    are distinct rows and keep their order in ``rows``.
     """
-    lines = sorted(r.listing_line for r in rows if r.dataset == dataset)
-    for r in rows:
-        if r.dataset == dataset and r.bounds_record is not None:
-            r.source_index = lines.index(r.listing_line)
-    return b"".join(lines)
+    ordered = sorted((r for r in rows if r.dataset == dataset), key=lambda r: r.listing_line)
+    for n, r in enumerate(ordered):
+        if r.bounds_record is not None:
+            r.source_index = n
+    return b"".join(r.listing_line for r in ordered)
 
 
 def bundle_files(spec: BundleSpec) -> dict[str, bytes]:

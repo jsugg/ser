@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -16,6 +19,7 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 import ser
 import ser._internal.bench
 from ser._internal.bench.contracts import CallOptions, CodeVersion, PredictionRow
+from ser._internal.bench.designation import GitRepository, PlanRef
 from ser._internal.bench.observe import Observer
 from ser._internal.bench.provenance import LoadedModelCard
 from ser.config import AppConfig
@@ -49,14 +53,69 @@ def scoring_code_sha256() -> str:
     return synth.sha256_hex(lines.encode())
 
 
-def committed(plan: Path) -> Callable[[str, Path], bytes | None]:
-    """A ``CommittedFileReader`` in which ``plan``, as it is now, is committed at ``CODE``."""
-    data = plan.read_bytes()
+PLAN_PATH = "bench/selection-plan.json"
 
-    def reader(commit: str, path: Path) -> bytes | None:
-        return data if (commit, path) == (CODE["commit"], plan) else None
 
-    return reader
+def git(root: Path, *args: str) -> str:
+    """``git`` in ``root`` with no user or system configuration and no hooks."""
+    environment = {
+        **os.environ,
+        "GIT_AUTHOR_EMAIL": "bench@example.invalid",
+        "GIT_AUTHOR_NAME": "Bench",
+        "GIT_COMMITTER_EMAIL": "bench@example.invalid",
+        "GIT_COMMITTER_NAME": "Bench",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    completed = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, env=environment, check=True
+    )
+    return completed.stdout.strip()
+
+
+@dataclass(frozen=True)
+class PlanRepository:
+    """A real Git repository for the workflow of decision 10.
+
+    ``earlier`` and ``scoring`` are two clean revisions, ``scoring`` the child; a plan is
+    committed the way a person would, on a detached checkout of its parent.
+    """
+
+    root: Path
+    earlier: str
+    scoring: str
+
+    @classmethod
+    def create(cls, root: Path) -> PlanRepository:
+        root.mkdir(parents=True)
+        git(root, "init", "-q", "-b", "main")
+        (root / "src.txt").write_bytes(b"earlier\n")
+        git(root, "add", "src.txt")
+        git(root, "commit", "-q", "--no-verify", "-m", "earlier")
+        earlier = git(root, "rev-parse", "HEAD")
+        (root / "src.txt").write_bytes(b"scoring\n")
+        git(root, "commit", "-q", "--no-verify", "-am", "scoring")
+        return cls(root, earlier, git(root, "rev-parse", "HEAD"))
+
+    @property
+    def repository(self) -> GitRepository:
+        return GitRepository(self.root)
+
+    def code(self, commit: str | None = None) -> CodeVersion:
+        """``CODE`` at ``commit`` (default: the scoring revision)."""
+        return {**CODE, "commit": self.scoring if commit is None else commit}
+
+    def commit_plan(
+        self, data: bytes, *, parent: str | None = None, message: str = "plan"
+    ) -> PlanRef:
+        """Commits ``data`` at ``PLAN_PATH`` on ``parent`` (default: the scoring revision)."""
+        git(self.root, "switch", "-q", "--detach", self.scoring if parent is None else parent)
+        path = self.root / PLAN_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        git(self.root, "add", PLAN_PATH)
+        git(self.root, "commit", "-q", "--no-verify", "-m", message)
+        return PlanRef(git(self.root, "rev-parse", "HEAD"), PLAN_PATH)
 
 
 def model_card(
@@ -208,13 +267,18 @@ class Call:
     sample_rate_hz: int
 
 
+type Answer = tuple[str, str | None, str | None]
+"""``(outcome, status, error)`` of a scripted row without probabilities."""
+
+
 @dataclass
 class RecordingFactory:
     """An ``ObserverFactory`` that records every open and call, then answers like ``inner``.
 
-    ``refuse_rates`` makes the ``fast@native`` observer (the third opened) answer status
-    ``unreadable`` for those rates, as a public call that cannot take them would;
-    ``probe_status`` makes it answer every probe with that status instead.
+    The ``fast@native`` observer (the third opened) answers ``failing`` to every call,
+    the 16 kHz control probe included, as a backend that always fails would;
+    ``probe_answer`` to every probe at a rate other than 16 000 Hz; and status
+    ``unreadable`` at ``refuse_rates``, as a public call that cannot take them would.
     """
 
     respond: Callable[[LoadedModelCard, str, str], PredictionRow] = field(
@@ -226,7 +290,8 @@ class RecordingFactory:
         )
     )
     refuse_rates: frozenset[int] = frozenset()
-    probe_status: str | None = None
+    probe_answer: Answer | None = None
+    failing: Answer | None = None
     opened: list[tuple[str, CallOptions, AppConfig]] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
 
@@ -251,18 +316,22 @@ class _Recording:
         self, dataset: str, sample_id: str, samples: NDArray[np.float32], sample_rate_hz: int
     ) -> PredictionRow:
         self.factory.calls.append(Call(self.index, dataset, sample_id, samples, sample_rate_hz))
-        status = None
-        if self.index == 2 and dataset == "probe" and self.factory.probe_status is not None:
-            status = self.factory.probe_status
-        elif self.index == 2 and sample_rate_hz in self.factory.refuse_rates:
-            status = "unreadable"
-        if status is not None:
+        answer = None
+        if self.index == 2:
+            if self.factory.failing is not None:
+                answer = self.factory.failing
+            elif dataset == "probe" and sample_rate_hz != 16_000:
+                answer = self.factory.probe_answer
+            if answer is None and sample_rate_hz in self.factory.refuse_rates:
+                answer = ("returned", "unreadable", None)
+        if answer is not None:
+            outcome, status, error = answer
             return PredictionRow(
                 dataset=dataset,
                 sample_id=sample_id,
-                outcome="returned",
+                outcome=outcome,  # type: ignore[typeddict-item]
                 status=status,  # type: ignore[typeddict-item]
-                error=None,
+                error=error,
                 probabilities=None,
             )
         return self.factory.respond(self.card, dataset, sample_id)
@@ -401,27 +470,42 @@ def replay_manifest(
         "protocol": synth.PROTOCOL,
         "schema": "ser.bench.replay-manifest/v1",
         "scoring_code_sha256": scoring_code_sha256(),
+        "selection_plan": None,
         "split_seed": 17,
     }
     return synth.dumps_document(replay)
 
 
-def rebind(run_dir: Path, bundle: synth.WrittenBundle) -> None:
-    """Rewrites ``run_dir/replay.json`` for the files now in ``run_dir``: a consistent forgery."""
-    files = {
-        p.relative_to(run_dir).as_posix(): p.read_bytes()
-        for p in sorted(run_dir.rglob("*"))
-        if p.is_file()
-    }
-    roles = {
-        "inputs/comparator-card.json": "comparator_card",
-        "inputs/comparator-inventory.jsonl": "comparator_inventory",
-        "inputs/model-card.json": "model_card",
-        "inputs/model-inventory.jsonl": "model_inventory",
-        "inputs/own-recordings.json": "own_recordings",
-        "inputs/selection-plan.json": "selection_plan",
-    }
-    (run_dir / "replay.json").write_bytes(replay_manifest(bundle, files, roles))
+ROLES = {
+    "inputs/comparator-card.json": "comparator_card",
+    "inputs/comparator-inventory.jsonl": "comparator_inventory",
+    "inputs/model-card.json": "model_card",
+    "inputs/model-inventory.jsonl": "model_inventory",
+    "inputs/own-recordings.json": "own_recordings",
+    "inputs/selection-plan.json": "selection_plan",
+}
+
+
+def rebind(run_dir: Path, **fields: Any) -> None:
+    """Rebinds ``run_dir/replay.json`` to the files now in ``run_dir``, with ``fields``
+    replaced: a consistent forgery that keeps every other recorded value."""
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    replay["files"] = [
+        {"name": name, "role": ROLES.get(name, "predictions"), "sha256": synth.sha256_hex(data)}
+        for name, data in tree(run_dir).items()
+        if name not in ("replay.json", "report.json", "report.md")
+    ]
+    replay.update(fields)
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+
+
+def observed_at(run_dir: Path, names: Sequence[str], commit: str) -> None:
+    """Rewrites the archives ``names`` of ``run_dir`` as if observed at clean ``commit``."""
+    for name in names:
+        lines = (run_dir / name).read_bytes().splitlines(keepends=True)
+        header = json.loads(lines[0])
+        header["code"] = {**header["code"], "clean_tree": True, "commit": commit}
+        (run_dir / name).write_bytes(synth.dumps_line(header) + b"".join(lines[1:]))
 
 
 def tree(root: Path) -> dict[str, bytes]:

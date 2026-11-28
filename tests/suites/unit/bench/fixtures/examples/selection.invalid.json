@@ -52,6 +52,8 @@
       "sha256": "64f232610aa64e4f7f03c51728b5050d82d294b55c3040704f0e5d83c129b8f0"
     }
   ],
+  "plan_commit": "c4a1f0e9d8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3",
+  "plan_path": "bench/plans/selection-plan.json",
   "plan_sha256": "64879f7d6b960a01909762d911a32d4582c20010c5641ee90278b644a9e3b525",
   "schema": "ser.bench.selection/v1",
   "selected": "cand-a",

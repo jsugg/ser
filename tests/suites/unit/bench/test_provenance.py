@@ -10,6 +10,7 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench.audit import run_audit
 from ser._internal.bench.bundle import load_bundle
 from ser._internal.bench.errors import ModelCardError
 from ser._internal.bench.provenance import (
@@ -202,6 +203,33 @@ def test_an_inventory_id_absent_from_the_bundle_never_verifies_separation(
     assert assessment.separation_unverified == frozenset({"synth-gamma"})
     assert assessment.test_overlap == frozenset()
     assert assessment.level == "declared"
+
+
+@PENDING
+def test_an_unresolved_id_beside_a_test_overlap_keeps_both_flags(tmp_path: Path) -> None:
+    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
+    test_row = synth.first_in([r for r in written.rows if r.dataset == "synth-alpha"], "test")
+    inventory = [
+        *_runs.separating_inventory(written),
+        {"audio_sha256": None, "sample_id": ABSENT_SAMPLE_ID, "stage": "fit"},
+        {"audio_sha256": None, "sample_id": test_row.sample_id, "stage": "fit"},
+    ]
+    inventory.sort(key=lambda e: synth.dumps_line(e))
+    loaded = load_model_card(
+        _runs.write_model(
+            tmp_path / "m", "synth-mixed", stages=_runs.SEPARATING_STAGES, inventory=inventory
+        )
+    )
+    bundle = load_bundle(written.root)
+    assessment = assess_provenance(loaded, bundle)
+    assert assessment.separation_unverified == frozenset({"synth-gamma"})
+    assert assessment.test_overlap == frozenset({"synth-alpha"})
+    audit = run_audit(bundle, assessment)
+    assert (audit.passed, audit.model_provenance, audit.test_overlap_datasets) == (
+        True,
+        "declared",
+        1,
+    )
 
 
 @PENDING

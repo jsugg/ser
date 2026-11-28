@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -12,7 +14,18 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.bundle import load_bundle, row_for, scored_entries, verify_scored_audio
+from ser._internal.bench.contracts import (
+    ANALYSIS_CONFIG_INTEGER_RANGES,
+    ANALYSIS_CONFIG_POSITIVE,
+    ANALYSIS_CONFIG_SILENCE_MAX_DBFS,
+)
 from ser._internal.bench.errors import BundleError
+from ser.api import (
+    AnalysisConfig,
+    AnalysisModelUnavailableError,
+    AnalysisUsageError,
+    UtteranceAnalyzer,
+)
 
 
 def _write(
@@ -618,3 +631,91 @@ def test_a_call_the_pins_do_not_allow_is_refused_at_load(
     _expect(
         "bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root, "L2"
     )
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_duration_s", 0),
+        ("max_duration_s", 0),
+        ("timeout_floor_s", 0),
+        ("timeout_per_audio_second", 0),
+        ("worker_start_timeout_s", 0),
+        ("silence_rms_dbfs", 0.5),
+        ("max_threads", 0),
+        ("max_threads", 1.0),
+        ("worker_nice", -1),
+        ("worker_nice", 20),
+        ("worker_nice", 0.0),
+        ("worker_nice", 19.0),
+    ],
+)
+def test_a_call_the_analyser_would_refuse_is_refused_at_load(
+    tmp_path: Path, field: str, value: float
+) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        manifest["preprocessing"]["call"]["analysis_config"][field] = value
+
+    _expect(
+        "bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root, "L2"
+    )
+
+
+@PENDING
+def test_a_call_at_the_analysers_inclusive_bounds_loads(tmp_path: Path) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        manifest["preprocessing"]["call"]["analysis_config"].update(
+            max_threads=1, silence_rms_dbfs=0, worker_nice=0
+        )
+
+    load_bundle(_write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root)
+
+
+def _analyser_accepts(tmp_path: Path, **changes: Any) -> bool:
+    try:
+        UtteranceAnalyzer.load(
+            profile="fast",
+            model_path=tmp_path / "absent.ser",
+            config=dataclasses.replace(AnalysisConfig(), **changes),
+        )
+    except AnalysisUsageError:
+        return False
+    except AnalysisModelUnavailableError:
+        return True
+    raise AssertionError("loaded a model that does not exist")
+
+
+def test_the_call_bounds_are_the_public_analysers(tmp_path: Path) -> None:
+    tiny = math.nextafter(0.0, 1.0)
+    for field in ANALYSIS_CONFIG_POSITIVE:
+        both = {"min_duration_s": tiny, "max_duration_s": tiny} if "duration" in field else {}
+        assert _analyser_accepts(tmp_path, **{**both, field: tiny}), field
+        assert not _analyser_accepts(tmp_path, **{field: 0.0}), field
+    bound = ANALYSIS_CONFIG_SILENCE_MAX_DBFS
+    assert _analyser_accepts(tmp_path, silence_rms_dbfs=float(bound))
+    assert not _analyser_accepts(tmp_path, silence_rms_dbfs=math.nextafter(bound, 1.0))
+    for field, (low, high) in ANALYSIS_CONFIG_INTEGER_RANGES.items():
+        assert _analyser_accepts(tmp_path, **{field: low}), field
+        assert not _analyser_accepts(tmp_path, **{field: low - 1}), field
+        assert not _analyser_accepts(tmp_path, **{field: float(low)}), field
+        if high is not None:
+            assert _analyser_accepts(tmp_path, **{field: high}), field
+            assert not _analyser_accepts(tmp_path, **{field: high + 1}), field
+    assert set(synth.ANALYSIS_CONFIG) == set(ANALYSIS_CONFIG_POSITIVE) | set(
+        ANALYSIS_CONFIG_INTEGER_RANGES
+    ) | {"isolation", "silence_rms_dbfs"}
+
+
+@PENDING
+def test_equal_malformed_records_load_as_two_source_rows(tmp_path: Path) -> None:
+    bundle = load_bundle(_write(tmp_path, synth.equal_malformed_bounds_spec()).root)
+    records = bundle.source_listings["synth-beta"]
+    ids = sorted(r["sample_id"] for r in _source_rows(bundle))
+    assert len(ids) == 2
+    first, second = (int(i.split("!")[1]) for i in ids)
+    assert second == first + 1
+    assert {(records[n].path, records[n].bounds) for n in (first, second)} == {
+        (b"b/long.wav", synth.EQUAL_MALFORMED_BOUNDS)
+    }
+    assert len(records) == sum(r["dataset"] == "synth-beta" for r in bundle.rows)
