@@ -126,7 +126,7 @@ What `bundle.load_bundle` verifies, in this order; the first failure refuses the
 |---|---|---|
 | files | each fixed file and listing exists and is a regular file inside the bundle; each JSON file is UTF-8 strict JSON (`canonical_json.loads_strict`); listings are read at L3 | `bundle_unreadable` |
 | L1 | `protocol` equals `PROTOCOL_ID`, `PROTOCOL_VERSION`, `PROTOCOL_DOCUMENT_SHA256` | `protocol_mismatch` |
-| L2 | every fixed file and card validates against its schema; then the call rules, compared as exact rationals of the JSON numbers: `timeout_floor_s == timeout_seconds`, `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` (so the analyser's own deadline never exceeds the pinned timeout, protocol 2.2) and `min_duration_s ≤ NATIVE_PROBE_SECONDS ≤ max_duration_s` (so a probe is never too short or too long, D4) | `bundle_invalid` |
+| L2 | every fixed file and card validates against its schema; then the call rules. First the public analyser's own bounds on every setting the call carries (`AnalysisConfig`, ADR 0001 decision 13; `contracts.ANALYSIS_CONFIG_*`), so that `load` with the pinned call cannot refuse it (protocol 2.2, lines 78 to 80): `min_duration_s`, `max_duration_s`, `timeout_floor_s`, `timeout_per_audio_second` and `worker_start_timeout_s` above 0; `silence_rms_dbfs` at most 0; `max_threads` and `worker_nice` integers in the JSON (a number written with a fraction part or an exponent, `1.0` included, is refused, since the public call takes no float there and the harness converts nothing), `max_threads ≥ 1`, `0 ≤ worker_nice ≤ 19`. Then, compared as exact rationals of the JSON numbers: `timeout_floor_s == timeout_seconds`, `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` (so the analyser's own deadline never exceeds the pinned timeout, protocol 2.2) and `min_duration_s ≤ NATIVE_PROBE_SECONDS ≤ max_duration_s` (so a probe is never too short or too long, D4) | `bundle_invalid` |
 | L3 | rows hash to `rows_sha256`; sorted, `sample_id` unique and prefixed by its dataset; the rules of the rows above (path, segment, audio fields); each listing hashes to its `source_listing_sha256` and parses; listing records and rows of the dataset correspond one to one: a record with an id is the one row with that `sample_id` (so that id occurs on one record only), a record without one is the row `<dataset>!<n>` of its index, and no row is left over | `bundle_invalid` |
 | L4 | each card hashes to its `card_sha256`; one card per dataset; `dataset`, `speaker_identity` equal the manifest's; `row_count` and `native_sample_rates_hz` equal the rows'; lists sorted and unique; `may_share` symmetric (both cards, same `shares`); `category_map` values in the dataset's label set | `bundle_invalid` |
 | L5 | dataset rules: `train_dev_test` has speaker identity; `training_only` has none and `label_set_id: null`; a scored role has a benchmark language (`en`, `es`); `label_sets["ser-8-v1"]` is `REFERENCE_LABELS`; `bundle.protocol_dataset_rule(id)` allows the role, the qualification record (non-null exactly when required) and the card's `category_map` | `bundle_invalid` |
@@ -259,8 +259,8 @@ same labels in code-point order, else the `labels-<h>-<k>-v1` alias; provenance 
 carry `test_overlap`. The derived card is written to `inputs/comparator-card.json` and replayed like any other. On
 both paths the comparator card must have profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`), and
 the analyser verifies the artifact against it. Neither the installed file nor an explicit card is trusted for U11 by
-itself: the only trusted pin is a selection plan committed at the observing commit, whose comparator artifact and
-card SHA-256 both paths must match (D4); without one, condition 2 of 10.4 is false and `fast@16k` is descriptive.
+itself: the only trusted pin is a plan read from its designated commit (D10), whose comparator artifact and card
+SHA-256 both paths must match (D4); without one, condition 2 of 10.4 is false and `fast@16k` is descriptive.
 
 **Reason**
 
@@ -281,10 +281,10 @@ The group is `ser bench`, handled by `cli.run_bench_command(argv, stdout=, stder
 
 ```text
 usage: ser bench audit --bundle DIR
-       ser bench run --bundle DIR --model CARD [--comparator CARD] [--selection-plan FILE] [--own-recordings FILE] [--native-archive FILE] --out DIR
+       ser bench run --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR
        ser bench replay --bundle DIR --run DIR --out DIR
        ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common} --out DIR
-       ser bench select --bundle DIR --plan FILE --cost-evidence FILE --run DIR [--run DIR ...] --out DIR
+       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run DIR [--run DIR ...] --out DIR
 ```
 
 | command | stdout on success |
@@ -303,7 +303,8 @@ Every line ends with LF. Exit status and streams:
 - `1` any other refusal: nothing on stdout and exactly one stderr line `ser-bench: error: <code>`
   (`errors.BenchErrorCode`). `run` keeps its block in a buffer and prints it only with status 0 or 2, so a refusal
   after a passing audit prints no block.
-- A usage error (unknown, missing or repeated flag, stray argument, unknown command, no command) is status 1 with
+- A usage error (unknown, missing or repeated flag, stray argument, unknown command, no command, or a `COMMIT:PATH`
+  that is not a full commit id and a relative path, D10) is status 1 with
   `USAGE` then `ser-bench: error: usage` on stderr. `--help` anywhere prints `USAGE` on stdout with status 0 and
   reads nothing.
 
@@ -311,33 +312,42 @@ Nothing else is printed: no progress, no warnings, no timing. Every writing comm
 `--out` or `<out>.incomplete` (`output_exists`, nothing read or touched), then stages into `<out>.incomplete` and
 renames it to `<out>` on success; on any failure the staging directory is removed.
 
-`run` follows the twelve steps of `run.run_benchmark`'s docstring; in short: output check; bundle (L1 to L8);
-settings and code version read once; both cards; plan, own recordings and fallback archive; installed decoder and
-resampler and `settings.feature_flags == FeatureFlags()` (`environment_mismatch`); the plan as a committed record
-(`plan_uncommitted`), then against the run (`plan_mismatch`); audit with the model's provenance, stopping with
-status 2; L9; open one observer per configuration in the order `model`, `fast@16k`, `fast@native`; the native-rate
-probe; observe each scored row; score from the written archives exactly as `replay` does.
+`run` follows the thirteen steps of `run.run_benchmark`'s docstring; in short: output check; bundle (L1 to L8);
+settings and code version read once; both cards; the plan from its designated commit (`plan_uncommitted`, D10),
+own recordings and fallback archive; installed decoder and resampler and `settings.feature_flags == FeatureFlags()`
+(`environment_mismatch`); the plan against the run (`plan_mismatch`); audit with the model's provenance, stopping
+with status 2; L9; decode and verify every scored row; open one observer per configuration in the order `model`,
+`fast@16k`, `fast@native`; the native-rate probe on the verified rates; observe each scored row; score from the
+written archives exactly as `replay` does.
 
 - `model` and `fast@16k` receive the 16 kHz float32 output of protocol 2.1 at 16 000 Hz; `fast@native` receives the
-  float32 output of steps 1 to 3 at `native_sample_rate_hz`. Before any configuration observes a row, its decoded
-  rate must equal `native_sample_rate_hz` and its 16 kHz hash its ledger `audio_sha256` (`audio_identity_mismatch`).
+  float32 output of steps 1 to 3 at `native_sample_rate_hz`. Before any observer is opened, every scored row is
+  decoded: its decoded rate must equal `native_sample_rate_hz` and its 16 kHz hash its ledger `audio_sha256`
+  (`audio_identity_mismatch`). The probe takes its rates from these decoded, verified rates, never from the
+  manifest, so a manifest rate the audio does not have is refused with nothing observed (protocol 2.2, lines 80
+  to 81: only the file's own rate).
 - **Comparator resolution.** With `--comparator`, that card; without it, the derived card of the installed legacy
   `fast` artifact (D3); either has profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`). With
-  `--selection-plan`, the plan must first be a committed record: the run's `code.commit` is set, its tree clean, and
-  the plan's bytes equal the file as committed at that commit (`run.committed_file`, `plan_uncommitted`). The plan,
-  the comparator's `code_revision` and the scoring code are then one clean commit, at which the plan existed before
-  any score of the run (protocol 10.5, item 1; O11). The comparator must then be the plan's frozen one (artifact and
-  card SHA-256, call, timeout, a clean tree at its `code_revision`) on either path, or the run is refused before any
-  observation; without a plan the comparator is reported and condition 2 of 10.4 is false.
+  `--selection-plan P:p`, the plan is read from its designated commit `P` (D10, `plan_uncommitted`): the run's
+  `code.commit` is set, its tree clean, and a proper ancestor of `P`. The comparator must then be the plan's frozen
+  one (artifact and card SHA-256, call, timeout, `code_revision` equal to the run's clean commit) on either path, or
+  the run is refused before any observation; without a plan the comparator is reported and condition 2 of 10.4 is
+  false.
 - **`fast@native` (open question O1, decided).** Before observing, the `fast@native` observer is probed at every
   distinct native rate of the scored rows other than 16 000 Hz with one second of a 440 Hz sine of amplitude 0.5
-  (`run.probe_native_rates`); L2 keeps one second inside the call's duration limits. A rate is accepted when the
-  probe returns `ok` with the artifact's labels, and refused only when it raises or returns `unreadable` or
-  `model_error`; any other answer (`timeout`, `too_short`, `too_long`, `silent`, a non-finite or wrong vector) says
-  nothing about the rate and stops the run (`native_probe_inconclusive`, O14). If every rate is accepted,
+  (`run.probe_native_rates`); L2 keeps one second inside the call's duration limits. The probe is a controlled
+  check: the same tone at 16 000 Hz must first return `ok` with the artifact's labels, so the call is known to work
+  on that content; if it does not, the run stops (`native_probe_inconclusive`) and no rate is refused. A rate is
+  accepted when its probe returns `ok` with the artifact's labels, and refused only when, under that passing
+  control, its probe raises `AnalysisUsageError` (the argument check refusing the rate it was given) or returns
+  `unreadable` (canonicalisation, the one step that converts the input rate, refusing content it took at 16 kHz). Any
+  other answer, `model_error` and other raised classes included, says nothing about the rate and stops the run
+  (`native_probe_inconclusive`, O14): a backend that fails on everything is not a call that cannot take a rate.
+  If every rate is accepted,
   `fast@native` is observed at this revision and carries no flag. If one is refused, the run needs `--native-archive`,
-  a `fast@native` archive made at `contracts.NATIVE_FALLBACK_REVISION`, the last commit whose inference path took a
-  native rate (protocol 9, lines 512 to 514; O13), with a clean tree; its header binds this bundle, the comparator and
+  a `fast@native` archive made at `contracts.NATIVE_FALLBACK_REVISION`, the commit the harness pins as the last
+  whose inference path took a native rate (protocol 9, lines 512 to 514, give the criterion, not a commit; O13), with
+  a clean tree; its header binds this bundle, the comparator and
   the call. It is copied as `predictions/fast-native.jsonl` and flagged `confounded_code_revision`, its
   `code_revision` that commit; an archive from any other commit is `run_invalid`. While the constant is `None` (this
   revision's public call takes any rate), a refused rate is `native_rate_unsupported`. `--native-archive` when no rate
@@ -471,21 +481,24 @@ dataset carries result flag `degenerate_label_set` there and stays descriptive; 
 (`sys.platform + "-" + platform.machine()`, recorded, never compared), the split seed, `B` and
 `scoring_code_sha256` (`replay.scoring_code_sha256`: the digest of every `.py` and `.json` file of the installed
 `ser._internal.bench` package, by path), the identity of the code that turns archives into bytes beside the SER and
-numpy versions. The report binds `replay.json`'s SHA-256, never the reverse. `ser.bench.selection-plan/v1`,
+numpy versions, and `selection_plan`, the designated plan `{commit, path}` the run read (D10) or `null`. The report
+binds `replay.json`'s SHA-256, never the reverse. `ser.bench.selection-plan/v1`,
 `ser.bench.selection/v1`, `ser.bench.comparison/v1`, `ser.bench.cost-evidence/v1` and `ser.bench.own-recordings/v1`
 cover protocol 10.2 to 10.5, and `comparison` carries `"descriptive": true`. Comparison and selection `files` bind
 every file the command reads (protocol 11, lines 581 to 583): for each run, every file its `replay.json` binds
-(cards, inventories, plan, own recordings, archives), `replay.json` and `report.json`; the selection's `plan_sha256`
-and `cost_evidence_sha256` bind the plan and the cost evidence. An own-recordings entry has an integer `turns` when
+(cards, inventories, plan, own recordings, archives), `replay.json` and `report.json`; the selection's
+`plan_commit`, `plan_path` and `plan_sha256` name the designated plan and `cost_evidence_sha256` binds the cost
+evidence. An own-recordings entry has an integer `turns` when
 `recorded`, and an integer (zero included) or `null` when `not_recorded`.
 
 **The frozen U11 comparator and cohort** (`decision.check_plan`, `check_plan_against_run`). A plan is consistent
 when `candidate_pairs = C(n, 2)`, `m = candidate_pairs × required_contrasts` (O3, decided: the literal product,
 no floor; with one candidate `m = 0`, no confirmatory interval and no tail level is computed), its thresholds are
 those of 10.4, candidates are sorted and unique with label set `ser-8-v1` and a level other than `unknown`, and its
-languages are `en`, `es`. Before any observation a run with a plan must match it: protocol digest, bundle id,
-manifest and ledger digests; the comparator's artifact and card SHA-256, call (`language: null`, O5), timeout, and
-`code_revision` equal to the run's commit with a clean tree; every language's `D_ℓ` and `K*_d` equal those
+languages are `en`, `es`. Before any observation a run with a plan must match it, and so must every archived run
+that replay, compare or select reads (D7): protocol digest, bundle id, manifest and ledger digests; the comparator's
+artifact and card SHA-256, call (`language: null`, O5), timeout, and `code_revision` equal to the run's commit with
+a clean tree; every language's `D_ℓ` and `K*_d` equal those
 recomputed from the bundle; the model a plan candidate with the same artifact, card, label set and effective level;
 `required_contrasts` equal to `decision.required_contrast_count` of the recomputed cohort (one per language, `|D_ℓ|`
 for a mixed-unit language).
@@ -557,18 +570,24 @@ and escaping keeps an odd string from changing that layout.
 
 `replay.replay_run(bundle, run, out)` checks, in order: no `out` or `out.incomplete`; `run/replay.json` is strict,
 valid, its `files` sorted with exactly the roles the run had and each file present with its SHA-256
-(`run_invalid`); the cards load from `inputs/<role>-card.json` with the inventory at
+(`run_invalid`); with a plan, the archived plan is the blob its `selection_plan` names, read as D10 step 6 says
+(`plan_uncommitted`); the cards load from `inputs/<role>-card.json` with the inventory at
 `inputs/<role>-inventory.jsonl` checked against the card's `inventory.sha256` (the path inside a card is never
 followed and the card bytes never rewritten); the bundle's recomputed digests equal the bound ones (`BundleError`);
-each archive header matches the bundle, its card, its `input_rate`, call and timeout, and its rows are exactly the
-ledger's scored rows, none missing and none extra, even when the archive and its digest were consistently rewritten
-(`run_invalid`); the installed numpy and SER versions and `scoring_code_sha256` equal the observation's
-(`environment_mismatch`). It then scores the archives and writes `report.json`, `report.md` and `replay.json`,
-byte-identical to the run's. `run` itself scores through the same code after writing the archives. `compare` and
-`select` apply the same checks to each run, then regenerate its report and require `report.json` to equal it byte
-for byte (`run_invalid`) before reading any value; `select` first requires each run's `inputs/selection-plan.json` to
-be byte-identical to `--plan` (`plan_mismatch`). Eligibility, acceptance and contrasts come only from verified
-archives and regenerated reports.
+each archive header matches the bundle, its card, its `input_rate`, call and timeout, and its `code` is the run's
+`observation_code`, except a `fast@native` archive from `NATIVE_FALLBACK_REVISION` with a clean tree, which the
+report flags `confounded_code_revision`; its rows are exactly the ledger's scored rows, none missing and none extra,
+even when the archive and its digest were consistently rewritten (`run_invalid`); with a plan, the run's identity
+rebuilt from those verified files passes `check_plan_against_run` (`plan_mismatch`); the installed numpy and SER
+versions and `scoring_code_sha256` equal the observation's (`environment_mismatch`). It then scores the archives and
+writes `report.json`, `report.md` and `replay.json`, byte-identical to the run's. `run` itself scores through the
+same code after writing the archives. `compare` and `select` apply the same checks to each run, then regenerate its
+report and require `report.json` to equal it byte for byte (`run_invalid`) before reading any value; `select` first
+reads the plan from `--plan P:p` and requires each run's `selection_plan` to be `P:p` and its
+`inputs/selection-plan.json` that blob (`plan_mismatch`). Eligibility, acceptance and contrasts come only from
+archives whose observation identities are the plan's and from regenerated reports. Hashes alone do not suffice: an
+archive from another clean revision with the same bundle, artifact and call can be rehashed and rebound with every
+digest consistent (protocol 9, lines 506 to 514; 10.5, lines 562 to 568).
 
 **Reason**
 
@@ -578,7 +597,8 @@ Resolving cards and inventories by role inside the run directory is what lets a 
 files have moved.
 
 **Tests**: `test_byte_identity.py`, `test_run.py::test_two_runs_and_a_replay_agree_byte_for_byte`,
-`test_cli.py::test_replay_prints_the_report_digest`.
+`test_cli.py::test_replay_prints_the_report_digest`,
+`test_select.py::test_a_rebound_archive_from_another_clean_revision_is_refused`.
 
 ### D8. Module layout, the analyser seam and the exception family
 
@@ -592,11 +612,13 @@ files have moved.
 | `files`, `bundle`, `provenance`, `predictions`, `report`, `audit` | read and write benchmark files | disk |
 | `preprocess` | protocol 2.1 and 2.3 | audio decoding |
 | `observe` | **the single seam that calls the analyser**, through `ser.api.UtteranceAnalyzer` only | analyser |
-| `run`, `replay` | orchestration | disk, `observe` |
+| `designation` | the designated plan commit (D10) | Git objects |
+| `run`, `replay` | orchestration | disk, `observe`, `designation` |
 | `cli` | argument parsing, stdout and stderr, exit status | streams |
 
 `run_benchmark` takes `observer_factory(card, call, settings)` (`open_observer` by default),
-`comparator_resolver(settings)`, `code_version_provider()` and `settings_provider()`; tests pass scripted ones.
+`comparator_resolver(settings)`, `code_version_provider()`, `settings_provider()` and `repository` (a
+`designation.GitRepository`); tests pass scripted ones and a real temporary repository.
 `open_observer` passes the run's one settings value to `load`. There is no internal model class and no window
 aggregation: one analyser per configuration, loaded once, reused for every row.
 
@@ -620,17 +642,89 @@ Each removes `@PENDING` from the tests of its modules and turns them green; each
 | change | implements | tests turned green |
 |---|---|---|
 | (a) bundle reader, ledgers and audit | `canonical_json`, `schemas`, `files`, `identity` (with the listing format), `bundle` (with `protocol_dataset_rule`), `audit` | `test_canonical_json.py`, `test_schemas.py`, `test_files.py`, `test_identity.py`, `test_bundle_load.py`, `test_audit.py` |
-| (b) scoring, provenance, report and replay | `scoring`, `bootstrap`, `baselines`, `aggregate`, `decision`, `provenance`, `predictions`, `report`, `render`, `replay` (`replay_run`, `compare_runs`, `select_candidates`, `scoring_code_sha256`) | `test_toy_scoring.py`, `test_scoring_edges.py`, `test_bootstrap_units.py`, `test_aggregate.py`, `test_decision.py`, `test_provenance.py`, `test_predictions.py`, `test_render.py`, `test_byte_identity.py` |
-| (c) live run and command line | `preprocess`, `observe`, `run` (with `committed_file`), `cli`, registration of `ser bench` | `test_run.py`, `test_select.py`, `test_cli.py` |
+| (b) scoring, provenance, report and replay | `scoring`, `bootstrap`, `baselines`, `aggregate`, `decision`, `provenance`, `predictions`, `report`, `render`, `designation`, `replay` (`replay_run`, `compare_runs`, `select_candidates`, `scoring_code_sha256`) | `test_toy_scoring.py`, `test_scoring_edges.py`, `test_bootstrap_units.py`, `test_aggregate.py`, `test_decision.py`, `test_provenance.py`, `test_predictions.py`, `test_render.py`, `test_designation.py`, `test_byte_identity.py` |
+| (c) live run and command line | `preprocess`, `observe`, `run`, `cli`, registration of `ser bench` | `test_run.py`, `test_select.py`, `test_cli.py` |
 
 `test_audit.py` builds its `ProvenanceAssessment` directly, so (a) needs nothing of `provenance`.
 `test_aggregate.py` and every later file read bundles through (a). `test_select.py` and `test_cli.py`'s
 `compare`/`select` cases make their runs with `run_benchmark`, hence (c). `test_cli.py::test_the_usage_text_is_pinned`
 already passes: `USAGE` is a constant.
 
+### D10. The frozen plan is a designated commit (protocol 9, lines 506 to 509; 10.5, lines 562 to 565)
+
+**Rule**
+
+Protocol 9 freezes the comparator's artifact, call, code revision, `D_ℓ` and `K*_d` "in the selection plan before
+any score is computed, its own included"; 10.5 has the plan "committed" before any score. A plan cannot hold the
+id of the commit that holds it (that id is the hash of a tree containing the plan), so the commit that freezes the
+plan is not the commit that scores. The workflow, in order:
+
+1. **Scoring revision.** The cohort is the plan's candidates and its comparator on the plan's bundle. Its scoring
+   revision `S` is one SER commit: every run of the cohort observes and scores there, with a clean tree.
+2. **Plan.** Before any run of the cohort, `fast@16k` included, the plan's author writes the plan: the bundle
+   digests, the candidates, the comparator with `code_revision` `S`, `D_ℓ` and `K*_d`, the thresholds, `M` and the
+   cost evidence's SHA-256. It names `S`, so it is written after `S` exists.
+3. **Plan commit.** The author commits the plan file at a repository path `p` in a new commit `P` that descends
+   from `S` (`git switch --detach S`, `git add p`, `git commit`). `P`'s id is a hash over `P`'s tree, which holds the
+   plan's bytes, and over its parents, which reach `S`. The plan reference is `P:p`, Git's `<commit>:<path>`, with
+   `P` written as its full 40-digit id.
+4. **Designation.** Before any run of the cohort, the author publishes `P:p` as the cohort's plan by pushing a ref
+   that points at `P` to the shared remote (for example a tag `bench-plan/<bundle id>/<name>`). A designation is
+   never moved: a changed plan is a new commit and a new designation, and runs made under the old one stay bound
+   to it.
+5. **Run.** Each run of the cohort is `ser bench run … --selection-plan P:p` from a checkout at `S`.
+   `designation.read_designated_plan` reads the plan's bytes from the object `P:p` of the repository, never from
+   a working tree or a file, and requires the run's `code.commit` to be set, its tree clean, and `code.commit` a
+   proper ancestor of `P` (`plan_uncommitted`). `check_plan_against_run` then requires
+   `comparator.code_revision == code.commit` and the rest of the run's identity (D5, `plan_mismatch`). The run
+   writes the bytes as `inputs/selection-plan.json` and records `{"commit": P, "path": p}` as `replay.json`'s
+   `selection_plan`.
+6. **Replay and compare.** For a run with a plan, `replay_run` and `compare_runs` read `selection_plan` from the
+   verified `replay.json` and require the archived plan to equal the blob `P:p`, byte for byte, with
+   `observation_code.commit` a proper ancestor of `P` (`plan_uncommitted`); then the run's identity, rebuilt from
+   its bound files, passes `check_plan_against_run` (`plan_mismatch`, D7).
+7. **Select.** `ser bench select --plan P:p` reads the plan from `P:p` (`plan_uncommitted`), and requires every
+   run's `selection_plan` to be exactly `P` and `p` and its archived plan to be that blob (`plan_mismatch`), before
+   any value of the run is read. `selection.json` records `plan_commit`, `plan_path` and `plan_sha256`.
+
+The harness reads Git objects only, through `designation.GitRepository` (`git cat-file` and `git merge-base
+--is-ancestor`, by full commit id), never the working tree, the index, refs or dates. By default it reads the
+repository of the SER checkout that `run.code_version` reads; objects are content-addressed, so any clone that holds
+`P` gives the same answer.
+
+What is enforced, and what is only recorded:
+
+- **Enforced.** Every score that condition 2 of 10.4 or selection uses comes from a run whose evidence names `P`,
+  that read the plan from `P` and observed at the plan's `S`, a proper ancestor of `P`. `P`'s id cannot be known
+  before `P` exists, so each such run, with the `fast@16k` archive it carries, was made after the plan was
+  committed. A run made under no plan or under another designation, even one with the same plan bytes, cannot enter
+  a selection that designates `P`.
+- **Only recorded.** That no other score of the cohort was computed before `P`: a run the harness is never given,
+  such as a descriptive run of a candidate or of `fast@16k` at `S` that someone read before committing the plan.
+  Commit dates are written by the committer and prove nothing, and the harness sees only the runs given to it. The
+  evidence is the designation of step 4: the shared remote's record of when the ref was pushed, read against the
+  cohort's run records. Keeping "before any score is computed" for runs outside that evidence is the plan author's
+  duty under the protocol.
+
+**Reason**
+
+Git can show that one object was made after another (a hash over it), never that something did not happen
+earlier. Splitting the plan commit from the scoring revision makes both checkable: the plan names `S`, `P`
+descends from `S`, and every admitted run names `P`. Reading the plan from the object rather than a file leaves no
+copy to drift from the commit.
+
+**Tests**: on a real temporary repository (`_runs.PlanRepository`): `test_designation.py` (the workflow, a
+working-tree copy that differs from the committed plan, designations outside the workflow),
+`test_run.py::test_a_run_reads_its_plan_from_the_designated_commit`,
+`test_run.py::test_a_plan_not_read_from_its_designated_commit_is_refused`,
+`test_select.py::test_a_run_made_under_another_designation_is_refused` (a plan committed after a score of the
+cohort exists), `test_run.py::test_a_replayed_run_whose_plan_is_not_the_designated_blob_is_refused` and
+`test_select.py::test_a_run_whose_archived_plan_is_not_the_designated_blob_is_refused` (a plan whose bytes differ
+from the designated commit's).
+
 ## Open questions
 
-O1 to O10 are decided as stated; O11 to O15 follow the recommended reading.
+O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to O15 follow the recommended reading.
 
 - **O1** (protocol 9, `fast@native`). Decided (D4): probe the loaded artifact at every native rate; no flag when
   it takes them, the fallback archive and `confounded_code_revision` when it does not.
@@ -659,22 +753,55 @@ O1 to O10 are decided as stated; O11 to O15 follow the recommended reading.
   renamed label is kept on excluded rows and `null` means `label_not_scored` or not gold. Recommended and followed:
   the second, because 5.1 compares the labels of rows it then excludes; L8 checks it against `category_map`.
   Decided by the lead as followed.
-- **O11** (10.5, item 1: "Before any score is computed, a selection plan ... is committed"). Readings: no score of
-  any run precedes the commit, or the plan is committed before the run that scores with it. The harness can check
-  only the second: the plan is the file committed at the observing commit, with a clean tree (D4). Recommended and
-  followed: the second, with the first left to the process that commits plans.
+- **O11** (10.5, item 1: "Before any score is computed, a selection plan ... is committed"; 9, lines 506 to 509).
+  Readings: no score of the cohort precedes the plan, or the plan is committed before the run that scores with it.
+  The protocol asks the first. Decided by the lead and followed (D10): a designated plan commit `P`, separate from
+  the scoring revision `S` it names, published before any run of the cohort; every command that reads a plan reads
+  it from `P` and checks `S` against `P`, and every admitted run names `P`. What the harness enforces and what is
+  only recorded is stated in D10: it cannot see a score computed outside the evidence it is given.
 - **O12** (2.1, lines 58 to 60: `<n>` is "its zero-based position ... in the dataset's pinned source listing").
   Readings: the listing lists source files, or source rows. Followed: source rows, one record each with its bound
   record, because a source-row id exists for unwritable bounds on a valid path too, and rows of one file must keep
   distinct positions (D1). Every listing record is a bundle row and every bundle row a record.
-- **O13** (9, lines 512 to 514: "it runs at the last commit whose inference path did"). The protocol names no
-  commit. Followed: the harness pins it as `NATIVE_FALLBACK_REVISION`, `None` while this revision's public call takes
-  a native rate (INFERRED from `UtteranceAnalyzer.analyze` taking `sample_rate_hz`); the change that makes the call
-  refuse one sets it, and only an archive from that commit is accepted.
-- **O14** (9: "cannot take a native rate"). Readings: any failed probe is a refusal, or only an answer about the rate
-  is. Followed: the second. `raised`, `unreadable` and `model_error` refuse; a timeout, a duration or silence status,
-  or a malformed vector says nothing about the rate and stops the run, since the protocol 9 fallback needs a proven
-  refusal.
-- **O15** (10.4; brief E3-4). The kit's brief defines printed counts and no status file, so it defines no null turn
-  count. Followed: the own-recordings file keeps `turns: null` as a distinct "no count reported" state for
-  `not_recorded` only; `recorded` needs an integer.
+- **O13** (9, lines 512 to 514: "it runs at the last commit whose inference path did"). The protocol names the
+  criterion, not a commit. Followed: the harness pins the commit as `NATIVE_FALLBACK_REVISION`, and only an archive
+  from it is accepted. It stays `None`: the third review measured the public call at `246b428` on 2026-11-28 with
+  the local legacy `fast` artifact (one-second 440 Hz float32 tones, inline and in a warm worker), and 8 000,
+  22 050, 44 100 and 48 000 Hz all returned `ok` with the artifact's labels and the input rate recorded, beside a
+  16 000 Hz control (review E3-2a-r2, O13). The change that first makes the call refuse a native rate sets the
+  constant to the last commit shown to take them, by the same measurement.
+- **O14** (9: "cannot take a native rate"). Readings: any failed probe is a refusal, or only an answer that isolates
+  the rate is. Followed: the second, as a controlled check (D4, `run.probe_native_rates`): the same tone at 16 kHz
+  must pass, and the native probe must then raise `AnalysisUsageError` or return `unreadable`. `model_error`,
+  another raised class, a timeout, a duration or silence status, or a malformed vector stops the run without the
+  fallback, since `unreadable` and `model_error` alone also come from failures that have nothing to do with the rate
+  (`pipeline.py`: any canonicalisation `ValueError`, any backend error).
+- **O15** (10.4, line 556; brief E3-4). The own-recordings file `ser.bench.own-recordings/v1` is this harness's
+  contract and stays as it is; `turns: null` is a distinct "no count reported" state for `not_recorded` only, and a
+  present `pt` entry decides presence whatever its values (O9). The kit does not emit it: the third review ran the
+  kit at its head `5a16eb5` and found text only, with integer `total`, `scored`, `unsure` and `no_reading` counts
+  per language, no status value, no null count and no JSON export. **What the kit's own change must deliver** (the
+  kit is not changed here), a separate status export beside its text report:
+
+  | field | type | rule |
+  |---|---|---|
+  | `schema` | string | exactly `ser.bench.own-recordings/v1` |
+  | `languages` | array, at least one item | one per language the kit checked, of `en`, `es`, `pt` |
+  | `languages[].language` | string | `en`, `es` or `pt` |
+  | `languages[].status` | string | `recorded` or `not_recorded`, a recorded-state rule the kit defines; not its `too few to conclude` diagnostic nor an analyser status |
+  | `languages[].turns` | integer, or `null` for `not_recorded` only | the count of checked labelled turns of protocol 10.4 condition 5; the kit defines which of its counts that is (its `total` includes unsure rows, `scored` only successful rows) |
+
+  No other key at either level: profile, model id, agreement, intervals, UAR and confusion stay in the kit's text
+  report. The kit run must be matched to the candidate artifact when its status file is prepared.
+
+**Implementer follow-ups** (third review). The implementing change settles these; each has the test that decides it.
+
+- **F6** (6.1, lines 342 to 350): an unresolved inventory id never switches off the overlap checks of the rows that
+  resolve. `test_provenance.py::test_an_unresolved_id_beside_a_test_overlap_keeps_both_flags`.
+- **F7** (2.1, lines 58 to 60; O12): equal listing records are distinct source rows with consecutive `<n>`.
+  `test_bundle_load.py::test_equal_malformed_records_load_as_two_source_rows`; the generator enumerates the sorted
+  records (`_synthetic_bundle.listing`).
+- **O13**: the first change that makes the public call refuse a native rate pins `NATIVE_FALLBACK_REVISION`.
+  `test_run.py::test_a_fallback_archive_is_taken_only_from_the_pinned_native_revision`.
+- **O15**: the kit's status export, in the kit's own change; this harness reads it with
+  `test_decision.py::test_the_portuguese_check_is_a_presence_condition`.
