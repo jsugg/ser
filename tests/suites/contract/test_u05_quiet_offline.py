@@ -9,12 +9,16 @@ from interpreter start.
 
 ADR 0001 (D14, output): at load a worker may write the compile cache of its
 numerical dependencies in their own cache locations; the analyser writes nothing
-else at load, and nothing at all during analysis.
+else at load, and nothing at all during analysis. An inline analyser does not warm
+up at load, so its first analysis writes that compile cache in the caller: the
+caller's check allows those writes, and a test of a fresh process pins them.
 """
 
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 
@@ -22,14 +26,17 @@ import numpy as np
 import pytest
 from tests.suites.contract._audio import write_wav
 from tests.suites.contract._support import (
+    CallerWrites,
     finish_load,
     is_compile_cache_path,
+    outside_compile_cache,
+    probe_environment,
     probe_lines,
     samples_of,
+    user_cache_home,
     writes,
 )
-from tests.suites.contract.conftest import Served
-from tests.suites.unit.analysis._contract import io_guard
+from tests.suites.contract.conftest import Models, Served
 
 from ser.api import AnalysisModelLoadError, UtteranceAnalyzer
 
@@ -46,13 +53,13 @@ def test_analysis_prints_writes_and_connects_nothing(
     wav = write_wav(tmp_path / "clip.wav", samples_of(1.0))
     empty = tmp_path / "empty.wav"
     empty.touch()
-    guard = io_guard()
+    caller = CallerWrites.get()
     filters_before = list(warnings.filters)
     handlers_before = list(logging.getLogger().handlers)
     capfd.readouterr()
     mark = served.watch.mark()
 
-    with guard.watching(), warnings.catch_warnings(record=True) as caught:
+    with caller.watching() as found, warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         statuses = [
             [
@@ -71,7 +78,7 @@ def test_analysis_prints_writes_and_connects_nothing(
     assert statuses == [["ok", "ok", "silent", "unreadable"]] * 2
     assert probe_lines(probe, "LOG", served.worker_pid), "the worker probe recorded nothing"
     assert (caller_output.out, caller_output.err, worker_output) == ("", "", "")
-    assert (guard.writes, guard.network) == ([], [])
+    assert outside_compile_cache(found, user_cache_home()) == []
     assert probe_lines(probe, "VIOLATION", served.worker_pid) == []
     assert sorted(path.name for path in tmp_path.iterdir()) == ["clip.wav", "empty.wav"]
     assert [str(w.message) for w in caught] == []
@@ -124,3 +131,42 @@ def test_with_no_writable_compile_cache_a_worker_does_not_become_ready(served: S
         w.paths and all(is_compile_cache_path(p, served.watch.cache_home) for p in w.paths)
         for w in refused
     )
+
+
+_FIRST_INLINE = """
+import sys, time
+import numpy as np
+from ser.api import AnalysisConfig, UtteranceAnalyzer
+analyzer = UtteranceAnalyzer.load(
+    profile="fast", model_path=sys.argv[1], config=AnalysisConfig(isolation="inline")
+)
+loaded = time.monotonic_ns()
+t = np.arange(16_000) / 16_000
+record = analyzer.analyze((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sample_rate_hz=16_000)
+print(loaded, time.monotonic_ns(), record["status"])
+"""
+
+
+def test_a_first_inline_analysis_writes_the_compile_cache_today(
+    models: Models, tmp_path: Path
+) -> None:
+    """Pins what happens today, a defect reported to the analyser's owner: an inline
+    analyser imports the feature stack on its first analysis, not at load, so the
+    compile cache is written during that analysis."""
+    probe = tmp_path / "probe.txt"
+    probe.touch()
+    result = subprocess.run(
+        [sys.executable, "-c", _FIRST_INLINE, str(models.primary.path)],
+        env=probe_environment(probe),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    loaded, analysed, status = result.stdout.split()
+    pid = int(probe_lines(probe.read_text(), "START")[0].split()[1])
+    during = [w for w in writes(probe.read_text(), pid) if int(loaded) <= w.ns <= int(analysed)]
+    print(f"U5 first inline analysis: {len(during)} compile cache writes")
+    assert status == "ok"
+    assert during, "the first inline analysis wrote nothing: update ADR 0001 and this test"
+    assert outside_compile_cache(during, user_cache_home()) == []

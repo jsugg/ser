@@ -27,6 +27,7 @@ from tests.suites.contract._audio import silence, write_wav
 from tests.suites.contract._blocking import SCORING_AUDIT_EVENT
 from tests.suites.contract._support import (
     MARKER,
+    CallerWrites,
     call_bounded,
     can_read,
     kill_workers,
@@ -38,7 +39,6 @@ from tests.suites.contract._support import (
 )
 from tests.suites.contract.conftest import DEADLINE_CONFIG, SCORING_CONFIG, Served
 from tests.suites.contract.test_u05_privacy import leaks
-from tests.suites.unit.analysis._contract import io_guard
 
 from ser.api import (
     AnalysisConfig,
@@ -216,13 +216,13 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
     path, duration_s = make(folder)
     witness = path_digest(path) if witness_kind == "READ" else SCORING_AUDIT_EVENT
     deadline_s = _deadline_s(config, duration_s)
-    guard = io_guard()
+    caller = CallerWrites.get()
     caplog.set_level(logging.DEBUG)
     capfd.readouterr()
     mark = served.watch.mark()
 
     try:
-        with guard.watching(), warnings.catch_warnings(record=True) as caught:
+        with caller.watching() as found, warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             record, elapsed = call_bounded(
                 lambda: analyzer.analyze(path),
@@ -239,7 +239,7 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
     assert record["status"] == "timeout"
     assert deadline_s - EARLY_TOLERANCE_S <= elapsed <= deadline_s + SCHEDULING_SLACK_S
     assert record["audio"]["duration_s"] == duration_s
-    assert (guard.writes, guard.network) == ([], [])
+    assert found == []
     assert probe_lines(probe, "VIOLATION", worker_pid) == []
     assert sorted(p.name for p in folder.iterdir()) == [path.name]
     assert wait_until(

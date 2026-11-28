@@ -56,7 +56,8 @@ SCHEMA_V1: Final = "ser.utterance/v1"
 MARKER = "ctr-marker-5e1d9a"
 MODEL_MARKER = "ctr-model-marker-0b77c4"
 PROBE_DIR = Path(__file__).with_name("_probe")
-SPAWN_WAIT_S = 30.0
+# Beyond the default worker_start_timeout_s (60 s), so a slow start ends in load's own error.
+SPAWN_WAIT_S = 70.0
 COUNTED_CLASS = f"{BlockingClassifier.__module__}:{BlockingClassifier.__qualname__}"
 FRAME_S, STRIDE_S = 3.0, 1.0
 
@@ -175,6 +176,76 @@ def writes(probe_text: str, pid: int, *, kind: str = "VIOLATION") -> list[Write]
         paths = tuple(os.fsdecode(v) for v in values if isinstance(v, (str, bytes)))
         found.append(Write(int(ns), event, paths))
     return found
+
+
+def user_cache_home() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+
+
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+_PATH_EVENTS = frozenset({"os.remove", "os.mkdir", "os.rmdir", "os.truncate"})
+_TWO_PATH_EVENTS = frozenset({"os.rename", "os.link", "os.symlink"})
+_NETWORK_EVENTS = frozenset(
+    {"socket.connect", "socket.bind", "socket.getaddrinfo", "socket.gethostbyname", "socket.sendto"}
+)
+
+
+class CallerWrites:
+    """File writes and network use in this process while watching, as ``Write``s, the
+    way the worker probe records them. Audit hooks cannot be removed, so one hook is
+    installed per process and does nothing while no block is watching."""
+
+    _hooked: CallerWrites | None = None
+
+    def __init__(self) -> None:
+        self.found: list[Write] = []
+        self._active = False
+
+    @classmethod
+    def get(cls) -> CallerWrites:
+        if cls._hooked is None:
+            cls._hooked = cls()
+            sys.addaudithook(cls._hooked._hook)
+        return cls._hooked
+
+    @contextmanager
+    def watching(self) -> Iterator[list[Write]]:
+        self.found = []
+        self._active = True
+        try:
+            yield self.found
+        finally:
+            self._active = False
+
+    def _hook(self, event: str, args: tuple[object, ...]) -> None:
+        if not self._active:
+            return
+        targets: tuple[object, ...] | None = None
+        if event == "open":
+            path, mode, flags = args
+            writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
+                isinstance(flags, int) and flags & _WRITE_FLAGS
+            )
+            if writing and isinstance(path, (str, bytes)) and path != os.devnull:
+                targets = (path,)
+        elif event in _PATH_EVENTS:
+            targets = args[:1]
+        elif event in _TWO_PATH_EVENTS:
+            targets = args[:2]
+        elif event in _NETWORK_EVENTS:
+            targets = ()
+        if targets is not None:
+            paths = tuple(os.fsdecode(v) for v in targets if isinstance(v, (str, bytes)))
+            self.found.append(Write(time.monotonic_ns(), event, paths))
+
+
+def outside_compile_cache(found: Sequence[Write], cache_home: Path) -> list[Write]:
+    """The writes that are not all in a compile cache location, and all network use."""
+    return [
+        w
+        for w in found
+        if not w.paths or not all(is_compile_cache_path(path, cache_home) for path in w.paths)
+    ]
 
 
 def is_compile_cache_path(path: str, cache_home: Path) -> bool:
