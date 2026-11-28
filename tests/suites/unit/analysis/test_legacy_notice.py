@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import json
 import os
+import pickle
 import subprocess
 import sys
 import threading
@@ -49,10 +50,10 @@ def test_api_load_warns_once_at_the_caller_line(fast_model_path: Path) -> None:
 
 
 def _load_reporting(
-    notices: list[str], model: Path, config: AnalysisConfig = _INLINE
+    report: Callable[[str], None], model: Path, config: AnalysisConfig = _INLINE
 ) -> UtteranceAnalyzer:
     return load_reporting_legacy_notice(
-        legacy_notice=notices.append,
+        legacy_notice=report,
         profile="fast",
         model_path=model,
         expected_sha256=None,
@@ -67,9 +68,16 @@ def test_reported_notice_replaces_the_warning_in_the_caller_process(
     fast_model_path: Path, config: AnalysisConfig, capfd: pytest.CaptureFixture[str]
 ) -> None:
     notices: list[str] = []
+
+    def report(notice: str) -> None:
+        notices.append(notice)
+
+    # A reporter that reached the worker process would fail its start.
+    with pytest.raises((AttributeError, pickle.PicklingError)):
+        pickle.dumps(report)
     with warnings.catch_warnings(record=True) as raised:
         warnings.simplefilter("always")
-        with _load_reporting(notices, fast_model_path, config) as analyzer:
+        with _load_reporting(report, fast_model_path, config) as analyzer:
             assert analyzer.analyze(tone(0.5), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "ok"
     assert notices == [artifact.LEGACY_MODEL_NOTICE]
     assert raised == []
@@ -84,7 +92,7 @@ def test_failed_reporting_load_leaves_the_api_warning(
     corrupt.write_bytes(b"\x80\x05private-model-content")
     notices: list[str] = []
     with pytest.raises(AnalysisModelLoadError):
-        _load_reporting(notices, corrupt)
+        _load_reporting(notices.append, corrupt)
     assert notices == [artifact.LEGACY_MODEL_NOTICE]
     _assert_api_warns(fast_model_path)
 
@@ -216,6 +224,9 @@ def test_concurrent_api_load_on_another_thread_warns(
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
+    """``fresh-thread`` guards against process-global state, such as a module flag set
+    during the command load; it is not a regression test for the context-variable bug,
+    which ``inherited-context`` covers."""
     errors: list[BaseException] = []
 
     def load_elsewhere() -> None:
