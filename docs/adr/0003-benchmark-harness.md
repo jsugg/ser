@@ -389,12 +389,18 @@ Sixteen JSON Schemas (draft 2020-12, restricted to `$schema`, `$id`, `title`, `t
 `minimum`, `maximum`, `minItems`, single-schema `items`, and `if`/`then`/`else`; no `$ref`) live in
 `ser/_internal/bench/schemas/<name>.schema.json` and ship as package data. Each `$id` is
 `schemas.schema_uri(<wire id>)`, `https://github.com/jsugg/ser/schemas/` followed by the short id. `schemas.validate`
-runs them on every input; patterns are anchored and `$` matches only at the end of the string; path and
-`sample_id` patterns refuse control characters and drive prefixes. Every identifier and digest has an exact form
-that no validator lets match a trailing newline: its pattern ends `$(?!\n)` (Python's `re`, which standard
-validators use, lets `$` match before a final newline), and a fixed-length one (SHA-256, commit id, attempt id)
-has `minLength` and `maxLength` equal to its length (sixth review). Every copy of the bundle id has the bundle's
-own pattern. Every object lists every key in `required`: a
+runs them on every input; patterns are anchored and `$` matches only at the end of the string. The
+pattern-constrained token families end `$(?!\n)`, so that no validator lets one match a trailing newline
+(Python's `re`, which standard validators use, lets `$` match before a final newline): SHA-256 digests, Git commit
+ids and attempt ids, each with `minLength` and `maxLength` equal to its length (64, 40, 32); label names; dataset
+ids, also where a dataset card or cohort names one; label-set ids and public label-set ids (`labels:` and a
+SHA-256); bundle ids; language tags; identity nodes; source collection names; and the exception class name of a
+raised prediction row (sixth and seventh reviews); number strings, `tail_levels` and the audit text line keep a
+plain `$`. Path patterns refuse control characters and drive prefixes, and the full `sample_id` pattern refuses
+control characters, each by its own leading guard, not by that suffix. Opaque values (model ids, stage names,
+source-derived categories and other free text) are governed by their own field contracts: where a check compares
+them it compares them verbatim, and this rule neither trims nor constrains them.
+Every copy of the bundle id has the bundle's own pattern. Every object lists every key in `required`: a
 value that does not exist is `null`, never a missing key. `fixtures/examples/` holds valid and invalid examples of
 each.
 
@@ -937,7 +943,9 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
 writes the test named, which decides it.
 
 - **Replacement refs** (D10): every `GitRepository` query runs with replacement refs disabled
-  (`git --no-replace-objects`), since `git replace` makes `git cat-file` return another object for the same id.
+  (`git --no-replace-objects`), since `git replace` makes `git cat-file` return another object for the same id,
+  and makes `rev-list --parents` report another commit's parents even with the commit-graph off, so a query without
+  the flag can falsely accept ancestry (seventh review). The rule and its test land before any behaviour ships.
   `test_designation.py::test_a_replacement_ref_does_not_change_what_a_commit_holds`: with `git replace P P2`
   installed, `blob`, `is_proper_ancestor` and `history` still answer for `P`'s own tree and parents.
 - **Native fallback on replay** (D4, D7; protocol 9, lines 512 to 514): with the first non-null
@@ -967,3 +975,26 @@ writes the tests named, which decide it.
   `test_select.py::test_a_line_merged_from_a_branch_without_the_designation_is_late`: a cohort line first added on a
   second branch and merged after `P` gives `late_designation`, and `runlog.adding_commits` names the second-parent
   commit that added it, not the merge.
+
+**Implementer follow-ups** (seventh review). Not fixed by this record; the implementing change settles each, and
+writes the test named, which decides it.
+
+- **Commit-graph off on the history walk** (D10, `GitRepository.history`): the real-Git refusal test pins the
+  answer, not the flag; a walk with the commit-graph on also fails there.
+  `test_designation.py::test_the_history_walk_disables_the_commit_graph`: a spy on the Git calls asserts that the
+  `rev-list --parents` call carries `-c core.commitGraph=false`;
+  `test_designation.py::test_a_missing_parent_object_is_refused_whatever_the_commit_graph_says` stays.
+- **Repositories that fetch missing objects on demand** (D10): with a promisor remote, `git cat-file` tries to fetch
+  an absent object, which could supply a missing endpoint or blob, or repair a missing ancestor probed before the
+  walk. If local presence at entry is required, every Git call runs with lazy fetching disabled
+  (`GIT_NO_LAZY_FETCH=1`), and a partial clone that already holds every required object is not refused.
+  `test_designation.py::test_a_promisor_repository_is_never_asked_for_a_missing_object`: with a promisor configured,
+  no call fetches; an absent endpoint commit or plan blob reads as absent (`blob` gives `None`,
+  `is_proper_ancestor` false) and an absent interior parent gives `history_incomplete`;
+  `test_designation.py::test_a_partial_clone_holding_every_required_object_is_accepted`.
+- **One lexical rule for stage names** (D3, `provenance.py`): a card's `stages[].name` and the inventory's `stage`
+  are loose on both sides, so a stage name and its inventory reference ending in the same LF still join. Both sides
+  take one and the same lexical rule; source-derived categories and model ids stay verbatim.
+  `test_provenance.py::test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule`: a card whose stage
+  name and inventory `stage` carry the same trailing LF is refused on both sides, and a name valid on one side is
+  valid on the other.

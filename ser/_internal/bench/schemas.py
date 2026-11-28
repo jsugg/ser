@@ -71,11 +71,18 @@ def validate(schema_id: SchemaId, instance: object) -> None:
     Patterns keep their ECMA-262 meaning: every pattern is anchored with ``^`` and ``$``,
     and ``$`` matches only at the end of the string, so ``"synth-alpha\n"`` does not
     match ``^[a-z0-9][a-z0-9-]*$`` (Python's ``re`` would accept it; the validator
-    compiles each ``$`` anchor as ``\Z``). Path and ``sample_id`` patterns also refuse
-    every control character. Every identifier and digest pattern also ends ``$(?!\n)``,
-    so that a standard Draft 2020-12 validator, whose ``$`` may match before a final
-    newline, refuses one as well; a fixed-length digest or id also has ``minLength``
-    and ``maxLength`` equal to its length.
+    compiles each ``$`` anchor as ``\Z``). The pattern-constrained token families also
+    end ``$(?!\n)``, so that a standard Draft 2020-12 validator, whose ``$`` may match
+    before a final newline, refuses one as well: SHA-256 digests, Git commit ids and
+    attempt ids, each with ``minLength`` and ``maxLength`` equal to its length (64, 40,
+    32); label names; dataset ids; label-set and public label-set ids; bundle ids;
+    language tags; identity nodes; source collection names; and the exception class
+    name of a raised prediction row. Path patterns refuse every control character and a
+    drive prefix, and the full ``sample_id`` pattern every control character, each by
+    its own leading guard, not by that suffix. Opaque values (model ids, stage names,
+    source-derived categories and other free text) are governed by their own field
+    contracts: where a check compares them it compares them verbatim, and this rule
+    neither trims nor constrains them.
 
     Raises:
         SchemaValidationError: The first violation, in document order.
