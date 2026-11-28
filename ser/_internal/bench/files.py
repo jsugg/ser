@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import re
+import shutil
+import stat
+import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.errors import BundleError, OutputExistsError
 
 
 @contextmanager
@@ -18,25 +24,137 @@ def staged_output(out: Path) -> Iterator[Path]:
     Raises:
         OutputExistsError: ``out`` or ``<out>.incomplete`` exists (nothing is touched).
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
-    yield out  # pragma: no cover
+    staging = out.with_name(out.name + ".incomplete")
+    if out.exists() or out.is_symlink():
+        raise OutputExistsError
+    try:
+        staging.mkdir()
+    except FileExistsError:
+        raise OutputExistsError from None
+    try:
+        yield staging
+        if out.exists() or out.is_symlink():
+            raise OutputExistsError
+        staging.rename(out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def write_files(directory: Path, files: Mapping[str, bytes]) -> None:
     """Writes each relative POSIX name's bytes, creating parent directories, mode 0o644."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    for name, data in files.items():
+        path = directory.joinpath(*PurePosixPath(name).parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o644)
 
 
-def read_regular_file(root: Path, relative: str) -> bytes:
-    """Bytes of ``root/relative`` if it is a regular file inside ``root``.
+MAX_FILE_BYTES = 1 << 29
+"""Default read budget of one file, in bytes (ADR 0003, decision 1)."""
+
+_CHUNK = 1 << 20
+_DRIVE = re.compile(r"[A-Za-z]:")
+_DIR_FD_CALLS = frozenset({os.open, os.stat})
+
+
+def path_ok(path: str) -> bool:
+    """Whether ``path`` meets the lexical path rule every bundle path is checked against.
+
+    The rule is the rows schema's ``audio_path`` pattern plus NFC: relative,
+    ``/``-separated, no empty, ``.`` or ``..`` component, no drive prefix
+    (``<letter>:``), no ``\\`` and no control character (U+0000 to U+001F, U+007F).
+    It is platform-independent and decided before the filesystem is touched.
+    """
+    if not unicodedata.is_normalized("NFC", path) or _DRIVE.match(path):
+        return False
+    if any(c == "\\" or c < "\x20" or c == "\x7f" for c in path):
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def read_regular_file(root: Path, relative: str, limit: int | None = None) -> bytes:
+    """Bytes of ``root/relative`` if it is a regular file inside ``root``, read once.
+
+    Each directory is opened relative to its parent's descriptor without following a
+    symbolic link, and the final entry is opened non-blocking without following one and
+    checked to be a regular file on its descriptor, so the location checked is the file
+    read. At most ``limit`` bytes (default ``MAX_FILE_BYTES``) are read.
 
     Raises:
-        BundleError: ``bundle_invalid`` if ``relative`` is absolute, has a ``.`` or
-            ``..`` segment, or any component under ``root`` is a symbolic link;
-            ``bundle_unreadable`` if it is missing or not a regular file. A caller
-            reading audio re-raises the latter as ``bundle_audio_missing``.
+        BundleError: ``bundle_invalid`` if ``relative`` breaks ``path_ok``, any component
+            under ``root`` is a symbolic link, or the file exceeds ``limit``;
+            ``bundle_unreadable`` if it is missing, not a regular file or fails to stat
+            or read, or the platform lacks descriptor-relative opens (``dir_fd`` with
+            ``O_DIRECTORY``, ``O_NOFOLLOW`` and ``O_NONBLOCK``). A caller reading audio
+            re-raises ``bundle_unreadable`` as ``bundle_audio_missing``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    budget = MAX_FILE_BYTES if limit is None else limit
+    if not path_ok(relative):
+        raise BundleError("bundle_invalid", "files", "path breaks the path rule")
+    directory_flag, nofollow, nonblock = _platform_flags()
+    *directories, name = relative.split("/")
+    opened: list[int] = []
+    try:
+        opened.append(_open(root, os.O_RDONLY | directory_flag, None))
+        for directory in directories:
+            flags = os.O_RDONLY | directory_flag | nofollow
+            opened.append(_open(directory, flags, opened[-1]))
+        fd = _open(name, os.O_RDONLY | nofollow | nonblock, opened[-1])
+        opened.append(fd)
+        return _read_open(fd, budget)
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
 
 
-__all__ = ["read_regular_file", "staged_output", "write_files"]
+def _platform_flags() -> tuple[int, int, int]:
+    """``O_DIRECTORY``, ``O_NOFOLLOW`` and ``O_NONBLOCK``, refused without ``dir_fd``."""
+    flags = [getattr(os, n, None) for n in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")]
+    if not _DIR_FD_CALLS <= os.supports_dir_fd:
+        flags.append(None)
+    match flags:
+        case [int() as directory, int() as nofollow, int() as nonblock]:
+            return directory, nofollow, nonblock
+        case _:
+            raise BundleError(
+                "bundle_unreadable", "files", "platform lacks descriptor-relative opens"
+            )
+
+
+def _read_open(fd: int, budget: int) -> bytes:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BundleError("bundle_unreadable", "files", "not a regular file")
+        if info.st_size > budget:
+            raise BundleError("bundle_invalid", "files", "file exceeds its read budget")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, min(_CHUNK, budget - total + 1)):
+            total += len(chunk)
+            if total > budget:
+                raise BundleError("bundle_invalid", "files", "file exceeds its read budget")
+            chunks.append(chunk)
+    except OSError:
+        raise BundleError("bundle_unreadable", "files", "file cannot be read") from None
+    return b"".join(chunks)
+
+
+def _open(path: Path | str, flags: int, directory: int | None) -> int:
+    try:
+        return os.open(path, flags, dir_fd=directory)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR) and _is_link(path, directory):
+            raise BundleError("bundle_invalid", "files", "path has a symbolic link") from None
+        raise BundleError("bundle_unreadable", "files", "file cannot be read") from None
+
+
+def _is_link(path: Path | str, directory: int | None) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(path, dir_fd=directory, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+__all__ = ["MAX_FILE_BYTES", "path_ok", "read_regular_file", "staged_output", "write_files"]
