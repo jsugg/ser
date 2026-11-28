@@ -319,10 +319,12 @@ def test_parse_args_uses_quality_gate_settings_defaults(
 
 @pytest.mark.parametrize("canonical", [True, False], ids=["canonical", "legacy"])
 def test_build_fast_predictor_checks_contract_and_loads_once(
-    monkeypatch: pytest.MonkeyPatch, canonical: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, canonical: bool
 ) -> None:
     """Fast gate predictor should preload model once and reuse it for all clips."""
-    settings = reload_settings()
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=tmp_path))
+    (tmp_path / "fast.pkl").write_bytes(b"legacy stand-in")
     metadata = (
         {"model_revision": fast_feature_contract(settings.feature_flags)} if canonical else {}
     )

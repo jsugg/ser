@@ -225,7 +225,7 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
                 training_report_file_name=settings.models.training_report_file_name,
                 settings=settings,
             )
-    assert str(refused.value) == _CUSTOM_CONTRACT_REFUSAL
+    assert str(refused.value) == f"ser_model.pkl: {_CUSTOM_CONTRACT_REFUSAL}"
 
 
 def test_fast_timeout_retries_up_to_configured_budget(
