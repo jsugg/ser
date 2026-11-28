@@ -17,12 +17,15 @@ import pytest
 import soundfile as sf
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_safe import encode_model
 from ser._internal.models.emotion_model import predict_emotions_detailed
+from ser._internal.repr import HandcraftedBackend
 from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
 from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
 from ser.config import reload_settings
@@ -221,9 +224,32 @@ def test_library_infer_refuses_pickle_before_deserialization(
     assert str(refused.value) == _REFUSAL
 
 
+def _interior_pickle(path: Path) -> None:
+    rate = 16_000
+    t = np.arange(rate * 2) / rate
+    extractor = HandcraftedBackend()
+    rows = [
+        extractor.extract_vector((0.2 * np.sin(2 * np.pi * frequency * t)).astype(np.float32), rate)
+        for frequency in (200, 260, 320, 900, 1100, 1300)
+    ]
+    model = Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            (
+                "mlp",
+                MLPClassifier(solver="lbfgs", alpha=10.0, hidden_layer_sizes=(3,), random_state=0),
+            ),
+        ]
+    )
+    labels = ["happy"] * 3 + ["sad"] * 3
+    model.fit(np.stack(rows), labels)
+    path.write_bytes(pickle.dumps(build_model_artifact(model, 193, len(labels), labels)))
+
+
 @pytest.fixture
 def converted_model(legacy_model: tuple[Path, Path]) -> tuple[Path, Path]:
     legacy, sample = legacy_model
+    _interior_pickle(legacy)
     safe = legacy.with_suffix(".ser")
     provenance = legacy.parent / "provenance.json"
     provenance.write_text(
@@ -278,6 +304,11 @@ def test_old_prediction_uses_same_exact_frame_scores_as_analyzer(
     ) as analyzer:
         record = analyzer.analyze(sample)
     assert record["frames"]
+    assert any(
+        0.0 < value < 1.0 and value != round(value, 6)
+        for frame in record["frames"]
+        for value in frame["labels"].values()
+    )
     result = predict_emotions_detailed(str(sample), settings=settings)
     assert [frame.probabilities for frame in result.frames] == [
         frame["labels"] for frame in record["frames"]
@@ -427,7 +458,6 @@ def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profil
         assert predicted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
         assert "Legacy" not in predicted.stderr
         assert "FutureWarning" not in predicted.stderr
-
 
 
 def _one_hot_bytes(winner: int, audio: TrainingAudioForm) -> bytes:
