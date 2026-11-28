@@ -1,5 +1,7 @@
 {
-  "source": "uv.lock, Python 3.12.12, numpy 1.26.4",
+  "source": "uv.lock, Python 3.12.8, numpy 1.26.4",
+  "clip_sha256": "75f00efbd134089e6a47c1622e372260abb6a5b9d78648a60d78c0f306256fdc",
+  "model_sha256": "65720b976bc34bf01a3becfb7afc84862025b894ab023eff660a28057e2efbcb",
   "sample_rate_hz": 8000,
   "status": "ok",
   "top_label": "calm",

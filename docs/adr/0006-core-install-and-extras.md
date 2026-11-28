@@ -40,7 +40,11 @@ setup-python installed, as part of `required-ci`.
 With `--reference`, the script instead analyses the stored clip in
 `scripts/workflows/core_install_reference/` with the stored model and requires the
 status, top label and label scores (within 1e-6) that the locked Python 3.12
-environment gives. With NumPy 2 the scores differ today, so the job runs this step
-with `continue-on-error` until that drift is fixed. The clip is stored rather than
-generated because generated audio is not guaranteed to be bit-identical across
-NumPy versions and CPUs.
+environment gives. The comparison is allowed to fail until the open defect on
+features that change with the NumPy version is fixed; the allowance is removed in the
+change that fixes it, which also regenerates the expectation. The clip is stored
+rather than generated because generated audio is not guaranteed to be bit-identical
+across NumPy versions and CPUs. `scripts/workflows/generate_core_install_reference.py`
+regenerates the clip, the model and the expected scores, which carry the digests of
+the other two, in the locked environment; rerun it when the feature code or
+`uv.lock` changes on purpose.

@@ -42,6 +42,7 @@ mkdir -p "$HOME"
 
 if [[ $mode == reference ]]; then
   cat > "$work_dir/reference.py" <<'PY'
+import hashlib
 import importlib.metadata as md
 import json
 import sys
@@ -54,6 +55,12 @@ from ser.api import AnalysisConfig, UtteranceAnalyzer
 TOLERANCE = 1e-6
 reference = Path(sys.argv[1])
 expected = json.loads((reference / "expected.json").read_text(encoding="utf-8"))
+for key, name in (("clip_sha256", "clip.npy"), ("model_sha256", "model.ser")):
+    if expected.get(key) != hashlib.sha256((reference / name).read_bytes()).hexdigest():
+        sys.exit(
+            f"{name} does not match expected.json; regenerate all three files with"
+            " scripts/workflows/generate_core_install_reference.py"
+        )
 clip = np.load(reference / "clip.npy", allow_pickle=False).astype(np.float32) / 32768
 config = AnalysisConfig(isolation="inline", timeout_floor_s=120)
 with UtteranceAnalyzer.load(
