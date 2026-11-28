@@ -53,7 +53,7 @@ _DEFAULT_COLLECTION = {
 
 def in_release_gate(config: pytest.Config) -> bool:
     """Whether this session is the release target's run."""
-    return config.pluginmanager.has_plugin(__name__)
+    return bool(config.pluginmanager.has_plugin(__name__))
 
 
 def pytest_configure(config: pytest.Config) -> None:
