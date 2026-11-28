@@ -83,24 +83,43 @@ verified manifest must declare canonical audio and enabled features. A
 configured or discovered safe model that fails verification is refused.
 Legacy skops support keeps its existing trust checks.
 
-On upgrade, an existing `ser_model.pkl` stays in place. With no safe model
-available, its use requires `--allow-legacy-baseline` or
-`SER_ALLOW_LEGACY_BASELINE=true`. The refusal is path-free:
+Discovery takes the configured file, else every `ser_model*.ser` in name
+order, and logs that a discovered model is in use. A verified safe model
+that this command cannot score (training audio not canonical, or unknown)
+is skipped, so it never hides a pickle that works with the opt-in. A `.ser`
+file is never unpickled. With nothing else usable, the command refuses:
 
-> Legacy pickle models require --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. For a trusted fast model, run `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`.
+> This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
 
-The CLI and environment resolve into `ModelsConfig.allow_legacy_baseline`.
-That setting is part of the public config snapshot so callers and isolated
-workers can pass the same explicit choice.
-The opt-in emits the analyser's existing path-free warning once per load.
-Historical fast pickle models still use the native-rate scorer. An explicit
-fast pickle feature contract requires conversion and matching provenance
-before analysis can score it. Conversion preserves the training audio
-declaration supplied by the operator. A legacy file with a native or unknown
-training rate cannot become canonical through conversion. Retraining publishes
-a conforming model at the new default. A site that configured a custom pickle
-filename can keep it for explicit legacy use or change the setting to select
-the new artifact.
+On upgrade, an existing `ser_model.pkl` stays in place and is still found by
+discovery. A fast pickle is refused before it is opened, in default and
+isolated mode, with exit code 2:
+
+> Legacy fast pickle models load only with --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format.
+
+The flag and the environment variable resolve into
+`ModelsConfig.allow_legacy_baseline`. The setting governs legacy fast models
+on `ser --file`, `infer` and the release quality gate; `UtteranceAnalyzer.load`
+takes its own `allow_legacy_baseline` argument. It is part of the public
+config snapshot so callers and isolated workers carry the same choice. The
+opt-in emits the analyser's path-free warning once per load.
+
+Each instruction leads to a working state. A historical fast pickle, trained
+on native-rate features, is scored with those features under the opt-in, as
+before. The refusal does not advise conversion: conversion cannot make such a
+model canonical, and the command would skip the result. Retraining is what
+moves it to the safe format. A fast pickle that records a feature contract was
+trained on canonical audio; under the opt-in the command asks for conversion
+with matching provenance, and the converted file is scored. A site that
+configured a custom pickle file name can keep it for explicit legacy use or
+change the setting to select the new artifact.
+
+Medium, accurate and accurate-research have no safe format yet. Until they
+have one, their training writes pickles and the commands that own them load
+those files as before, with no opt-in and no new message. `medium` follows when
+its backend moves behind the analyser (A1-4) and its first head is trained
+(M5-3); `accurate` follows with its Whisper head (M5-4), and
+`accurate-research` after that.
 
 ## Alternatives
 

@@ -122,14 +122,16 @@ Fast training writes `ser_model.ser` in the models directory. The file records
 the dataset licences, feature subset, canonical 16 kHz mono audio and split
 digest. Inspect it with `ser models show ser_model.ser` from that directory.
 
-For an existing trusted pickle, pass `--allow-legacy-baseline` when predicting
-or set `SER_ALLOW_LEGACY_BASELINE=true`. Python callers can set
-`ModelsConfig.allow_legacy_baseline` in the settings passed to `infer`.
-Retrain to replace an older fast model with one for canonical audio. If you have
-verified provenance that the old model already used canonical audio, convert it
-with `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`.
-Medium and accurate training still write pickle artifacts. Use the same opt-in
-when loading those files.
+For an existing trusted fast pickle, pass `--allow-legacy-baseline` when
+predicting or set `SER_ALLOW_LEGACY_BASELINE=true`. Python callers can set
+`ModelsConfig.allow_legacy_baseline` in the settings passed to `infer`. This
+setting applies to `ser --file` and `infer`; `UtteranceAnalyzer.load` takes its
+own `allow_legacy_baseline` argument. Retrain with `ser --train` to move a fast
+model to the safe format. A fast pickle trained on canonical 16 kHz audio can
+instead be converted with
+`ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`; the
+command says when that applies. Medium and accurate training still write pickle
+files, and their prediction loads them as before, without the opt-in.
 
 After `make setup`, prefix `ser` commands with `uv run --no-sync` if the checkout's
 environment is not activated.

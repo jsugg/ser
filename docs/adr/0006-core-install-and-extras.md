@@ -16,7 +16,7 @@ transcripts by default and fail with an install hint if the extra is absent.
 For emotion-only inference, pass `--no-transcript` or
 `include_transcript=False`.
 
-The core trains and reads data-only fast models. Legacy pickle loads through
+The core trains and reads data-only fast models. Legacy fast pickle loads through
 the prediction workflow require `ModelsConfig.allow_legacy_baseline`, which
 the CLI resolves from `--allow-legacy-baseline` or `SER_ALLOW_LEGACY_BASELINE`.
 The `ser.api` exports are unchanged.

@@ -47,9 +47,10 @@ after its first published distribution.
 
 - Fast training writes `ser_model.ser` with verified provenance. Fast prediction
   and the release quality gate score it with the canonical analysis backend.
-- **Breaking:** Prediction loads legacy pickle only with
+- **Breaking:** Fast prediction loads a legacy fast pickle only with
   `--allow-legacy-baseline`, `SER_ALLOW_LEGACY_BASELINE=true` or
-  `ModelsConfig.allow_legacy_baseline`.
+  `ModelsConfig.allow_legacy_baseline`. Medium and accurate pickles load as
+  before.
 - **Breaking:** A plain install now provides the CPU-only `fast` core.
   Install `ser[transcript]` and put `ffmpeg` on `PATH` for transcription.
   The `medium` and `accurate` profiles need `ser[medium]`. The
@@ -82,6 +83,10 @@ after its first published distribution.
 
 ### Fixed
 
+- `UtteranceAnalyzer` no longer reports `model_error` when a fully confident
+  model's pooled score exceeds 1 by floating-point rounding (for example
+  `1.0000000000000002`). Scores within 1e-9 of `[0, 1]` are clamped; anything
+  further out is still `model_error`.
 - Unmaterialized Git LFS pointer files are now reported as a dataset integrity
   problem naming the repair steps, instead of surfacing as an opaque audio
   decode failure during feature extraction.
