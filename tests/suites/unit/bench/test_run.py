@@ -424,6 +424,35 @@ def test_a_replayed_run_whose_plan_is_not_the_designated_blob_is_refused(tmp_pat
 
 
 @PENDING
+@pytest.mark.parametrize("commit_graph", [True, False], ids=["commit-graph", "no-commit-graph"])
+def test_a_planned_run_is_refused_when_a_parent_object_is_missing(
+    tmp_path: Path, commit_graph: bool
+) -> None:
+    request, repo, _, _ = _planned(tmp_path)
+    repo.drop_commit(repo.earlier, commit_graph=commit_graph)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(PlanError) as caught:
+        _run_planned(request, repo, factory)
+    assert caught.value.code == "history_incomplete"
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+@pytest.mark.parametrize("commit_graph", [True, False], ids=["commit-graph", "no-commit-graph"])
+def test_a_planned_replay_is_refused_when_a_parent_object_is_missing(
+    tmp_path: Path, commit_graph: bool
+) -> None:
+    request, repo, _, _ = _planned(tmp_path)
+    _run_planned(request, repo, _runs.RecordingFactory())
+    repo.drop_commit(repo.earlier, commit_graph=commit_graph)
+    with pytest.raises(PlanError) as caught:
+        replay_run(request.bundle, request.out, tmp_path / "replayed", repository=repo.repository)
+    assert caught.value.code == "history_incomplete"
+    assert not (tmp_path / "replayed").exists()
+
+
+@PENDING
 @pytest.mark.parametrize("path", ["explicit", "derived"])
 def test_on_both_comparator_paths_the_plan_pins_the_comparator_card(
     tmp_path: Path, path: str

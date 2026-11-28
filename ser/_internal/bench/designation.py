@@ -51,29 +51,39 @@ class GitRepository:
         raise NotImplementedError(NOT_IMPLEMENTED)
 
     def is_proper_ancestor(self, ancestor: str, descendant: str) -> bool:
-        """``ancestor`` is reachable from ``descendant`` through parents and differs from it
-        (``git merge-base --is-ancestor``); false if either is not a commit object.
+        """``ancestor`` differs from ``descendant`` and is a key of
+        ``history(descendant)``; false if either is not a commit object. Never
+        ``git merge-base --is-ancestor``: with a commit-graph file it answers from the
+        graph, and says yes although a commit object on the path is missing.
 
         Raises:
-            PlanError: ``history_incomplete`` as ``require_complete_history``.
+            PlanError: ``history_incomplete`` as ``history(descendant)``.
         """
         raise NotImplementedError(NOT_IMPLEMENTED)
 
     def history(self, commit: str) -> Mapping[str, tuple[str, ...]] | None:
         """Every commit reachable from ``commit``, itself included, mapped to its parents
-        in order (``git rev-list --parents <commit>``); ``None`` if ``commit`` is not the
-        full id of a commit object of the repository.
+        in order; ``None`` if ``commit`` is not the full id of a commit object of the
+        repository.
+
+        ``require_complete_history`` runs first. The map is then read by a full
+        traversal of the commit objects, ``git -c core.commitGraph=false rev-list
+        --parents <commit>``: with the commit-graph off, Git takes each commit's parents
+        from the commit object it reads from the object database, and fails on one it
+        cannot read, so no parent is listed unless its object exists.
 
         Raises:
-            PlanError: ``history_incomplete`` as ``require_complete_history``, or if a
-                parent of a listed commit is not a commit object of the repository.
+            PlanError: ``history_incomplete`` as ``require_complete_history``, if the
+                traversal exits nonzero, or if a parent of a listed commit is not itself
+                listed.
         """
         raise NotImplementedError(NOT_IMPLEMENTED)
 
     def require_complete_history(self) -> None:
         """Run first by every query that reads parents: Git answers ancestry and history
         from the parents the clone holds, so a shallow clone presents its boundary
-        commits as roots and a graft file replaces recorded parents.
+        commits as roots and a graft file replaces recorded parents. A missing parent
+        object is caught by ``history``'s traversal, not here.
 
         Raises:
             PlanError: ``history_incomplete`` if ``git rev-parse
@@ -106,7 +116,8 @@ def read_designated_plan(
 
     Raises:
         PlanError: ``plan_uncommitted`` for the first check that fails;
-            ``history_incomplete`` from check 3.
+            ``history_incomplete`` from check 3, before any ancestry answer, when an
+            object of ``ref.commit``'s parent history is missing.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

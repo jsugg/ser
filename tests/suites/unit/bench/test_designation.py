@@ -139,3 +139,27 @@ def test_ancestry_and_history_are_refused_without_complete_parent_history(
     with pytest.raises(PlanError) as caught:
         git.is_proper_ancestor(repo.scoring, ref.commit)
     assert caught.value.code == "history_incomplete"
+
+
+@PENDING
+@pytest.mark.parametrize("commit_graph", [True, False], ids=["commit-graph", "no-commit-graph"])
+def test_a_missing_parent_object_is_refused_whatever_the_commit_graph_says(
+    tmp_path: Path, commit_graph: bool
+) -> None:
+    """``P`` on ``scoring`` on ``earlier``, the object of ``earlier`` deleted. With a
+    commit-graph file, ``git merge-base --is-ancestor scoring P`` answers yes from the
+    graph; without one it answers no. Neither is an answer on complete history."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    ref = repo.commit_plan(PLAN)
+    repo.drop_commit(repo.earlier, commit_graph=commit_graph)
+    git = repo.repository
+    assert git.blob(ref.commit, ref.path) == PLAN
+    with pytest.raises(PlanError) as caught:
+        git.history(ref.commit)
+    assert caught.value.code == "history_incomplete"
+    with pytest.raises(PlanError) as caught:
+        git.is_proper_ancestor(repo.scoring, ref.commit)
+    assert caught.value.code == "history_incomplete"
+    with pytest.raises(PlanError) as caught:
+        read_designated_plan(git, ref, repo.scoring, True)
+    assert caught.value.code == "history_incomplete"

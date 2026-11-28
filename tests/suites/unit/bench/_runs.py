@@ -144,6 +144,18 @@ class PlanRepository:
         git(self.root, "commit", "-q", "--no-verify", "--allow-empty", "-m", message)
         return PlanRef(git(self.root, "rev-parse", "HEAD"), LOG_PATH)
 
+    def drop_commit(self, commit: str, *, commit_graph: bool) -> None:
+        """Deletes the loose object of ``commit`` from this temporary repository. With
+        ``commit_graph``, a commit-graph file is written first, so Git's ancestry query
+        still finds ``commit`` as a parent there."""
+        if commit_graph:
+            git(self.root, "commit-graph", "write", "--reachable")
+            assert (self.root / ".git" / "objects" / "info" / "commit-graph").is_file()
+        (self.root / ".git" / "objects" / commit[:2] / commit[2:]).unlink()
+        command = ["git", "cat-file", "-e", commit]
+        probe = subprocess.run(command, cwd=self.root, capture_output=True, check=False)
+        assert probe.returncode != 0
+
 
 def new_attempt() -> str:
     """A fresh attempt id, drawn as decision 10 says."""

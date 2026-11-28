@@ -769,16 +769,20 @@ scores. In order:
   cannot remove an earlier cohort line from the checked history.
 
 The harness reads the plan and log from Git objects identified by full commit ID and path, through
-`designation.GitRepository` (`git cat-file`, `git merge-base --is-ancestor` and `git rev-list --parents`), never
+`designation.GitRepository` (`git cat-file` and `git -c core.commitGraph=false rev-list --parents`), never
 the working tree, the index, refs or dates. A clone must supply complete parent history through the roots reachable
-from `H`. A shallow boundary, a graft file or a missing parent is refused (`GitRepository.require_complete_history`,
-`history_incomplete`) by every query that reads parents: Git answers ancestry from the parents a clone holds and
-shows a shallow boundary as a root.
+from `H`. A shallow boundary, a graft file or a missing parent is refused (`history_incomplete`) by every query that
+reads parents: Git answers ancestry from the parents a clone holds and shows a shallow boundary as a root
+(`GitRepository.require_complete_history`). Ancestry is answered only from `GitRepository.history`, a traversal
+that reads every commit object of the descendant's history with the commit-graph file disabled and fails on one
+that is missing; `git merge-base --is-ancestor` is not used, because with a commit-graph file it answers from the
+graph and accepts a path whose parent object is gone (sixth review).
 
 **Enforced**, each by the check named:
 
 - the plan a run, a replay, a comparison or a selection uses is the blob `P:p`, and the run's scoring revision is a
-  proper ancestor of `P` (`designation.read_designated_plan`, `plan_uncommitted`);
+  proper ancestor of `P` (`designation.read_designated_plan`, `plan_uncommitted`), in a history every commit object
+  of which exists (`history_incomplete`, whether or not a commit-graph file is present);
 - For each admitted planned run, the plan resolves to `P:p` (`plan_uncommitted`) and the identity reconstructed
   from the verified archive headers and other bound input files matches the plan (`plan_mismatch`). Selection also
   checks that the run names `P:p` and its archived plan bytes match that blob. These checks establish what the
@@ -833,7 +837,12 @@ bundle, revision and plan),
 `test_select.py::test_two_runs_claiming_one_log_line_are_refused` (a second run under the first one's attempt id),
 `test_select.py::test_a_clone_without_complete_history_is_refused` (a line removed before `S`, read from a full
 clone and from a `git clone --depth` that holds `S`, `P` and `H`) and
-`test_designation.py::test_ancestry_and_history_are_refused_without_complete_parent_history`.
+`test_designation.py::test_ancestry_and_history_are_refused_without_complete_parent_history`. A parent object
+deleted from a temporary repository, with and without a commit-graph file written before the deletion
+(`_runs.PlanRepository.drop_commit`):
+`test_designation.py::test_a_missing_parent_object_is_refused_whatever_the_commit_graph_says`,
+`test_run.py::test_a_planned_run_is_refused_when_a_parent_object_is_missing` and
+`test_run.py::test_a_planned_replay_is_refused_when_a_parent_object_is_missing`.
 
 ## Open questions
 
