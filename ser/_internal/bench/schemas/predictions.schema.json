@@ -91,6 +91,8 @@
           "unreadable",
           "timeout",
           "model_error",
+          "low_confidence",
+          "language_unproven",
           null
         ],
         "type": [

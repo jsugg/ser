@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import pytest
-from tests.suites.unit.bench._pending import PENDING
+import re
 
-from ser._internal.bench.contracts import IdentityLedgerEntry, SplitLedgerEntry
+import pytest
+
+from ser._internal.bench.contracts import SCHEMA_BUNDLE_ROWS, IdentityLedgerEntry, SplitLedgerEntry
+from ser._internal.bench.files import path_ok
 from ser._internal.bench.identity import (
     ListingRecord,
     SampleIdParts,
@@ -19,9 +21,9 @@ from ser._internal.bench.identity import (
     unresolved_datasets,
     unresolved_pair_count,
 )
+from ser._internal.bench.schemas import load_schema
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("sample_id", "parts"),
     [
@@ -40,7 +42,6 @@ def test_both_sample_id_forms_parse(sample_id: str, parts: SampleIdParts) -> Non
     assert parse_sample_id(sample_id) == parts
 
 
-@PENDING
 @pytest.mark.parametrize(
     "sample_id",
     [
@@ -57,6 +58,7 @@ def test_both_sample_id_forms_parse(sample_id: str, parts: SampleIdParts) -> Non
         "synth-alpha:a/../b.wav",
         "synth-alpha:cafe\u0301.wav",
         "synth-alpha:",
+        "synth-alpha:C:plain.wav",
     ],
 )
 def test_malformed_sample_ids_are_refused(sample_id: str) -> None:
@@ -68,7 +70,6 @@ def _row(dataset: str, sample_id: str, *nodes: str) -> IdentityLedgerEntry:
     return {"kind": "row", "dataset": dataset, "sample_id": sample_id, "nodes": list(nodes)}
 
 
-@PENDING
 def test_groups_are_components_named_by_their_smallest_node() -> None:
     entries: list[IdentityLedgerEntry] = [
         _row("synth-alpha", "synth-alpha:a.wav", "synth-alpha:speaker:s01"),
@@ -89,7 +90,6 @@ def test_groups_are_components_named_by_their_smallest_node() -> None:
     assert groups[("synth-gamma", "synth-gamma:c/0001.wav")] is None
 
 
-@PENDING
 def test_unresolved_pairs_mark_both_datasets() -> None:
     entries: list[IdentityLedgerEntry] = [
         {
@@ -109,7 +109,6 @@ def test_unresolved_pairs_mark_both_datasets() -> None:
     assert unresolved_pair_count(entries) == 1
 
 
-@PENDING
 def test_identity_ledger_lines_are_sorted_by_their_bytes() -> None:
     entries: list[IdentityLedgerEntry] = [
         _row("synth-beta", "synth-beta:x.wav", "synth-beta:speaker:k"),
@@ -125,13 +124,11 @@ def test_identity_ledger_lines_are_sorted_by_their_bytes() -> None:
     )
 
 
-@PENDING
 def test_fewer_than_three_groups_cannot_be_split() -> None:
     with pytest.raises(ValueError):
         generated_split_counts(2)
 
 
-@PENDING
 def test_groups_by_split_ignores_null_groups_and_excluded_rows() -> None:
     def entry(sample_id: str, group: str | None, split: str) -> SplitLedgerEntry:
         return {
@@ -160,7 +157,6 @@ def _line(path: bytes, bounds: bytes | None) -> bytes:
     return path.hex().encode() + b"\t" + (b"-" if bounds is None else bounds.hex().encode()) + b"\n"
 
 
-@PENDING
 def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> None:
     data = (
         _line(b"a.wav", None)
@@ -179,7 +175,10 @@ def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> Non
     assert parse_listing(b"") == ()
 
 
-@PENDING
+def test_an_empty_bound_record_is_written_and_read() -> None:
+    assert parse_listing(b"612e776176\t\n") == (ListingRecord(b"a.wav", b""),)
+
+
 @pytest.mark.parametrize(
     "data",
     [
@@ -188,7 +187,6 @@ def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> Non
         b"612e77617\t-\n",
         b"612e776176\t-",
         b"612e776176\n",
-        b"612e776176\t\n",
         b"\t-\n",
         b'["a.wav"]\n',
     ],
@@ -198,7 +196,6 @@ def test_a_listing_has_one_record_per_source_row_even_when_paths_repeat() -> Non
         "odd-length",
         "no-final-lf",
         "no-bounds",
-        "empty-bounds",
         "empty-path",
         "json",
     ],
@@ -208,7 +205,6 @@ def test_a_malformed_listing_is_refused(data: bytes) -> None:
         parse_listing(data)
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("record", "sample_id"),
     [
@@ -222,6 +218,8 @@ def test_a_malformed_listing_is_refused(data: bytes) -> None:
         (ListingRecord(b"s01/\xff.wav", None), None),
         (ListingRecord(b"s01/a#1.wav", None), None),
         (ListingRecord(b"../a.wav", None), None),
+        (ListingRecord(b"C:plain.wav", None), None),
+        (ListingRecord(b"s01/a.wav", b""), None),
     ],
     ids=[
         "whole",
@@ -234,9 +232,47 @@ def test_a_malformed_listing_is_refused(data: bytes) -> None:
         "not-utf8",
         "hash-in-path",
         "dot-dot",
+        "drive",
+        "empty-bounds",
     ],
 )
 def test_a_record_that_cannot_be_written_has_no_path_id(
     record: ListingRecord, sample_id: str | None
 ) -> None:
     assert listing_sample_id("synth-alpha", record) == sample_id
+
+
+def test_the_identity_ledger_keeps_a_pair_s_shares_in_their_written_order() -> None:
+    pair: IdentityLedgerEntry = {
+        "kind": "pair",
+        "datasets": ["synth-alpha", "synth-beta"],
+        "shares": ["speakers", "recordings"],
+        "status": "unresolved",
+    }
+    assert b'"shares":["recordings","speakers"]' in serialise_identity_ledger([pair])
+
+
+_SCHEMA_PATH = re.compile(
+    load_schema(SCHEMA_BUNDLE_ROWS)["properties"]["audio_path"]["pattern"]  # type: ignore[index]
+)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a.wav",
+        "s01/a.wav",
+        "C:plain.wav",
+        "c:/a",
+        "a\\b",
+        "a\x1fb",
+        "/a",
+        "a//b",
+        "./a",
+        "a/..",
+        "1:a",
+    ],
+)
+def test_every_path_the_harness_accepts_meets_the_rows_schema(path: str) -> None:
+    if path_ok(path):
+        assert _SCHEMA_PATH.search(path) is not None
