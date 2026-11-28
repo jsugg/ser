@@ -648,7 +648,7 @@ The work is CPU-bound, and SER cannot size a hidden pool well for its caller.
 - `test_inline_calls_on_one_instance_never_overlap_in_the_backend`
 - `test_inline_instances_do_not_serialise_each_other`
 
-### D16. A second backend
+### D16. A second backend (`medium`)
 
 **Rule**
 
@@ -657,14 +657,40 @@ The work is CPU-bound, and SER cannot size a hidden pool well for its caller.
 - `score(features, *, language, deadline_monotonic_s) -> BackendScores`;
 - `close()`.
 
-`backend_loaders()` maps each profile to a module-level loader, which pickles by reference into the
-worker. Adding `medium` means registering one loader. `accurate` and `accurate-research` raise
+`backend_loaders()` maps each supported profile to a module-level loader, which pickles by reference
+into the worker. `fast` and `medium` are registered; `accurate` and `accurate-research` raise
 `AnalysisUsageError`.
 
-**Tests (`test_analyzer_load.py`)**
+**Rule: the `medium` backend**
+
+- **Encoder loading and offline guarantees.** `load_medium` loads the frozen XLS-R encoder once per
+  process strictly from local cache (`local_files_only=True`; in worker mode it also sets
+  `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` and caps `torch` CPU threads to `max_threads`;
+  inline mode leaves process-wide environment and thread settings untouched per D3). A missing
+  cached encoder fails at `load` with `AnalysisModelLoadError` and makes no network request.
+- **Audio and long clips.** Input enters through the canonical 16 kHz mono seam (D7) before reaching
+  the encoder. Utterances above `max_duration_s` return `too_long` before conversion (D11). Within
+  `[min_duration_s, max_duration_s]`, audio longer than the encoder's chunk window (default 30 s) is
+  encoded in sequential bounded chunks by `XLSRBackend.encode_sequence` with contiguous timestamps.
+- **Frames and pooling.** Encoded frames are grouped into deterministic temporal windows (default
+  1.0 s size, 1.0 s stride) and pooled with `mean_std_pool` (`2 * hidden_size` features). Per-window
+  class probabilities are scored by the loaded head (`ser._internal.analysis.medium_head` seam) and
+  combined into utterance-level scores with `coverage_weighted_mean` (D10).
+- **Deadline and isolation.** `medium` uses the analyser's persistent worker and deadline (D3)
+  rather than spawning a subprocess per call.
+- **Core import isolation.** Importing `ser.api` does not import `torch` or `transformers`; both are
+  loaded lazily inside the `medium` backend loader.
+
+**Tests (`test_analyzer_load.py`, `test_medium_backend.py`, `test_medium_analyzer_offline.py`)**
 
 - `test_a_second_backend_serves_its_own_profile`
 - `test_profile_without_an_analysis_backend_is_a_usage_error`
+- `test_medium_backend.py`: stand-in encoder contract, 48 kHz to 16 kHz conversion, chunking and
+  record duration limits, missing-cache failure at `load` with no network, inline environment
+  isolation, worker mode, and subprocess proof that `import ser.api` loads neither `torch` nor
+  `transformers`
+- `test_medium_analyzer_offline.py`: opt-in integration test with the real cached XLS-R encoder and
+  all socket operations blocked via `sys.addaudithook`
 
 ### D17. `infer()` is unchanged
 
