@@ -125,7 +125,13 @@ def test_feature_contract_rejects_stale_revision_and_changed_flags() -> None:
 def test_evaluation_load_refuses_native_rate_model(tmp_path: Path) -> None:
     settings = AppConfig(emotions={})
     settings = replace(
-        settings, models=replace(settings.models, folder=tmp_path, allow_legacy_baseline=True)
+        settings,
+        models=replace(
+            settings.models,
+            folder=tmp_path,
+            model_file_name="ser_model.pkl",
+            allow_legacy_baseline=True,
+        ),
     )
     artifact = build_model_artifact(
         model=MLPClassifier(),

@@ -184,7 +184,12 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
     base = config.reload_settings()
     settings = replace(
         base,
-        models=replace(base.models, folder=tmp_path, allow_legacy_baseline=True),
+        models=replace(
+            base.models,
+            folder=tmp_path,
+            model_file_name="ser_model.pkl",
+            allow_legacy_baseline=True,
+        ),
     )
     artifact = build_model_artifact(MLPClassifier(), 193, 8, ["happy", "sad"])
     metadata = artifact["metadata"]
