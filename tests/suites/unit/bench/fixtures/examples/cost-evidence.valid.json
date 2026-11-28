@@ -1,0 +1,12 @@
+{
+  "candidates": [
+    {
+      "artifact_sha256": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+      "model_file_bytes": 95000000,
+      "p95_seconds_per_audio_second": "0.041000",
+      "peak_memory_bytes": 412000000
+    }
+  ],
+  "machine_class": "x86_64-2-threads",
+  "schema": "ser.bench.cost-evidence/v1"
+}

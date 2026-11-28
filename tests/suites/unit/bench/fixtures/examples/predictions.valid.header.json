@@ -1,0 +1,42 @@
+{
+  "bundle_id": "toy-v1",
+  "call": {
+    "analysis_config": {
+      "isolation": "worker",
+      "max_duration_s": 120.0,
+      "max_threads": 2,
+      "min_duration_s": 0.3,
+      "silence_rms_dbfs": -60.0,
+      "timeout_floor_s": 120.0,
+      "timeout_per_audio_second": 1.0,
+      "worker_nice": 19,
+      "worker_start_timeout_s": 60.0
+    },
+    "language": null
+  },
+  "code": {
+    "clean_tree": true,
+    "commit": "9505cacb7c710ed17125fcc6cb3669e8ddca6c8c",
+    "numpy_version": "2.2.6",
+    "python_version": "3.12.11",
+    "ser_version": "0.0.0"
+  },
+  "configuration": "model",
+  "input_rate": "16k",
+  "manifest_sha256": "a86209a1bf1943d82952346bfbd28ab10edc93b02ffdd37fe009da8d80fbfc6e",
+  "model": {
+    "artifact_sha256": "cbb2fcd53d749ead041321dd13da7f27d74b1999efa168641e62985939abc7a9",
+    "label_set_id": "toy-3-v1",
+    "labels": [
+      "angry",
+      "happy",
+      "neutral"
+    ],
+    "model_id": "toy-model",
+    "profile": "medium"
+  },
+  "rows": 20,
+  "schema": "ser.bench.predictions/v1",
+  "split_ledger_sha256": "ec120a9d63135996aaf48d7004f3fe11de24b64f7548441d181869fec9d7b66b",
+  "timeout_seconds": 120
+}

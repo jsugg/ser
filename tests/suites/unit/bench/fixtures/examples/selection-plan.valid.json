@@ -1,0 +1,94 @@
+{
+  "bundle": {
+    "id": "synth-v1",
+    "manifest_sha256": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a",
+    "split_ledger_sha256": "fe14010b4fe83303852f0467c919ef9a7ca089b91e96e3aad7d426dd87079297"
+  },
+  "candidates": [
+    {
+      "artifact_sha256": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+      "card_sha256": "d022eae1f8eebd4164ef0f87f731c28d8c46b246b79f74d741f6c9d9cbad623f",
+      "label_set_id": "ser-8-v1",
+      "provenance": "verified"
+    },
+    {
+      "artifact_sha256": "715dcac653cde2c0ad533ca6ca39a86d55be41aeee7516797cf37c16cd42adbf",
+      "card_sha256": "82be18d985fd1aee2e6ba4f338e1507bf91f4b66c12dc888d8ed7416f6c62db7",
+      "label_set_id": "ser-8-v1",
+      "provenance": "declared"
+    }
+  ],
+  "comparator": {
+    "artifact_sha256": "115dc3606fbf8691fb69f2aefec86f2ecd302362a0502b3a9648bf2c4dc8290f",
+    "call": {
+      "analysis_config": {
+        "isolation": "worker",
+        "max_duration_s": 120.0,
+        "max_threads": 2,
+        "min_duration_s": 0.3,
+        "silence_rms_dbfs": -60.0,
+        "timeout_floor_s": 120.0,
+        "timeout_per_audio_second": 1.0,
+        "worker_nice": 19,
+        "worker_start_timeout_s": 60.0
+      },
+      "language": null
+    },
+    "card_sha256": "620d88226d7f9ff1530907026ee84f48aa12029c65c979821721457783c7a47d",
+    "code_revision": "9505cacb7c710ed17125fcc6cb3669e8ddca6c8c",
+    "timeout_seconds": 120
+  },
+  "cost_evidence_sha256": "9f82f7b375f4aa1bd7d50abe0f760c4ca5a8f0208aa68555489c39dd7c7aeeaa",
+  "familywise": {
+    "candidate_pairs": 1,
+    "m": 2,
+    "required_contrasts": 2
+  },
+  "languages": [
+    {
+      "language": "en",
+      "required_datasets": [
+        "synth-alpha"
+      ],
+      "scored_labels": {
+        "synth-alpha": [
+          "angry",
+          "disgust",
+          "fearful",
+          "happy",
+          "neutral",
+          "sad"
+        ]
+      }
+    },
+    {
+      "language": "es",
+      "required_datasets": [
+        "synth-gamma"
+      ],
+      "scored_labels": {
+        "synth-gamma": [
+          "angry",
+          "disgust",
+          "fearful",
+          "happy",
+          "neutral",
+          "sad"
+        ]
+      }
+    }
+  ],
+  "protocol": {
+    "document_sha256": "6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797",
+    "id": "ser-bench-protocol",
+    "version": 1
+  },
+  "schema": "ser.bench.selection-plan/v1",
+  "thresholds": {
+    "chance_multiple": "2",
+    "comparator_margin": "0.10",
+    "decimal_places": 6,
+    "ece_max": "0.10",
+    "own_recordings_min_turns": 100
+  }
+}

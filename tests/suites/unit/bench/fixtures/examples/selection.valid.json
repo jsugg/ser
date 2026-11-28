@@ -1,0 +1,63 @@
+{
+  "candidates": [
+    {
+      "artifact_sha256": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+      "eligible": true,
+      "ineligible_because": [],
+      "predictions_sha256": "9513229d435978263d82902c59d4e0fb86c941a9bf09b605cd8a6643f40149a8",
+      "report_sha256": "37e7702e5ce449c1225fa1b3b3ed8e2dff35d24464d9264a4c2bebf3e0deee05",
+      "wins": 1
+    },
+    {
+      "artifact_sha256": "715dcac653cde2c0ad533ca6ca39a86d55be41aeee7516797cf37c16cd42adbf",
+      "eligible": true,
+      "ineligible_because": [],
+      "predictions_sha256": "3315f44da4a7aaaf8d84382c7583233f697787f5871294ed49cd41207f7375a0",
+      "report_sha256": "64f232610aa64e4f7f03c51728b5050d82d294b55c3040704f0e5d83c129b8f0",
+      "wins": 0
+    }
+  ],
+  "comparisons": [
+    {
+      "a": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+      "a_beats_b": true,
+      "b": "715dcac653cde2c0ad533ca6ca39a86d55be41aeee7516797cf37c16cd42adbf",
+      "b_beats_a": false,
+      "contrasts": [
+        {
+          "basis": "language",
+          "id": "en",
+          "lower": "0.012000",
+          "upper": "0.081000"
+        },
+        {
+          "basis": "language",
+          "id": "es",
+          "lower": "-0.004000",
+          "upper": "0.060000"
+        }
+      ]
+    }
+  ],
+  "cost_evidence_sha256": "9f82f7b375f4aa1bd7d50abe0f760c4ca5a8f0208aa68555489c39dd7c7aeeaa",
+  "files": [
+    {
+      "name": "runs/0/report.json",
+      "role": "report",
+      "sha256": "37e7702e5ce449c1225fa1b3b3ed8e2dff35d24464d9264a4c2bebf3e0deee05"
+    },
+    {
+      "name": "runs/1/report.json",
+      "role": "report",
+      "sha256": "64f232610aa64e4f7f03c51728b5050d82d294b55c3040704f0e5d83c129b8f0"
+    }
+  ],
+  "plan_sha256": "64879f7d6b960a01909762d911a32d4582c20010c5641ee90278b644a9e3b525",
+  "schema": "ser.bench.selection/v1",
+  "selected": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+  "tail_levels": [
+    "1/80",
+    "79/80"
+  ],
+  "tie_break": []
+}

@@ -1,0 +1,12 @@
+{
+  "audio_path": "s01/long.wav",
+  "dataset": "synth-alpha",
+  "native_sample_rate_hz": 48000,
+  "official_split": null,
+  "sample_id": "synth-alpha:s01/long.wav#0-24000",
+  "segment": {
+    "end": 24000,
+    "start": 0
+  },
+  "source_sha256": "d7439bee24773bcbfa2d0a97947ee36227b10d1022b1a55847e928965bb6bfde"
+}

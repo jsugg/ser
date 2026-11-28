@@ -1,0 +1,56 @@
+{
+  "a": {
+    "artifact_sha256": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+    "card_sha256": "d022eae1f8eebd4164ef0f87f731c28d8c46b246b79f74d741f6c9d9cbad623f",
+    "predictions_sha256": "9513229d435978263d82902c59d4e0fb86c941a9bf09b605cd8a6643f40149a8",
+    "report_sha256": "37e7702e5ce449c1225fa1b3b3ed8e2dff35d24464d9264a4c2bebf3e0deee05"
+  },
+  "b": {
+    "artifact_sha256": "6e50453c92b64530e1ec6dd6992fc3eece6d42515d057a59023bad6c2b79df94",
+    "card_sha256": "df1cb9049c441dd18a852a0a01e479a79012f5656dde8236975ab0bcef3819e0",
+    "predictions_sha256": "d8463bd3ba4b10e5916f65fa7b0c1f9f91f67ca40cc25b48810fb2f5a3340488",
+    "report_sha256": "7581e0d493f6ab3fc525c4dce2a5f835c0399ebb3207d49e609cbccb2d902a42"
+  },
+  "basis": "common",
+  "datasets": [
+    {
+      "dataset": "synth-alpha",
+      "delta_uar": "0.031250",
+      "flags": [],
+      "interval": {
+        "lower": "-0.020000",
+        "upper": "0.090000"
+      },
+      "scored_labels": [
+        "angry",
+        "happy",
+        "neutral",
+        "sad"
+      ]
+    }
+  ],
+  "descriptive": true,
+  "files": [
+    {
+      "name": "a/inputs/model-card.json",
+      "role": "card_a",
+      "sha256": "d022eae1f8eebd4164ef0f87f731c28d8c46b246b79f74d741f6c9d9cbad623f"
+    }
+  ],
+  "languages": [
+    {
+      "cohort": [
+        "synth-alpha"
+      ],
+      "delta_uar": "0.031250",
+      "flags": [],
+      "interval": {
+        "lower": "-0.020000",
+        "upper": "0.090000"
+      },
+      "language": "en"
+    }
+  ],
+  "plan_sha256": null,
+  "schema": "ser.bench.comparison/v1"
+}
