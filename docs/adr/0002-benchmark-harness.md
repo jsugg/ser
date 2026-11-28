@@ -60,8 +60,8 @@ A bundle is one directory with fixed names (`contracts.py`):
 | `contracts` | object of six ids | `ser-preproc-v1`, `pcm16k-s16le-v1` and the four file schema ids; all `const` |
 | `preprocessing.decoder` | `{name, version, components, options}` | `name` `soundfile`, `options` `{"always_2d": true, "dtype": "float64"}` (both `const`); `version` and `components.libsndfile` as installed |
 | `preprocessing.resampler` | `{name, version, components, options}` | `name` `librosa`, `options` `{"fix": true, "res_type": "soxr_hq", "scale": false}` (both `const`); `version` and `components.soxr` as installed |
-| `preprocessing.target_sample_rate_hz`, `timeout_seconds` | `16000`, number | `timeout_seconds` is 120 in bench-v1 |
-| `preprocessing.call` | `{language: null, analysis_config}` | every `AnalysisConfig` field the harness sets (`AnalysisCallConfig`); `isolation: "worker"`; `timeout_floor_s == timeout_seconds` and `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` |
+| `preprocessing.target_sample_rate_hz`, `timeout_seconds` | `16000`, `120` | both `const`: protocol 2.2 fixes `timeout_seconds` at 120 in bench-v1 |
+| `preprocessing.call` | `{language: null, analysis_config}` | every `AnalysisConfig` field the harness sets (`AnalysisCallConfig`); `isolation: "worker"`; the call rules of L2 |
 | `split_seed` | `17` | protocol 5.3 |
 | `rows_sha256` | hex | SHA-256 of `manifest-rows.jsonl` |
 | `split_ledger_sha256` | hex | the digest of protocol 5.5 as the builder recorded it |
@@ -94,10 +94,16 @@ Rows are in code-point order of `(dataset, sample_id)`; `sample_id` has the form
 relative, `/`-separated, and without an empty, `.` or `..` component, `#`, `\` or control character
 (`identity.parse_sample_id`). A path that cannot be written that way gets the source-row id.
 
-`listings/<dataset>.txt` holds one line per source file of the dataset at its pinned revision: the lowercase
-hexadecimal of the file's path bytes relative to the dataset root, lines in ascending order of those bytes, each
-ending with LF. `<n>` of `<dataset>!<n>` is a zero-based line index. Hex makes any path writable, including one
-that holds LF or is not UTF-8.
+`listings/<dataset>.txt` is not JSON (`identity.parse_listing`). It holds one record per source row of the dataset
+at its pinned revision, so a file with several segment rows has several records: `<path>` TAB `<bounds>` LF, where
+`<path>` is the lowercase hexadecimal of the file's path bytes relative to the dataset root and `<bounds>` is `-`
+for a whole-file row, else the lowercase hexadecimal of the bytes of the source's bound record for that segment
+(`8000-16000` for frames 8000 to 16000). Lines are in ascending order of their bytes; equal lines are distinct source
+rows. `<n>` of `<dataset>!<n>` is the zero-based line index, stable whatever paths repeat. Hex makes any path and
+any bound record writable, including one that holds LF or is not UTF-8. A record has the id
+`identity.listing_sample_id` gives it (`<dataset>:<path>[#<start>-<end>]`) when its path passes the path rules above
+and its bounds are two decimal integers without leading zeros; otherwise (an unwritable path, or bounds such as
+`8000-` on a valid path) its row is `<dataset>!<n>` (protocol 2.1, lines 55 to 60).
 
 A dataset card (`DatasetCard`) carries protocol 3's fields plus what sections 4 to 6 read: `speaker_identity`,
 `official_split` (`exists`, `speaker_disjoint`, `evidence_url`: non-null exactly when it exists),
@@ -118,15 +124,15 @@ What `bundle.load_bundle` verifies, in this order; the first failure refuses the
 
 | check | rule | refusal |
 |---|---|---|
-| files | each fixed file and listing exists, is a regular file inside the bundle, UTF-8 strict JSON (`canonical_json.loads_strict`) | `bundle_unreadable` |
+| files | each fixed file and listing exists and is a regular file inside the bundle; each JSON file is UTF-8 strict JSON (`canonical_json.loads_strict`); listings are read at L3 | `bundle_unreadable` |
 | L1 | `protocol` equals `PROTOCOL_ID`, `PROTOCOL_VERSION`, `PROTOCOL_DOCUMENT_SHA256` | `protocol_mismatch` |
-| L2 | every fixed file and card validates against its schema | `bundle_invalid` |
-| L3 | rows hash to `rows_sha256`; sorted, `sample_id` unique and prefixed by its dataset; the rules of the rows above (path, segment, audio fields); each listing hashes to its `source_listing_sha256`, is sorted and unique; every `:` row's path bytes are a listing line; every `!<n>` row has `n` below the line count and its listed path is not writable as a `:` id | `bundle_invalid` |
+| L2 | every fixed file and card validates against its schema; then the call rules, compared as exact rationals of the JSON numbers: `timeout_floor_s == timeout_seconds`, `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` (so the analyser's own deadline never exceeds the pinned timeout, protocol 2.2) and `min_duration_s ≤ NATIVE_PROBE_SECONDS ≤ max_duration_s` (so a probe is never too short or too long, D4) | `bundle_invalid` |
+| L3 | rows hash to `rows_sha256`; sorted, `sample_id` unique and prefixed by its dataset; the rules of the rows above (path, segment, audio fields); each listing hashes to its `source_listing_sha256` and parses; listing records and rows of the dataset correspond one to one: a record with an id is the one row with that `sample_id` (so that id occurs on one record only), a record without one is the row `<dataset>!<n>` of its index, and no row is left over | `bundle_invalid` |
 | L4 | each card hashes to its `card_sha256`; one card per dataset; `dataset`, `speaker_identity` equal the manifest's; `row_count` and `native_sample_rates_hz` equal the rows'; lists sorted and unique; `may_share` symmetric (both cards, same `shares`); `category_map` values in the dataset's label set | `bundle_invalid` |
 | L5 | dataset rules: `train_dev_test` has speaker identity; `training_only` has none and `label_set_id: null`; a scored role has a benchmark language (`en`, `es`); `label_sets["ser-8-v1"]` is `REFERENCE_LABELS`; `bundle.protocol_dataset_rule(id)` allows the role, the qualification record (non-null exactly when required) and the card's `category_map` | `bundle_invalid` |
 | L6 | both ledgers re-serialise to their own bytes (canonical lines, sorted) | `bundle_invalid` |
 | L7 | identity ledger structure, then groups (`identity.check_identity_ledger`): one `row` entry per manifest row; the node vocabulary above; each `alias` stated by its card's `same_identity` and each statement aliased once; exactly one `pair` per `may_share` pair; every `speaker_group` the smallest node of its row's component (excluded rows included); no speaker node in a dataset without speaker identity | `bundle_invalid` |
-| L8 | every ledger label in its dataset's label set and, for a row the manifest also lists, equal to `category_map[raw_category]` (`null` when not a key, and always for a training-only dataset); every `(split, reason)` allowed for the dataset's role (table below) | `bundle_invalid` |
+| L8 | for each ledger row the manifest also lists, joined with its manifest row and dataset: `language` equals the dataset's; `audio_sha256`, the manifest row's audio fields and reason `decode_invalid` agree (all null exactly for `decode_invalid`, protocol 2.1, 2.3); `label` equals `category_map[raw_category]` when `raw_category` is a key, else `null`, and is always `null` for a training-only dataset; in a scored role a row whose `raw_category` is not a key (`null` included) is `excluded` with reason `label_not_scored`, or `decode_invalid`, which precedes it (protocol 4.1, 5.5), and a row whose `raw_category` is a key never has `label_not_scored`, so every kept row of a scored role has a mapped gold label and every excluded row keeps a known one (O10); every `(split, reason)` allowed for the dataset's role (table below) | `bundle_invalid` |
 | L9 | before observing (`verify_scored_audio`): each scored row's file resolves inside `audio/<dataset>/` without a symbolic link, exists and hashes to `source_sha256` | `bundle_invalid`, `bundle_audio_missing`, `bundle_audio_changed` |
 
 The `(split, reason)` pairs of L8 (`bundle.DISPOSITIONS`), from protocol 2.1, 3, 4.1, 5.1, 5.3 and 5.4:
@@ -139,10 +145,11 @@ The `(split, reason)` pairs of L8 (`bundle.DISPOSITIONS`), from protocol 2.1, 3,
 
 Excluded rows stay in both ledgers with their reason (protocol 5.5).
 
-A recorded ledger digest that differs from the recomputed one (A1) and a row missing from the ledger (A2) are
-**not** load failures: the bundle loads and the audit reports them (protocol 6.2 needs both values to print). L7
-covers the identity ledger against the manifest rows and checks groups for the ledger rows that exist, so a row
-missing from either list reaches A2.
+A recorded ledger digest that differs from the recomputed one (A1) and a row missing from the split ledger or extra
+in it (A2) are **not** load failures: the bundle loads and the audit reports them (protocol 6.2 needs both values to
+print). The identity ledger is different: L7 requires one `row` entry per manifest row, so an identity-ledger row
+missing or extra is refused at load, and A2 counts the split ledger only (protocol 6, A2). L7 checks groups for the
+split-ledger rows that exist.
 
 The loader does not re-derive what needs the audio or the sources, nor the assignment itself: `decode_invalid`,
 the duplicate groups of 5.1 (A4 and A5 check what leaks), the generated order of 5.3 (A3 checks disjointness),
@@ -206,7 +213,10 @@ inventory line is `{stage, sample_id, audio_sha256}`: a bundle row, or an extern
 
 `public_id` equals `ModelManifest.identity.label_set_id`. A legacy artifact without a declared id reports
 `labels:` + SHA-256 of `json.dumps(sorted(set(labels)), separators=(",", ":"))`; `load_model_card` recomputes that
-for a `labels:` id. A baseline's `model_id` is the loader's `baseline:<name>@<sha256>`. The card, the archive
+for a `labels:` id. `id` always has the form `<name>-<count>-v<version>` of protocol 4.1, which the model-card,
+predictions and report schemas require: a bundle label set id, or, for labels no bundle label set has, the alias
+`labels-<h>-<k>-v1` (`LEGACY_LABEL_SET_ALIAS_PREFIX`) with `labels:<h>` the public id of those labels and `k` their
+count, which `load_model_card` recomputes too. A baseline's `model_id` is the loader's `baseline:<name>@<sha256>`. The card, the archive
 header (`model.public_label_set_id`) and the report (`model.public_label_set_id`, `comparator.public_label_set_id`)
 carry both ids.
 
@@ -228,10 +238,14 @@ run:
 - `test_overlap` on dataset `d`: a known `sample_id` in `d`'s test partition, a known row in a test row's speaker
   group, a known `audio_sha256` equal to a test row's, or a `named` string equal to `d`, one of its card's source
   collections or an identity node of one of its test rows (exact strings);
-- `separation_unverified` on a test-only dataset without speaker identity, unless the card has an inventory, every
-  stage has `all_rows_known` true, at least one inventory entry and at least one source collection, no stage lists
-  one of the dataset's source collections and `named` names neither it nor them. `all_rows_known` alone is a claim
-  and proves nothing; external entries count as known rows;
+- `separation_unverified` on a test-only dataset without speaker identity, unless the card has an inventory with no
+  unresolved entry, every stage has `all_rows_known` true, at least one inventory entry and at least one source
+  collection, no stage lists one of the dataset's source collections and `named` names neither it nor them.
+  `all_rows_known` alone is a claim and proves nothing. A known row is what protocol 6.1 calls one: a bundle row, by
+  a `sample_id` present in the identity ledger, or an external file by `audio_sha256`. An entry whose `sample_id` is
+  not a bundle row is unresolved: it is not a known row, so the stage it belongs to has a training row that is not
+  known and the flag stays; it is neither refused nor run-stopping, and every other check runs on the entries that
+  resolve;
 - `overlap_unverified` on test dataset `d` when `named`, a stage's collections or inventory rows reach a dataset
   that protocol section 3 makes training-only and that dataset has no card or its card lists `d` in `may_share`;
 - the level flag `provenance_declared` or `provenance_unknown`.
@@ -240,10 +254,13 @@ run:
 (`provenance.derive_comparator_card`) from `UtteranceAnalyzer.inspect_model(profile="fast",
 allow_legacy_baseline=True, settings=...)` of the installed model: it must be `legacy-pickle`, `baseline` and profile
 `fast` (`comparator_invalid` otherwise); its ids are the loader's; `label_set.id` is the bundle label set with the
-same labels, else `public_id`; provenance `unknown` with `named = provenance.legacy_fast_named()`, the datasets
-protocol 6.1 says the artifact was fitted on, so those results carry `test_overlap`. The derived card is written to
-`inputs/comparator-card.json` and replayed like any other. A selection plan freezes the comparator by artifact and
-card SHA-256 (D4).
+same labels in code-point order, else the `labels-<h>-<k>-v1` alias; provenance `unknown` with
+`named = provenance.legacy_fast_named()`, the datasets protocol 6.1 says the artifact was fitted on, so those results
+carry `test_overlap`. The derived card is written to `inputs/comparator-card.json` and replayed like any other. On
+both paths the comparator card must have profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`), and
+the analyser verifies the artifact against it. Neither the installed file nor an explicit card is trusted for U11 by
+itself: the only trusted pin is a selection plan committed at the observing commit, whose comparator artifact and
+card SHA-256 both paths must match (D4); without one, condition 2 of 10.4 is false and `fast@16k` is descriptive.
 
 **Reason**
 
@@ -296,26 +313,35 @@ renames it to `<out>` on success; on any failure the staging directory is remove
 
 `run` follows the twelve steps of `run.run_benchmark`'s docstring; in short: output check; bundle (L1 to L8);
 settings and code version read once; both cards; plan, own recordings and fallback archive; installed decoder and
-resampler and `settings.feature_flags == FeatureFlags()` (`environment_mismatch`); the plan against the run
-(`plan_mismatch`); audit with the model's provenance, stopping with status 2; L9; open one observer per
-configuration in the order `model`, `fast@16k`, `fast@native`; the native-rate probe; observe each scored row;
-score from the written archives exactly as `replay` does.
+resampler and `settings.feature_flags == FeatureFlags()` (`environment_mismatch`); the plan as a committed record
+(`plan_uncommitted`), then against the run (`plan_mismatch`); audit with the model's provenance, stopping with
+status 2; L9; open one observer per configuration in the order `model`, `fast@16k`, `fast@native`; the native-rate
+probe; observe each scored row; score from the written archives exactly as `replay` does.
 
 - `model` and `fast@16k` receive the 16 kHz float32 output of protocol 2.1 at 16 000 Hz; `fast@native` receives the
-  float32 output of steps 1 to 3 at `native_sample_rate_hz`. Each row's 16 kHz hash is checked against its ledger
-  `audio_sha256` first (`audio_identity_mismatch`).
+  float32 output of steps 1 to 3 at `native_sample_rate_hz`. Before any configuration observes a row, its decoded
+  rate must equal `native_sample_rate_hz` and its 16 kHz hash its ledger `audio_sha256` (`audio_identity_mismatch`).
 - **Comparator resolution.** With `--comparator`, that card; without it, the derived card of the installed legacy
-  `fast` artifact (D3). With `--selection-plan`, the comparator must be the plan's frozen one (artifact and card
-  SHA-256, call, timeout, a clean tree at its `code_revision`) or the run is refused before any observation; without
-  a plan the comparator is reported and condition 2 of 10.4 is false.
+  `fast` artifact (D3); either has profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`). With
+  `--selection-plan`, the plan must first be a committed record: the run's `code.commit` is set, its tree clean, and
+  the plan's bytes equal the file as committed at that commit (`run.committed_file`, `plan_uncommitted`). The plan,
+  the comparator's `code_revision` and the scoring code are then one clean commit, at which the plan existed before
+  any score of the run (protocol 10.5, item 1; O11). The comparator must then be the plan's frozen one (artifact and
+  card SHA-256, call, timeout, a clean tree at its `code_revision`) on either path, or the run is refused before any
+  observation; without a plan the comparator is reported and condition 2 of 10.4 is false.
 - **`fast@native` (open question O1, decided).** Before observing, the `fast@native` observer is probed at every
   distinct native rate of the scored rows other than 16 000 Hz with one second of a 440 Hz sine of amplitude 0.5
-  (`run.probe_native_rates`). If every rate returns `ok` with the artifact's labels, `fast@native` is observed at
-  this revision and carries no flag. If one is refused, the run needs `--native-archive`, a `fast@native` archive
-  made at another commit (its header binds this bundle, the comparator and the call), which is copied as
-  `predictions/fast-native.jsonl` and flagged `confounded_code_revision`, its `code_revision` the archive's commit;
-  without it the run is refused (`native_rate_unsupported`). `--native-archive` when no rate is refused is a usage
-  error.
+  (`run.probe_native_rates`); L2 keeps one second inside the call's duration limits. A rate is accepted when the
+  probe returns `ok` with the artifact's labels, and refused only when it raises or returns `unreadable` or
+  `model_error`; any other answer (`timeout`, `too_short`, `too_long`, `silent`, a non-finite or wrong vector) says
+  nothing about the rate and stops the run (`native_probe_inconclusive`, O14). If every rate is accepted,
+  `fast@native` is observed at this revision and carries no flag. If one is refused, the run needs `--native-archive`,
+  a `fast@native` archive made at `contracts.NATIVE_FALLBACK_REVISION`, the last commit whose inference path took a
+  native rate (protocol 9, lines 512 to 514; O13), with a clean tree; its header binds this bundle, the comparator and
+  the call. It is copied as `predictions/fast-native.jsonl` and flagged `confounded_code_revision`, its
+  `code_revision` that commit; an archive from any other commit is `run_invalid`. While the constant is `None` (this
+  revision's public call takes any rate), a refused rate is `native_rate_unsupported`. `--native-archive` when no rate
+  is refused is a usage error.
 - `chance` and `majority` are computed analytically from the ledger (protocol 9); they are never requested.
 
 A run directory:
@@ -404,10 +430,11 @@ probabilities}`.
 | raised | `raised` | `null` | exception class name | `null` |
 
 The other checks of protocol 4.3 (keys exactly the artifact's labels, sign, sum within `10^-4`, mass on `K`) are
-done at scoring from the exact strings, so an archived `returned` row can be a failed row (protocol 7). For the
-U11 comparator on `K*_d` (O4, decided): after the vector is checked against the artifact's labels, a label of
-`K*_d` the artifact lacks has probability 0; nothing is added to the archive, the denominators stay those of
-`K*_d`, and total zero mass on `K*_d` is a failed row.
+done at scoring from the exact strings, so an archived `returned` row can be a failed row (protocol 7). Whenever a
+configuration is scored on labels its artifact lacks (O4, decided): `fast@16k` and `fast@native` on the model's `K`
+(protocol 9, line 497) and `fast@16k` on `K*_d` for U11, after the vector is checked against the artifact's labels a
+missing label has probability 0; nothing is added to the archive, the denominators stay those of that label set,
+and total zero mass on it is a failed row.
 
 `report.json` (`ser.bench.report/v1`, `Report`) holds every item of protocol 11: protocol, bundle, code (the
 observation code of `replay.json`), model and comparator identity, the three configurations (`call`,
@@ -416,7 +443,10 @@ verbatim), datasets with five results each, languages, acceptance by condition, 
 Every result of a dataset is on the model's `K` (protocol 9). Separately, for U11, `fast@16k` is rescored on
 exactly `K*_d` of each `d ∈ D_ℓ` into `acceptance.languages[*].comparator_datasets`, and `comparator_uar` is their
 mean. `accepted` is true only with the reference label set, a frozen comparator, every condition of every
-language true and the Portuguese status `recorded` (O9). The null shapes of protocol 8.5:
+language true and a `pt` entry present in the own-recordings file (`decision.portuguese_recorded`): protocol 10.4
+asks only that the Portuguese check "is recorded (status and turn count only)" (line 556), so its status and turn
+count, `not_recorded` and zero or null turns included, are reported and decide nothing (O9). The null shapes of
+protocol 8.5:
 
 | case | literal shape |
 |---|---|
@@ -428,6 +458,8 @@ language true and the Portuguese status `recorded` (O9). The null shapes of prot
 | no speaker identity | `n_speakers: null` (D2) |
 | language with empty `D_ℓ` or a null input | that language value `null` |
 | acceptance without a plan | `selection_plan_sha256: null`, `comparator_frozen: false`, condition 2 `false` |
+| `pt` entry absent | `portuguese_own_recordings: {"status": null, "turns": null}`, `accepted: false` |
+| contrast of a language with empty `D_ℓ` | the contrast is kept, `lower` and `upper` `null`; it counts in `required_contrasts` (10.2: one `Δ_ℓ` per benchmark language), so nothing beats anything |
 
 A null side makes an acceptance condition `false` (protocol 8.5, last line). A model whose own `|K| ≤ 1` on a
 dataset carries result flag `degenerate_label_set` there and stays descriptive; `D_ℓ` does not change (4.3).
@@ -436,10 +468,16 @@ dataset carries result flag `degenerate_label_set` there and stays descriptive; 
 (manifest, rows, both ledgers, each card), every file under `inputs/` and `predictions/` with its role
 (`model_card`, `model_inventory`, `comparator_card`, `comparator_inventory`, `selection_plan`, `own_recordings`,
 `predictions`; an enum), the observation code version, the decoder, resampler and platform
-(`sys.platform + "-" + platform.machine()`, recorded, never compared), the split seed and `B`. The report binds
-`replay.json`'s SHA-256, never the reverse. `ser.bench.selection-plan/v1`, `ser.bench.selection/v1`,
-`ser.bench.comparison/v1`, `ser.bench.cost-evidence/v1` and `ser.bench.own-recordings/v1` cover protocol 10.2 to
-10.5; each binds its inputs by SHA-256, and `comparison` carries `"descriptive": true`.
+(`sys.platform + "-" + platform.machine()`, recorded, never compared), the split seed, `B` and
+`scoring_code_sha256` (`replay.scoring_code_sha256`: the digest of every `.py` and `.json` file of the installed
+`ser._internal.bench` package, by path), the identity of the code that turns archives into bytes beside the SER and
+numpy versions. The report binds `replay.json`'s SHA-256, never the reverse. `ser.bench.selection-plan/v1`,
+`ser.bench.selection/v1`, `ser.bench.comparison/v1`, `ser.bench.cost-evidence/v1` and `ser.bench.own-recordings/v1`
+cover protocol 10.2 to 10.5, and `comparison` carries `"descriptive": true`. Comparison and selection `files` bind
+every file the command reads (protocol 11, lines 581 to 583): for each run, every file its `replay.json` binds
+(cards, inventories, plan, own recordings, archives), `replay.json` and `report.json`; the selection's `plan_sha256`
+and `cost_evidence_sha256` bind the plan and the cost evidence. An own-recordings entry has an integer `turns` when
+`recorded`, and an integer (zero included) or `null` when `not_recorded`.
 
 **The frozen U11 comparator and cohort** (`decision.check_plan`, `check_plan_against_run`). A plan is consistent
 when `candidate_pairs = C(n, 2)`, `m = candidate_pairs × required_contrasts` (O3, decided: the literal product,
@@ -461,7 +499,7 @@ Sources of non-determinism and their removal:
 | locale, encoding, line ending | explicit UTF-8, `ensure_ascii=False`, LF; no locale-dependent call |
 | thread scheduling | rows observed one at a time in ledger order, archives sorted before writing; `max_threads` pinned in `call` |
 | a live timeout changing an observation | the observation is archived; scoring reads only the archive |
-| bootstrap draws and scoring code | `PCG64` seeded per dataset (protocol 8.3); replay requires the recorded numpy and SER versions (`environment_mismatch`) |
+| bootstrap draws and scoring code | `PCG64` seeded per dataset (protocol 8.3); replay requires the recorded numpy and SER versions and `scoring_code_sha256` (`environment_mismatch`) |
 | decoder and resampler | pinned in the manifest and checked (`environment_mismatch`); recorded in `replay.json` |
 | platform | recorded in `replay.json`; the per-row 16 kHz hash check refuses a platform that changes audio |
 | settings read from the environment | read once per run; feature flags must be the defaults |
@@ -497,10 +535,14 @@ the inputs Python's parser would accept but no writer of this record produces.
 6. `## Datasets`: one `###` per dataset with its facts and a results table, then one `####` per result with
    per-class, confusion and bin tables (a table only where the value is not null).
 
-`null` renders as `—`; an interval as `[lower, upper]`; lists joined by `, `; every value is the JSON string as is,
-passed through `render.escape_cell`: `\` becomes `\\`, `|` becomes `\|`, a backtick becomes a backslash and a
-backtick, and each control character (U+0000 to U+001F, U+007F) becomes `\uXXXX` with lowercase hex, so no report
-string can add a line or a cell. `report.md` ends with one LF.
+`null` renders as `—`; an interval as `[lower, upper]`; lists joined by `, `. Each string is written in one of three
+contexts. The audit text is written verbatim, unescaped, in the `text` fence; the report schema admits no backtick
+in it, so it cannot close the fence. An inline code span holds only a SHA-256 digest, a commit or a public label set
+id, written raw, since their schema patterns admit no backtick, backslash, `|` or control character (a backslash
+escapes nothing inside a code span). Every other value is the JSON string as is, as plain text passed through
+`render.escape_cell`: `\` becomes `\\`, `|` becomes `\|`, a backtick becomes a backslash and a backtick, and each
+control character (U+0000 to U+001F, U+007F) becomes `\uXXXX` with lowercase hex, so no report string can add a
+line, a cell or a code span. `report.md` ends with one LF.
 
 **Reason**
 
@@ -520,10 +562,13 @@ valid, its `files` sorted with exactly the roles the run had and each file prese
 followed and the card bytes never rewritten); the bundle's recomputed digests equal the bound ones (`BundleError`);
 each archive header matches the bundle, its card, its `input_rate`, call and timeout, and its rows are exactly the
 ledger's scored rows, none missing and none extra, even when the archive and its digest were consistently rewritten
-(`run_invalid`); the installed numpy and SER versions equal the observation's (`environment_mismatch`). It then
-scores the archives and writes `report.json`, `report.md` and `replay.json`, byte-identical to the run's. `run`
-itself scores through the same code after writing the archives. `compare` and `select` apply the same checks to
-each run and read only archives and reports.
+(`run_invalid`); the installed numpy and SER versions and `scoring_code_sha256` equal the observation's
+(`environment_mismatch`). It then scores the archives and writes `report.json`, `report.md` and `replay.json`,
+byte-identical to the run's. `run` itself scores through the same code after writing the archives. `compare` and
+`select` apply the same checks to each run, then regenerate its report and require `report.json` to equal it byte
+for byte (`run_invalid`) before reading any value; `select` first requires each run's `inputs/selection-plan.json` to
+be byte-identical to `--plan` (`plan_mismatch`). Eligibility, acceptance and contrasts come only from verified
+archives and regenerated reports.
 
 **Reason**
 
@@ -574,9 +619,9 @@ Each removes `@PENDING` from the tests of its modules and turns them green; each
 
 | change | implements | tests turned green |
 |---|---|---|
-| (a) bundle reader, ledgers and audit | `canonical_json`, `schemas`, `files`, `identity`, `bundle` (with `protocol_dataset_rule`), `audit` | `test_canonical_json.py`, `test_schemas.py`, `test_files.py`, `test_identity.py`, `test_bundle_load.py`, `test_audit.py` |
-| (b) scoring, provenance, report and replay | `scoring`, `bootstrap`, `baselines`, `aggregate`, `decision`, `provenance`, `predictions`, `report`, `render`, `replay` (`replay_run`, `compare_runs`, `select_candidates`) | `test_toy_scoring.py`, `test_scoring_edges.py`, `test_bootstrap_units.py`, `test_aggregate.py`, `test_decision.py`, `test_provenance.py`, `test_predictions.py`, `test_render.py`, `test_byte_identity.py` |
-| (c) live run and command line | `preprocess`, `observe`, `run`, `cli`, registration of `ser bench` | `test_run.py`, `test_select.py`, `test_cli.py` |
+| (a) bundle reader, ledgers and audit | `canonical_json`, `schemas`, `files`, `identity` (with the listing format), `bundle` (with `protocol_dataset_rule`), `audit` | `test_canonical_json.py`, `test_schemas.py`, `test_files.py`, `test_identity.py`, `test_bundle_load.py`, `test_audit.py` |
+| (b) scoring, provenance, report and replay | `scoring`, `bootstrap`, `baselines`, `aggregate`, `decision`, `provenance`, `predictions`, `report`, `render`, `replay` (`replay_run`, `compare_runs`, `select_candidates`, `scoring_code_sha256`) | `test_toy_scoring.py`, `test_scoring_edges.py`, `test_bootstrap_units.py`, `test_aggregate.py`, `test_decision.py`, `test_provenance.py`, `test_predictions.py`, `test_render.py`, `test_byte_identity.py` |
+| (c) live run and command line | `preprocess`, `observe`, `run` (with `committed_file`), `cli`, registration of `ser bench` | `test_run.py`, `test_select.py`, `test_cli.py` |
 
 `test_audit.py` builds its `ProvenanceAssessment` directly, so (a) needs nothing of `provenance`.
 `test_aggregate.py` and every later file read bundles through (a). `test_select.py` and `test_cli.py`'s
@@ -585,7 +630,7 @@ already passes: `USAGE` is a constant.
 
 ## Open questions
 
-O1 to O8 are decided as stated; O9 and O10 are new and follow the recommended reading.
+O1 to O10 are decided as stated; O11 to O15 follow the recommended reading.
 
 - **O1** (protocol 9, `fast@native`). Decided (D4): probe the loaded artifact at every native rate; no flag when
   it takes them, the fallback archive and `confounded_code_revision` when it does not.
@@ -606,9 +651,30 @@ O1 to O8 are decided as stated; O9 and O10 are new and follow the recommended re
   digest (`_synthetic_bundle.PROTOCOL`, and the `bundle`, `replay-manifest`, `report`, `selection-plan` examples
   and `report.md`) in one commit; a difference that changes a rule also needs a new protocol version (protocol 1,
   first paragraph) and a revision of this record.
-- **O9** (10.4, last paragraph: "the E3-4 check on the owner's Portuguese recordings is recorded"). Readings: the
-  report records whatever status the kit gives, or acceptance requires status `recorded`. Recommended and followed:
-  `accepted` requires `recorded`; the status and turn count are reported either way.
+- **O9** (10.4, line 556: "the E3-4 check on the owner's Portuguese recordings is recorded (status and turn count
+  only)"). Decided by the lead: a presence condition. `accepted` needs a `pt` entry in the own-recordings file; its
+  status and turn count are reported and never compared, so `not_recorded` with zero or null turns passes and a
+  missing entry fails (D5).
 - **O10** (5.5, `label`: "null if not scored or not gold"). Readings: every excluded row has `label: null`, or the
   renamed label is kept on excluded rows and `null` means `label_not_scored` or not gold. Recommended and followed:
   the second, because 5.1 compares the labels of rows it then excludes; L8 checks it against `category_map`.
+  Decided by the lead as followed.
+- **O11** (10.5, item 1: "Before any score is computed, a selection plan ... is committed"). Readings: no score of
+  any run precedes the commit, or the plan is committed before the run that scores with it. The harness can check
+  only the second: the plan is the file committed at the observing commit, with a clean tree (D4). Recommended and
+  followed: the second, with the first left to the process that commits plans.
+- **O12** (2.1, lines 58 to 60: `<n>` is "its zero-based position ... in the dataset's pinned source listing").
+  Readings: the listing lists source files, or source rows. Followed: source rows, one record each with its bound
+  record, because a source-row id exists for unwritable bounds on a valid path too, and rows of one file must keep
+  distinct positions (D1). Every listing record is a bundle row and every bundle row a record.
+- **O13** (9, lines 512 to 514: "it runs at the last commit whose inference path did"). The protocol names no
+  commit. Followed: the harness pins it as `NATIVE_FALLBACK_REVISION`, `None` while this revision's public call takes
+  a native rate (INFERRED from `UtteranceAnalyzer.analyze` taking `sample_rate_hz`); the change that makes the call
+  refuse one sets it, and only an archive from that commit is accepted.
+- **O14** (9: "cannot take a native rate"). Readings: any failed probe is a refusal, or only an answer about the rate
+  is. Followed: the second. `raised`, `unreadable` and `model_error` refuse; a timeout, a duration or silence status,
+  or a malformed vector says nothing about the rate and stops the run, since the protocol 9 fallback needs a proven
+  refusal.
+- **O15** (10.4; brief E3-4). The kit's brief defines printed counts and no status file, so it defines no null turn
+  count. Followed: the own-recordings file keeps `turns: null` as a distinct "no count reported" state for
+  `not_recorded` only; `recorded` needs an integer.
