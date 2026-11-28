@@ -90,8 +90,8 @@ def cohort_lines(lines: Sequence[RunLogLine], plan: SelectionPlan) -> tuple[int,
     """Indices of the lines of the plan's cohort, whatever their ``selection_plan`` and
     ``code``: ``bundle.manifest_sha256`` is the plan's, and ``model_artifact_sha256`` is
     a candidate's or the comparator's ``artifact_sha256``, or
-    ``comparator_artifact_sha256`` is the comparator's. A descriptive run of those
-    artifacts on that bundle scores the cohort as much as a planned one."""
+    ``comparator_artifact_sha256`` is the comparator's. A line with no plan is part of
+    the cohort as much as a planned one."""
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
@@ -102,12 +102,13 @@ def is_late(
     designation: PlanRef,
     plan: SelectionPlan,
 ) -> bool:
-    """Whether the plan was designated after a run of its cohort was logged.
+    """Whether a line of the plan's cohort was added in a commit without the designation
+    as a proper ancestor.
 
     True if some line of ``cohort_lines(lines, plan)`` has an adding commit of which
-    ``designation.commit`` is not a proper ancestor (``is_proper_ancestor``): that run
-    was logged before the designation, in the designation's own commit, or on history
-    that does not contain it.
+    ``designation.commit`` is not a proper ancestor (``is_proper_ancestor``): the commit
+    is an ancestor of the designation, the designation's own commit, or on history that
+    does not contain it.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

@@ -143,12 +143,13 @@ def select_candidates(
     designation, even one with the same bytes); then the run log (decision 10):
     ``runlog.read_run_log(repository, run_log)`` (``run_log_invalid``) and
     ``runlog.is_late(repository, run_log, lines, plan, <the plan>)`` false
-    (``late_designation``: a run of the cohort, descriptive or not, was logged before
-    the designation); then for each run: ``replay_run``'s checks 2 to 8, so the
-    observation identities of the model and of ``fast@16k`` in the bound archive
-    headers are the plan's (check 7) and the native archive's revision is checked on its
-    own (check 6); its ``runlog.line_of_run`` is a line of the log and no other run of
-    ``runs`` has its ``attempt`` (``run_not_logged``); its ``report.json`` equals, byte for byte, the report
+    (``late_designation``: a line of the cohort, descriptive or not, was added in a
+    commit without ``plan.commit`` as a proper ancestor); then for each run:
+    ``replay_run``'s checks 2 to 8, so the observation identities of the model and of
+    ``fast@16k`` in the bound archive headers are the plan's (check 7) and the native
+    archive's revision is checked on its own (check 6); its ``runlog.line_of_run`` is a
+    line of the log and no other run of ``runs`` has its ``attempt``
+    (``run_not_logged``); its ``report.json`` equals, byte for byte, the report
     regenerated from its archives (``run_invalid``); finally every plan candidate has
     exactly one run. Eligibility, acceptance and the contrasts come from the regenerated
     reports and archives only. Nothing is left on failure.

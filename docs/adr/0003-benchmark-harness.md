@@ -662,12 +662,15 @@ computed, a selection plan (`ser.bench.selection-plan/v1`) is committed."
 
 | part of the rule | the harness establishes, by a named check | the harness cannot establish |
 |---|---|---|
-| the plan freezes the comparator and the cohort | the plan's bytes are the blob `P:p` (`plan_uncommitted`); every admitted run observed what those bytes name (`plan_mismatch`) | |
-| the plan exists before any score | for every run of the cohort that has a line in the run log: the commit that added the line descends from `P` (`late_designation`); a run is admitted only with a log line at `H` for the attempt id and identity declared in its verified replay files, an id no other submitted run declares (`run_not_logged`); no line was removed or changed in the log's history (`run_log_invalid`) | that nobody computed a score of the cohort without logging it, under another attempt's id, logged it only after `P`, or logged it on history the log reference does not reach |
+| the plan freezes the comparator and the cohort | For each admitted planned run, the plan resolves to `P:p` (`plan_uncommitted`) and the identity reconstructed from the verified archive headers and other bound input files matches the plan (`plan_mismatch`). Selection also checks that the run names `P:p` and its archived plan bytes match that blob. These checks establish what the submitted files declare. | |
+| the plan exists before any score | the Git ancestry of the commits that introduced the supplied cohort lines: selection returns `late_designation` when any adding commit lacks `P` as a proper ancestor; a run is admitted only with a log line at `H` for the attempt id and identity declared in its verified replay files, an id no other submitted run declares (`run_not_logged`); no line was removed or changed in the log's history (`run_log_invalid`) | that nobody computed a score of the cohort without logging it, under another attempt's id, logged it only after `P`, or logged it on history the log reference does not reach |
 
 No check a harness runs on files it is handed proves that nobody computed a score off the record: a run directory,
-its `replay.json` and its report can all be written again after the fact (D7, evasion 2 of the fourth review). What
-the harness checks is the order of the runs on the record.
+its `replay.json` and its report can all be written again after the fact (D7, evasion 2 of the fourth review). The
+harness checks the Git ancestry of the commits that introduced the supplied cohort lines. A matching bundle and
+candidate or comparator artifact makes a line part of the cohort, including a line with no plan. Selection returns
+`late_designation` when any adding commit lacks `P` as a proper ancestor. A rebound submission cannot remove an
+earlier cohort line from the checked history.
 
 **Workflow**
 
@@ -712,7 +715,8 @@ scores. In order:
    The line is `runlog.RunLogLine`, schema `ser.bench.run-log/v1`: the attempt id, the bundle id and manifest
    SHA-256, the model's and the comparator's artifact SHA-256, the SER commit and clean-tree flag the run scores at,
    and the designation `{commit, path}` it runs under, or `null`. Nothing else: no path, host, user, date or score.
-7. **Run.** Each run of the cohort is `ser bench run … --selection-plan P:p --attempt <id>` from a checkout at `S`.
+7. **Run.** For a planned run, start `ser bench run … --selection-plan P:p --attempt <id>` from a clean checkout at
+   `S`.
    `designation.read_designated_plan` reads the plan's bytes from the object `P:p`, never from a working tree or a
    file, and requires the run's `code.commit` to be set, its tree clean, and `code.commit` a proper ancestor of `P`
    (`plan_uncommitted`). `check_plan_against_run` then requires `comparator.code_revision == code.commit` and the
@@ -724,8 +728,9 @@ scores. In order:
    `check_plan_against_run` (`plan_mismatch`, D7).
 9. **Compare.** `ser bench compare … --run-log H:bench/run-log.jsonl`, `H` a commit of the published results
    branch: the log checks of step 10, then for each run step 8's checks and a log line at `H` for the attempt id
-   and identity declared in its verified replay files, an id the other run does not declare (`run_not_logged`). A comparison of a run whose cohort is late is still written, as every comparison is
-   descriptive, and each of its dataset and language entries carries the flag `late_designation`.
+   and identity declared in its verified replay files, an id the other run does not declare (`run_not_logged`).
+   Comparison remains descriptive. If either supplied run names a plan and its cohort has an adding commit without
+   that designation as a proper ancestor, all dataset and language entries carry `late_designation`.
 10. **Select.** `ser bench select --plan P:p --run-log H:bench/run-log.jsonl`, against these objects only:
     - the plan: the blob `P:p` (`plan_uncommitted`);
     - each run's designation: its `selection_plan` is exactly `P` and `p` and its archived plan is that blob
@@ -754,11 +759,11 @@ scores. In order:
 - *The commit that added a line.* For line `i` (zero-based), every commit `H` reaches whose log has more than `i`
   lines while each of its parents' logs has at most `i` (`runlog.adding_commits`).
 - *A line of the cohort.* Its bundle manifest SHA-256 is the plan's, and its model artifact is a candidate or the
-  comparator, or its comparator artifact is the plan's (`runlog.cohort_lines`). Its designation does not matter: a
-  descriptive run of those artifacts on that bundle scores the cohort, `fast@16k` included.
-- *Late designation.* A cohort with a line whose adding commit does not have `P` as a proper ancestor was scored on
-  the record before `P`, in `P` itself, or on history without `P`. Selection refuses it; rebinding a run made
-  before `P` does not help, because that run's line stays in the log, added before `P`.
+  comparator, or its comparator artifact is the plan's (`runlog.cohort_lines`). A matching bundle and candidate or
+  comparator artifact makes a line part of the cohort, including a line with no plan.
+- *Late designation.* Selection returns `late_designation` when any adding commit lacks `P` as a proper ancestor:
+  the commit is an ancestor of `P`, `P` itself, or on history without `P` (`runlog.is_late`). A rebound submission
+  cannot remove an earlier cohort line from the checked history.
 
 The harness reads the plan and log from Git objects identified by full commit ID and path, through
 `designation.GitRepository` (`git cat-file`, `git merge-base --is-ancestor` and `git rev-list --parents`), never
@@ -771,9 +776,10 @@ shows a shallow boundary as a root.
 
 - the plan a run, a replay, a comparison or a selection uses is the blob `P:p`, and the run's scoring revision is a
   proper ancestor of `P` (`designation.read_designated_plan`, `plan_uncommitted`);
-- each admitted run observed the plan's comparator, candidate and cohort (`decision.check_plan_against_run`,
-  `plan_mismatch`), and a selection admits only runs whose files name `P:p` (`plan_mismatch`). Files naming `P`
-  were written after `P` existed; they do not show that the observations in them were made after `P`;
+- For each admitted planned run, the plan resolves to `P:p` (`plan_uncommitted`) and the identity reconstructed
+  from the verified archive headers and other bound input files matches the plan (`plan_mismatch`). Selection also
+  checks that the run names `P:p` and its archived plan bytes match that blob. These checks establish what the
+  submitted files declare;
 - Selection and comparison require a log line at `H` for the attempt identifier and identity declared in each run's
   verified replay files (`run_not_logged`). Starting and logging every attempt before scoring is the author's duty;
 - no two runs given to one selection or comparison declare the same attempt id (`run_not_logged`), and no two lines
@@ -781,13 +787,13 @@ shows a shallow boundary as a root.
 - the log at `H` has lost or changed no line in the history `H` reaches (`runlog.read_run_log`,
   `run_log_invalid`), read from a repository that is neither shallow nor grafted and holds every parent of that
   history (`history_incomplete`);
-- every logged run of the cohort, descriptive runs included, was logged in a commit that descends from `P`
-  (`runlog.is_late`, `late_designation`).
+- A successful selection has `P` as a proper ancestor of every adding commit of the cohort lines in the supplied
+  log history, including descriptive entries (`late_designation`).
 
 **Duties of the plan author and of whoever runs a scoring run**, which no check can verify:
 
-- not to compute any score of the cohort, `fast@16k` included, before `P` other than through a logged run, and not
-  to compute one off the record at all;
+- Publish `P` before computing any score of the cohort, including `fast@16k`, and log every scoring attempt before
+  it starts;
 - to log every scoring attempt under an id drawn for it alone, and to commit and push its line before the run
   starts: a run scored first and logged after `P` looks like a run made after `P`;
 - to log on the published results branch only, and to give `select` and `compare` a commit `H` of that branch as
@@ -800,8 +806,8 @@ shows a shallow boundary as a root.
 
 Git can show that one object was made after another (a hash over it), never that something did not happen
 earlier. The plan commit is split from the scoring revision so that the plan can name `S`, and the run log puts
-every run that is on the record into the same history as `P`, where ancestry orders it. Reading the plan and the
-log from objects rather than files leaves no copy to drift from the commit.
+the line of every logged attempt into the same history as `P`, where ancestry orders the commits that added them.
+Reading the plan and the log from objects rather than files leaves no copy to drift from the commit.
 
 **Tests**: on a real temporary repository (`_runs.PlanRepository`): `test_designation.py` (the workflow, a
 working-tree copy that differs from the committed plan, designations outside the workflow),
@@ -858,8 +864,9 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
   Readings: no score of the cohort precedes the plan, or the plan is committed before the run that scores with it.
   The protocol asks the first. Decided by the lead and followed (D10): a designated plan commit `P`, separate from
   the scoring revision `S` it names; every command that reads a plan reads it from `P` and checks `S` against `P`;
-  every scoring run is logged before it scores, and selection refuses a cohort with a run logged in a commit that
-  does not descend from `P` (`late_designation`). D10 lists what is enforced and what is the author's duty: no
+  every scoring attempt is to be logged before it starts, and a successful selection has `P` as a proper ancestor
+  of every adding commit of the cohort lines in the supplied log history, including descriptive entries
+  (`late_designation`). D10 lists what is enforced and what is the author's duty: no
   check shows that a score was not computed off the record.
 - **O12** (2.1, lines 58 to 60: `<n>` is "its zero-based position ... in the dataset's pinned source listing").
   Readings: the listing lists source files, or source rows. Followed: source rows, one record each with its bound
