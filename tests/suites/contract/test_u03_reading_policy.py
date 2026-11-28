@@ -7,6 +7,14 @@ Such a record has no labels, top label, confidence or frames; it carries the wit
 ``unaccepted_model_output``. Every record names the policy, ``null`` when the model
 declares none. The stand-ins score every clip with ``known_scores()``, whose highest
 score, 8/36, is above the low floor and below the high one.
+
+At the floor's boundary (ADR 0001, decision rule 7: ``low_confidence`` only strictly below
+it): a stand-in whose declared floor is the very confidence it emits gives ``ok``; one whose
+floor is the next float above that confidence gives ``low_confidence``. The floor is taken
+from the model's own output and checked bit for bit after the file is written and read back.
+A hint is a member only as exactly ``en``, ``es`` or ``pt`` (D8): a different case or
+surrounding space is a usage error, never a reading or ``language_unproven``, and a manifest
+set naming such a code is refused.
 """
 
 from __future__ import annotations
@@ -14,14 +22,27 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
-from tests.suites.contract._safe_model import LABELS, known_scores, write_safe_model
+from tests.suites.contract._safe_model import (
+    LABELS,
+    known_scores,
+    read_safe_model,
+    write_safe_model,
+)
 from tests.suites.contract._support import SCHEMA_V2, samples_of, schema_errors
 from tests.suites.contract.conftest import Models
 
-from ser.api import AnalysisConfig, LanguageHint, UtteranceAnalyzer, UtteranceRecord
+from ser.api import (
+    AnalysisConfig,
+    AnalysisError,
+    AnalysisUsageError,
+    LanguageHint,
+    UtteranceAnalyzer,
+    UtteranceRecord,
+)
 
 SUM_TOLERANCE = 1e-6
 SCORE_TOLERANCE = 1e-6
@@ -204,3 +225,85 @@ def test_a_model_that_declares_no_policy_gives_a_reading_under_every_hint(
         assert schema_errors(record) == []
         assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, None)
         _assert_reading(record)
+
+
+INLINE = AnalysisConfig(isolation="inline")
+
+
+@pytest.fixture(scope="module")
+def boundary(
+    models: Models, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[float, dict[str, UtteranceAnalyzer]]]:
+    """The confidence the ``known`` stand-in emits on the test clip, and analysers of the
+    same weights whose floor is that confidence (``at``) and the next float above it
+    (``above``)."""
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=models.known.path, config=INLINE
+    ) as plain:
+        emitted = _analyse(plain, "en")["confidence"]
+    assert isinstance(emitted, float)
+    directory = tmp_path_factory.mktemp("boundary-models")
+    analyzers: dict[str, UtteranceAnalyzer] = {}
+    try:
+        for name, floor in (("at", emitted), ("above", math.nextafter(emitted, math.inf))):
+            model = write_safe_model(directory / f"{name}.ser", known=True, confidence_floor=floor)
+            manifest, _ = read_safe_model(model.path.read_bytes())
+            stored = manifest["confidence_floor"]
+            assert isinstance(stored, float) and stored.hex() == floor.hex()
+            inspected = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+            assert inspected.confidence_floor is not None
+            assert inspected.confidence_floor.hex() == floor.hex()
+            analyzers[name] = UtteranceAnalyzer.load(
+                profile="fast", model_path=model.path, config=INLINE
+            )
+        yield emitted, analyzers
+    finally:
+        for analyzer in analyzers.values():
+            analyzer.close()
+
+
+def test_a_confidence_equal_to_the_floor_gives_ok(
+    boundary: tuple[float, dict[str, UtteranceAnalyzer]],
+) -> None:
+    emitted, analyzers = boundary
+    record = _analyse(analyzers["at"], "en")
+    assert schema_errors(record) == []
+    confidence, floor = record["confidence"], record["confidence_floor"]
+    assert confidence is not None and floor is not None
+    assert confidence.hex() == emitted.hex() == floor.hex()
+    _assert_reading(record)
+
+
+def test_a_confidence_one_float_below_the_floor_gives_low_confidence(
+    boundary: tuple[float, dict[str, UtteranceAnalyzer]],
+) -> None:
+    emitted, analyzers = boundary
+    record = _analyse(analyzers["above"], "en")
+    assert schema_errors(record) == []
+    assert record["status"] == "low_confidence"
+    assert record["confidence_floor"] == math.nextafter(emitted, math.inf)
+    withheld = record.get("unaccepted_model_output")
+    assert withheld is not None and withheld["confidence"].hex() == emitted.hex()
+    assert (record["labels"], record["top_label"], record["confidence"]) == (None, None, None)
+
+
+@pytest.mark.parametrize("hint", ["EN", "En", " en", "en ", "es\n", "PT"])
+def test_a_hint_that_differs_from_a_member_by_case_or_space_is_a_usage_error(
+    policy_analyzers: dict[str, UtteranceAnalyzer], hint: str
+) -> None:
+    for name in ("proven", "passable"):
+        with pytest.raises(AnalysisUsageError):
+            policy_analyzers[name].analyze(
+                samples_of(1.0), sample_rate_hz=16_000, language=cast(LanguageHint, hint)
+            )
+
+
+@pytest.mark.parametrize("member", ["EN", " en", "en "])
+def test_a_proven_set_naming_a_code_by_another_case_or_with_space_is_refused(
+    member: str, tmp_path: Path
+) -> None:
+    model = write_safe_model(tmp_path / "set.ser", known=True, proven_languages=(member,))
+    with pytest.raises(AnalysisError):
+        UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+    with pytest.raises(AnalysisError):
+        UtteranceAnalyzer.load(profile="fast", model_path=model.path, config=INLINE)
