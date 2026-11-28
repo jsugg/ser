@@ -2,15 +2,18 @@
 
 ADR 0001 (D14, determinism): for the same input, model, SER version and thread
 configuration the record is identical apart from ``timing_ms``. Across thread
-configurations every corresponding score agrees within 1e-6 and every other field is
-identical; the top label is the same whenever the reference winner leads the
-runner-up by more than 2e-6, and inside that band each record's top label is its
-own highest score. The reference here is the one-thread worker.
+configurations every corresponding score (utterance labels, confidence, frame
+labels) differs by at most 1e-6, for every pair of configurations, and every other
+field but ``timing_ms`` and ``top_label`` is identical; the top label is the
+reference record's whenever its highest score leads the runner-up by more than
+2e-6, and at or below that margin each record's top label is its own highest score.
+The reference here is the one-thread worker.
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -50,11 +53,12 @@ def _scores(record: UtteranceRecord) -> dict[str, float]:
 
 
 def _without_scores(record: UtteranceRecord) -> dict[str, object]:
+    """Everything but ``timing_ms``, ``top_label`` and the score values; label names stay."""
     rest = without_timing(record)
     labels, frames = record["labels"], record["frames"]
     assert labels is not None and frames is not None
     rest.update(labels=sorted(labels), confidence=None, top_label=None)
-    rest["frames"] = [(f["start_s"], f["end_s"], sorted(f["labels"])) for f in frames]
+    rest["frames"] = [{**frame, "labels": sorted(frame["labels"])} for frame in frames]
     return rest
 
 
@@ -82,16 +86,16 @@ def _records_by_thread_count(served: Served, wav: Path) -> dict[int, UtteranceRe
 
 
 def _assert_agree_across_thread_counts(records: dict[int, UtteranceRecord]) -> None:
-    reference = records[1]
-    reference_scores = _scores(reference)
     for threads, record in records.items():
-        assert _without_scores(record) == _without_scores(reference), threads
-        scores = _scores(record)
-        assert scores.keys() == reference_scores.keys(), threads
-        drift = max(abs(scores[key] - reference_scores[key]) for key in scores)
-        assert drift <= SCORE_TOLERANCE, (threads, drift)
+        assert _without_scores(record) == _without_scores(records[1]), threads
         labels = record["labels"]
         assert labels is not None and record["top_label"] == _highest(labels), threads
+    for (one, first), (other, second) in itertools.combinations(records.items(), 2):
+        scores, others = _scores(first), _scores(second)
+        assert scores.keys() == others.keys(), (one, other)
+        apart = {key: abs(scores[key] - others[key]) for key in scores}
+        beyond = {key: gap for key, gap in apart.items() if not gap <= SCORE_TOLERANCE}
+        assert beyond == {}, (one, other)
 
 
 def test_the_same_file_twice_gives_the_same_record(served: Served, tmp_path: Path) -> None:

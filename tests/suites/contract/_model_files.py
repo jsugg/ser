@@ -1,63 +1,35 @@
-"""The one module of the suite that uses private SER code: it writes stand-in model files.
+"""Legacy ``fast`` pickles: the one module of the suite that uses private SER code.
 
-No public name gives the feature width a model must match, and SER documents no model
-file format yet, so the stand-ins are legacy ``fast`` pickles in SER's private
-envelope. Every import here is on main, and any import error propagates. Tests only
-receive the files; their assertions go through ``ser.api`` and the ``ser`` command.
+The legacy envelope is SER's private pickle format and has no public writer, so the
+unit suite's writer builds it. The suite needs legacy files for what only they show:
+the refusal without the baseline opt-in, a baseline's identity, conversion by
+``ser models convert``, a classifier whose scoring blocks (executable code cannot be
+data-only), and the legacy branch of loading, scoring and memory. Every other model
+the suite uses is written by ``_safe_model.py`` without SER.
 
-Once a documented model file format is on main, this module writes the fixture from
-the documented bytes instead and no longer imports SER at all.
+Only the ``models`` fixture imports this module, inside the fixture; the private
+import happens inside the function, so nothing that unpickles a model imports it.
 """
 
 from __future__ import annotations
 
-import sys
-import threading
+from collections.abc import Sequence
 from pathlib import Path
 
-import numpy as np
-from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
-from tests.suites.contract._audio import CANONICAL_RATE_HZ, tone
-from tests.suites.contract._support import SCORING_AUDIT_EVENT
-from tests.suites.unit.analysis._stand_ins import write_model
-
-from ser._internal.features.feature_extractor import extract_feature_from_signal
-from ser.api import AppConfig
-
-_BLOCK_S = 60.0
+from tests.suites.contract._safe_model import LIGHT_FEATURES, dimension
 
 
-_FEATURE_SIZES: dict[object, int] = {}
+def write_legacy_model(
+    path: Path,
+    *,
+    features: Sequence[str] = LIGHT_FEATURES,
+    seed: int = 0,
+    classifier_type: type[MLPClassifier] = MLPClassifier,
+) -> Path:
+    """A legacy envelope like ``ser --train`` writes, for the given feature groups."""
+    from tests.suites.unit.analysis._stand_ins import write_model
 
-
-def _feature_size(settings: AppConfig | None) -> int:
-    key = None if settings is None else settings.feature_flags
-    if key not in _FEATURE_SIZES:
-        signal = tone(3.0)
-        features = extract_feature_from_signal(signal, CANONICAL_RATE_HZ, settings=settings)
-        _FEATURE_SIZES[key] = int(features.shape[0])
-    return _FEATURE_SIZES[key]
-
-
-def write_stand_in_model(path: Path, *, seed: int = 0, settings: AppConfig | None = None) -> Path:
-    """A tiny legacy ``fast`` model for the handcrafted features of ``settings``."""
-    return write_model(path, feature_size=_feature_size(settings), seed=seed)
-
-
-class BlockingClassifier(MLPClassifier):
-    """Scores one window normally (the worker's warm-up); for more, raises the audit
-    event ``SCORING_AUDIT_EVENT`` and then blocks for a minute."""
-
-    def predict_proba(self, X: NDArray[np.float64]) -> NDArray[np.float64]:
-        if len(X) > 1:
-            sys.audit(SCORING_AUDIT_EVENT)
-            threading.Event().wait(_BLOCK_S)
-        return np.asarray(super().predict_proba(X), dtype=np.float64)
-
-
-def write_blocking_model(path: Path, *, settings: AppConfig) -> Path:
-    """A stand-in whose scoring of any clip longer than one window never ends in time."""
     return write_model(
-        path, feature_size=_feature_size(settings), classifier_type=BlockingClassifier
+        path, feature_size=dimension(features), seed=seed, classifier_type=classifier_type
     )

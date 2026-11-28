@@ -1,6 +1,7 @@
 """U2: a 16 kHz mono WAV path and an in-memory array are both accepted; 8, 16, 44.1
 and 48 kHz versions of the same clip give the same top label and probabilities
-within 0.05. Other channel counts are converted inside SER too (plan section 2.2)."""
+within 0.05. Other channel counts are converted inside SER too (plan section 2.2).
+At every rate the record gives the source's duration and frames that cover it."""
 
 from __future__ import annotations
 
@@ -10,12 +11,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 from tests.suites.contract._audio import write_wav
-from tests.suites.contract._support import samples_of, without_timing
+from tests.suites.contract._support import (
+    expected_frames,
+    frame_spans,
+    samples_of,
+    without_timing,
+)
 from tests.suites.contract.conftest import Served
 
 from ser.api import UtteranceRecord
 
 PROBABILITY_TOLERANCE = 0.05
+CLIP_S = 2.0
 
 
 def _highest(labels: Mapping[str, float]) -> str:
@@ -50,14 +57,15 @@ def test_every_rate_gives_the_same_top_label_and_scores(
     served: Served, tmp_path: Path, source: str
 ) -> None:
     def analyze(rate: int) -> UtteranceRecord:
-        samples = samples_of(2.0, sample_rate_hz=rate)
+        samples = samples_of(CLIP_S, sample_rate_hz=rate)
         if source == "array":
             record = served.analyzer.analyze(samples, sample_rate_hz=rate)
         else:
             path = write_wav(tmp_path / f"clip-{rate}.wav", samples, sample_rate_hz=rate)
             record = served.analyzer.analyze(path)
         assert record["status"] == "ok", rate
-        assert record["audio"]["input_sample_rate_hz"] == rate
+        assert record["audio"] == {"duration_s": CLIP_S, "input_sample_rate_hz": rate}
+        assert frame_spans(record) == expected_frames(CLIP_S), rate
         return record
 
     reference = analyze(16_000)

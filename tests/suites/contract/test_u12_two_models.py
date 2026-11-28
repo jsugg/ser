@@ -1,4 +1,9 @@
-"""U12: two analyses of the same turn by different models coexist and both parse."""
+"""U12: two analyses of the same turn by different models coexist and both parse.
+
+Each record must come from its own model: on the same clip the two stand-ins' scores
+differ, and an in-process analyser of the primary model scores like its worker.
+Checked for data-only models and for legacy pickles.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,16 @@ from tests.suites.contract._audio import noise, write_wav
 from tests.suites.contract._support import schema_errors, sha256_of
 from tests.suites.contract.conftest import Models, Served
 
-from ser.api import UtteranceAnalyzer
+from ser.api import UtteranceAnalyzer, UtteranceRecord
+
+SCORE_TOLERANCE = 1e-6
+DISTINCT_BY = 1e-3
+
+
+def _largest_gap(first: UtteranceRecord, second: UtteranceRecord) -> float:
+    labels, others = first["labels"], second["labels"]
+    assert labels is not None and others is not None and labels.keys() == others.keys()
+    return max(abs(labels[key] - others[key]) for key in labels)
 
 
 def test_records_of_two_models_on_one_turn_coexist_and_both_parse(
@@ -21,6 +35,7 @@ def test_records_of_two_models_on_one_turn_coexist_and_both_parse(
     wav = write_wav(tmp_path / "turn.wav", noise(2.0, seed=7))
     first = served.analyzer.analyze(wav)
     second = inline_analyzers[1].analyze(wav)
+    inline_first = inline_analyzers[0].analyze(wav)
     store = tmp_path / "store.jsonl"
     store.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n", encoding="utf-8")
 
@@ -28,9 +43,27 @@ def test_records_of_two_models_on_one_turn_coexist_and_both_parse(
 
     assert parsed == [first, second]
     assert [schema_errors(record) for record in parsed] == [[], []]
-    assert [record["status"] for record in parsed] == ["ok", "ok"]
+    assert [record["status"] for record in (first, second, inline_first)] == ["ok"] * 3
     assert [record["model_sha256"] for record in parsed] == [
-        sha256_of(models.primary),
-        sha256_of(models.other),
+        models.primary.sha256,
+        models.other.sha256,
     ]
     assert len({(record["model_id"], record["model_sha256"]) for record in parsed}) == 2
+    assert _largest_gap(inline_first, first) <= SCORE_TOLERANCE
+    assert _largest_gap(second, first) > DISTINCT_BY
+
+
+def test_two_legacy_baselines_score_a_turn_each_with_its_own_model(
+    legacy_inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer],
+    models: Models,
+    tmp_path: Path,
+) -> None:
+    wav = write_wav(tmp_path / "turn.wav", noise(2.0, seed=7))
+    first, second = (analyzer.analyze(wav) for analyzer in legacy_inline_analyzers)
+
+    assert [record["status"] for record in (first, second)] == ["ok", "ok"]
+    assert [record["model_sha256"] for record in (first, second)] == [
+        sha256_of(models.legacy),
+        sha256_of(models.legacy_other),
+    ]
+    assert _largest_gap(second, first) > DISTINCT_BY

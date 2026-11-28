@@ -1,28 +1,32 @@
 """Shared helpers for the contract suite.
 
-The tests exercise SER only through ``ser.api`` and the ``ser`` command; stand-in
-model files come from ``_model_files.py``, the one module that uses private code.
+The tests exercise SER only through ``ser.api`` and the ``ser`` command. Data-only
+model files come from ``_safe_model.py``, which uses no SER code; legacy pickles
+come from ``_model_files.py``, the one module that uses private code.
 
-The shared analysers use the handcrafted features without tonnetz, passed through
-the public ``settings`` argument: tonnetz alone costs about half a second per call
-here, which the 100-call U6 check cannot afford.
+The shared stand-ins use the handcrafted features without tonnetz: tonnetz alone
+costs about half a second per call here, which the 100-call U6 check cannot afford.
+A data-only file names its feature groups; a legacy pickle gets them from the
+public ``settings`` argument.
 
 Worker processes are observed from outside: while an analyser spawns its worker,
 the worker's stdout and stderr are pointed at a tap file, its working directory and
-``TMPDIR`` at read-only directories, and ``_probe/sitecustomize.py`` onto its
-``PYTHONPATH``. A restarted worker is spawned without these.
+``TMPDIR`` at read-only directories, its user cache directory at a fresh one, and
+``_probe/sitecustomize.py`` onto its ``PYTHONPATH``. A restarted worker is spawned
+without these.
 """
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import hashlib
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -34,8 +38,8 @@ from typing import Final
 import numpy as np
 import psutil
 from numpy.typing import NDArray
-from sklearn.neural_network import MLPClassifier
 from tests.suites.contract._audio import CANONICAL_RATE_HZ, tone, write_wav
+from tests.suites.contract._blocking import BlockingClassifier
 from tests.suites.unit.analysis._json_schema_subset import validate
 
 from ser.api import (
@@ -43,6 +47,7 @@ from ser.api import (
     AppConfig,
     FeatureFlags,
     UtteranceAnalyzer,
+    UtteranceRecord,
     reload_settings,
     utterance_record_json_schema,
 )
@@ -52,8 +57,8 @@ MARKER = "ctr-marker-5e1d9a"
 MODEL_MARKER = "ctr-model-marker-0b77c4"
 PROBE_DIR = Path(__file__).with_name("_probe")
 SPAWN_WAIT_S = 30.0
-SCORING_AUDIT_EVENT = "ser.contract.scoring"
-COUNTED_CLASS = f"{MLPClassifier.__module__}:{MLPClassifier.__qualname__}"
+COUNTED_CLASS = f"{BlockingClassifier.__module__}:{BlockingClassifier.__qualname__}"
+FRAME_S, STRIDE_S = 3.0, 1.0
 
 
 def sha256_of(path: Path) -> str:
@@ -72,6 +77,22 @@ def schema_errors(record: Mapping[str, object]) -> list[str]:
 
 def without_timing(record: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in record.items() if key != "timing_ms"}
+
+
+def expected_frames(duration_s: float) -> list[tuple[float, float]]:
+    """The ``fast`` windows (ADR 0001, ADR 0004): 3 s long, 1 s apart, the last one
+    ending at the source duration, which they cover without a gap."""
+    spans: list[tuple[float, float]] = []
+    while not spans or spans[-1][1] != duration_s:
+        start = len(spans) * STRIDE_S
+        spans.append((start, min(start + FRAME_S, duration_s)))
+    return spans
+
+
+def frame_spans(record: UtteranceRecord) -> list[tuple[float, float]]:
+    frames = record["frames"]
+    assert frames is not None
+    return [(frame["start_s"], frame["end_s"]) for frame in frames]
 
 
 def light_settings() -> AppConfig:
@@ -108,10 +129,12 @@ def can_read(path: Path) -> bool:
 
 @dataclass(frozen=True)
 class WorkerWatch:
-    """Files a spawned worker writes to: its stdout and stderr, and the probe log."""
+    """Files a spawned worker writes to: its stdout and stderr, and the probe log; and
+    the user cache directory it is given."""
 
     tap: Path
     probe: Path
+    cache_home: Path
 
     def mark(self) -> tuple[int, int]:
         return self.tap.stat().st_size, self.probe.stat().st_size
@@ -129,9 +152,50 @@ def _tail(path: Path, offset: int) -> str:
 
 def probe_lines(probe_text: str, kind: str, pid: int | None = None) -> list[str]:
     """Probe lines of one kind (``LOG``, ``VIOLATION``, ``READ``, ``FIND_CLASS``,
-    ``AUDIT``), optionally of one worker; each line is ``KIND PID ...``."""
+    ``DECODE``, ``AUDIT``), optionally of one process; each line is ``KIND PID ...``."""
     prefix = f"{kind} " if pid is None else f"{kind} {pid} "
     return [line for line in probe_text.splitlines() if line.startswith(prefix)]
+
+
+@dataclass(frozen=True)
+class Write:
+    """One ``VIOLATION`` line: when, what, and the paths involved."""
+
+    ns: int
+    event: str
+    paths: tuple[str, ...]
+
+
+def writes(probe_text: str, pid: int, *, kind: str = "VIOLATION") -> list[Write]:
+    found: list[Write] = []
+    for line in probe_lines(probe_text, kind, pid):
+        _, _, ns, event, target = line.split(" ", 4)
+        value = None if target == "-" else ast.literal_eval(target)
+        values = value if isinstance(value, tuple) else (value,)
+        paths = tuple(os.fsdecode(v) for v in values if isinstance(v, (str, bytes)))
+        found.append(Write(int(ns), event, paths))
+    return found
+
+
+def is_compile_cache_path(path: str, cache_home: Path) -> bool:
+    """Whether ``path`` lies in a compile cache location of SER's numerical dependencies.
+
+    Those are the ``__pycache__`` directories of installed packages other than SER,
+    and the compiler's directory in the user cache, ``$XDG_CACHE_HOME/numba`` (or
+    ``NUMBA_CACHE_DIR`` when set).
+    """
+    target = Path(os.path.abspath(path))
+    roots = [cache_home / "numba"]
+    if os.environ.get("NUMBA_CACHE_DIR"):
+        roots.append(Path(os.environ["NUMBA_CACHE_DIR"]))
+    if any(target.is_relative_to(root) for root in roots):
+        return True
+    for name in ("purelib", "platlib"):
+        site = Path(sysconfig.get_paths()[name])
+        if target.is_relative_to(site):
+            parts = target.relative_to(site).parts
+            return len(parts) > 1 and parts[0] != "ser" and "__pycache__" in parts[1:]
+    return False
 
 
 def worker_pids() -> set[int]:
@@ -170,16 +234,31 @@ class PendingLoad:
     result: list[UtteranceAnalyzer]
     errors: list[BaseException]
     worker_pid: int
+    ready_ns: int = 0
 
 
 @contextmanager
-def observed_spawns(watch: WorkerWatch, quiet_dir: Path) -> Iterator[None]:
+def observed_spawns(
+    watch: WorkerWatch, quiet_dir: Path, *, payload_sha256: str = "", deny_writes: bool = False
+) -> Iterator[None]:
     """Points fds 1 and 2, the environment and the working directory at the observers.
 
     Only spawns made inside this block inherit them; everything is restored on exit.
+    The probe counts deserialisations of ``COUNTED_CLASS`` and of the payload
+    ``payload_sha256``; with ``deny_writes`` it refuses every file write.
     """
-    names = ("PYTHONPATH", "SER_CONTRACT_PROBE_LOG", "SER_CONTRACT_COUNT_CLASS", "TMPDIR")
-    saved_env = {name: os.environ.get(name) for name in names}
+    probe_env = {
+        "PYTHONPATH": os.pathsep.join(
+            [str(PROBE_DIR), *filter(None, [os.environ.get("PYTHONPATH")])]
+        ),
+        "SER_CONTRACT_PROBE_LOG": str(watch.probe),
+        "SER_CONTRACT_COUNT_CLASS": COUNTED_CLASS,
+        "SER_CONTRACT_COUNT_PAYLOAD": payload_sha256,
+        "SER_CONTRACT_DENY_WRITES": "1" if deny_writes else "",
+        "TMPDIR": str(quiet_dir),
+        "XDG_CACHE_HOME": str(watch.cache_home),
+    }
+    saved_env = {name: os.environ.get(name) for name in probe_env}
     saved_cwd = os.getcwd()
     sys.stdout.flush()
     sys.stderr.flush()
@@ -188,11 +267,7 @@ def observed_spawns(watch: WorkerWatch, quiet_dir: Path) -> Iterator[None]:
     try:
         os.dup2(tap_fd, 1)
         os.dup2(tap_fd, 2)
-        python_path = [str(PROBE_DIR), *filter(None, [saved_env["PYTHONPATH"]])]
-        os.environ["PYTHONPATH"] = os.pathsep.join(python_path)
-        os.environ["SER_CONTRACT_PROBE_LOG"] = str(watch.probe)
-        os.environ["SER_CONTRACT_COUNT_CLASS"] = COUNTED_CLASS
-        os.environ["TMPDIR"] = str(quiet_dir)
+        os.environ.update(probe_env)
         os.chdir(quiet_dir)
         yield
     finally:
@@ -209,23 +284,31 @@ def observed_spawns(watch: WorkerWatch, quiet_dir: Path) -> Iterator[None]:
 
 
 def start_load(
-    model_path: Path, config: AnalysisConfig, settings: AppConfig | None = None
+    model_path: Path,
+    config: AnalysisConfig,
+    settings: AppConfig | None = None,
+    *,
+    legacy: bool = False,
 ) -> PendingLoad:
-    """Starts ``UtteranceAnalyzer.load`` in a thread; returns once its worker exists."""
+    """Starts ``UtteranceAnalyzer.load`` in a thread; returns once its worker exists, or
+    once ``load`` ended without one (``finish_load`` then raises its error).
+
+    ``ready_ns`` is ``time.monotonic_ns()`` as soon as ``load`` returned.
+    """
     before = worker_pids()
     pending = PendingLoad(threading.Thread(target=lambda: None), [], [], 0)
 
     def run() -> None:
         try:
-            pending.result.append(
-                UtteranceAnalyzer.load(
-                    profile="fast",
-                    model_path=model_path,
-                    allow_legacy_baseline=True,
-                    config=config,
-                    settings=settings,
-                )
+            analyzer = UtteranceAnalyzer.load(
+                profile="fast",
+                model_path=model_path,
+                allow_legacy_baseline=legacy,
+                config=config,
+                settings=settings,
             )
+            pending.ready_ns = time.monotonic_ns()
+            pending.result.append(analyzer)
         except BaseException as error:
             pending.errors.append(error)
 
@@ -239,7 +322,7 @@ def start_load(
             return pending
         time.sleep(0.01)
     if not pending.thread.is_alive():
-        finish_load(pending)
+        return pending
     raise AssertionError("the analysis worker was not spawned")
 
 
@@ -250,6 +333,42 @@ def finish_load(pending: PendingLoad) -> UtteranceAnalyzer:
     if pending.errors:
         raise pending.errors[0]
     return pending.result[0]
+
+
+class CallerDeserialisations:
+    """Counts, in this process, unpickler resolutions of ``COUNTED_CLASS`` and
+    ``json.loads`` calls on one weights payload, while active.
+
+    Audit hooks cannot be removed, so ``close`` leaves the hook idle and puts the
+    original ``json.loads`` back.
+    """
+
+    def __init__(self, payload_sha256: str) -> None:
+        self.classes = 0
+        self.payloads = 0
+        self._active = True
+        self._loads = json.loads
+        loads = self._loads
+
+        def counting_loads(
+            text: str | bytes | bytearray, *args: object, **kwargs: object
+        ) -> object:
+            data = text.encode() if isinstance(text, str) else bytes(text)
+            if self._active and hashlib.sha256(data).hexdigest() == payload_sha256:
+                self.payloads += 1
+            return loads(text, *args, **kwargs)  # type: ignore[arg-type]
+
+        def hook(event: str, args: tuple[object, ...]) -> None:
+            if self._active and event == "pickle.find_class":
+                if f"{args[0]}:{args[1]}" == COUNTED_CLASS:
+                    self.classes += 1
+
+        sys.addaudithook(hook)
+        json.loads = counting_loads  # type: ignore[assignment]
+
+    def close(self) -> None:
+        self._active = False
+        json.loads = self._loads
 
 
 def call_bounded[T](
@@ -306,11 +425,18 @@ def ser_command(*args: str) -> list[str]:
 
 def clean_environment() -> dict[str, str]:
     """This process's environment without anything that would load the probe."""
-    env = dict(os.environ)
-    env.pop("SER_CONTRACT_PROBE_LOG", None)
-    env.pop("SER_CONTRACT_COUNT_CLASS", None)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SER_CONTRACT_")}
     if str(PROBE_DIR) in env.get("PYTHONPATH", ""):
         env.pop("PYTHONPATH")
+    return env
+
+
+def probe_environment(probe: Path) -> dict[str, str]:
+    """``clean_environment`` plus the probe, for the ``ser`` command and the worker it
+    spawns; both append to ``probe``."""
+    env = clean_environment()
+    env["PYTHONPATH"] = os.pathsep.join([str(PROBE_DIR), *filter(None, [env.get("PYTHONPATH")])])
+    env["SER_CONTRACT_PROBE_LOG"] = str(probe)
     return env
 
 
@@ -335,35 +461,21 @@ def _help_text(*args: str) -> str:
     return result.stdout
 
 
-class CliProbe:
-    """Decides whether ``ser`` subcommands exist; each help text is read once.
+def require_subcommand(command: str, prerequisite: str) -> None:
+    """Raises ``NotOnMain`` only when ``ser COMMAND`` does not exist at all.
 
-    On main an unknown subcommand falls through to the top-level parser and prints
-    the root help. A subcommand is missing only when the root help is recognised and
-    its own help is exactly that text. A crash, or help that is neither the root help
-    nor names the options a test needs, fails the test.
+    It does not exist when the recognised root help neither lists ``ser COMMAND`` nor
+    gives it its own help: on main an unknown subcommand falls through to the root
+    parser and prints the root help. A command the root help lists whose own help is
+    the root help is a broken dispatch, and fails.
     """
-
-    def __init__(self) -> None:
-        self._texts: dict[tuple[str, ...], str] = {}
-
-    def _text(self, *args: str) -> str:
-        if args not in self._texts:
-            self._texts[args] = _help_text(*args)
-        return self._texts[args]
-
-    def require(self, words: tuple[str, ...], options: tuple[str, ...], prerequisite: str) -> None:
-        root = self._text()
-        assert root.startswith("usage:") and ROOT_HELP_TITLE in root, "unrecognised `ser --help`"
-        own = self._text(*words)
-        if own == root:
-            raise NotOnMain(f"`ser {' '.join(words)}` is not available: {prerequisite}")
-        missing = [
-            option
-            for option in options
-            if not re.search(rf"(?<![\w-]){re.escape(option)}(?![\w-])", own)
-        ]
-        assert not missing, f"`ser {' '.join(words)} --help` does not name {missing}"
+    root = _help_text()
+    assert root.startswith("usage:") and ROOT_HELP_TITLE in root, "unrecognised `ser --help`"
+    listed = f"ser {command} " in root
+    own = _help_text(command)
+    if own == root:
+        assert not listed, f"`ser {command}` is listed but its help is the root help"
+        raise NotOnMain(f"`ser {command}` is not available: {prerequisite}")
 
 
 def write_manifest(path: Path, rows: Sequence[Mapping[str, str]]) -> Path:

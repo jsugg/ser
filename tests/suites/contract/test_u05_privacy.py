@@ -105,13 +105,11 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
             lambda: UtteranceAnalyzer.load(
                 profile="fast", model_path=corrupt_model, allow_legacy_baseline=True
             ),
-            lambda: UtteranceAnalyzer.inspect_model(profile="fast", model_path=models.primary),
+            lambda: UtteranceAnalyzer.inspect_model(profile="fast", model_path=models.legacy),
             lambda: UtteranceAnalyzer.load(
                 profile="fast",
-                model_path=models.other,
-                expected_sha256=models.primary_sha256,
-                allow_legacy_baseline=True,
-                settings=models.settings,
+                model_path=models.other.path,
+                expected_sha256=models.primary.sha256,
             ),
         ):
             with pytest.raises(AnalysisError) as raised:

@@ -3,16 +3,23 @@
 Loading an analyser spawns a worker that imports the feature stack, which costs
 seconds; the suite therefore shares its worker analysers:
 
-- ``served.analyzer``: default configuration (two threads), its model file deleted
-  after load, observed by the probe;
+- ``served.analyzer``: the primary data-only model in the default configuration (two
+  threads), its model file deleted after load, observed by the probe from before
+  ``load``;
 - ``served.background(name)``: the others, spawned after the first analyser's cold
   start is measured, loading while other tests run:
+  - ``blocking-read``: observed, a legacy pickle of every feature group with a
+    one-second deadline, for the read that blocks; also the legacy branch of U8;
+  - ``blocked-scoring``: observed, the legacy pickle whose scoring blocks
+    (``_blocking.BlockingClassifier``) with a deadline of half a second per second
+    of audio; also the legacy branch of U6;
+  - ``default-features``: observed, a data-only model of every feature group, for U8;
+  - ``no-writable-cache``: observed with every file write refused, for U5;
   - ``one-thread``, ``four-threads`` and ``two-threads``: the primary model at
-    ``max_threads`` 1, 4 and 2, for U4;
-  - ``blocking-read`` and ``blocked-scoring``: observed, with a one-second deadline,
-    one per deadline overrun, because a timeout evicts the worker and a call made
-    while it restarts never reaches a worker. ``blocked-scoring`` serves a model
-    whose scoring blocks (``_model_files.BlockingClassifier``).
+    ``max_threads`` 1, 4 and 2, for U4.
+
+A timeout evicts its worker and a call made while it restarts never reaches a
+worker, so each deadline overrun has its own analyser.
 """
 
 from __future__ import annotations
@@ -21,25 +28,26 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from tests.suites.contract._audio import tone
+from tests.suites.contract._safe_model import ALL_FEATURES, SafeModel, write_safe_model
 from tests.suites.contract._support import (
     MODEL_MARKER,
     SPAWN_WAIT_S,
-    CliProbe,
+    CallerDeserialisations,
     PendingLoad,
     WorkerWatch,
     finish_load,
     kill_workers,
     light_settings,
     observed_spawns,
+    probe_lines,
     read_only_directory,
-    sha256_of,
     start_load,
     worker_pids,
 )
@@ -48,6 +56,15 @@ from ser.api import AnalysisConfig, AppConfig, UtteranceAnalyzer, UtteranceRecor
 
 _CONTRACT_DIR = Path(__file__).parent
 DEADLINE_CONFIG = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.001)
+SCORING_CONFIG = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.5)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--release-gate",
+        action="store_true",
+        help="report a skipped release_pending test as a failure (make test-release-gate)",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -56,16 +73,34 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(pytest.mark.contract)
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report: pytest.TestReport = yield
+    if (
+        report.skipped
+        and item.get_closest_marker("release_pending") is not None
+        and item.config.getoption("--release-gate", default=False)
+    ):
+        reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"release gate: {str(reason).removeprefix('Skipped: ')}"
+    return report
+
+
 @dataclass(frozen=True)
 class Models:
-    """``primary``, ``other`` and ``blocking`` are for ``settings``; ``default_features``
-    is for the default settings."""
+    """Data-only models from ``_safe_model.py`` and legacy pickles from
+    ``_model_files.py``; ``settings`` gives the light legacy pickles their features."""
 
-    primary: Path
-    primary_sha256: str
-    other: Path
+    primary: SafeModel
+    other: SafeModel
+    default_features: SafeModel
+    legacy: Path
+    legacy_other: Path
+    legacy_default: Path
     blocking: Path
-    default_features: Path
     model_dir: Path
     settings: AppConfig
 
@@ -74,9 +109,13 @@ class Models:
 class Served:
     analyzer: UtteranceAnalyzer
     worker_pid: int
+    ready_ns: int
     watch: WorkerWatch
     cold_start_s: float
     first_record: UtteranceRecord
+    caller: CallerDeserialisations
+    caller_payloads_at_load: int
+    worker_payloads_at_ready: int
     _pending: dict[str, PendingLoad]
 
     def background(self, name: str) -> tuple[UtteranceAnalyzer, int]:
@@ -84,59 +123,96 @@ class Served:
         pending = self._pending[name]
         return finish_load(pending), pending.worker_pid
 
+    def load_of(self, name: str) -> PendingLoad:
+        self._pending[name].thread.join(SPAWN_WAIT_S)
+        return self._pending[name]
+
 
 @pytest.fixture(scope="package")
 def models(tmp_path_factory: pytest.TempPathFactory) -> Models:
-    from tests.suites.contract._model_files import write_blocking_model, write_stand_in_model
+    from tests.suites.contract._blocking import BlockingClassifier
+    from tests.suites.contract._model_files import write_legacy_model
 
     model_dir = tmp_path_factory.mktemp(MODEL_MARKER)
-    settings = light_settings()
-    primary = write_stand_in_model(model_dir / f"{MODEL_MARKER}.pkl", settings=settings)
-    other = write_stand_in_model(model_dir / f"{MODEL_MARKER}-other.pkl", seed=1, settings=settings)
-    blocking = write_blocking_model(model_dir / f"{MODEL_MARKER}-blocking.pkl", settings=settings)
-    default_features = write_stand_in_model(model_dir / f"{MODEL_MARKER}-default.pkl")
     return Models(
-        primary, sha256_of(primary), other, blocking, default_features, model_dir, settings
+        primary=write_safe_model(model_dir / f"{MODEL_MARKER}.ser"),
+        other=write_safe_model(model_dir / f"{MODEL_MARKER}-other.ser", seed=1),
+        default_features=write_safe_model(
+            model_dir / f"{MODEL_MARKER}-default.ser", features=ALL_FEATURES
+        ),
+        legacy=write_legacy_model(model_dir / f"{MODEL_MARKER}.pkl"),
+        legacy_other=write_legacy_model(model_dir / f"{MODEL_MARKER}-other.pkl", seed=1),
+        legacy_default=write_legacy_model(
+            model_dir / f"{MODEL_MARKER}-default.pkl", features=ALL_FEATURES
+        ),
+        blocking=write_legacy_model(
+            model_dir / f"{MODEL_MARKER}-blocking.pkl", classifier_type=BlockingClassifier
+        ),
+        model_dir=model_dir,
+        settings=light_settings(),
     )
-
-
-@pytest.fixture(scope="package")
-def cli() -> CliProbe:
-    return CliProbe()
 
 
 @pytest.fixture(scope="package")
 def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
     base = tmp_path_factory.mktemp("served")
-    watch = WorkerWatch(base / "worker-output.txt", base / "worker-probe.txt")
+    cache_home = base / "cache"
+    cache_home.mkdir()
+    watch = WorkerWatch(base / "worker-output.txt", base / "worker-probe.txt", cache_home)
     watch.tap.touch()
     watch.probe.touch()
     quiet_dir = read_only_directory(base / "quiet")
-    copy = shutil.copyfile(models.primary, models.model_dir / "served.pkl")
+    copy = shutil.copyfile(models.primary.path, models.model_dir / "served.ser")
     workers_before = worker_pids()
     background: dict[str, PendingLoad] = {}
     analyzers: list[UtteranceAnalyzer] = []
     with ExitStack() as stack:
         stack.callback(quiet_dir.chmod, 0o755)
         stack.callback(_close_all, analyzers, background, workers_before)
+        caller = CallerDeserialisations(models.primary.payload_sha256)
+        stack.callback(caller.close)
         started = time.monotonic()
-        with observed_spawns(watch, quiet_dir):
-            pending = start_load(copy, AnalysisConfig(), models.settings)
+        with observed_spawns(watch, quiet_dir, payload_sha256=models.primary.payload_sha256):
+            pending = start_load(copy, AnalysisConfig())
         analyzer = finish_load(pending)
         analyzers.append(analyzer)
+        caller_payloads_at_load = caller.payloads
+        worker_payloads_at_ready = len(
+            probe_lines(watch.probe.read_text(), "DECODE", pending.worker_pid)
+        )
         first_record = analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
         cold_start_s = time.monotonic() - started
         os.remove(copy)
-        for name, model in (
-            ("blocking-read", models.primary),
-            ("blocked-scoring", models.blocking),
+        for name, model, config, settings, legacy, deny in (
+            ("blocking-read", models.legacy_default, DEADLINE_CONFIG, None, True, False),
+            ("blocked-scoring", models.blocking, SCORING_CONFIG, models.settings, True, False),
+            (
+                "default-features",
+                models.default_features.path,
+                AnalysisConfig(),
+                None,
+                False,
+                False,
+            ),
+            ("no-writable-cache", models.primary.path, AnalysisConfig(), None, False, True),
         ):
-            with observed_spawns(watch, quiet_dir):
-                background[name] = start_load(model, DEADLINE_CONFIG, models.settings)
+            with observed_spawns(watch, quiet_dir, deny_writes=deny):
+                background[name] = start_load(model, config, settings, legacy=legacy)
         for name, threads in (("one-thread", 1), ("four-threads", 4), ("two-threads", 2)):
             config = AnalysisConfig(max_threads=threads)
-            background[name] = start_load(models.primary, config, models.settings)
-        yield Served(analyzer, pending.worker_pid, watch, cold_start_s, first_record, background)
+            background[name] = start_load(models.primary.path, config)
+        yield Served(
+            analyzer,
+            pending.worker_pid,
+            pending.ready_ns,
+            watch,
+            cold_start_s,
+            first_record,
+            caller,
+            caller_payloads_at_load,
+            worker_payloads_at_ready,
+            background,
+        )
 
 
 def _close_all(
@@ -161,22 +237,37 @@ def _close_all(
 
 @pytest.fixture(scope="package")
 def inline_analyzers(models: Models) -> Iterator[tuple[UtteranceAnalyzer, UtteranceAnalyzer]]:
-    """In-process analysers of the primary and the other model."""
+    """In-process analysers of the primary and the other data-only model."""
     inline = AnalysisConfig(isolation="inline")
     with (
         UtteranceAnalyzer.load(
-            profile="fast",
-            model_path=models.primary,
-            allow_legacy_baseline=True,
-            config=inline,
-            settings=models.settings,
+            profile="fast", model_path=models.primary.path, config=inline
         ) as primary,
         UtteranceAnalyzer.load(
-            profile="fast",
-            model_path=models.other,
-            allow_legacy_baseline=True,
-            config=inline,
-            settings=models.settings,
+            profile="fast", model_path=models.other.path, config=inline
         ) as other,
     ):
         yield primary, other
+
+
+@pytest.fixture(scope="package")
+def legacy_inline_analyzers(
+    models: Models,
+) -> Iterator[tuple[UtteranceAnalyzer, UtteranceAnalyzer]]:
+    """In-process analysers of the two light legacy pickles, seeds 0 and 1."""
+    inline = AnalysisConfig(isolation="inline")
+    loaded = [
+        UtteranceAnalyzer.load(
+            profile="fast",
+            model_path=path,
+            allow_legacy_baseline=True,
+            config=inline,
+            settings=models.settings,
+        )
+        for path in (models.legacy, models.legacy_other)
+    ]
+    try:
+        yield loaded[0], loaded[1]
+    finally:
+        for analyzer in loaded:
+            analyzer.close()

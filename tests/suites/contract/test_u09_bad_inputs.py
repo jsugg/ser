@@ -2,10 +2,13 @@
 or exception; nothing hangs past the timeout.
 
 Each deadline overrun runs on its own ready analyser, on a marked path, and shows the
-stage it reached: the worker probe saw the file opened (a read that blocks forever)
-or the stand-in's scoring entered (scoring that blocks). A watchdog bounds every call,
-so a broken deadline fails the test instead of hanging it. The same calls are checked
-for leaks of the marked paths (brief T8-3).
+stage it reached: the worker probe saw the file opened (a read that blocks forever,
+whose duration stays unknown, so its deadline is the floor) or the stand-in's scoring
+entered (scoring that blocks on a clip whose duration sets the deadline). The call
+must return ``timeout`` no earlier than its deadline and no later than a scheduling
+allowance after it. A watchdog bounds every call, so a broken deadline fails the test
+instead of hanging it. The same calls are checked for leaks of the marked paths
+(brief T8-3) and for file writes in the caller and the worker.
 """
 
 from __future__ import annotations
@@ -21,9 +24,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 from tests.suites.contract._audio import silence, write_wav
+from tests.suites.contract._blocking import SCORING_AUDIT_EVENT
 from tests.suites.contract._support import (
     MARKER,
-    SCORING_AUDIT_EVENT,
     call_bounded,
     can_read,
     kill_workers,
@@ -33,10 +36,12 @@ from tests.suites.contract._support import (
     truncated_header_wav,
     wait_until,
 )
-from tests.suites.contract.conftest import DEADLINE_CONFIG, Served
+from tests.suites.contract.conftest import DEADLINE_CONFIG, SCORING_CONFIG, Served
 from tests.suites.contract.test_u05_privacy import leaks
+from tests.suites.unit.analysis._contract import io_guard
 
 from ser.api import (
+    AnalysisConfig,
     AnalysisError,
     AnalysisModelUnavailableError,
     AnalysisUsageError,
@@ -46,6 +51,8 @@ from ser.api import (
 
 # Real-clock allowance for thread scheduling on a shared machine; the rule allows no overrun.
 SCHEDULING_SLACK_S = 0.25
+# The deadline returns no earlier than this before its time (clock resolution only).
+EARLY_TOLERANCE_S = 0.001
 WATCHDOG_S = 5.0
 
 type Analyze = Callable[[UtteranceAnalyzer, Path], UtteranceRecord]
@@ -180,9 +187,17 @@ def _blocked_scoring(folder: Path) -> tuple[Path, float | None]:
     return path, 4.0
 
 
+def _deadline_s(config: AnalysisConfig, duration_s: float | None) -> float:
+    """ADR 0001: ``max(timeout_floor_s, timeout_per_audio_second * duration)`` once the
+    source duration is known, ``timeout_floor_s`` before."""
+    if duration_s is None:
+        return config.timeout_floor_s
+    return max(config.timeout_floor_s, config.timeout_per_audio_second * duration_s)
+
+
 SCENARIOS = {
-    "blocking read": (_blocking_read, "READ"),
-    "blocked scoring": (_blocked_scoring, "AUDIT"),
+    "blocking read": (_blocking_read, "READ", DEADLINE_CONFIG),
+    "blocked scoring": (_blocked_scoring, "AUDIT", SCORING_CONFIG),
 }
 
 
@@ -194,19 +209,20 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
     capfd: pytest.CaptureFixture[str],
     scenario: str,
 ) -> None:
-    make, witness_kind = SCENARIOS[scenario]
+    make, witness_kind, config = SCENARIOS[scenario]
     analyzer, worker_pid = served.background(scenario.replace(" ", "-"))
     folder = tmp_path / f"{MARKER}-turns"
     folder.mkdir()
     path, duration_s = make(folder)
     witness = path_digest(path) if witness_kind == "READ" else SCORING_AUDIT_EVENT
-    deadline_s = DEADLINE_CONFIG.timeout_floor_s
+    deadline_s = _deadline_s(config, duration_s)
+    guard = io_guard()
     caplog.set_level(logging.DEBUG)
     capfd.readouterr()
     mark = served.watch.mark()
 
     try:
-        with warnings.catch_warnings(record=True) as caught:
+        with guard.watching(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             record, elapsed = call_bounded(
                 lambda: analyzer.analyze(path),
@@ -221,8 +237,11 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
     print(f"U9 {scenario}: {record['status']} after {elapsed:.3f} s (deadline {deadline_s} s)")
     assert [line.split()[-1] for line in probe_lines(probe, witness_kind, worker_pid)] == [witness]
     assert record["status"] == "timeout"
-    assert elapsed <= deadline_s + SCHEDULING_SLACK_S
+    assert deadline_s - EARLY_TOLERANCE_S <= elapsed <= deadline_s + SCHEDULING_SLACK_S
     assert record["audio"]["duration_s"] == duration_s
+    assert (guard.writes, guard.network) == ([], [])
+    assert probe_lines(probe, "VIOLATION", worker_pid) == []
+    assert sorted(p.name for p in folder.iterdir()) == [path.name]
     assert wait_until(
         lambda: any(
             r.name.startswith("ser.") and r.levelno >= logging.WARNING for r in caplog.records

@@ -1,12 +1,13 @@
 """U13: `ser models show` prints the model's licence record; a caller can refuse a
 licence class it does not allow, before the model loads.
 
-Proven now: an unsigned legacy pickle is refused unless the caller opts in, an
-opted-in pickle is reported as a baseline with no provenance, and a file that does
-not match the digest the caller approved is refused. The licence record itself needs
-the safe model format with ``ser models show`` and ``ser models convert --provenance``
-(brief P2-4, not on main), and ``fast`` scoring of safe files. SER keeps no allow-list
-(ADR 0001, D4): the caller refuses a class from the inspected manifest.
+An unsigned legacy pickle is refused unless the caller opts in, an opted-in pickle is
+reported as a baseline with no provenance, and a file that does not match the digest
+the caller approved is refused. ``ser models convert --provenance`` turns a legacy
+pickle into a data-only file with a licence record; ``ser models show`` prints
+exactly the verified manifest and its file digest, without the weights (ADR 0004).
+SER keeps no allow-list (ADR 0001, D4): the caller refuses a class from the
+inspected manifest.
 """
 
 from __future__ import annotations
@@ -17,9 +18,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests.suites.contract._safe_model import CANONICAL_AUDIO, read_safe_model
 from tests.suites.contract._support import (
-    CliProbe,
-    NotOnMain,
     clean_environment,
     samples_of,
     ser_command,
@@ -36,54 +36,43 @@ from ser.api import (
     UtteranceAnalyzer,
 )
 
-PREREQUISITE = (
-    "the safe model format and its commands (brief P2-4, branch feat/safe-model-artifact)"
-)
-NOT_ON_MAIN = f"{PREREQUISITE} are not on main; `fast` must also score safe files"
-CANONICAL_AUDIO = {"sample_rate_hz": 16_000, "channels": 1, "canonical_conversion": True}
+SHOWN_KEYS = {"verified", "model_sha256", "manifest"}
 
 
 def test_a_legacy_pickle_is_refused_without_the_opt_in(models: Models) -> None:
     with pytest.raises(AnalysisModelNotConformingError):
-        UtteranceAnalyzer.inspect_model(profile="fast", model_path=models.primary)
+        UtteranceAnalyzer.inspect_model(profile="fast", model_path=models.legacy)
     with pytest.raises(AnalysisModelNotConformingError):
-        UtteranceAnalyzer.load(profile="fast", model_path=models.primary)
+        UtteranceAnalyzer.load(profile="fast", model_path=models.legacy)
 
 
 def test_an_opted_in_pickle_is_a_baseline_without_provenance(models: Models) -> None:
     manifest = UtteranceAnalyzer.inspect_model(
-        profile="fast", model_path=models.primary, allow_legacy_baseline=True
+        profile="fast", model_path=models.legacy, allow_legacy_baseline=True
     )
     assert manifest.provenance is None
     assert manifest.identity.model_id.startswith("baseline:")
-    assert manifest.identity.model_sha256 == models.primary_sha256
+    assert manifest.identity.model_sha256 == sha256_of(models.legacy)
 
 
 def test_a_file_that_does_not_match_the_expected_digest_is_refused(models: Models) -> None:
     def load(expected_sha256: str) -> UtteranceAnalyzer:
         return UtteranceAnalyzer.load(
             profile="fast",
-            model_path=models.other,
+            model_path=models.other.path,
             expected_sha256=expected_sha256,
-            allow_legacy_baseline=True,
             config=AnalysisConfig(isolation="inline"),
-            settings=models.settings,
         )
 
-    load(sha256_of(models.other)).close()
+    load(models.other.sha256).close()
     with pytest.raises(AnalysisModelLoadError):
-        load(models.primary_sha256)
+        load(models.primary.sha256)
 
 
 def _ser(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ser_command(*args), env=clean_environment(), capture_output=True, text=True, timeout=120
     )
-
-
-def _require_models_commands(cli: CliProbe) -> None:
-    cli.require(("models", "show"), ("file",), PREREQUISITE)
-    cli.require(("models", "convert"), ("--trust-pickle", "--provenance"), PREREQUISITE)
 
 
 def _convert(pickle: Path, out: Path, licence: LicenceRecord | None) -> Path:
@@ -99,10 +88,21 @@ def _convert(pickle: Path, out: Path, licence: LicenceRecord | None) -> Path:
 
 
 def _shown(model: Path) -> dict[str, object]:
+    """What ``ser models show`` prints, checked against the file read independently."""
     shown = _ser("models", "show", str(model))
     assert shown.returncode == 0, shown.stderr[-500:]
     printed = json.loads(shown.stdout)
-    assert isinstance(printed, dict)
+    manifest, payload = read_safe_model(model.read_bytes())
+    tensors = [
+        tensor["data"]
+        for layer in json.loads(payload)["layers"]
+        for tensor in (layer["coefs"], layer["bias"])
+    ]
+    assert isinstance(printed, dict) and set(printed) == SHOWN_KEYS
+    assert printed["verified"] is True
+    assert printed["model_sha256"] == sha256_of(model)
+    assert printed["manifest"] == manifest
+    assert [data for data in tensors if data in shown.stdout] == []
     return printed
 
 
@@ -112,15 +112,14 @@ def _licence(licence_class: LicenceClass) -> LicenceRecord:
     )
 
 
-@pytest.mark.xfail(strict=True, raises=NotOnMain, reason=NOT_ON_MAIN)
 def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load(
-    models: Models, cli: CliProbe, tmp_path: Path
+    models: Models, tmp_path: Path
 ) -> None:
-    _require_models_commands(cli)
+    assert _shown(models.primary.path)["manifest"] == models.primary.manifest
     allowed: frozenset[LicenceClass] = frozenset({"open"})
     licences = {name: _licence(name) for name in ("non-commercial", "open")}
     files = {
-        name: _convert(models.primary, tmp_path / f"{name}.ser", licence)
+        name: _convert(models.legacy, tmp_path / f"{name}.ser", licence)
         for name, licence in licences.items()
     }
     attempts: list[Path] = []
@@ -136,7 +135,6 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
             model_path=model,
             expected_sha256=manifest.identity.model_sha256,
             config=AnalysisConfig(isolation="inline"),
-            settings=models.settings,
         )
 
     for name, model in files.items():
@@ -165,13 +163,11 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
         UtteranceAnalyzer.inspect_model(profile="fast", model_path=files["open"])
 
 
-@pytest.mark.xfail(strict=True, raises=NotOnMain, reason=NOT_ON_MAIN)
 def test_a_converted_pickle_without_a_licence_record_is_refused_at_inspection(
-    models: Models, cli: CliProbe, tmp_path: Path
+    models: Models, tmp_path: Path
 ) -> None:
-    _require_models_commands(cli)
-    unlicensed = _convert(models.primary, tmp_path / "unlicensed.ser", None)
-    licensed = _convert(models.primary, tmp_path / "licensed.ser", _licence("open"))
+    unlicensed = _convert(models.legacy, tmp_path / "unlicensed.ser", None)
+    licensed = _convert(models.legacy, tmp_path / "licensed.ser", _licence("open"))
 
     assert _shown(unlicensed)["manifest"]["provenance"]["datasets"] == []  # type: ignore[index]
     for allow_legacy_baseline in (False, True):
@@ -187,6 +183,5 @@ def test_a_converted_pickle_without_a_licence_record_is_refused_at_inspection(
         model_path=licensed,
         expected_sha256=manifest.identity.model_sha256,
         config=AnalysisConfig(isolation="inline"),
-        settings=models.settings,
     ) as analyzer:
         assert analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)["status"] == "ok"

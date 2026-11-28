@@ -1,4 +1,4 @@
-.PHONY: help setup setup-runtime fmt lint type type-completeness test test-contract test-cov check ci train predict optin-all-restricted quality-gate-full prepush prepush-check prepush-hook import-lint lock-check workflow-lint ci-contracts clean
+.PHONY: help setup setup-runtime fmt lint type type-completeness test test-contract test-release-gate test-cov check ci train predict optin-all-restricted quality-gate-full prepush prepush-check prepush-hook import-lint lock-check workflow-lint ci-contracts clean
 
 .DEFAULT_GOAL := help
 
@@ -14,6 +14,7 @@ help:
 	@echo "  type-completeness - enforce pyright verifytypes public API completeness"
 	@echo "  test     - run tests"
 	@echo "  test-contract - run the utterance analysis contract suite with its timing"
+	@echo "  test-release-gate - run the contract suite; a skipped release check fails it"
 	@echo "  test-cov - run tests with branch coverage gating"
 	@echo "  check    - lint + type + test"
 	@echo "  prepush  - run local pre-push quality gates (autofix + verify)"
@@ -59,6 +60,9 @@ test:
 
 test-contract:
 	uv run --frozen --extra dev pytest -q -s -m contract --durations=5 tests/suites/contract
+
+test-release-gate:
+	uv run --frozen --extra dev pytest -q -s -m contract --release-gate tests/suites/contract
 
 # Measured workers may change to a read-only working directory.
 test-cov: export COVERAGE_FILE := $(CURDIR)/.coverage

@@ -1,11 +1,12 @@
 """U10: a batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no
-missing row.
+missing row, and reads no committed input again.
 
 Written against ``ser analyze --manifest in.jsonl --out out.jsonl`` (brief A1-3, not
-on main): its ``--model`` and ``--allow-legacy-baseline`` options and its row layout,
-``{"id": ..., "record": ...}``, follow that branch's ADR 0002. The batch is killed as
-soon as its first chunk is published. Most files are silent, which costs no scoring;
-every hundredth is scored.
+on main): its ``--model`` option and its row layout, ``{"id": ..., "record": ...}``,
+follow that branch's ADR 0002. The batch is killed as soon as its first chunk is
+published. Most files are silent, which costs no scoring; every hundredth is scored.
+The resumed run carries the worker probe, which records the SHA-256 of every
+``.wav`` path any of its processes opens for reading.
 """
 
 from __future__ import annotations
@@ -18,10 +19,13 @@ from pathlib import Path
 import pytest
 from tests.suites.contract._audio import noise, silence, write_wav
 from tests.suites.contract._support import (
-    CliProbe,
     NotOnMain,
     batch_rows,
     clean_environment,
+    path_digest,
+    probe_environment,
+    probe_lines,
+    require_subcommand,
     samples_of,
     ser_command,
     write_manifest,
@@ -32,31 +36,23 @@ FILES = 1_000
 SCORED_EVERY = 100
 BATCH_WAIT_S = 120.0
 NOT_ON_MAIN = "`ser analyze --manifest --out` (brief A1-3, branch feat/analyze-batch-command)"
-BATCH_OPTIONS = ("--manifest", "--out", "--model", "--allow-legacy-baseline")
 
 
-def require_batch_command(cli: CliProbe) -> None:
-    cli.require(("analyze",), BATCH_OPTIONS, NOT_ON_MAIN)
+def require_batch_command() -> None:
+    require_subcommand("analyze", NOT_ON_MAIN)
 
 
 def batch_command(manifest: Path, out: Path, model: Path) -> list[str]:
     return ser_command(
-        "analyze",
-        "--manifest",
-        str(manifest),
-        "--out",
-        str(out),
-        "--model",
-        str(model),
-        "--allow-legacy-baseline",
+        "analyze", "--manifest", str(manifest), "--out", str(out), "--model", str(model)
     )
 
 
 @pytest.mark.xfail(strict=True, raises=NotOnMain, reason=f"{NOT_ON_MAIN} is not on main")
 def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
-    models: Models, cli: CliProbe, tmp_path: Path
+    models: Models, tmp_path: Path
 ) -> None:
-    require_batch_command(cli)
+    require_batch_command()
     audio = tmp_path / "audio"
     audio.mkdir()
     silent = write_wav(tmp_path / "silent.wav", silence(0.3), subtype="PCM_16").read_bytes()
@@ -73,7 +69,7 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     manifest = write_manifest(tmp_path / "in.jsonl", rows)
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
-    command = batch_command(manifest, out, models.default_features)
+    command = batch_command(manifest, out, models.primary.path)
 
     process = subprocess.Popen(
         command, env=clean_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -91,10 +87,13 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     assert process.returncode == -signal.SIGKILL, "the batch was not killed while running"
     prefix = out.read_bytes()
     assert prefix.endswith(b"\n"), "a torn line was published"
-    assert 0 < len(batch_rows(out)) < FILES
+    committed = len(batch_rows(out))
+    assert 0 < committed < FILES
 
+    probe = tmp_path / "resume-probe.txt"
+    probe.touch()
     resumed = subprocess.run(
-        command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+        command, env=probe_environment(probe), capture_output=True, timeout=BATCH_WAIT_S
     )
 
     assert resumed.returncode == 0, resumed.stderr[-500:]
@@ -102,3 +101,8 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     result = batch_rows(out)
     assert [row_id for row_id, _ in result] == [row["id"] for row in rows]
     assert [record["status"] for _, record in result] == expected
+    read = {line.split()[-1] for line in probe_lines(probe.read_text(), "READ")}
+    digests = [path_digest(row["path"]) for row in rows]
+    print(f"U10 {committed} rows committed before the kill; {len(read)} inputs read on resume")
+    assert read.isdisjoint(digests[:committed]), "the resumed batch read a committed input"
+    assert set(digests[committed:]) <= read

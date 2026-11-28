@@ -1,8 +1,9 @@
 """U1: SER installs without a GPU into a clean Python 3.12 environment; `import ser` < 2 s.
 
-The clean install is the CI job of brief T8-2 and needs a network install, so this
-module proves the import half: a fresh interpreter with every GPU hidden imports
-``ser`` and ``ser.api`` within the limit and loads no GPU stack.
+A fresh interpreter with every GPU hidden imports ``ser`` and ``ser.api`` within
+the limit and loads no GPU stack. The clean install with the core dependencies only,
+ending in a usable analyser, is a release check (``release_pending``) until the
+clean-install job of brief T8-2 produces it.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import json
 import subprocess
 import sys
 
+import pytest
 from tests.suites.contract._support import clean_environment
 
 IMPORT_LIMIT_S = 2.0
@@ -48,3 +50,12 @@ def test_import_ser_is_quick_and_loads_no_gpu_stack() -> None:
     assert measured["import_ser_s"] < IMPORT_LIMIT_S
     assert measured["import_api_s"] < IMPORT_LIMIT_S
     assert measured["gpu_stacks"] == []
+
+
+@pytest.mark.release_pending
+def test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser() -> None:
+    pytest.skip(
+        "needs the clean-install job of brief T8-2: the built wheel installed with its core "
+        "dependencies into a fresh Python 3.12 environment without a GPU, then a model "
+        "loaded and an utterance analysed there"
+    )
