@@ -97,6 +97,8 @@ commit a ``fast@native`` fallback archive may come from. ``None`` while this rev
 public call takes native rates: then no fallback archive is accepted. The change that
 makes the public call refuse a native rate sets it to the last commit shown to take
 them (O13)."""
+PROTOCOL_TIMEOUT_SECONDS: Final = 120
+"""``preprocessing.timeout_seconds`` and ``timeout_floor_s``, exactly (load check L2)."""
 ANALYSIS_CONFIG_POSITIVE: Final[tuple[str, ...]] = (
     "max_duration_s",
     "min_duration_s",

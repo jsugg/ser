@@ -32,6 +32,7 @@ from ser._internal.bench.contracts import (
     NATIVE_PROBE_SECONDS,
     PROTOCOL_DOCUMENT_SHA256,
     PROTOCOL_ID,
+    PROTOCOL_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
     REFERENCE_LABEL_SET_ID,
     REFERENCE_LABELS,
@@ -60,7 +61,7 @@ from ser._internal.bench.errors import (
     BundleCheck,
     BundleError,
 )
-from ser._internal.bench.files import read_regular_file
+from ser._internal.bench.files import MAX_FILE_BYTES, read_regular_file
 from ser._internal.bench.identity import (
     ListingRecord,
     SampleIdParts,
@@ -71,7 +72,7 @@ from ser._internal.bench.identity import (
     serialise_identity_ledger,
     serialise_split_ledger,
 )
-from ser._internal.bench.schemas import SchemaValidationError, validate
+from ser._internal.bench.schemas import SchemaValidationError, json_equal, validate
 
 _EXCLUDED_ANY_ROLE: Final[frozenset[LedgerReason]] = frozenset(
     {
@@ -175,11 +176,13 @@ def load_bundle(root: Path) -> LoadedBundle:
     """
     files = _read_files(root)
     manifest_value = files.manifest
-    if isinstance(manifest_value, dict) and manifest_value.get("protocol") != _PROTOCOL:
+    if isinstance(manifest_value, dict) and not json_equal(
+        manifest_value.get("protocol"), _PROTOCOL
+    ):
         raise BundleError("protocol_mismatch", "L1", "manifest names another protocol document")
     manifest = cast("BundleManifest", manifest_value)
     _check_schemas(files)
-    _check_call(files.manifest_bytes)
+    _check_call(files.manifest_bytes, manifest)
     rows = cast("tuple[BundleRow, ...]", tuple(files.rows))
     split_ledger = cast("tuple[SplitLedgerEntry, ...]", tuple(files.split_ledger))
     identity_ledger = cast("tuple[IdentityLedgerEntry, ...]", tuple(files.identity_ledger))
@@ -245,24 +248,30 @@ def verify_scored_audio(bundle: LoadedBundle) -> None:
     """
     for dataset in sorted(bundle.cards):
         for entry in scored_entries(bundle, dataset):
-            row = row_for(bundle, dataset, entry["sample_id"])
-            data = audio_bytes(bundle, row)
-            if sha256_hex(data) != row["source_sha256"]:
-                raise BundleError("bundle_audio_changed", "L9", row["sample_id"])
+            audio_bytes(bundle, row_for(bundle, dataset, entry["sample_id"]))
 
 
 def audio_bytes(bundle: LoadedBundle, row: BundleRow) -> bytes:
-    """Raw bytes of ``audio/<dataset>/<audio_path>``."""
+    """Raw bytes of ``audio/<dataset>/<audio_path>``, read once and returned only if
+    their SHA-256 is the row's ``source_sha256``: the bytes given to a decoder are the
+    bytes L9 checks, at every use.
+
+    Raises:
+        BundleError: check ``L9``, with the codes of ``verify_scored_audio``.
+    """
     path = row["audio_path"]
     if path is None:
         raise BundleError("bundle_audio_missing", "L9", row["sample_id"])
     try:
-        return read_regular_file(bundle.root, f"{AUDIO_DIR}/{row['dataset']}/{path}")
+        data = read_regular_file(bundle.root, f"{AUDIO_DIR}/{row['dataset']}/{path}")
     except BundleError as error:
         code: BenchErrorCode = (
             "bundle_invalid" if error.code == "bundle_invalid" else "bundle_audio_missing"
         )
         raise BundleError(code, "L9", row["sample_id"]) from None
+    if sha256_hex(data) != row["source_sha256"]:
+        raise BundleError("bundle_audio_changed", "L9", row["sample_id"])
+    return data
 
 
 _PROTOCOL: Final = {
@@ -328,23 +337,37 @@ def _manifest_dataset_ids(manifest: object) -> list[str]:
     return ids
 
 
-def _read(root: Path, relative: str) -> bytes:
-    """``read_regular_file``, every refusal being ``bundle_unreadable`` at the files check."""
-    try:
-        return read_regular_file(root, relative)
-    except BundleError:
-        raise BundleError("bundle_unreadable", "files", f"cannot read {relative}") from None
+MAX_BUNDLE_BYTES = 1 << 30
+"""Read budget of all the non-audio files of one bundle together, in bytes (decision 1)."""
+
+
+class _Reader:
+    """``read_regular_file`` within one aggregate budget, every refusal being
+    ``bundle_unreadable`` at the files check."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.left = MAX_BUNDLE_BYTES
+
+    def __call__(self, relative: str) -> bytes:
+        try:
+            data = read_regular_file(self.root, relative, limit=min(self.left, MAX_FILE_BYTES))
+        except BundleError:
+            raise BundleError("bundle_unreadable", "files", f"cannot read {relative}") from None
+        self.left -= len(data)
+        return data
 
 
 def _read_files(root: Path) -> _Files:
-    manifest_bytes = _read(root, BUNDLE_MANIFEST_FILE)
+    read = _Reader(root)
+    manifest_bytes = read(BUNDLE_MANIFEST_FILE)
     manifest = _json(manifest_bytes)
-    rows_bytes = _read(root, BUNDLE_ROWS_FILE)
-    split_bytes = _read(root, SPLIT_LEDGER_FILE)
-    identity_bytes = _read(root, IDENTITY_LEDGER_FILE)
+    rows_bytes = read(BUNDLE_ROWS_FILE)
+    split_bytes = read(SPLIT_LEDGER_FILE)
+    identity_bytes = read(IDENTITY_LEDGER_FILE)
     ids = _manifest_dataset_ids(manifest)
-    card_bytes = {d: _read(root, f"{CARDS_DIR}/{d}.json") for d in ids}
-    listing_bytes = {d: _read(root, f"{LISTINGS_DIR}/{d}.txt") for d in ids}
+    card_bytes = {d: read(f"{CARDS_DIR}/{d}.json") for d in ids}
+    listing_bytes = {d: read(f"{LISTINGS_DIR}/{d}.txt") for d in ids}
     return _Files(
         manifest_bytes=manifest_bytes,
         manifest=manifest,
@@ -382,11 +405,22 @@ class _JsonFloat(Fraction):
     __slots__ = ()
 
 
-def _check_call(manifest_bytes: bytes) -> None:
-    """The call rules of L2 on the exact JSON numbers of ``analysis_config``."""
+def _check_call(manifest_bytes: bytes, manifest: BundleManifest) -> None:
+    """The call rules of L2 on the exact JSON numbers of ``analysis_config``.
+
+    Each number must reach the caller unchanged: a decimal token must be the shortest
+    decimal of the binary64 it reads as, and an integer token of a float setting must
+    be a binary64 exactly. The rules then hold for the exact and the loaded value alike.
+    """
     exact = json.loads(manifest_bytes, parse_float=_JsonFloat)
     config: dict[str, object] = exact["preprocessing"]["call"]["analysis_config"]
-    timeout = Fraction(exact["preprocessing"]["timeout_seconds"])
+    loaded = cast("dict[str, object]", manifest["preprocessing"]["call"]["analysis_config"])
+    floats = (*ANALYSIS_CONFIG_POSITIVE, "silence_rms_dbfs")
+    for field in floats:
+        _exact_float(field, config[field], loaded[field])
+    timeout_value = exact["preprocessing"]["timeout_seconds"]
+    _exact_float("timeout_seconds", timeout_value, manifest["preprocessing"]["timeout_seconds"])
+    timeout = Fraction(timeout_value)
 
     def number(field: str) -> Fraction:
         value = config[field]
@@ -402,12 +436,27 @@ def _check_call(manifest_bytes: bytes) -> None:
         value = config[field]
         if type(value) is not int or value < low or (high is not None and value > high):
             raise _invalid("L2", f"{field} is not an integer the analyser accepts")
+    if timeout != PROTOCOL_TIMEOUT_SECONDS:
+        raise _invalid("L2", "timeout_seconds is not the protocol's")
     if number("timeout_floor_s") != timeout:
         raise _invalid("L2", "timeout_floor_s is not timeout_seconds")
     if number("timeout_per_audio_second") * number("max_duration_s") > timeout:
         raise _invalid("L2", "the analyser's deadline can exceed timeout_seconds")
     if not number("min_duration_s") <= NATIVE_PROBE_SECONDS <= number("max_duration_s"):
         raise _invalid("L2", "the native-rate probe is outside the duration bounds")
+
+
+def _exact_float(field: str, exact: object, loaded: object) -> None:
+    """Refuses ``field`` unless its loaded value is a finite binary64 equal to ``exact``."""
+    try:
+        if isinstance(exact, _JsonFloat):
+            same = isinstance(loaded, float) and Fraction(repr(loaded)) == exact
+        else:
+            same = isinstance(exact, int) and Fraction(float(exact)) == exact
+    except (OverflowError, ValueError):
+        same = False
+    if not same:
+        raise _invalid("L2", f"{field} is not a number the analyser gets exactly")
 
 
 def _segment_of(parts: SampleIdParts) -> Segment | None:
@@ -519,6 +568,9 @@ def _check_cards(
 def _check_datasets(manifest: BundleManifest, cards: Mapping[str, DatasetCard]) -> None:
     if manifest["label_sets"].get(REFERENCE_LABEL_SET_ID) != list(REFERENCE_LABELS):
         raise _invalid("L5", "the reference label set is not REFERENCE_LABELS")
+    for label_set_id, labels in manifest["label_sets"].items():
+        if not _sorted_unique(labels):
+            raise _invalid("L5", f"label set {label_set_id} is not in code-point order")
     for dataset in manifest["datasets"]:
         name, role = dataset["id"], dataset["role"]
         if role == "train_dev_test" and not dataset["speaker_identity"]:
@@ -579,11 +631,15 @@ def _check_ledger(
                 raise _invalid("L8", f"{sample_id} has a label but label_not_scored")
         if entry["reason"] not in DISPOSITIONS[role].get(entry["split"], frozenset()):
             raise _invalid("L8", f"{sample_id} has a disposition its role does not allow")
+        if role == "train_dev_test" and entry["split"] != "excluded":
+            if entry["speaker_group"] is None:
+                raise _invalid("L8", f"{sample_id} is kept in {entry['split']} without a group")
 
 
 __all__ = [
     "DISPOSITIONS",
     "DatasetRule",
+    "MAX_BUNDLE_BYTES",
     "LoadedBundle",
     "audio_bytes",
     "load_bundle",

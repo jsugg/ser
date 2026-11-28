@@ -13,7 +13,14 @@ import pytest
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
-from ser._internal.bench.bundle import load_bundle, row_for, scored_entries, verify_scored_audio
+from ser._internal.bench import bundle as bundle_module
+from ser._internal.bench.bundle import (
+    audio_bytes,
+    load_bundle,
+    row_for,
+    scored_entries,
+    verify_scored_audio,
+)
 from ser._internal.bench.contracts import (
     ANALYSIS_CONFIG_INTEGER_RANGES,
     ANALYSIS_CONFIG_POSITIVE,
@@ -673,3 +680,140 @@ def test_equal_malformed_records_load_as_two_source_rows(tmp_path: Path) -> None
         (b"b/long.wav", synth.EQUAL_MALFORMED_BOUNDS)
     }
     assert len(records) == sum(r["dataset"] == "synth-beta" for r in bundle.rows)
+
+
+def _raw_manifest(*replacements: tuple[bytes, bytes]) -> Callable[[dict[str, bytes]], None]:
+    """Edits the manifest's bytes, so a number keeps the exact spelling under test."""
+
+    def edit(files: dict[str, bytes]) -> None:
+        for old, new in replacements:
+            assert files["manifest.json"].count(old) == 1
+            files["manifest.json"] = files["manifest.json"].replace(old, new)
+
+    return edit
+
+
+_WORKER_START = b'"worker_start_timeout_s": 60.0'
+
+
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        [(_WORKER_START, b'"worker_start_timeout_s": 1e-400')],
+        [(_WORKER_START, b'"worker_start_timeout_s": 1' + b"0" * 400)],
+        [(b'"min_duration_s": 0.3', b'"min_duration_s": 0.30000000000000001')],
+        [
+            (b'"timeout_seconds": 120\n', b'"timeout_seconds": 120.00000000000000001\n'),
+            (b'"timeout_floor_s": 120.0', b'"timeout_floor_s": 120.00000000000000001'),
+        ],
+    ],
+    ids=["underflows-to-zero", "overflows-a-float", "rounds", "pin-not-120"],
+)
+def test_a_call_number_the_analyser_would_not_get_exactly_is_refused_at_l2(
+    tmp_path: Path, replacements: list[tuple[bytes, bytes]]
+) -> None:
+    written = _write(tmp_path, synth.clean_spec(), _raw_manifest(*replacements))
+    _expect("bundle_invalid", written.root, "L2")
+
+
+@pytest.mark.parametrize(
+    "spelling", [b"6e1", b"60", b"6.0E+1", b"60.000"], ids=["exponent", "integer", "upper", "zeros"]
+)
+def test_a_call_number_spelled_otherwise_but_exact_loads(tmp_path: Path, spelling: bytes) -> None:
+    edit = _raw_manifest((_WORKER_START, b'"worker_start_timeout_s": ' + spelling))
+    bundle = load_bundle(_write(tmp_path, synth.clean_spec(), edit).root)
+    config = bundle.manifest["preprocessing"]["call"]["analysis_config"]
+    assert config["worker_start_timeout_s"] == 60
+
+
+def test_a_boolean_protocol_version_is_another_protocol(tmp_path: Path) -> None:
+    def change(manifest: dict[str, object]) -> None:
+        manifest["protocol"] = {**synth.PROTOCOL, "version": True}
+
+    root = _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root
+    _expect("protocol_mismatch", root, "L1")
+
+
+def test_the_metadata_intake_has_an_aggregate_read_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written = _write(tmp_path, synth.clean_spec())
+    total = sum(len(data) for name, data in written.files.items() if not name.startswith("audio/"))
+    monkeypatch.setattr(bundle_module, "MAX_BUNDLE_BYTES", total)
+    load_bundle(written.root)
+    monkeypatch.setattr(bundle_module, "MAX_BUNDLE_BYTES", total - 1)
+    _expect("bundle_unreadable", written.root, "files")
+
+
+def test_audio_given_out_after_l9_is_the_audio_l9_verified(tmp_path: Path) -> None:
+    bundle = load_bundle(_write(tmp_path, synth.clean_spec()).root)
+    verify_scored_audio(bundle)
+    row = row_for(bundle, "synth-beta", "synth-beta:a/clip-1.wav")
+    (bundle.root / "audio" / "synth-beta" / "a" / "clip-1.wav").write_bytes(b"replacement")
+    with pytest.raises(BundleError) as caught:
+        audio_bytes(bundle, row)
+    assert (caught.value.code, caught.value.check) == ("bundle_audio_changed", "L9")
+
+
+def test_a_lone_surrogate_in_a_ledger_is_unreadable(tmp_path: Path) -> None:
+    old = b'"nodes":["synth-alpha:speaker:s01"],"sample_id":"synth-alpha:s01/take-1.wav"'
+    new = old.replace(b'["', b'["synth-alpha:session:\\ud800","', 1)
+
+    def edit(files: dict[str, bytes]) -> None:
+        assert files["identity-ledger.jsonl"].count(old) == 1
+        files["identity-ledger.jsonl"] = files["identity-ledger.jsonl"].replace(old, new)
+        synth.rehash(files)
+
+    _expect("bundle_unreadable", _write(tmp_path, synth.clean_spec(), edit).root, "files")
+
+
+def test_an_unsorted_label_set_is_refused_at_l5(tmp_path: Path) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        manifest["label_sets"]["synth-alpha-4-v1"].reverse()
+
+    _expect(
+        "bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root, "L5"
+    )
+
+
+def _two_share_pair_spec() -> synth.BundleSpec:
+    spec = synth.declared_pair_spec()
+    shares = ("recordings", "speakers")
+    spec.datasets = [
+        dataclasses.replace(d, may_share=tuple((other, shares) for other, _ in d.may_share))
+        for d in spec.datasets
+    ]
+    spec.pairs[0]["shares"] = list(shares)
+    return spec
+
+
+def test_a_pair_whose_shares_are_unsorted_is_refused_at_l6(tmp_path: Path) -> None:
+    load_bundle(_write(tmp_path / "control", _two_share_pair_spec()).root)
+
+    def reverse(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        next(e for e in lines if e["kind"] == "pair")["shares"].reverse()
+        return lines
+
+    _expect(
+        "bundle_invalid", _write(tmp_path, _two_share_pair_spec(), _identity(reverse)).root, "L6"
+    )
+
+
+def test_a_kept_train_dev_test_row_without_a_group_is_refused_at_l8(tmp_path: Path) -> None:
+    spec = synth.clean_spec()
+    row = next(r for r in spec.rows if r.dataset == "synth-alpha" and r.split == "test")
+    row.speaker = None
+    _expect("bundle_invalid", _write(tmp_path, spec).root, "L8")
+
+
+def test_an_empty_bound_record_is_a_source_row(tmp_path: Path) -> None:
+    spec = synth.malformed_bounds_spec()
+    spec.rows = [r for r in spec.rows if r.bounds_record != synth.MALFORMED_BOUNDS[1]]
+    source = next(r for r in spec.rows if r.bounds_record is not None)
+    source.bounds_record = b""
+    bundle = load_bundle(_write(tmp_path, spec).root)
+    assert [r["sample_id"] for r in _source_rows(bundle)] == [source.sample_id]
+    assert source.sample_id.startswith("synth-beta!")
+    (entry,) = (e for e in bundle.split_ledger if e["sample_id"] == source.sample_id)
+    assert entry["reason"] == "decode_invalid"
+    assert any(r.bounds == b"" for r in bundle.source_listings["synth-beta"])
