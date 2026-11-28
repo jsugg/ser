@@ -1125,6 +1125,9 @@ def test_fast_training_records_the_fitted_utterances_and_effective_split(
         artifacts.append(kwargs)
         return {}
 
+    def _ignore_report(report: dict[str, object], path: Path) -> None:
+        return None
+
     hooks = fast_training.FastTrainingHooks(
         logger=orchestration.logger,
         settings=settings,
@@ -1138,7 +1141,7 @@ def test_fast_training_records_the_fitted_utterances_and_effective_split(
         build_provenance_metadata=lambda **_kwargs: {},
         persist_fast_model=_capture_artifact,
         build_training_report=lambda **kwargs: kwargs,
-        persist_training_report=lambda _report, _path: None,
+        persist_training_report=_ignore_report,
         default_backend_id="handcrafted",
         default_profile_id="fast",
     )
