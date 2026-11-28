@@ -6,14 +6,25 @@ checks of brief T8-3. Audio is generated (tones, noise, silence, a voiced mix) a
 tiny stand-ins fitted on random vectors. No test uses real speech, a dataset or the network.
 
 Run it with `make test-contract`. It prints the measured numbers and the slowest tests. The budget
-is under 60 s of wall time pinned to two CPUs (`taskset -c 0,1 make test-contract`).
+is 85 s of wall time for the whole suite on two reserved cores (`taskset -c <two idle cores> make
+test-contract`), once the batch command is on `main` and U10's 1,000-input resume runs. Measured
+runs are listed at the end.
 
 ## Release gate
 
-A release tag requires `make test-release-gate` to pass. It runs this suite with `--release-gate`,
-which turns every skipped `release_pending` test into a failure. Each such test names the change
-that will make it executable; until then the ordinary run skips it and the gate fails.
-`test_release_gate.py` runs the gate on these checks and requires exactly these failures:
+A release tag requires `make test-release-gate` to pass. It runs this suite with `--release-gate`
+(`_release_gate.py`), which fails the run unless all of these hold:
+
+- the run was given this directory itself, and no test was deselected (`-k`, `-m`, `--deselect`,
+  `--lf` and the like); every `test_*.py` file here was collected;
+- each release check below was collected under its name with the `release_pending` marker, and
+  no other test carries it;
+- every collected test ran and passed: no failure, error, skip, xfail or xpass.
+
+So the gate fails today: the release checks are skipped until the change each one names lands,
+and the strict xfails below are not passes. `test_release_gate.py` runs the gate on a suite of its
+own with each evasion (an empty, narrowed or deselected run, a renamed or removed marker, a
+deleted check, a skip, an xfail, an xpass) and requires it to fail, and pins these release checks:
 
 | Test | Waits for |
 |---|---|
@@ -52,9 +63,26 @@ it refuses every file write, as a read-only file system would. Restarted workers
 The resumed batch of U10 runs with it too, in the `ser` process and its worker.
 
 The probe is a Python audit hook. It sees writes made through Python (`open`, `os.open`,
-`os.mkdir`, `os.rename` and the like) after the interpreter has started; it does not see writes by
-native code (such as the POSIX semaphore multiprocessing creates under `/dev/shm`), writes through
-file descriptors opened before it, or memory-mapped writes.
+`os.mkdir`, `os.rename` and the like, a file descriptor resolved to its file) after the
+interpreter has started. A write must be a compile cache file (`*.pyc`, `*.nbi`, `*.nbc` and
+their temporary names) in a compile cache location; any other name there fails. Native code
+writes without an audit event, so the worker's fresh cache directory is also walked after the
+calls and every file in it must be a compile cache file. Still unseen: native writes outside that
+directory (`/tmp`, the package directories), shared memory under `/dev/shm`, which
+multiprocessing uses, writes through a descriptor opened before the probe started, and
+memory-mapped writes. Each `.wav` opened for reading is named by the SHA-256 of its resolved
+path, so a relative name, a symlink or `/proc/self/root` names the same file.
+
+## Product defects
+
+ADR 0001 lets a worker write its numerical dependencies' compile cache at load and nothing else,
+and nothing at all during analysis. Two defects contradict it and are strict xfails naming the
+defect, so each fails loudly once the change fixing it lands and the marker must go:
+
+| Test | Defect |
+|---|---|
+| `test_u05_quiet_offline.py::test_a_first_inline_analysis_writes_nothing` | an inline analyser writes the compile cache during its first analysis |
+| `test_u05_quiet_offline.py::test_with_no_writable_compile_cache_a_worker_becomes_ready` | with no writable compile cache a worker does not become ready |
 
 ## Prerequisites not on `main`
 
@@ -79,8 +107,11 @@ marker must be removed.
   bisecting the mix weight.
 - U5: at load a worker may write the compile cache of its numerical dependencies (the
   `__pycache__` directories of installed packages other than SER, or `$XDG_CACHE_HOME/numba`);
-  every other write, and any write after the worker is ready, fails. With every write refused the
-  worker does not become ready today; the test pins that defect until the analyser handles it.
+  every other write, and any write after the worker is ready, fails.
+- U6: a fresh process loading a model of several megabytes must read, by its `rchar` count, at
+  least the file's size and less than 1.5 times it: the file once, not twice.
+- U7: the ratio is measured on every even length from 2 to 30 s, after the background loads of
+  other analysers have settled.
 - U9 and T8-3: each deadline overrun has its own analyser, because a timeout evicts the worker and
   a call made while it restarts never reaches a worker. A watchdog bounds every call at 5 s.
 - U10: 1,000 files, most of them 0.3 s of silence, so the run stays within the budget once the
@@ -100,7 +131,25 @@ marker must be removed.
 | U8 | Peak memory of the default model is at most 1.0 GB. | `test_u08_memory.py` | Proven for `fast` workers of every feature group on this machine. The release default model: release check, waits for brief C7-1. |
 | U9 | Too short, silent, corrupt and missing inputs give their documented status or exception, and nothing hangs past the deadline. | `test_u09_bad_inputs.py` | Proven for `fast` only. 16 bad inputs with their `audio` fields, both duration limits, the misuse and missing-model exceptions, a read that blocks forever (floor deadline) and scoring that blocks (duration deadline), each shown to reach its stage and to return neither early nor late. |
 | U10 | A batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no missing row. | `test_u10_batch_resume.py` | Waits for the batch command (see above). Every row is validated against v1 under the `record` key; the resumed run reads no committed input. |
-| U12 | Records of the same turn from two models coexist in one store, and both parse. | `test_u12_two_models.py` | Proven for `fast` only, with two data-only and two legacy stand-ins whose scores differ. |
-| U13 | `ser models show` prints the model's licence record, and a caller can refuse a disallowed class. | `test_u13_licence_record.py` | Proven: pickle refusal without the opt-in, baseline identity, digest pinning, conversion with and without a licence record, `show` printing exactly the verified manifest without weights, and refusal before load. |
-| U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Waits for the batch command (see above). Each failure is a v1 record with its status; each success carries its own turn's duration. |
+| U12 | Records of the same turn from two models coexist in one store, and both parse. | `test_u12_two_models.py` | Proven for `fast` only, with two data-only and two legacy stand-ins whose scores differ, and stand-ins with a fixed, distinct score per label that every record and frame must report under that label. |
+| U13 | `ser models show` prints the model's licence record, and a caller can refuse a disallowed class. | `test_u13_licence_record.py` | Proven: pickle refusal without the opt-in, baseline identity, digest pinning, conversion with and without a licence record, `show` printing exactly the verified manifest without weights, provenance equal to the file's, refusal before load, and no class unpickled on a refusal. |
+| U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Waits for the batch command (see above). Each failure is a v1 record with its status; each success carries its own turn's duration and the scores, top label and frames of a direct analysis of that turn's file. |
 | T8-3 | Paths, file names and file contents never reach a record, a log line at any level, an exception, a warning or the output, including on failure and on a deadline overrun. | `test_u05_privacy.py`, `test_u09_bad_inputs.py::test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing` | Proven for `fast` only, in worker and inline isolation; deadline overruns in worker isolation. |
+
+## Measured runs
+
+`taskset -c <cores> make test-contract` at the head that added this section, batch command not on
+`main` (U10 and U14 end as expected failures). The host had 8 cores, with a deliberate load on 6
+and 7 and other users' work on the rest; "busy" is each chosen core's share in the 4 s before the
+start.
+
+| Run | Cores | Busy before start | Load average (1 min) at start / end | pytest | Wall |
+|---|---|---|---|---|---|
+| 1 | 2, 3 | 11.2%, 12.9% | 5.3 / 19.2 | 71 passed, 3 skipped, 4 xfailed in 74.0 s | 78.2 s |
+| 2 | 2, 3 | 7.6%, 11.7% | 19.6 / 24.7 | 71 passed, 3 skipped, 4 xfailed in 76.6 s | 81.4 s |
+| 3 | 3, 2 | 6.2%, 13.7% | 24.3 / 25.7 | 71 passed, 3 skipped, 4 xfailed in 77.5 s | 81.8 s |
+
+The same suite with the batch command's branch applied ran in 96.2 s wall on cores 3 and 2 at a
+load average of 22, U10 taking 15.7 s and U14 5.1 s on their own. That is over the 85 s budget on
+this loaded host; the budget has to be measured again on reserved cores when the batch command
+lands.
