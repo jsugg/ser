@@ -52,13 +52,34 @@ class GitRepository:
 
     def is_proper_ancestor(self, ancestor: str, descendant: str) -> bool:
         """``ancestor`` is reachable from ``descendant`` through parents and differs from it
-        (``git merge-base --is-ancestor``); false if either is not a commit object."""
+        (``git merge-base --is-ancestor``); false if either is not a commit object.
+
+        Raises:
+            PlanError: ``history_incomplete`` as ``require_complete_history``.
+        """
         raise NotImplementedError(NOT_IMPLEMENTED)
 
     def history(self, commit: str) -> Mapping[str, tuple[str, ...]] | None:
         """Every commit reachable from ``commit``, itself included, mapped to its parents
         in order (``git rev-list --parents <commit>``); ``None`` if ``commit`` is not the
-        full id of a commit object of the repository."""
+        full id of a commit object of the repository.
+
+        Raises:
+            PlanError: ``history_incomplete`` as ``require_complete_history``, or if a
+                parent of a listed commit is not a commit object of the repository.
+        """
+        raise NotImplementedError(NOT_IMPLEMENTED)
+
+    def require_complete_history(self) -> None:
+        """Run first by every query that reads parents: Git answers ancestry and history
+        from the parents the clone holds, so a shallow clone presents its boundary
+        commits as roots and a graft file replaces recorded parents.
+
+        Raises:
+            PlanError: ``history_incomplete`` if ``git rev-parse
+                --is-shallow-repository`` prints ``true`` or ``info/grafts`` exists under
+                ``git rev-parse --git-common-dir``.
+        """
         raise NotImplementedError(NOT_IMPLEMENTED)
 
 
@@ -84,7 +105,8 @@ def read_designated_plan(
     3. ``repository.is_proper_ancestor(scoring_revision, ref.commit)``.
 
     Raises:
-        PlanError: ``plan_uncommitted`` for the first check that fails.
+        PlanError: ``plan_uncommitted`` for the first check that fails;
+            ``history_incomplete`` from check 3.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

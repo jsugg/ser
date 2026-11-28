@@ -25,6 +25,7 @@ type BenchErrorCode = Literal[
     "comparator_invalid",
     "cost_evidence_invalid",
     "environment_mismatch",
+    "history_incomplete",
     "late_designation",
     "model_card_invalid",
     "model_card_required",

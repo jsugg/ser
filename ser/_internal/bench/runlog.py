@@ -69,7 +69,9 @@ def read_run_log(repository: GitRepository, ref: PlanRef) -> tuple[RunLogLine, .
        bytes when that tree has none.
 
     Raises:
-        PlanError: ``run_log_invalid`` for the first check that fails.
+        PlanError: ``run_log_invalid`` for the first check that fails;
+            ``history_incomplete`` (``GitRepository.history``) if the repository does not
+            hold the complete parent history of ``ref.commit``.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

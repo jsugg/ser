@@ -12,7 +12,7 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
-from ser._internal.bench.designation import PlanRef
+from ser._internal.bench.designation import GitRepository, PlanRef
 from ser._internal.bench.errors import BenchError, PlanError, RunIntegrityError
 from ser._internal.bench.provenance import load_model_card
 from ser._internal.bench.replay import compare_runs, replay_run, select_candidates
@@ -108,11 +108,13 @@ def _setup(
     *,
     descriptive: bool = False,
     logged: tuple[str, ...] = CANDIDATES,
+    lost: bool = False,
 ) -> Cohort:
     """The workflow of decision 10 on a real repository: the run log on ``S`` holds a run
     of another bundle; with ``descriptive``, both candidates are logged and run with no
     plan; the plan is committed on that log; the ``logged`` candidates are logged on
-    the plan commit; then both candidates run under the plan."""
+    the plan commit; then both candidates run under the plan. With ``lost``, ``S`` is a
+    commit that removed a line its parent logged."""
     written = synth.write_bundle(synth.three_dataset_spec(), tmp_path / "bundle")
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     models = tmp_path / "models"
@@ -128,6 +130,13 @@ def _setup(
         for model_id in CANDIDATES
     }
     comparator = _runs.write_model(models, "synth-fast", profile="fast")
+    if lost:
+        early = _runs.log_line(
+            written, cards[CANDIDATES[0]], comparator, repo.scoring, None, _runs.new_attempt()
+        )
+        held = repo.commit_log([early], parent=repo.scoring, message="an early run")
+        removed = repo.commit_log([], parent=held.commit, keep=False, message="line removed")
+        repo = replace(repo, scoring=removed.commit)
     loaded = {model_id: load_model_card(path) for model_id, path in cards.items()}
     shas = sorted(card.card["artifact"]["sha256"] for card in loaded.values())
     cost: dict[str, Any] = {
@@ -545,3 +554,37 @@ def test_two_runs_claiming_one_log_line_are_refused(tmp_path: Path, times: int, 
         )
     assert caught.value.code == code
     assert not (tmp_path / "cmp").exists()
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("clone", "code"), [("full", "run_log_invalid"), ("shallow", "history_incomplete")]
+)
+def test_a_clone_without_complete_history_is_refused(tmp_path: Path, clone: str, code: str) -> None:
+    """A line logged and then removed before ``S``. A clone of depth 4 at ``H`` holds
+    ``H``, ``P``, the commit below it and ``S``, all with their recorded parents, and
+    shows ``S`` as a root, so the removal is not in the history it holds."""
+    cohort = _setup(tmp_path, lost=True)
+    repository = cohort.repo.repository
+    if clone == "shallow":
+        _runs.git(cohort.repo.root, "branch", "results", cohort.log.commit)
+        target = tmp_path / "clone"
+        source = cohort.repo.root.as_uri()
+        _runs.git(tmp_path, "clone", "-q", "--depth=4", "--branch", "results", source, str(target))
+        assert _runs.git(target, "rev-parse", "--is-shallow-repository") == "true"
+        roots = _runs.git(target, "rev-list", "--max-parents=0", cohort.log.commit)
+        assert roots == cohort.repo.scoring
+        repository = GitRepository(target)
+    a, b = sorted(cohort.runs)
+    with pytest.raises(PlanError) as caught:
+        select_candidates(
+            cohort.written.root,
+            cohort.plan,
+            cohort.cost,
+            [cohort.runs[a], cohort.runs[b]],
+            tmp_path / "sel",
+            run_log=cohort.log,
+            repository=repository,
+        )
+    assert caught.value.code == code
+    assert not (tmp_path / "sel").exists()

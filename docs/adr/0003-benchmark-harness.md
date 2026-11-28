@@ -731,7 +731,8 @@ scores. In order:
     - each run's designation: its `selection_plan` is exactly `P` and `p` and its archived plan is that blob
       (`plan_mismatch`);
     - the log: the blob `H:bench/run-log.jsonl` and every commit `git rev-list --parents H` lists, with the blob at
-      that path in each (`runlog.read_run_log`, `run_log_invalid`);
+      that path in each (`runlog.read_run_log`, `run_log_invalid`), from a repository holding the complete parent
+      history of `H` (`history_incomplete`);
     - the order: every commit that added a line of the cohort has `P` as a proper ancestor (`runlog.is_late`,
       `late_designation`);
     - each run: step 8's checks, then a log line at `H` for the attempt id and identity declared in its verified
@@ -759,9 +760,12 @@ scores. In order:
   the record before `P`, in `P` itself, or on history without `P`. Selection refuses it; rebinding a run made
   before `P` does not help, because that run's line stays in the log, added before `P`.
 
-The harness reads Git objects only, through `designation.GitRepository` (`git cat-file`, `git merge-base
---is-ancestor` and `git rev-list --parents`, by full commit id), never the working tree, the index, refs or dates.
-Objects are content-addressed, so any clone that holds `P` and `H` gives the same answers.
+The harness reads the plan and log from Git objects identified by full commit ID and path, through
+`designation.GitRepository` (`git cat-file`, `git merge-base --is-ancestor` and `git rev-list --parents`), never
+the working tree, the index, refs or dates. A clone must supply complete parent history through the roots reachable
+from `H`. A shallow boundary, a graft file or a missing parent is refused (`GitRepository.require_complete_history`,
+`history_incomplete`) by every query that reads parents: Git answers ancestry from the parents a clone holds and
+shows a shallow boundary as a root.
 
 **Enforced**, each by the check named:
 
@@ -775,7 +779,8 @@ Objects are content-addressed, so any clone that holds `P` and `H` gives the sam
 - no two runs given to one selection or comparison declare the same attempt id (`run_not_logged`), and no two lines
   of the log at `H` have the same one (`run_log_invalid`);
 - the log at `H` has lost or changed no line in the history `H` reaches (`runlog.read_run_log`,
-  `run_log_invalid`);
+  `run_log_invalid`), read from a repository that is neither shallow nor grafted and holds every parent of that
+  history (`history_incomplete`);
 - every logged run of the cohort, descriptive runs included, was logged in a commit that descends from `P`
   (`runlog.is_late`, `late_designation`).
 
@@ -814,7 +819,10 @@ before `P` and a descriptive run of the cohort after it),
 `test_select.py::test_a_log_whose_history_lost_or_changed_a_line_is_refused`,
 `test_select.py::test_an_unlogged_retry_is_not_admitted_until_it_is_logged` (a new attempt of a logged run's model,
 bundle, revision and plan),
-`test_select.py::test_two_runs_claiming_one_log_line_are_refused` (a second run under the first one's attempt id).
+`test_select.py::test_two_runs_claiming_one_log_line_are_refused` (a second run under the first one's attempt id),
+`test_select.py::test_a_clone_without_complete_history_is_refused` (a line removed before `S`, read from a full
+clone and from a `git clone --depth` that holds `S`, `P` and `H`) and
+`test_designation.py::test_ancestry_and_history_are_refused_without_complete_parent_history`.
 
 ## Open questions
 

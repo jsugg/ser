@@ -8,7 +8,12 @@ import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench._pending import PENDING
 
-from ser._internal.bench.designation import PlanRef, parse_plan_ref, read_designated_plan
+from ser._internal.bench.designation import (
+    GitRepository,
+    PlanRef,
+    parse_plan_ref,
+    read_designated_plan,
+)
 from ser._internal.bench.errors import PlanError
 
 PLAN = b'{"schema": "ser.bench.selection-plan/v1"}\n'
@@ -98,3 +103,39 @@ def test_a_plan_outside_the_workflow_is_refused(tmp_path: Path, case: str) -> No
     with pytest.raises(PlanError) as caught:
         read_designated_plan(repo.repository, ref, scoring, clean)
     assert caught.value.code == "plan_uncommitted"
+
+
+@PENDING
+@pytest.mark.parametrize("case", ["shallow", "grafted"])
+def test_ancestry_and_history_are_refused_without_complete_parent_history(
+    tmp_path: Path, case: str
+) -> None:
+    """``P`` on ``scoring`` on ``earlier``. A clone of depth 2 holds ``P`` and ``scoring``
+    and shows ``scoring`` as a root; a graft file gives ``P`` the parent ``earlier``."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    ref = repo.commit_plan(PLAN)
+    if case == "shallow":
+        _runs.git(repo.root, "branch", "designated", ref.commit)
+        clone = tmp_path / "clone"
+        source = repo.root.as_uri()
+        _runs.git(
+            tmp_path, "clone", "-q", "--depth=2", "--branch", "designated", source, str(clone)
+        )
+        assert _runs.git(clone, "rev-parse", "--is-shallow-repository") == "true"
+        assert _runs.git(clone, "rev-list", "--parents", ref.commit).splitlines() == [
+            f"{ref.commit} {repo.scoring}",
+            repo.scoring,
+        ]
+        git = GitRepository(clone)
+    else:
+        info = repo.root / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "grafts").write_text(f"{ref.commit} {repo.earlier}\n")
+        git = repo.repository
+    assert git.blob(ref.commit, ref.path) == PLAN
+    with pytest.raises(PlanError) as caught:
+        git.history(ref.commit)
+    assert caught.value.code == "history_incomplete"
+    with pytest.raises(PlanError) as caught:
+        git.is_proper_ancestor(repo.scoring, ref.commit)
+    assert caught.value.code == "history_incomplete"

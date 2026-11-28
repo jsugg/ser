@@ -81,7 +81,8 @@ def replay_run(
     Raises:
         OutputExistsError: ``out`` or its staging directory exists.
         RunIntegrityError: ``run_invalid`` for any failed check 2, 4 or 6.
-        PlanError: ``plan_uncommitted`` (check 3) or ``plan_mismatch`` (check 7).
+        PlanError: ``plan_uncommitted`` or ``history_incomplete`` (check 3), or
+            ``plan_mismatch`` (check 7).
         BundleError: The bundle is not the one the run bound (check 5).
         EnvironmentMismatchError: Check 8.
     """
@@ -104,11 +105,11 @@ def compare_runs(
 
     Refuses an existing ``out`` or ``out.incomplete`` before reading anything, and
     leaves nothing on failure. Then ``runlog.read_run_log(repository, run_log)``
-    (``run_log_invalid``). Each run then passes ``replay_run``'s checks 2 to 8, its
-    ``runlog.line_of_run`` is a line of the log and the other run's ``attempt`` is not
-    its own (``run_not_logged``), and its
-    ``report.json`` must equal, byte for byte, the report regenerated from its archives
-    (``run_invalid``); the comparison reads the regenerated values only. When a run has
+    (``run_log_invalid``; ``history_incomplete`` without complete parent history). Each
+    run then passes ``replay_run``'s checks 2 to 8, its ``runlog.line_of_run`` is a line
+    of the log and the other run's ``attempt`` is not its own (``run_not_logged``), and
+    its ``report.json`` must equal, byte for byte, the report regenerated from its
+    archives (``run_invalid``); the comparison reads the regenerated values only. When a run has
     a plan and ``runlog.is_late`` holds for it, every dataset and language entry
     carries the flag ``late_designation``. ``run_log_commit`` and ``run_log_path`` name
     the log read. ``files`` bind everything else read: for each run, ``a/<name>`` or
@@ -172,6 +173,8 @@ def select_candidates(
             ``plan_mismatch`` if a run was made under another designation or its
             observations are not the plan's, or a plan candidate has no run;
             ``run_log_invalid``, ``late_designation`` or ``run_not_logged`` as above;
+            ``history_incomplete`` if ``repository`` lacks the complete parent history
+            of ``run_log.commit``;
         RunIntegrityError: ``run_invalid`` if a run fails a replay check or its report
             is not the regenerated one; ``cost_evidence_invalid`` if the evidence's SHA-256 is
             not the plan's or a candidate is missing from it.
