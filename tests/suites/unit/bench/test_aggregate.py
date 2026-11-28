@@ -19,7 +19,7 @@ from ser._internal.bench.aggregate import (
     resampling_units,
 )
 from ser._internal.bench.bundle import LoadedBundle
-from ser._internal.bench.contracts import SplitLedgerEntry
+from ser._internal.bench.contracts import LanguageFlag, SplitLedgerEntry
 from ser._internal.bench.errors import BundleError
 
 
@@ -74,8 +74,8 @@ def test_mixed_units_block_a_language_interval(tmp_path: Path) -> None:
 def test_shared_test_group_blocks_independent_bootstraps(tmp_path: Path, mixed_units: bool) -> None:
     spec = synth.no_speaker_spec() if mixed_units else synth.clean_spec()
     spec.datasets = [replace(synth.ALPHA, language="es"), synth.BETA]
-    datasets = ("synth-alpha", "synth-beta")
-    expected = ("ci_unavailable_shared_groups",)
+    datasets: tuple[str, ...] = ("synth-alpha", "synth-beta")
+    expected: tuple[LanguageFlag, ...] = ("ci_unavailable_shared_groups",)
     if mixed_units:
         spec.datasets.append(synth.GAMMA)
         spec.rows += synth.clean_spec().rows[10:]
