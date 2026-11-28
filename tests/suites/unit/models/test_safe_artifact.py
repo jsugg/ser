@@ -140,6 +140,35 @@ def test_payload_digest_is_checked_even_if_trailer_is_recomputed(safe_bytes: byt
         open_model(changed, profile="fast", expected_sha256=None, allow_legacy_baseline=False)
 
 
+@pytest.mark.parametrize(
+    ("extensions", "required"),
+    [
+        ({"confidence_floor": 0.5}, []),
+        ({"proven_language_set": {"id": "fixture/v1", "languages": ["en"]}}, []),
+        ({}, ["confidence_floor"]),
+        ({"confidence_floor": 0.5}, ["confidence_floor", "confidence_floor"]),
+        ({"confidence_floor": True}, ["confidence_floor"]),
+        ({"confidence_floor": 1.01}, ["confidence_floor"]),
+        ({"proven_language_set": {"id": "bad id", "languages": ["en"]}}, ["proven_language_set"]),
+        ({"proven_language_set": {"id": "fixture", "languages": []}}, ["proven_language_set"]),
+        ({"proven_language_set": {"id": "fixture", "languages": ["fr"]}}, ["proven_language_set"]),
+        (
+            {"proven_language_set": {"id": "fixture", "languages": ["en", "en"]}},
+            ["proven_language_set"],
+        ),
+    ],
+)
+def test_reading_policy_extensions_fail_closed(
+    safe_bytes: bytes, extensions: dict[str, object], required: list[str]
+) -> None:
+    size = int.from_bytes(safe_bytes[14:18], "big")
+    manifest = json.loads(safe_bytes[18 : 18 + size])
+    header = json.dumps({**manifest, **extensions, "required": required}).encode()
+    body = safe_bytes[:14] + len(header).to_bytes(4, "big") + header + safe_bytes[18 + size : -32]
+    with pytest.raises(ValueError):
+        artifact_safe.verify_artifact(body + hashlib.sha256(body).digest())
+
+
 def test_incomplete_conversion_cannot_bypass_analysis_licence_gate() -> None:
     data = artifact_safe.encode_model(_fit(12), model_id="historical", enabled_features=("chroma",))
     with pytest.raises(AnalysisModelLoadError, match="licence"):

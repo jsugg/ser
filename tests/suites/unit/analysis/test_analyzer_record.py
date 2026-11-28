@@ -1,4 +1,4 @@
-"""The ``ser.utterance/v1`` record of a successful analysis: scores, frames, timing, identity."""
+"""The record of a successful analysis: scores, frames, timing and identity."""
 
 from __future__ import annotations
 
@@ -60,6 +60,9 @@ def test_ok_record_meets_every_record_clause(fast_model_path: Path, seconds: flo
     assert record["status"] == "ok"
     assert_valid_record(record, analyzer.model_manifest)
     assert record["dimensions"] is None
+    assert record["confidence_floor"] is None
+    assert record["proven_language_set_id"] is None
+    assert "unaccepted_model_output" not in record
     assert record["audio"] == {
         "duration_s": pytest.approx(seconds, abs=1e-3),
         "input_sample_rate_hz": CANONICAL_RATE_HZ,
