@@ -1,6 +1,7 @@
 """U3: output validates against the `ser.utterance/v1` schema; probabilities sum to
 1 within 1e-6; all identity fields are present. A scored record's frames are the
-documented windows over the whole source duration.
+documented windows over the whole source duration. ``dimensions`` is null in v1
+(ADR 0001), in the schema and in every record.
 
 The schema is requested by its published id and the version is compared with that
 literal, never with the implementation's constant.
@@ -47,6 +48,7 @@ def test_the_published_v1_schema_is_available_by_its_id() -> None:
     properties = schema["properties"]
     assert isinstance(properties, dict)
     assert properties["schema_version"] == {"const": "ser.utterance/v1"}
+    assert properties["dimensions"] == {"type": "null"}
 
 
 def test_every_record_validates_and_names_its_versions_and_model(
@@ -62,6 +64,7 @@ def test_every_record_validates_and_names_its_versions_and_model(
         assert schema_errors(record) == []
         assert json.loads(json.dumps(record, allow_nan=False)) == record
         assert record["schema_version"] == SCHEMA_V1
+        assert record["dimensions"] is None
         assert record["ser_version"] == ser.__version__
         assert record["model_sha256"] == models.primary.sha256
         assert record["model_id"] == identity.model_id != ""
