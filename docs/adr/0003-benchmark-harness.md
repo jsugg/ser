@@ -218,9 +218,9 @@ predictions and report schemas require: a bundle label set id, or, for labels no
 `labels-<h>-<k>-v1` (`LEGACY_LABEL_SET_ALIAS_PREFIX`) with `labels:<h>` the public id of those labels and `k` their
 count, which `load_model_card` recomputes too. Against the bundle (`check_against_bundle`), an `id` that is a
 bundle label set must carry exactly its labels, and any other `id` must be the alias of labels no bundle label set
-has; an unknown name is `model_card_invalid`. A baseline's `model_id` is the loader's `baseline:<name>@<sha256>`. The card, the archive
-header (`model.public_label_set_id`) and the report (`model.public_label_set_id`, `comparator.public_label_set_id`)
-carry both ids.
+has. Any other ID is `model_card_invalid`. A baseline's `model_id` is the loader's `baseline:<name>@<sha256>`.
+The card, the archive header (`model.public_label_set_id`) and the report (`model.public_label_set_id`,
+`comparator.public_label_set_id`) carry both ids.
 
 Refusals (`ModelCardError`): not such a document, `model_card_required`; a schema violation, a rule of
 `load_model_card`, or a missing or changed inventory, `model_card_invalid`. `load_model_card` does not read the
@@ -250,11 +250,15 @@ run:
   known and the flag stays; it is neither refused nor run-stopping, and every other check runs on the entries that
   resolve;
 - `overlap_unverified` on test dataset `d` when `named`, a stage's collections or inventory rows reach a dataset
-  that protocol section 3 makes training-only and that dataset has no card or its card lists `d` in `may_share`.
-  The bundle's card describes the revision the bundle holds, so it rules `d` out only when the model trained on that
-  revision: the dataset has a known row that is one of its bundle rows (by `sample_id` or `audio_sha256`) and the
-  inventory is complete as for `separation_unverified`. Reached otherwise (by `named`, a source collection or an
-  identity node alone, or with an incomplete inventory), the revision is unknown and every test dataset is flagged;
+  that protocol section 3 makes training-only and sharing with `d` is not ruled out for every revision of it the
+  model trained on. A reached training-only dataset without evidence identifying every training revision sets
+  `overlap_unverified` on every test dataset. A matching sample ID or audio digest establishes row identity, not
+  revision identity, and a complete inventory does not identify a revision either. The evidence is
+  `assess_provenance`'s `trained_revisions`: for a dataset, every revision the model trained on, as a dataset card's
+  `revision`. The bundle's card is used only for an explicitly identified revision equal to its own, and clears the
+  flag only for the datasets its `may_share` omits; a revision the bundle does not hold has no card here, since
+  supplied cards (protocol 3) are not read yet, so every test dataset is flagged. The model-card schema has no field
+  for these revisions, so a run passes none and the flag stays on every test dataset;
 - the level flag `provenance_declared` or `provenance_unknown`.
 
 **The legacy comparator.** Without `--comparator`, the run derives the comparator's card
@@ -777,10 +781,12 @@ scores. In order:
   is not LF: an unterminated line read as a prefix would let a line appended later hide it.
 - *Append-only, as a reviewer checks it.* For every commit `C` that `H` reaches and every parent `C′` of `C`, the
   log at `C′` is a byte prefix of the log at `C`; a commit whose tree has no entry at the path holds the empty log.
-  Only that absence does: an entry that is not a file, or a tree or blob on the path that the repository cannot read,
-  is `run_log_invalid`, since a log that cannot be read is not known to be a prefix.
+  Only a genuinely absent tree entry holds an empty log. An entry that is not a Git blob, or a required tree or
+  blob that cannot be read, is `run_log_invalid`, since a log that cannot be read is not known to be a prefix.
   So no line is removed or changed between any commit and its descendants. A reviewer checks the same with
-  `git rev-list --parents H` and `git cat-file blob <C>:bench/run-log.jsonl`.
+  `git rev-list --parents H`, then for each commit `git --literal-pathspecs ls-tree -z <C> -- bench/run-log.jsonl`
+  (no output is the absent entry; a failure is an unreadable tree) and `git cat-file blob` of the id it lists;
+  `cat-file` alone does not tell an absent entry from an unreadable one.
 - *The commit that added a line.* For line `i` (zero-based), every commit `H` reaches whose log has more than `i`
   lines while each of its parents' logs has at most `i` (`runlog.adding_commits`).
 - *A line of the cohort.* Its bundle manifest SHA-256 is the plan's, and its model artifact is a candidate or the
@@ -791,9 +797,9 @@ scores. In order:
   cannot remove an earlier cohort line from the checked history.
 
 The harness reads the plan and log from Git objects identified by full commit ID and path, through
-`designation.GitRepository` (`git cat-file` and `git -c core.commitGraph=false rev-list --parents`), never
-the working tree, the index, refs or dates. A clone must supply complete parent history through the roots reachable
-from `H`. A shallow boundary, a graft file or a missing parent is refused (`history_incomplete`) by every query that
+`designation.GitRepository` (`git cat-file`, `git ls-tree` and `git -c core.commitGraph=false rev-list --parents`),
+never the working tree, the index, refs or dates. A clone must supply complete parent history through the roots
+reachable from `H`. A shallow boundary, a graft file or a missing parent is refused (`history_incomplete`) by every query that
 reads parents: Git answers ancestry from the parents a clone holds and shows a shallow boundary as a root
 (`GitRepository.require_complete_history`). Ancestry is answered only from `GitRepository.history`, a traversal
 that reads every commit object of the descendant's history with the commit-graph file disabled and fails on one

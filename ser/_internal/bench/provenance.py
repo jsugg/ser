@@ -347,7 +347,12 @@ def derive_comparator_card(
     }
 
 
-def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> ProvenanceAssessment:
+def assess_provenance(
+    card: LoadedModelCard,
+    bundle: LoadedBundle,
+    *,
+    trained_revisions: Mapping[str, frozenset[str]] | None = None,
+) -> ProvenanceAssessment:
     """A6: every known row of every stage checked against every test partition.
 
     ``level`` is ``effective_level(card.card)``. A known row is an inventory entry that
@@ -385,14 +390,15 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
     ``overlap_unverified`` holds test dataset ``d`` when the model's ``named``, stage
     source collections or inventory rows reach a dataset ``t`` that protocol section 3
     makes training-only (``bundle.protocol_dataset_rule(t).roles == {"training_only"}``,
-    or a training-only dataset of the bundle) and either ``t``'s card in the bundle is
-    not the card of the revision the model trained on, or that card lists ``d`` in
-    ``may_share``. The bundle's card is that card only when the training revision is the
-    one the bundle holds: ``t`` has a known row that is a row of ``t`` in the bundle (by
-    ``sample_id`` or ``audio_sha256``) and the inventory is complete as for
-    ``separation_unverified`` above. Reached by ``named``, a source collection or an
-    identity node alone, the revision is not identified, and every test dataset is
-    flagged (protocol sections 3 and 6.1).
+    or a training-only dataset of the bundle) and sharing with ``d`` is not ruled out
+    for every revision of ``t`` the model trained on. ``trained_revisions`` is the
+    explicit evidence of those revisions: for each dataset it names, every revision the
+    model trained on, as a dataset card's ``revision``. Without it, or with no revision
+    for ``t``, the revision is unknown and every test dataset is flagged; a shared
+    ``sample_id`` or ``audio_sha256`` shows a row of ``t``, never its revision, and a
+    complete inventory does not identify it. The bundle's card rules sharing out only
+    for the revision it gives, by its ``may_share``; any other revision has no card
+    here, so every test dataset is flagged (protocol sections 3 and 6.1).
 
     None of these stops a run (protocol 6, A6); a malformed card is refused earlier by
     ``load_model_card``.
@@ -476,19 +482,15 @@ def assess_provenance(card: LoadedModelCard, bundle: LoadedBundle) -> Provenance
         or not named.isdisjoint(nodes.get(row["sample_id"], frozenset()))
     }
     reached |= (named | stage_collections) - datasets.keys()
-    held_revision = {row["dataset"] for row in known_rows} | {
-        row["dataset"] for row in bundle.split_ledger if row["audio_sha256"] in known_audio
-    }
+    evidence = trained_revisions or {}
     overlap_unverified: set[str] = set()
     for t in sorted(reached):
         if not _is_training_only(t, datasets.get(t)):
             continue
         dataset_card = bundle.cards.get(t)
-        shares = (
-            frozenset(share["dataset"] for share in dataset_card["may_share"])
-            if dataset_card is not None and complete and t in held_revision
-            else test_datasets
-        )
+        shares = test_datasets
+        if dataset_card is not None and evidence.get(t) == frozenset({dataset_card["revision"]}):
+            shares = frozenset(share["dataset"] for share in dataset_card["may_share"])
         overlap_unverified |= test_datasets & shares
     return ProvenanceAssessment(
         level=effective_level(described),
