@@ -11,16 +11,17 @@ import argparse
 from collections.abc import Sequence
 from typing import Final, TextIO
 
+from ser._internal.bench.designation import GitRepository
 from ser._internal.bench.errors import NOT_IMPLEMENTED
 
 USAGE: Final = (
     "usage: ser bench audit --bundle DIR\n"
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
-    " [--selection-plan FILE] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
+    " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
     " --basis {reference,common} --out DIR\n"
-    "       ser bench select --bundle DIR --plan FILE --cost-evidence FILE"
+    "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
     " --run DIR [--run DIR ...] --out DIR\n"
 )
 """Printed to stdout by ``--help`` (exit 0) and to stderr before a usage error line."""
@@ -32,12 +33,19 @@ def build_parser() -> argparse.ArgumentParser:
     ``exit_on_error=False`` and ``add_help=False``: the command maps every parse error
     to ``BenchUsageError`` and handles ``--help`` itself. A flag given twice (other
     than ``--run`` of ``select``), an unknown flag, a missing required flag or a stray
-    argument is a usage error.
+    argument is a usage error, and so is a ``COMMIT:PATH`` that
+    ``designation.parse_plan_ref`` refuses.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
-def run_bench_command(argv: Sequence[str], *, stdout: TextIO, stderr: TextIO) -> int:
+def run_bench_command(
+    argv: Sequence[str],
+    *,
+    stdout: TextIO,
+    stderr: TextIO,
+    repository: GitRepository | None = None,
+) -> int:
     """Runs one ``ser bench`` subcommand; ``argv`` excludes ``ser bench`` itself.
 
     ``--help`` anywhere: ``USAGE`` on ``stdout``, status 0, nothing else read. A usage
@@ -45,7 +53,8 @@ def run_bench_command(argv: Sequence[str], *, stdout: TextIO, stderr: TextIO) ->
     ``BenchError``: only ``ser-bench: error: <code>`` on ``stderr``, status 1. ``run``
     writes its audit block and summary to a buffer copied to ``stdout`` only on status
     0 or 2, so a refused run leaves ``stdout`` empty. Refusal precedence is
-    ``run_benchmark``'s, with ``usage`` first.
+    ``run_benchmark``'s, with ``usage`` first. ``repository`` is passed to the command
+    that reads a plan (decision 10).
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 

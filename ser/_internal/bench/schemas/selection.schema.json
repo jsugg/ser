@@ -161,6 +161,15 @@
       "minItems": 1,
       "type": "array"
     },
+    "plan_commit": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "plan_path": {
+      "minLength": 1,
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+      "type": "string"
+    },
     "plan_sha256": {
       "pattern": "^[0-9a-f]{64}$",
       "type": "string"
@@ -193,6 +202,8 @@
   },
   "required": [
     "schema",
+    "plan_commit",
+    "plan_path",
     "plan_sha256",
     "cost_evidence_sha256",
     "files",

@@ -94,7 +94,27 @@ NATIVE_FALLBACK_REVISION: Final[str | None] = None
 """The last commit whose inference path took a native rate (protocol 9), the only
 commit a ``fast@native`` fallback archive may come from. ``None`` while this revision's
 public call takes native rates: then no fallback archive is accepted. The change that
-makes the public call refuse a native rate sets it."""
+makes the public call refuse a native rate sets it to the last commit shown to take
+them (O13)."""
+ANALYSIS_CONFIG_POSITIVE: Final[tuple[str, ...]] = (
+    "max_duration_s",
+    "min_duration_s",
+    "timeout_floor_s",
+    "timeout_per_audio_second",
+    "worker_start_timeout_s",
+)
+"""Call settings the public analyser requires strictly above 0 (load check L2)."""
+ANALYSIS_CONFIG_SILENCE_MAX_DBFS: Final = 0
+"""``silence_rms_dbfs`` at most this (load check L2)."""
+ANALYSIS_CONFIG_INTEGER_RANGES: Final[dict[str, tuple[int, int | None]]] = {
+    "max_threads": (1, None),
+    "worker_nice": (0, 19),
+}
+"""Call settings the public analyser requires to be integers, with inclusive bounds
+(``None``: unbounded); a JSON number with a fraction part or exponent, ``1.0`` included,
+is refused at L2. These and the two constants above are ``AnalysisConfig``'s bounds
+(ADR 0001, decision 13), pinned against the analyser by
+``test_bundle_load.py::test_the_call_bounds_are_the_public_analysers``."""
 LEGACY_LABEL_SET_PREFIX: Final = "labels:"
 LEGACY_LABEL_SET_ALIAS_PREFIX: Final = "labels-"
 """A card's ``label_set.id`` for labels no bundle label set has: ``labels-<h>-<k>-v1``,
@@ -680,6 +700,13 @@ class ReplayEnvironment(TypedDict):
     platform: str
 
 
+class SelectionPlanRef(TypedDict):
+    """``<commit>:<path>`` of a designated plan (``designation.PlanRef``)."""
+
+    commit: str
+    path: str
+
+
 class ReplayManifest(TypedDict):
     """``replay.json``: every score-affecting input, by SHA-256 (decision 7)."""
 
@@ -694,6 +721,8 @@ class ReplayManifest(TypedDict):
     scoring_code_sha256: str
     """``replay.scoring_code_sha256()`` of the observing process; replay refuses another
     (``environment_mismatch``)."""
+    selection_plan: SelectionPlanRef | None
+    """The designated plan the run read (decision 10); null without a plan."""
 
 
 class PlanCandidate(TypedDict):
@@ -709,6 +738,7 @@ class PlanComparator(TypedDict):
     call: CallOptions
     timeout_seconds: float
     code_revision: str
+    """The scoring revision ``S``, a proper ancestor of the plan's commit (decision 10)."""
 
 
 class PlanLanguage(TypedDict):
@@ -734,7 +764,8 @@ class Familywise(TypedDict):
 
 
 class SelectionPlan(TypedDict):
-    """``ser.bench.selection-plan/v1``, committed before any score (protocol 10.5)."""
+    """``ser.bench.selection-plan/v1``, frozen in its designated commit before any score
+    of its cohort (protocol 10.5; decision 10)."""
 
     schema: Literal["ser.bench.selection-plan/v1"]
     protocol: ProtocolRef
@@ -777,6 +808,8 @@ class Selection(TypedDict):
     """``ser.bench.selection/v1``: confirmatory comparisons and the selected candidate."""
 
     schema: Literal["ser.bench.selection/v1"]
+    plan_commit: str
+    plan_path: str
     plan_sha256: str
     cost_evidence_sha256: str
     files: list[BoundFile]

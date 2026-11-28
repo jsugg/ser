@@ -109,7 +109,8 @@ def check_plan(plan: SelectionPlan) -> None:
 
 @dataclass(frozen=True, slots=True)
 class RunIdentity:
-    """What a run is about to observe, compared with its plan before any observation."""
+    """What a run observes: built by ``run`` before any observation, and by ``replay_run``
+    from a run's verified files (its check 7), then compared with the plan."""
 
     protocol_document_sha256: str
     bundle_id: str
@@ -145,9 +146,10 @@ def required_contrast_count(
 
 
 def check_plan_against_run(plan: SelectionPlan, run: RunIdentity) -> None:
-    """The plan freezes exactly what the run is about to observe (protocol 9, 10.5).
+    """The plan freezes exactly what the run observes (protocol 9, 10.5).
 
-    Checked in this order, all before the first observation:
+    Checked in this order, by ``run`` before the first observation and by
+    ``replay_run`` before any value of an archived run is used:
 
     1. ``plan.protocol.document_sha256`` and the bundle id, manifest and ledger digests;
     2. ``plan.comparator``: artifact and card SHA-256, ``call`` (``language`` null),

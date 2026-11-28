@@ -224,6 +224,28 @@
       "pattern": "^[0-9a-f]{64}$",
       "type": "string"
     },
+    "selection_plan": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "path"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "split_seed": {
       "const": 17
     }
@@ -237,7 +259,8 @@
     "environment",
     "split_seed",
     "bootstrap_resamples",
-    "scoring_code_sha256"
+    "scoring_code_sha256",
+    "selection_plan"
   ],
   "title": "Replay manifest of a run (replay.json)",
   "type": "object"

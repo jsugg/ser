@@ -18,6 +18,7 @@ from ser._internal.bench.contracts import (
     ReplayManifest,
     Report,
     SelectionPlan,
+    SelectionPlanRef,
 )
 from ser._internal.bench.errors import NOT_IMPLEMENTED
 from ser._internal.bench.predictions import PredictionsArchive
@@ -38,6 +39,8 @@ class ScoringInputs:
     archive_sha256: Mapping[Configuration, str]
     selection_plan: SelectionPlan | None
     selection_plan_sha256: str | None
+    selection_plan_ref: SelectionPlanRef | None
+    """The designated plan commit and path the plan was read from (decision 10)."""
     own_recordings: OwnRecordings | None
     code: CodeVersion
 
@@ -63,7 +66,8 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
 
 
 def build_replay_manifest(inputs: ScoringInputs) -> ReplayManifest:
-    """Binds every input file of ``inputs`` by name and SHA-256 (``replay.json``)."""
+    """Binds every input file of ``inputs`` by name and SHA-256 (``replay.json``), with
+    ``selection_plan`` the plan reference ``inputs.selection_plan_ref``."""
     raise NotImplementedError(NOT_IMPLEMENTED)
 
 
