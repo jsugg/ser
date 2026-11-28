@@ -180,20 +180,26 @@ class CompileCacheWrittenDuringAnalysis(AssertionError):
     nothing but the compile cache."""
 
 
+class NotReadyWithoutWritableCompileCache(AssertionError):
+    """The defect pinned below, and only it: the worker, refused only compile cache
+    writes, did not become ready. Raised by the test body, so a failure of the shared
+    fixture's setup is an error, not this expected failure."""
+
+
 @pytest.mark.xfail(
     strict=True,
-    raises=AnalysisModelLoadError,
+    raises=NotReadyWithoutWritableCompileCache,
     reason="defect: with no writable compile cache a worker fails to load",
 )
 def test_with_no_writable_compile_cache_a_worker_becomes_ready(served: Served) -> None:
     load = served.load_of("no-writable-cache")
     try:
         finish_load(load)
-    except AnalysisModelLoadError:
+    except AnalysisModelLoadError as error:
         refused = writes(served.watch.probe.read_text(encoding="utf-8"), load.worker_pid)
         assert refused, "the worker was refused no write"
         assert outside_compile_cache(refused, served.watch.cache_home) == []
-        raise
+        raise NotReadyWithoutWritableCompileCache(str(error)) from error
 
 
 _FIRST_INLINE = """
