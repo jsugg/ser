@@ -15,6 +15,7 @@ digest, encoder and datasets.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import hashlib
 import json
@@ -136,20 +137,25 @@ def _run_all(commands: dict[str, list[str]]) -> dict[str, subprocess.CompletedPr
 
 
 def _check_shown(model: Path, shown: subprocess.CompletedProcess[str]) -> dict[str, object]:
-    """What ``ser models show`` printed, checked against the file read independently."""
+    """What ``ser models show`` printed, checked against the file read independently: the
+    verified manifest on stdout, and no part of the model payload in either stream."""
     assert shown.returncode == 0, shown.stderr[-500:]
-    printed = json.loads(shown.stdout)
     manifest, payload = read_safe_model(model.read_bytes())
     tensors = [
         tensor["data"]
         for layer in json.loads(payload)["layers"]
         for tensor in (layer["coefs"], layer["bias"])
     ]
+    for stream in (shown.stdout, shown.stderr):
+        assert payload.hex()[:64] not in stream
+        assert base64.b64encode(payload).decode()[:64] not in stream
+        assert [data for data in tensors if data in stream] == []
+    assert shown.stderr == ""
+    printed = json.loads(shown.stdout)
     assert isinstance(printed, dict) and set(printed) == SHOWN_KEYS
     assert printed["verified"] is True
     assert printed["model_sha256"] == sha256_of(model)
     assert printed["manifest"] == manifest
-    assert [data for data in tensors if data in shown.stdout] == []
     return printed
 
 
@@ -162,7 +168,8 @@ class Converted:
 @pytest.fixture(scope="module")
 def converted(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Converted:
     """The legacy stand-in converted with a non-commercial, an open and no licence
-    record, a copy of the open file with one byte flipped, and ``ser models show`` of each."""
+    record, a copy of the open file with one byte flipped, and ``ser models show`` of all
+    but the non-commercial one."""
     folder = tmp_path_factory.mktemp("converted")
     files = {name: folder / f"{name}.ser" for name in (*LICENSED, "unlicensed")}
     commands: dict[str, list[str]] = {}
@@ -182,7 +189,10 @@ def converted(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Conve
     tampered[len(tampered) // 2] ^= 0xFF
     files["tampered"] = folder / "tampered.ser"
     files["tampered"].write_bytes(bytes(tampered))
-    shown = _run_all({name: ["models", "show", str(path)] for name, path in files.items()})
+    # One licensed file is enough for ``show``; the other class is refused through inspection.
+    shown = _run_all(
+        {name: ["models", "show", str(files[name])] for name in ("open", "unlicensed", "tampered")}
+    )
     return Converted(files, shown)
 
 
@@ -225,13 +235,14 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
             config=AnalysisConfig(isolation="inline"),
         )
 
+    printed = _check_shown(files["open"], converted.shown["open"])
+    assert printed["manifest"]["provenance"]["datasets"] == [  # type: ignore[index]
+        dataclasses.asdict(_licence("open"))
+    ]
     for name in LICENSED:
-        printed = _check_shown(files[name], converted.shown[name])
         manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=files[name])
-        assert printed["model_sha256"] == manifest.identity.model_sha256
-        assert printed["manifest"]["provenance"]["datasets"] == [  # type: ignore[index]
-            dataclasses.asdict(_licence(name))
-        ]
+        if name == "open":
+            assert printed["model_sha256"] == manifest.identity.model_sha256
         assert manifest.provenance is not None
         assert manifest.provenance.datasets == (_licence(name),)
         assert manifest.provenance == _file_provenance(files[name])

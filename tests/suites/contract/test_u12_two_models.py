@@ -2,7 +2,8 @@
 
 Each record must come from its own model: on the same clip the two stand-ins' scores
 differ, and an in-process analyser of the primary model scores like its worker.
-Checked for data-only models and for legacy pickles. Each score must also carry its
+Checked for data-only models and for legacy pickles. The two models' public
+``model_id`` values differ, each the one its own file declares. Each score must also carry its
 own label's name: a model whose output layer ignores the audio scores every clip and
 every frame with known scores, one per label, which a record must report under those
 labels.
@@ -53,7 +54,11 @@ def test_records_of_two_models_on_one_turn_coexist_and_both_parse(
         models.primary.sha256,
         models.other.sha256,
     ]
-    assert len({(record["model_id"], record["model_sha256"]) for record in parsed}) == 2
+    assert [record["model_id"] for record in parsed] == [
+        models.primary.manifest["model_id"],
+        models.other.manifest["model_id"],
+    ]
+    assert first["model_id"] != second["model_id"]
     assert _largest_gap(inline_first, first) <= SCORE_TOLERANCE
     assert _largest_gap(second, first) > DISTINCT_BY
 
@@ -71,6 +76,19 @@ def test_two_legacy_baselines_score_a_turn_each_with_its_own_model(
         sha256_of(models.legacy),
         sha256_of(models.legacy_other),
     ]
+    identities = [
+        UtteranceAnalyzer.inspect_model(
+            profile="fast", model_path=path, allow_legacy_baseline=True
+        ).identity
+        for path in (models.legacy, models.legacy_other)
+    ]
+    assert [identity.model_sha256 for identity in identities] == [
+        record["model_sha256"] for record in (first, second)
+    ]
+    assert [record["model_id"] for record in (first, second)] == [
+        identity.model_id for identity in identities
+    ]
+    assert first["model_id"] != second["model_id"]
     assert _largest_gap(second, first) > DISTINCT_BY
 
 

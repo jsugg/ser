@@ -13,17 +13,22 @@ are read at readiness, before the first analysis, and again after the calls.
 
 Reading the file twice through one open stream is no audit event, so a fresh process
 also counts the bytes it reads from files (``rchar`` in ``/proc/self/io``) while it
-loads a model of several megabytes; that is the file once, not twice.
+loads a model of several megabytes; that is the file once, not twice. Bytes reached
+through a memory mapping are not in ``rchar``, so the same load also runs under
+``strace``, which names the file behind every descriptor: the bytes read through any
+descriptor of the model file are the file once, and the file is never mapped.
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import psutil
 import pytest
+from tests.suites.contract import _fs_trace
 from tests.suites.contract._safe_model import write_safe_model
 from tests.suites.contract._support import (
     clean_environment,
@@ -55,6 +60,61 @@ before = bytes_read()
 UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[2], config=inline).close()
 print(bytes_read() - before)
 """
+
+_LOAD_ONCE = """
+import sys
+from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+inline = AnalysisConfig(isolation="inline")
+UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1], config=inline).close()
+"""
+_READS = "read,pread64,readv,preadv,preadv2,sendfile,copy_file_range,splice"
+_ACCESS = re.compile(r"^(?P<call>\w+)\((?P<args>.*)\) += (?P<result>-?\d+|0x[0-9a-f]+)")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="traces system calls with Linux strace")
+def test_load_reads_the_model_file_once_and_never_maps_it(tmp_path: Path) -> None:
+    if reason := _fs_trace.available():
+        pytest.skip(reason)
+    large = write_safe_model(tmp_path / "large.ser", hidden=LARGE_MODEL_HIDDEN).path
+    log_dir = tmp_path / "trace"
+    log_dir.mkdir()
+    subprocess.run(
+        [
+            "strace",
+            "--seccomp-bpf",
+            "-ff",
+            "-qq",
+            "-yy",
+            "-e",
+            f"trace={_READS},mmap",
+            "-o",
+            str(log_dir / "t"),
+            sys.executable,
+            "-c",
+            _LOAD_ONCE,
+            str(large),
+        ],
+        env=clean_environment(),
+        capture_output=True,
+        timeout=300,
+        check=True,
+    )
+    named = f"<{large}>"
+    read, mapped = 0, []
+    for log in log_dir.iterdir():
+        for line in log.read_text().splitlines():
+            match = _ACCESS.match(line)
+            if match is None or named not in match["args"]:
+                continue
+            if match["call"] == "mmap":
+                mapped.append(line[:200])
+            elif not match["result"].startswith("-"):
+                read += int(match["result"])
+    size = large.stat().st_size
+    print(f"U6 load of a {size} B model: {read} B read from it, {len(mapped)} mappings")
+    assert mapped == []
+    assert size <= read < MAX_READ_PER_FILE_BYTE * size
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads worker memory from Linux /proc")

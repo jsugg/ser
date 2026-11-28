@@ -2,7 +2,8 @@
 and 48 kHz versions of the same clip give the same top label and probabilities
 within 0.05. Other channel counts are converted inside SER too (plan section 2.2): a
 stereo file scores as the mean of its two channels, each a different signal.
-At every rate the record gives the source's duration and frames that cover it."""
+At every rate the record gives the source's duration and frames that cover it. A valid
+clip is scored under each language hint, ``en``, ``es``, ``pt`` and none."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from tests.suites.contract._support import (
 )
 from tests.suites.contract.conftest import Served
 
-from ser.api import UtteranceRecord
+from ser.api import LanguageHint, UtteranceRecord
 
 PROBABILITY_TOLERANCE = 0.05
 CLIP_S = 2.0
@@ -55,6 +56,22 @@ def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Pat
     pcm_labels, array_labels = from_pcm["labels"], from_array["labels"]
     assert pcm_labels is not None and array_labels is not None
     assert max(abs(pcm_labels[k] - array_labels[k]) for k in array_labels) <= PROBABILITY_TOLERANCE
+
+
+@pytest.mark.parametrize("language", ["en", "es", "pt", None])
+def test_a_valid_clip_is_scored_under_every_language_hint(
+    served: Served, tmp_path: Path, language: LanguageHint | None
+) -> None:
+    samples = samples_of(1.0)
+    wav = write_wav(tmp_path / "clip.wav", samples)
+
+    records = [
+        served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language),
+        served.analyzer.analyze(wav, language=language),
+    ]
+
+    assert [record["status"] for record in records] == ["ok", "ok"]
+    assert all(record["labels"] for record in records)
 
 
 @pytest.mark.parametrize("source", ["array", "wav"])

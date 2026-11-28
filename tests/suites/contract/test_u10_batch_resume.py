@@ -1,5 +1,6 @@
 """U10: a batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no
-missing row, and reads no committed input again.
+missing row, and reads no committed input again; run once more on the completed output,
+it leaves the output byte for byte as it was and reads no input.
 
 Runs ``ser analyze --manifest in.jsonl --out out.jsonl --model``; the row layout,
 ``{"id": ..., "record": ...}``, is ADR 0002's. The batch is killed as soon as its first chunk is
@@ -96,3 +97,17 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     print(f"U10 {committed} rows committed before the kill; {len(read)} inputs read on resume")
     assert read.isdisjoint(digests[:committed]), "the resumed batch read a committed input"
     assert set(digests[committed:]) <= read
+
+    completed = out.read_bytes()
+    again_probe = tmp_path / "again-probe.txt"
+    again_probe.touch()
+    again = subprocess.run(
+        command, env=probe_environment(again_probe), capture_output=True, timeout=BATCH_WAIT_S
+    )
+
+    assert again.returncode == 0, again.stderr[-500:]
+    assert out.read_bytes() == completed, "a completed batch changed its output when run again"
+    again_text = again_probe.read_text()
+    assert probe_lines(again_text, "START"), "the probe did not watch the run"
+    again_read = {line.split()[-1] for line in probe_lines(again_text, "READ")}
+    assert again_read.isdisjoint(digests), "a completed batch read an input when run again"
