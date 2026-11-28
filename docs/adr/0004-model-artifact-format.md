@@ -83,30 +83,56 @@ verified manifest must declare canonical audio and enabled features. A
 configured or discovered safe model that fails verification is refused.
 Legacy skops support keeps its existing trust checks.
 
-Discovery prefers, in this order, the file named by `SER_MODEL_FILE_NAME`,
-then `ser_model.ser` by its exact name, and only then other `ser_model*.ser`
-files in the models directory. A verified safe model that this command cannot
-score (training audio not canonical, or unknown) gives way to the next, so it
-never hides a scorable safe model or a pickle that works with the opt-in. The
-other candidates are never ranked by name or age, so a backup, a partial file
-or a file from another run cannot win over the named or default model. A single
-scorable candidate is used, and its file name is logged:
+A model is named when `SER_MODEL_FILE_NAME` is set; the built-in default
+`ser_model.ser` is not a name. A named model is used or the command refuses
+with exit code 2; it never gives way to another file. The refusal gives the
+file name and the reason:
+
+> mine.ser: The model file does not exist.
+
+> mine.ser: The model file could not be read.
+
+> mine.ser: The configured model does not use the safe model format.
+
+> mine.ser: The safe model digest does not match.
+
+That one stands for any verification failure, each with its own reason.
+
+> mine.ser: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+> mine.pkl: Legacy fast pickle models load only with --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format.
+
+A named file that is not in the safe format and is not a `.ser` goes to the
+legacy path. A `.ser` file is never unpickled.
+
+With no name, the command uses `ser_model.ser` by its exact name. A verified
+safe model there that this command cannot score (training audio not canonical,
+or unknown) gives way, so it never hides a scorable safe model or a pickle that
+works with the opt-in. If it is absent or gives way, a single scorable other
+`ser_model*.ser` file in the models directory is used, and a warning naming it
+reaches stderr inline, with the profile pipeline and process isolation, and at
+`--log-level WARNING`:
 
 > Using the discovered safe fast model ser_model_new.ser; set SER_MODEL_FILE_NAME to choose another.
 
-Otherwise the command refuses with exit code 2 and lists the candidates by file
-name:
+The other candidates are never ranked by name or age, so a backup, a partial
+file or a file from another run is never chosen over another. With several
+scorable candidates, or any that fails verification, the command refuses with
+exit code 2 and lists them by file name:
 
 > Several safe fast models could be used: ser_model_a.ser, ser_model_b.ser. Set SER_MODEL_FILE_NAME to the file name of the one to use.
 
 > These safe fast models cannot be verified: ser_model_partial.ser (REASON). Set SER_MODEL_FILE_NAME to the file name of the one to use: ser_model_good.ser.
 
 With no scorable candidate the second message ends "Replace or remove them, or
-retrain with `ser --train`." A configured file that is not a safe model goes to
-the legacy path without discovery. A `.ser` file is never unpickled. With
-nothing else usable, the command refuses:
+retrain with `ser --train`." When nothing else is usable, a skipped safe model
+gives:
 
 > This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+and a models directory with no model file gives:
+
+> Model not found. Train it first with `ser --train`.
 
 On upgrade, an existing `ser_model.pkl` stays in place and is still found by
 discovery. A fast pickle is refused before it is opened, in default and

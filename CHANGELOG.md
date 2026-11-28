@@ -47,10 +47,11 @@ after its first published distribution.
 
 - Fast training writes `ser_model.ser` with verified provenance. Fast prediction
   and the release quality gate score it with the canonical analysis backend.
-  A safe model they cannot score gives way to the next candidate: the file named
-  by `SER_MODEL_FILE_NAME`, then `ser_model.ser`, then a single other
-  `ser_model*.ser`. Several other candidates, or one that fails verification,
-  are refused with their file names.
+  A model named by `SER_MODEL_FILE_NAME` is used or refused with its file name,
+  never replaced by another file. Without a name, `ser_model.ser` is used; if it
+  is absent or cannot be scored, a single other `ser_model*.ser` is used with a
+  warning that names it. Several other candidates, or one that fails
+  verification, are refused with their file names.
 - The default fast model file (`ModelsConfig.model_file_name`,
   `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
   without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set

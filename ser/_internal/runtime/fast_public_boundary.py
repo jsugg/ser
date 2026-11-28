@@ -16,6 +16,7 @@ from ser._internal.models.fast_model import (
     FastRuntimeModel,
     ensure_legacy_fast_scoring,
     load_fast_model_for_prediction,
+    pin_discovered_fast_model,
 )
 from ser._internal.runtime.phase_contract import PHASE_EMOTION_INFERENCE, PHASE_EMOTION_SETUP
 from ser._internal.runtime.phase_timing import (
@@ -284,7 +285,7 @@ def run_fast_inference_from_public_boundary(
     if use_process_isolation:
         process_payload = FastProcessPayload(
             request=request,
-            settings=replace(settings, emotions=dict(settings.emotions)),
+            settings=replace(pin_discovered_fast_model(settings), emotions=dict(settings.emotions)),
         )
     else:
         setup_started_at = log_phase_started(

@@ -635,6 +635,80 @@ def test_a_candidate_that_fails_verification_is_never_passed_over_silently(
     assert _predict(folder, sample) == {"angry"}
 
 
+def _legacy_pickle_bytes() -> bytes:
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=42)
+    x = np.random.default_rng(42).normal(size=(12, 193))
+    model.fit(x, ["happy", "sad"] * 6)
+    return pickle.dumps(build_model_artifact(model, 193, 12, ["happy", "sad"] * 6))
+
+
+_NAMED_FAILURES = {
+    "missing": ("mine.ser", "The model file does not exist."),
+    "default-name-missing": ("ser_model.ser", "The model file does not exist."),
+    "unreadable": ("mine.ser", "The model file could not be read."),
+    "not-safe-format": ("mine.ser", "The configured model does not use the safe model format."),
+    "fails-verification": ("mine.ser", "The safe model digest does not match."),
+    "unscorable": ("mine.ser", _UNSCORABLE),
+    "legacy-without-opt-in": ("mine.pkl", _REFUSAL),
+}
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+@pytest.mark.parametrize("way", list(_NAMED_FAILURES))
+def test_a_named_model_is_used_or_refused_never_replaced(
+    tmp_path: Path, way: str, worker: bool
+) -> None:
+    name, reason = _NAMED_FAILURES[way]
+    others = {"ser_model_backup.ser": (0, _CANONICAL)}
+    if way != "default-name-missing":
+        others["ser_model.ser"] = (2, _CANONICAL)
+    folder, sample = _discovery(tmp_path, **others)
+    named = folder / name
+    if way == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads any file")
+        named.write_bytes(_one_hot_bytes(1, _CANONICAL))
+        named.chmod(0)
+    elif way == "not-safe-format":
+        named.write_bytes(b"sentinel content")
+    elif way == "fails-verification":
+        named.write_bytes(_one_hot_bytes(1, _CANONICAL)[:-1])
+    elif way == "unscorable":
+        named.write_bytes(_one_hot_bytes(1, _NATIVE))
+    elif way == "legacy-without-opt-in":
+        named.write_bytes(_legacy_pickle_bytes())
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    try:
+        refused = _cli(tmp_path, *args, use_worker=worker, SER_MODEL_FILE_NAME=name)
+    finally:
+        if named.exists():
+            named.chmod(0o644)
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+    assert f"{name}: {reason}" in refused.stderr
+    assert str(folder) not in refused.stderr
+    assert "sentinel" not in refused.stderr
+    for label in ("Angry", "Happy", "Sad", "ser_model_backup.ser"):
+        assert label not in refused.stderr
+
+
+@pytest.mark.parametrize(
+    ("worker", "flags"),
+    [(False, ()), (True, ()), (False, ("--log-level", "WARNING"))],
+    ids=["inline", "worker", "warning-level"],
+)
+def test_a_discovered_model_is_announced_in_every_mode(
+    tmp_path: Path, worker: bool, flags: tuple[str, ...]
+) -> None:
+    folder, sample = _discovery(tmp_path, **{"ser_model_good.ser": (1, _CANONICAL)})
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off", *flags)
+    used = _cli(tmp_path, *args, use_worker=worker)
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+    assert used.stderr.count(_discovered("ser_model_good.ser")) == 1
+    assert str(folder) not in used.stderr
+
+
 def _convert(root: Path, legacy: Path, target: Path, audio: dict[str, object]) -> None:
     provenance = root / "provenance.json"
     provenance.write_text(
@@ -710,7 +784,18 @@ def test_native_rate_pickle_upgrade_advice_leads_to_a_working_state(
         assert predicted.stdout.split()[:2] == ["Time", "EmotionSpeech"]
 
 
-@pytest.mark.parametrize("state", ["free", "custom-setting", "taken", "read-only"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "free",
+        "custom-setting",
+        "taken",
+        "read-only",
+        "dangling-default",
+        "dangling-converted",
+        "dangling-both",
+    ],
+)
 def test_canonical_pickle_upgrade_advice_leads_to_a_working_state(
     tmp_path: Path, state: str
 ) -> None:
@@ -737,12 +822,29 @@ def test_canonical_pickle_upgrade_advice_leads_to_a_working_state(
             models / "converted-2.ser",
         ),
         "read-only": (_CONVERT_ELSEWHERE, tmp_path / "writable" / "converted.ser"),
+        "dangling-default": (
+            f"{_CONVERT}converted.ser`, then set SER_MODEL_FILE_NAME=converted.ser.",
+            models / "converted.ser",
+        ),
+        "dangling-converted": (
+            f"{_CONVERT}converted-2.ser`, then set SER_MODEL_FILE_NAME=converted-2.ser.",
+            models / "converted-2.ser",
+        ),
+        "dangling-both": (
+            f"{_CONVERT}converted-2.ser`, then set SER_MODEL_FILE_NAME=converted-2.ser.",
+            models / "converted-2.ser",
+        ),
     }[state]
-    if state == "taken":
+    if state in ("taken", "dangling-converted"):
         (models / "ser_model.ser").write_bytes(
             _one_hot_bytes(0, TrainingAudioForm(24_000, 1, False))
         )
+    if state == "taken":
         (models / "converted.ser").write_bytes(b"left over")
+    if state in ("dangling-default", "dangling-both"):
+        (models / "ser_model.ser").symlink_to(tmp_path / "gone.ser")
+    if state in ("dangling-converted", "dangling-both"):
+        (models / "converted.ser").symlink_to(tmp_path / "gone.ser")
     setting = {"SER_MODEL_FILE_NAME": custom_name} if custom_name else {}
     args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
     if state == "read-only":

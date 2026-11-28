@@ -38,14 +38,19 @@ def _enabled_features(dimension: int | None) -> tuple[str, ...] | None:
     return None
 
 
-def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
-    if source.resolve() == destination.resolve():
-        raise ValueError("The source and destination must be different files.")
+def destination_taken(destination: Path) -> bool:
+    """Whether conversion refuses the destination: any entry, a dangling link too."""
     try:
         destination.lstat()
     except FileNotFoundError:
-        pass
-    else:
+        return False
+    return True
+
+
+def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
+    if source.resolve() == destination.resolve():
+        raise ValueError("The source and destination must be different files.")
+    if destination_taken(destination):
         raise ValueError("The destination already exists.")
     audio, datasets = _read_provenance(provenance) if provenance is not None else (None, ())
     destination.parent.mkdir(parents=True, exist_ok=True)
