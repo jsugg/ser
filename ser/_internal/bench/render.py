@@ -1,6 +1,6 @@
 """Markdown rendering of a report: a pure function of the parsed ``report.json``.
 
-The layout is fixed in ADR 0002, decision 6, and pinned by a golden file. It uses only
+The layout is fixed in ADR 0003, decision 6, and pinned by a golden file. It uses only
 values present in the report, never recomputes one, writes a null as ``—``, and ends
 with one LF.
 """

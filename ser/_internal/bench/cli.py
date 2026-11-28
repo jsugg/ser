@@ -1,4 +1,4 @@
-"""Command line of ``ser bench`` (ADR 0002, decision 4).
+"""Command line of ``ser bench`` (ADR 0003, decision 4).
 
 Exit status 0 on success, 1 when the command could not do its job (one stderr line
 ``ser-bench: error: <code>``, nothing on stdout), 2 when the leakage audit failed (the

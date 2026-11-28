@@ -2,7 +2,7 @@
 
 The schemas live next to this module in ``schemas/<name>.schema.json``, one per schema
 id, and ship in the wheel. They use only the JSON Schema keywords the in-repo validator
-supports (ADR 0002, decision 5): ``$schema``, ``$id``, ``title``, ``type``, ``const``,
+supports (ADR 0003, decision 5): ``$schema``, ``$id``, ``title``, ``type``, ``const``,
 ``enum``, ``required``, ``properties``, ``additionalProperties``, ``minProperties``,
 ``propertyNames``, ``minLength``, ``pattern``, ``minimum``, ``maximum``, ``minItems``,
 ``items`` (a single schema) and ``if``/``then``/``else``. No ``$ref``.

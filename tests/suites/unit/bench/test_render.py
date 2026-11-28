@@ -1,4 +1,4 @@
-"""The Markdown report is a pure function of the report JSON (ADR 0002, decision 6)."""
+"""The Markdown report is a pure function of the report JSON (ADR 0003, decision 6)."""
 
 from __future__ import annotations
 

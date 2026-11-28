@@ -1,4 +1,4 @@
-# ADR 0002: Benchmark harness
+# ADR 0003: Benchmark harness
 
 - Status: proposed. Contracts, schemas, stubs and tests only; the implementation is brief E3-2b, in the three
   changes of decision 9.
@@ -736,8 +736,7 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
   nothing invented in the archive; `K*_d`'s denominators.
 - **O5** (2.2, language hint). Decided: `call.language = null` in bench-v1, meaning unknown, pinned in the
   manifest and frozen in the plan; a different pin is a mismatch, never substituted.
-- **O6** `docs/adr/README.md` has no index entry for this record. That file is outside this change; the entry is
-  added in a separately scoped change.
+- **O6** `docs/adr/README.md` indexes this record; that line is the only part of the file this change owns.
 - **O7** `docs/adr` is listed in `.gitignore`; this record is force-added as ADR 0001 was. Narrowing that ignore is
   a separate change.
 - **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of the protocol at commit a68c260 (`6dd31b88…b797`). If the

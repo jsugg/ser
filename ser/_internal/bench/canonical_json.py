@@ -1,4 +1,4 @@
-"""Byte-level serialisation shared by every benchmark file (ADR 0002, decision 5).
+"""Byte-level serialisation shared by every benchmark file (ADR 0003, decision 5).
 
 Two forms exist. A *line* is a JSON Lines record exactly as protocol 5.5 serialises the
 split ledger. A *document* is a JSON file: ``json.dumps(obj, ensure_ascii=False,
@@ -6,7 +6,7 @@ sort_keys=True, indent=2)`` and one LF, UTF-8 without BOM. Keys are therefore al
 code-point order. Every computed value is a decimal string with exactly six places and
 every probability a ``repr(float)`` string; the only JSON floats are pinned settings
 copied from an input (``AnalysisConfig`` fields), which ``json`` writes with ``repr``.
-Every number written is finite. Arrays keep the order the writer gives them; ADR 0002,
+Every number written is finite. Arrays keep the order the writer gives them; ADR 0003,
 decision 5, fixes that order for every array of every file.
 """
 

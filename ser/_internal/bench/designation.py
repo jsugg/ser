@@ -1,4 +1,4 @@
-"""The designated plan commit of ADR 0002, decision 10: a plan is read from Git objects.
+"""The designated plan commit of ADR 0003, decision 10: a plan is read from Git objects.
 
 A plan reference is ``<commit>:<path>``: the full id of the commit that froze the plan
 and the plan file's path in that commit's tree. Every command that reads a plan reads

@@ -66,7 +66,7 @@ def parse_sample_id(sample_id: str) -> SampleIdParts:
 
 
 def parse_listing(data: bytes) -> tuple[ListingRecord, ...]:
-    """Reads a source listing (ADR 0002, decision 1); not JSON.
+    """Reads a source listing (ADR 0003, decision 1); not JSON.
 
     Every line is ``<path> TAB <bounds> LF``. ``<path>`` is the lowercase hexadecimal of
     the path bytes, non-empty. ``<bounds>`` is ``-`` for a whole-file row, else the
@@ -111,7 +111,7 @@ def check_identity_ledger(
     speaker_identity: Mapping[str, bool],
     cards: Mapping[str, DatasetCard],
 ) -> None:
-    """Load check L7 of ADR 0002, decision 1: structure, then groups.
+    """Load check L7 of ADR 0003, decision 1: structure, then groups.
 
     Structure:
 

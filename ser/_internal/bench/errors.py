@@ -1,4 +1,4 @@
-"""Exception family of the benchmark harness (ADR 0002, decision 8).
+"""Exception family of the benchmark harness (ADR 0003, decision 8).
 
 Every error carries a stable ``code``. The command line prints it as the single
 stderr line ``ser-bench: error: <code>``; messages are for programmatic callers.
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Final, Literal
 if TYPE_CHECKING:
     from ser._internal.bench.audit import AuditResult
 
-NOT_IMPLEMENTED: Final = "pending implementation (docs/adr/0002-benchmark-harness.md)"
+NOT_IMPLEMENTED: Final = "pending implementation (docs/adr/0003-benchmark-harness.md)"
 
 type BenchErrorCode = Literal[
     "audio_identity_mismatch",
@@ -43,7 +43,7 @@ type BenchErrorCode = Literal[
 
 
 type BundleCheck = Literal["files", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"]
-"""The load check of ADR 0002, decision 1, that refused a bundle."""
+"""The load check of ADR 0003, decision 1, that refused a bundle."""
 
 
 class BenchError(Exception):
@@ -71,7 +71,7 @@ class OutputExistsError(BenchError):
 class BundleError(BenchError):
     """The bundle cannot be read or breaks ``ser.bench.bundle/v1`` (load checks L1 to L9).
 
-    ``check`` names the failed check of ADR 0002, decision 1; the command line prints
+    ``check`` names the failed check of ADR 0003, decision 1; the command line prints
     only ``code``.
     """
 

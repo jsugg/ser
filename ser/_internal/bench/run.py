@@ -112,7 +112,7 @@ def run_benchmark(
     repository: GitRepository | None = None,
     native_fallback_revision: str | None = NATIVE_FALLBACK_REVISION,
 ) -> RunOutcome:
-    """Runs ADR 0002, decision 4, steps 1 to 13 in order; the first refusal wins.
+    """Runs ADR 0003, decision 4, steps 1 to 13 in order; the first refusal wins.
 
     ``repository`` is where a plan is read (``designation.source_repository()`` when
     ``None``; read only with a plan).

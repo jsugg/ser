@@ -1,4 +1,4 @@
-"""Serialisation rules of ADR 0002, decision 5."""
+"""Serialisation rules of ADR 0003, decision 5."""
 
 from __future__ import annotations
 

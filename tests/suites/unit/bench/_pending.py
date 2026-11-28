@@ -1,4 +1,4 @@
-"""Marker for tests of the benchmark harness stubs (ADR 0002)."""
+"""Marker for tests of the benchmark harness stubs (ADR 0003)."""
 
 import pytest
 

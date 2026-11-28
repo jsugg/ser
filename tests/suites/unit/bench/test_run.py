@@ -1,4 +1,4 @@
-"""``run_benchmark`` with a scripted observer in place of the analyser (ADR 0002, decision 8)."""
+"""``run_benchmark`` with a scripted observer in place of the analyser (ADR 0003, decision 8)."""
 
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 """Reads a ``ser.bench.bundle/v1`` directory and refuses one that breaks the contract.
 
-Load checks L1 to L9 (ADR 0002, decision 1) are structural: a bundle that passes them
+Load checks L1 to L9 (ADR 0003, decision 1) are structural: a bundle that passes them
 is well formed, not necessarily leak-free. Audit checks A1 to A5 (``audit.py``) decide
 that, and need the recomputed digests this module records rather than enforces.
 """

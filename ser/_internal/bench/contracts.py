@@ -1,4 +1,4 @@
-"""Identifiers, fixed file names and typed shapes of every benchmark file (ADR 0002).
+"""Identifiers, fixed file names and typed shapes of every benchmark file (ADR 0003).
 
 Every key of every shape is always present; a value that does not exist is JSON
 ``null``, never a missing key. The JSON Schemas in ``schemas/`` are the machine-checked
@@ -273,7 +273,7 @@ class BundleDataset(TypedDict):
 
 
 class BundleManifest(TypedDict):
-    """``manifest.json`` of a bundle (ADR 0002, decision 1)."""
+    """``manifest.json`` of a bundle (ADR 0003, decision 1)."""
 
     schema: Literal["ser.bench.bundle/v1"]
     bundle_id: str
@@ -426,7 +426,7 @@ class Provenance(TypedDict):
 
 
 class ModelCard(TypedDict):
-    """What ``--model`` and ``--comparator`` name (ADR 0002, decision 3)."""
+    """What ``--model`` and ``--comparator`` name (ADR 0003, decision 3)."""
 
     schema: Literal["ser.bench.model-card/v1"]
     model_id: str
@@ -659,7 +659,7 @@ class ReportAudit(TypedDict):
 
 
 class Report(TypedDict):
-    """``report.json`` (ADR 0002, decision 5)."""
+    """``report.json`` (ADR 0003, decision 5)."""
 
     schema: Literal["ser.bench.report/v1"]
     protocol: ProtocolRef

@@ -1,4 +1,4 @@
-"""Every example of ADR 0002 validates; one wrong example per schema is rejected."""
+"""Every example of ADR 0003 validates; one wrong example per schema is rejected."""
 
 from __future__ import annotations
 

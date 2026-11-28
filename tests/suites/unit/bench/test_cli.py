@@ -1,4 +1,4 @@
-"""``ser bench`` command lines, output streams and exit statuses (ADR 0002, decision 4)."""
+"""``ser bench`` command lines, output streams and exit statuses (ADR 0003, decision 4)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""The predictions archive ``ser.bench.predictions/v1`` (ADR 0002, decision 5)."""
+"""The predictions archive ``ser.bench.predictions/v1`` (ADR 0003, decision 5)."""
 
 from __future__ import annotations
 

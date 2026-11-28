@@ -1,4 +1,4 @@
-"""Load checks L1 to L9 of ADR 0002, decision 1, on generated bundles."""
+"""Load checks L1 to L9 of ADR 0003, decision 1, on generated bundles."""
 
 from __future__ import annotations
 

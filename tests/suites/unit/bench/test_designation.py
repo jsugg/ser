@@ -1,4 +1,4 @@
-"""The designated plan commit of ADR 0002, decision 10, on a real temporary Git repository."""
+"""The designated plan commit of ADR 0003, decision 10, on a real temporary Git repository."""
 
 from __future__ import annotations
 
