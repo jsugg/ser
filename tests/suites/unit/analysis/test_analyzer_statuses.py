@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -19,6 +20,52 @@ from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone, write
 from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 
 from ser.api import AnalysisConfig
+from ser.runtime.contracts import LanguageHint
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize(
+    ("hint", "floor", "status"),
+    [
+        ("en", 0.5, "ok"),
+        ("en", math.nextafter(0.5, 1.0), "low_confidence"),
+        ("es", 0.6, "language_unproven"),
+        (None, None, "language_unproven"),
+    ],
+)
+def test_model_policy_withholds_verdict_after_valid_scoring(
+    tmp_path: Path, hint: LanguageHint | None, floor: float | None, status: str
+) -> None:
+    scores = {"a": 0.5, "b": 0.25, "c": 0.25}
+    model = write_artifact(
+        tmp_path / "model.ser",
+        script={"labels": scores},
+        confidence_floor=floor,
+        proven_language_set_id="fixture/v1",
+        proven_languages=("en",),
+    )
+    with load_artifact(model, INLINE) as analyzer:
+        record = analyzer.analyze(tone(0.5), sample_rate_hz=CANONICAL_RATE_HZ, language=hint)
+        assert record["status"] == status
+        assert record["confidence_floor"] == floor
+        assert record["proven_language_set_id"] == "fixture/v1"
+        assert_valid_record(record, analyzer.model_manifest)
+
+    if status == "ok":
+        assert record["confidence"] == 0.5
+        assert "unaccepted_model_output" not in record
+    else:
+        assert [record["labels"], record["top_label"], record["confidence"], record["frames"]] == [
+            None,
+            None,
+            None,
+            None,
+        ]
+        assert record.get("unaccepted_model_output") == {
+            "scores": scores,
+            "confidence": 0.5,
+            "language": hint,
+        }
 
 
 @pytest.mark.usefixtures("scripted")

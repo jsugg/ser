@@ -73,6 +73,8 @@ def analyzed_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
                 "audio": {"duration_s": None, "input_sample_rate_hz": None},
                 "status": "unreadable",
                 "timing_ms": {"features": 0, "predict": 0},
+                "confidence_floor": None,
+                "proven_language_set_id": None,
             }
 
     @contextmanager
@@ -217,7 +219,15 @@ def test_batch_preserves_mode_on_partial_resume(
 
 
 @pytest.mark.usefixtures("no_model")
-@pytest.mark.parametrize("name", [".private.jsonl.lock", "..private.jsonl.ser-batch-abcd_123"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".private.jsonl.lock",
+        ".private.jsonl.LOCK",
+        "..private.jsonl.ser-batch-abcd_123",
+        "..private.jsonl.SER-BATCH-ABCD_123",
+    ],
+)
 def test_batch_refuses_reserved_output(
     manifest: Path, name: str, capsys: pytest.CaptureFixture[str]
 ) -> None:

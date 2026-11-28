@@ -19,6 +19,7 @@ from ser._internal.analysis.errors import (
 from ser._internal.models import artifact_safe
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
+    LanguageHint,
     LicenceRecord,
     ModelFormat,
     ModelIdentity,
@@ -49,6 +50,9 @@ class ArtifactMetadata:
     provenance: ModelProvenance | None
     model_revision: str | None = None
     enabled_features: tuple[str, ...] | None = None
+    confidence_floor: float | None = None
+    proven_language_set_id: str | None = None
+    proven_languages: tuple[LanguageHint, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,9 @@ class SafeModelFormat:
                 labels=verified.labels,
                 enabled_features=verified.enabled_features,
                 training_audio=verified.training_audio,
+                confidence_floor=verified.reading_policy.confidence_floor,
+                proven_language_set_id=verified.reading_policy.proven_language_set_id,
+                proven_languages=verified.reading_policy.proven_languages,
                 provenance=ModelProvenance(
                     payload_sha256=hashlib.sha256(verified.payload).hexdigest(),
                     encoder="none",
@@ -286,7 +293,14 @@ def open_model(
     identity = ModelIdentity(profile, model_id, digest, label_set_id, metadata.labels)
     return (
         ModelManifest(
-            identity, artifact_format.name, metadata.training_audio, provenance, baseline
+            identity,
+            artifact_format.name,
+            metadata.training_audio,
+            provenance,
+            baseline,
+            metadata.confidence_floor,
+            metadata.proven_language_set_id,
+            metadata.proven_languages,
         ),
         opened,
     )
