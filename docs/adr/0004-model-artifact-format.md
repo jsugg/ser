@@ -10,7 +10,7 @@ binds the weights payload by SHA-256. These hashes detect corruption, not
 tampering by someone who can recompute them. Compare the entire file's
 SHA-256 against a digest received through a trusted channel for that case.
 
-The analyser reads this format by default. Training still writes legacy pickle until the training and CLI migration. Only regular files up to 8 MiB are accepted.
+The analyser reads this format by default. Only regular files up to 8 MiB are accepted.
 
 The manifest records the model and label-set ids, ordered class labels, the
 handcrafted feature set and version, dimension and training audio form,
@@ -61,6 +61,46 @@ with `sample_rate_hz`, `channels` and `canonical_conversion`). Conversion
 without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
 the ADR 0001 three-second frames and one-second stride.
+
+## Fast training and command-line migration
+
+Fast training publishes `ser_model.ser` atomically in the configured model
+directory. The manifest takes its feature subset from the extractor settings
+and its split digest from the run's split ledger, including for prepared runs.
+It records canonical mono 16 kHz audio after the training feature contract has
+been checked. Dataset provenance comes from the utterances used for fitting,
+with known catalogue records as defaults. Missing or conflicting licence
+information stops publication. The encoder is `none`. Fast training emits
+the safe artifact and training report. Medium, accurate and accurate-research
+keep their existing pickle and optional skops writers.
+
+The old prediction command and release quality gate load safe artifacts with
+the analyser's verification and fast backend. They use the scores from the
+same canonical analysis pipeline. The old prediction command uses its existing
+output schema and display. The quality gate uses the pooled utterance label.
+Safe files are identified by their magic, and a
+verified manifest must declare canonical audio and enabled features. A
+configured or discovered safe model that fails verification is refused.
+Legacy skops support keeps its existing trust checks.
+
+On upgrade, an existing `ser_model.pkl` stays in place. With no safe model
+available, its use requires `--allow-legacy-baseline` or
+`SER_ALLOW_LEGACY_BASELINE=true`. The refusal is path-free:
+
+> Legacy pickle models require --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. For a trusted fast model, run `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser`.
+
+The CLI and environment resolve into `ModelsConfig.allow_legacy_baseline`.
+That setting is part of the public config snapshot so callers and isolated
+workers can pass the same explicit choice.
+The opt-in emits the analyser's existing path-free warning once per load.
+Historical fast pickle models still use the native-rate scorer. An explicit
+fast pickle feature contract requires conversion and matching provenance
+before analysis can score it. Conversion preserves the training audio
+declaration supplied by the operator. A legacy file with a native or unknown
+training rate cannot become canonical through conversion. Retraining publishes
+a conforming model at the new default. A site that configured a custom pickle
+filename can keep it for explicit legacy use or change the setting to select
+the new artifact.
 
 ## Alternatives
 
