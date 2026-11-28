@@ -4,19 +4,16 @@ This guide is for an engineer who runs the analyser in its own process beside an
 priority, and stores every reading. Each section starts with what to do. The reason comes after it.
 `tests/suites/integration/docs/test_integration_guide.py` runs every block marked `example` against a
 stand-in model, in the order the guide gives them, and fails if any of them exits with an error or is
-not run. It also fails on any block that is neither run nor listed among the two blocks it skips, and
-each skipped block says why in the text. Behaviour is specified in the decision records under
-[`docs/adr/`](adr/README.md).
+not run. It also fails on any block that is neither run nor the one block it skips, which says why in
+the text. Behaviour is specified in the decision records under [`docs/adr/`](adr/README.md).
 
 ## Not on main yet
 
 The following items describe work that is not on `main`. Treat them as planned, and do not build on
 them until they land.
 
-1. **Two new statuses, `low_confidence` and `language_unproven`.** See [Statuses that are coming](#statuses-that-are-coming).
-2. **The batch command, `ser analyze`.** It is written and reviewed on a branch, but not merged. See [Stored recordings: the batch command](#stored-recordings-the-batch-command-when-it-lands).
-3. **Numbers for running under CPU contention.** They are not yet measured. See [Running beside a busy application](#running-beside-a-busy-application).
-4. **Start-up without a writable cache, and in-process warm-up during `load`.** A change in review on
+1. **Numbers for running under CPU contention.** They are not yet measured. See [Running beside a busy application](#running-beside-a-busy-application).
+2. **Start-up without a writable cache, and in-process warm-up during `load`.** A change in review on
    the branch `fix/analyzer-compile-cache` lets the worker start when no compile cache location is
    writable, and warms the in-process analyser during `load`. Until it lands, `main` behaves as
    [Known limits today](#known-limits-today) describes.
@@ -90,8 +87,12 @@ A `.ser` file contains no executable code, is at most 8 MiB, and states the exte
 understand in a `required` list. A reader refuses a file that lists an extension it does not know
 ([ADR 0004](adr/0004-model-artifact-format.md)). The analyser loads `.ser` files by default. It refuses a
 legacy pickle unless you pass `allow_legacy_baseline=True`, and you should do that only for a file you
-built yourself. Opting into a legacy pickle can emit a `FutureWarning` and a scikit-learn
-version-mismatch warning.
+built yourself. Each opted-in `inspect_model` or `load` of a legacy pickle then emits one `FutureWarning`
+at your call: "Loading a legacy pickle analysis model is deprecated; use a safe model artifact." If the
+pickle was saved by another scikit-learn version, `load` also logs a `WARNING` record, "Legacy analysis
+model was saved with a different scikit-learn version."; that is a log record, not a Python warning. A
+`.ser` file emits neither. The [batch command](#stored-recordings-the-batch-command) prints the
+deprecation as a line on stderr instead.
 
 ## Load once, analyse many times
 
@@ -305,20 +306,6 @@ rounding takes up to 1e-9 outside `[0, 1]` is clamped into it, so a fully confid
 a score further out, or a non-finite one, is still `model_error` (D10). Records written by an earlier
 revision can hold `model_error` for such utterances.
 
-### Statuses that are coming
-
-**Not on main yet.** Two statuses are planned:
-
-- `low_confidence`: the model's confidence is below the floor the model file declares;
-- `language_unproven`: the hint names a language the model has not been shown to handle.
-
-Both planned statuses are no reading: `labels`, `top_label`, `confidence` and `frames` will be null;
-model output and the applied policy will be recorded separately. The floor comparison will be exact,
-with no tolerance band. The schema version that carries them has not been decided.
-
-Write your status handling as "`ok` is a reading, everything else is not", so that it stays correct when
-these statuses arrive. Pass one whole buffer per turn with an `"en"` or `"es"` hint.
-
 ## The record and what to store
 
 Store the whole record as returned, plus your own key for the source and how you passed it. The record
@@ -505,35 +492,83 @@ the deadline from your own measurements. The targets the project measures agains
 factor of 0.5, a 20 s cold start and 1.0 GB steady memory (`AnalysisConfig.targets`). These are targets,
 not guarantees (D13); the cold starts above did not meet the 20 s target.
 
-## Stored recordings: the batch command, when it lands
+## Stored recordings: the batch command
 
-**Not on main yet.** The command is reviewed on the branch `feat/analyze-batch-command`, but it has not
-merged; `ser analyze` on `main` exits 2 as an unknown command. Everything in this section describes how
-it will behave, and its decision record, ADR 0002, will be linked here when it lands. Until then, loop
-over your files with the [service example](#load-once-analyse-many-times).
+For a backlog of stored recordings, `ser analyze` runs one analyser over a list of files and writes one
+output line per file, in input order. It is specified in [ADR 0002](adr/0002-batch-analysis.md).
 
-When `ser analyze` lands, first create a writable output directory separate from the input audio. For
-a backlog of stored recordings, use one manifest per run, and name the model explicitly. The example
-test does not run this command, because it is not on `main`.
+Write a manifest with one `{"id": ..., "path": ...}` line per recording, create an output directory
+that holds no input audio, and name the model explicitly. The example below lists 62 recordings, stops
+the run hard after the first 32 have been written, as a crash or a lost machine would, and then runs the
+same command again with `--summary`:
 
-<!-- not-run: the batch command is not on main yet -->
+<!-- example: batch-interrupt -->
+```bash
+for i in $(seq -w 1 60); do printf '{"id": "call-%s", "path": "a.wav"}\n' "$i"; done > recordings.jsonl
+printf '{"id": "call-61", "path": "silent.wav"}\n{"id": "call-62", "path": "missing.wav"}\n' >> recordings.jsonl
+mkdir results
+ser analyze --model model.ser --manifest recordings.jsonl --out results/readings.jsonl --progress 2> progress.log &
+batch=$!
+until grep -q '^Analyzed 32/' progress.log; do kill -0 "$batch"; sleep 0.1; done
+kill -KILL "$batch"
+wait "$batch" || true
+wc -l < results/readings.jsonl
+```
+
+<!-- example: batch-resume -->
 ```bash
 ser analyze --model model.ser --manifest recordings.jsonl --out results/readings.jsonl --summary
 ```
 
-- **Inputs.** Each manifest line will be `{"id": "<unique id>", "path": "<audio path>"}`, and relative
-  paths will resolve against the manifest's directory. `--dir` will take direct `.wav` files
-  case-insensitively in filename order, using the full filename as ID.
-- **Output.** Each output line will be `{"id": ..., "record": <the ser.utterance/v1 record>}`, in input
-  order. A missing or corrupt file will get its normal status and count as done.
-- **Resume.** Rerunning the same command with the same inputs and options will resume. Resume uses a
-  complete newline-terminated prefix in input order; the first record's digest pins a load only when
-  work remains. To retry a status, or after audio files change, you will write to a fresh output.
-- **One writer.** Platforms with `fcntl` lock the sidecar; elsewhere the caller must ensure one writer.
-- **Crash safety.** Atomic chunks contain up to 32 rows; at most one chunk must be recomputed after a
-  process crash. At most 5,000 rows is an operating recommendation, not an enforced cap.
-- **Exit codes.** 0 will mean every row was committed, whatever its status; 2, invalid arguments, input
-  or existing output, or a held lock; 1, an operational failure, such as a model that does not load.
+The interrupted run leaves 32 lines. The second run keeps them, analyses the other 30, exits 0 and
+prints on stderr
+`{"analyzed": 30, "read": 62, "skipped": 32, "statuses": {"ok": 60, "silent": 1, "unreadable": 1}}`.
+
+The missing file is not an error: it gets its normal `unreadable` record and counts as done. The run
+exits 0 when every row is written, whatever the statuses. It exits 2 for invalid arguments, input or
+existing output, or a held lock, and 1 for an operational failure such as a model that does not load:
+
+<!-- example: batch-exit-codes -->
+```bash
+printf '{"id": "other", "path": "a.wav"}\n' > changed.jsonl
+status=0; ser analyze --model model.ser --manifest changed.jsonl --out results/readings.jsonl || status=$?
+[ "$status" -eq 2 ]
+status=0; ser analyze --model trusted.pkl --manifest recordings.jsonl --out results/legacy.jsonl || status=$?
+[ "$status" -eq 1 ]
+[ ! -e results/legacy.jsonl ]
+```
+
+The first prints `ser analyze: The existing output is not an ordered input prefix.`, because
+`changed.jsonl` does not start with the rows already written. The second prints `ser analyze: model is
+not conforming; see --allow-legacy-baseline.` and writes no output, only its lock file,
+`results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
+
+What you must know before you run it on your own backlog:
+
+- **Inputs.** Each manifest line is a JSON object with a unique string `id` and a non-empty string
+  `path`; other keys are ignored, and relative paths resolve against the manifest's directory. A malformed line or a repeated ID exits 2 before any
+  output is written. `--dir DIRECTORY` takes instead the `.wav` files directly in that directory,
+  matched case-insensitively, in filename order, with the filename as ID.
+- **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v1 record>}`. The output's
+  directory must exist and must not be the directory of any input file. On POSIX a new output file has
+  mode `0600`.
+- **Reserved names.** Next to `results/readings.jsonl` the command keeps a lock file,
+  `results/.readings.jsonl.lock`, which stays after the run, and creates staging files named
+  `.readings.jsonl.ser-batch-` followed by eight characters. An `--out` with either form of name exits 2.
+- **A rerun keeps every row already written.** It checks that the output is a complete prefix of the
+  input, in order and with the same IDs, and analyses only the rest; it does not look at the audio of
+  rows already written, nor at their status. To retry a status, or after audio files change, write to
+  a fresh output. While work remains, the model digest in the first written record must match the model
+  you pass, or the run exits 1; a finished output is not reloaded.
+- **One writer.** A second run on the same output while the first holds the lock exits 2 without
+  writing. On platforms without `fcntl`, you must make sure there is only one writer yourself.
+- **Crash safety.** Rows are written in chunks of up to 32, each replacing the file atomically, so a
+  crash loses at most the chunk in progress. Keep each manifest to at most 5,000 rows; split larger
+  jobs. This is a recommendation from ADR 0002, not an enforced limit.
+- **The worker.** The command analyses one file at a time in the same worker mode as the API, with
+  `--threads` native threads (default 2), the worker's idle priority and its deadline of
+  `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and
+  `--summary` write to stderr; stdout stays empty.
 
 ## Versioning: what you can rely on
 
@@ -548,12 +583,10 @@ package metadata and can be the same for different commits.
   incompatibly without a major version ([api-stability.md](api-stability.md)).
 - **Scores.** Scores are comparable only within one `model_sha256`. A file with a different digest is a
   different model identity, even when it was converted from the same envelope.
-- **Coming changes.** The two statuses in [Statuses that are coming](#statuses-that-are-coming) will
-  change what a failure record can say. Code that treats only `ok` as a reading keeps working.
 
 ## Known limits today
 
-These are limits of `main` as it is. The change listed as item 4 of
+These are limits of `main` as it is. The change listed as item 2 of
 [Not on main yet](#not-on-main-yet) addresses both; until it lands, plan for them.
 
 ### Start-up needs a writable cache location

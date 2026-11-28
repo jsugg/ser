@@ -40,8 +40,16 @@ _FILES = {
     "recheck.py": "python",
     "inline.py": "python",
 }
-_SHELL = ("convert", "run-service", "run-recheck", "run-inline")
-_SKIPS = {"needs network access": "bash", "the batch command is not on main yet": "bash"}
+_SHELL = (
+    "convert",
+    "run-service",
+    "run-recheck",
+    "batch-interrupt",
+    "batch-resume",
+    "batch-exit-codes",
+    "run-inline",
+)
+_SKIPS = {"needs network access": "bash"}
 _LABELS = ["angry", "calm", "happy", "neutral", "sad"]
 
 
@@ -200,6 +208,32 @@ def test_the_examples_convert_store_recheck_and_warm_up(guide: _Guide) -> None:
         "turn.pcm agrees",
     ]
     assert guide.outputs["run-inline"].stdout == "ok\n"
+
+
+def test_the_batch_example_resumes_after_an_interrupted_run(guide: _Guide) -> None:
+    assert guide.outputs["batch-interrupt"].stdout.split() == ["32"]
+    resumed = guide.outputs["batch-resume"]
+    assert resumed.stdout == ""
+    assert json.loads(resumed.stderr) == {
+        "analyzed": 30,
+        "read": 62,
+        "skipped": 32,
+        "statuses": {"ok": 60, "silent": 1, "unreadable": 1},
+    }
+    rows = _rows(guide.work / "results" / "readings.jsonl")
+    assert [row["id"] for row in rows] == [f"call-{i:02d}" for i in range(1, 63)]
+    assert [row["record"]["status"] for row in rows[-3:]] == ["ok", "silent", "unreadable"]
+    assert {row["record"]["model_sha256"] for row in rows} == {guide.digest}
+    assert sorted(os.listdir(guide.work / "results")) == [
+        ".legacy.jsonl.lock",
+        ".readings.jsonl.lock",
+        "readings.jsonl",
+    ]
+    codes = guide.outputs["batch-exit-codes"].stderr.splitlines()
+    assert codes == [
+        "ser analyze: The existing output is not an ordered input prefix.",
+        "ser analyze: model is not conforming; see --allow-legacy-baseline.",
+    ]
 
 
 def test_the_service_stores_every_status_and_continues_after_a_source_failure(
