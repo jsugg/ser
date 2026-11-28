@@ -1,0 +1,11 @@
+{
+  "datasets": [
+    "synth-alpha",
+    "synth-beta"
+  ],
+  "kind": "pair",
+  "shares": [
+    "speakers"
+  ],
+  "status": "resolved"
+}

@@ -1,0 +1,101 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.run-log/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "attempt": {
+      "maxLength": 32,
+      "minLength": 32,
+      "pattern": "^[0-9a-f]{32}$(?!\\n)",
+      "type": "string"
+    },
+    "bundle": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9.-]*$(?!\\n)",
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "manifest_sha256"
+      ],
+      "type": "object"
+    },
+    "code": {
+      "additionalProperties": false,
+      "properties": {
+        "clean_tree": {
+          "type": "boolean"
+        },
+        "commit": {
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commit",
+        "clean_tree"
+      ],
+      "type": "object"
+    },
+    "comparator_artifact_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "model_artifact_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "selection_plan": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "maxLength": 40,
+          "minLength": 40,
+          "pattern": "^[0-9a-f]{40}$(?!\\n)",
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "path"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "attempt",
+    "bundle",
+    "code",
+    "model_artifact_sha256",
+    "comparator_artifact_sha256",
+    "selection_plan"
+  ],
+  "title": "Run log line: one scoring attempt, logged before it starts",
+  "type": "object"
+}
