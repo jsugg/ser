@@ -9,7 +9,6 @@ from typing import Any, cast
 
 import pytest
 from tests.suites.unit.bench import _runs
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.contracts import ReplayManifest, SelectionPlan
@@ -224,7 +223,6 @@ def _log_repository(tmp_path: Path, data: bytes) -> tuple[_runs.PlanRepository, 
     return repo, PlanRef(_runs.git(repo.root, "rev-parse", "HEAD"), _runs.LOG_PATH)
 
 
-@PENDING
 def test_a_log_of_canonical_lines_is_read_in_file_order(tmp_path: Path) -> None:
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     lines = [_line(), _line(model=OTHER)]
@@ -238,7 +236,6 @@ def test_an_empty_log_has_no_lines(tmp_path: Path) -> None:
     assert read_run_log(repo.repository, log) == ()
 
 
-@PENDING
 @pytest.mark.parametrize(
     "data",
     [
@@ -264,7 +261,6 @@ def test_a_log_whose_last_line_has_no_lf_is_refused(tmp_path: Path) -> None:
     assert caught.value.code == "run_log_invalid"
 
 
-@PENDING
 def test_a_log_naming_one_attempt_twice_is_refused(tmp_path: Path) -> None:
     line = _line()
     repo, log = _log_repository(tmp_path, _runs.synth.dumps_line(line) * 2)
@@ -280,7 +276,6 @@ def test_a_commit_without_the_log_is_refused(tmp_path: Path) -> None:
     assert caught.value.code == "run_log_invalid"
 
 
-@PENDING
 @pytest.mark.parametrize("change", ["removed", "rewritten", "reordered"])
 def test_a_log_its_history_did_not_only_append_to_is_refused(tmp_path: Path, change: str) -> None:
     """The log at a parent must be a byte prefix of the log at its child, so a line is
@@ -299,7 +294,6 @@ def test_a_log_its_history_did_not_only_append_to_is_refused(tmp_path: Path, cha
     assert caught.value.code == "run_log_invalid"
 
 
-@PENDING
 def test_a_log_whose_history_is_incomplete_is_refused_as_such(tmp_path: Path) -> None:
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     log = repo.commit_log([_line()], parent=repo.scoring)
