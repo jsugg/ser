@@ -7,6 +7,7 @@ its bytes from that object and checks the scoring revision against that commit.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,6 +53,12 @@ class GitRepository:
     def is_proper_ancestor(self, ancestor: str, descendant: str) -> bool:
         """``ancestor`` is reachable from ``descendant`` through parents and differs from it
         (``git merge-base --is-ancestor``); false if either is not a commit object."""
+        raise NotImplementedError(NOT_IMPLEMENTED)
+
+    def history(self, commit: str) -> Mapping[str, tuple[str, ...]] | None:
+        """Every commit reachable from ``commit``, itself included, mapped to its parents
+        in order (``git rev-list --parents <commit>``); ``None`` if ``commit`` is not the
+        full id of a commit object of the repository."""
         raise NotImplementedError(NOT_IMPLEMENTED)
 
 

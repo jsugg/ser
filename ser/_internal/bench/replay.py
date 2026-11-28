@@ -95,6 +95,7 @@ def compare_runs(
     basis: Literal["reference", "common"],
     out: Path,
     *,
+    run_log: PlanRef,
     repository: GitRepository | None = None,
 ) -> str:
     """Descriptive comparison (10.2): unadjusted 95% intervals of the UAR difference on
@@ -102,13 +103,17 @@ def compare_runs(
     returns its SHA-256.
 
     Refuses an existing ``out`` or ``out.incomplete`` before reading anything, and
-    leaves nothing on failure. Each run then passes ``replay_run``'s checks 2 to 8, and
-    its ``report.json`` must equal, byte for byte, the report regenerated from its
-    archives (``run_invalid``); the comparison reads the regenerated values only.
-    ``files`` bind everything read: for each run, ``a/<name>`` or ``b/<name>`` for every
-    file of its ``replay.json`` ``files`` (cards, inventories, plan, own recordings,
-    archives), ``replay.json`` and ``report.json``; sorted by name. Datasets and
-    languages are in code-point order.
+    leaves nothing on failure. Then ``runlog.read_run_log(repository, run_log)``
+    (``run_log_invalid``). Each run then passes ``replay_run``'s checks 2 to 8, its
+    ``runlog.line_of_run`` is a line of the log (``run_not_logged``), and its
+    ``report.json`` must equal, byte for byte, the report regenerated from its archives
+    (``run_invalid``); the comparison reads the regenerated values only. When a run has
+    a plan and ``runlog.is_late`` holds for it, every dataset and language entry
+    carries the flag ``late_designation``. ``run_log_commit`` and ``run_log_path`` name
+    the log read. ``files`` bind everything else read: for each run, ``a/<name>`` or
+    ``b/<name>`` for every file of its ``replay.json`` ``files`` (cards, inventories,
+    plan, own recordings, archives), ``replay.json`` and ``report.json``; sorted by
+    name. Datasets and languages are in code-point order.
     """
     raise NotImplementedError(NOT_IMPLEMENTED)
 
@@ -120,6 +125,7 @@ def select_candidates(
     runs: Sequence[Path],
     out: Path,
     *,
+    run_log: PlanRef,
     repository: GitRepository | None = None,
 ) -> str:
     """Confirmatory selection (10.5) over runs made under the designated plan ``plan``.
@@ -132,13 +138,18 @@ def select_candidates(
     ``replay.json`` is strict and valid and its ``selection_plan`` is exactly
     ``plan.commit`` and ``plan.path``, and its ``inputs/selection-plan.json`` exists
     with the plan's bytes (``plan_mismatch``: a run made under no plan or under another
-    designation, even one with the same bytes); ``replay_run``'s checks 2 to 8, so the
+    designation, even one with the same bytes); then the run log (decision 10):
+    ``runlog.read_run_log(repository, run_log)`` (``run_log_invalid``) and
+    ``runlog.is_late(repository, run_log, lines, plan, <the plan>)`` false
+    (``late_designation``: a run of the cohort, descriptive or not, was logged before
+    the designation); then for each run: ``replay_run``'s checks 2 to 8, so the
     observation identities of the model and of ``fast@16k`` in the bound archive
     headers are the plan's (check 7) and the native archive's revision is checked on its
-    own (check 6); its ``report.json`` equals, byte for byte, the report regenerated
-    from its archives (``run_invalid``); finally every plan candidate has exactly one
-    run. Eligibility, acceptance and the contrasts come from the regenerated reports and
-    archives only. Nothing is left on failure.
+    own (check 6); its ``runlog.line_of_run`` is a line of the log
+    (``run_not_logged``); its ``report.json`` equals, byte for byte, the report
+    regenerated from its archives (``run_invalid``); finally every plan candidate has
+    exactly one run. Eligibility, acceptance and the contrasts come from the regenerated
+    reports and archives only. Nothing is left on failure.
 
     The result does not depend on the order of ``runs``: candidates are in code-point
     order of ``artifact_sha256``; ``comparisons`` hold one entry per unordered pair,
@@ -147,8 +158,8 @@ def select_candidates(
     code-point order in its place; ``files`` are ``<artifact_sha256>/<name in the run
     directory>`` for every file of each run's ``replay.json`` ``files``, its
     ``replay.json`` and its ``report.json``, sorted by name, while ``plan_commit``,
-    ``plan_path`` and ``plan_sha256`` name the designated plan and
-    ``cost_evidence_sha256`` binds the cost evidence;
+    ``plan_path`` and ``plan_sha256`` name the designated plan, ``run_log_commit`` and
+    ``run_log_path`` the log read, and ``cost_evidence_sha256`` binds the cost evidence;
     ``tail_levels`` are the two exact fractions of ``familywise_levels(m)`` written
     ``p/q`` in lowest terms; ``tie_break`` lists the tied eligible candidates in
     ``cost_order_key`` order, empty without a tie. With ``familywise.m == 0`` no
@@ -159,6 +170,7 @@ def select_candidates(
         PlanError: ``plan_uncommitted`` for a plan reference that is not a blob,
             ``plan_mismatch`` if a run was made under another designation or its
             observations are not the plan's, or a plan candidate has no run;
+            ``run_log_invalid``, ``late_designation`` or ``run_not_logged`` as above;
         RunIntegrityError: ``run_invalid`` if a run fails a replay check or its report
             is not the regenerated one; ``cost_evidence_invalid`` if the evidence's SHA-256 is
             not the plan's or a candidate is missing from it.

@@ -31,6 +31,7 @@ SCHEMA_FILES: Final[dict[SchemaId, str]] = {
     "ser.bench.predictions/v1": "predictions.schema.json",
     "ser.bench.replay-manifest/v1": "replay-manifest.schema.json",
     "ser.bench.report/v1": "report.schema.json",
+    "ser.bench.run-log/v1": "run-log.schema.json",
     "ser.bench.selection/v1": "selection.schema.json",
     "ser.bench.selection-plan/v1": "selection-plan.schema.json",
     "ser.bench.split-ledger/v1": "split-ledger.schema.json",

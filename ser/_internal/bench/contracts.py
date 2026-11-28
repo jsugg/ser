@@ -46,6 +46,7 @@ type SchemaId = Literal[
     "ser.bench.predictions/v1",
     "ser.bench.replay-manifest/v1",
     "ser.bench.report/v1",
+    "ser.bench.run-log/v1",
     "ser.bench.selection/v1",
     "ser.bench.selection-plan/v1",
     "ser.bench.split-ledger/v1",
@@ -811,6 +812,8 @@ class Selection(TypedDict):
     plan_commit: str
     plan_path: str
     plan_sha256: str
+    run_log_commit: str
+    run_log_path: str
     cost_evidence_sha256: str
     files: list[BoundFile]
     tail_levels: list[str]
@@ -852,6 +855,8 @@ class Comparison(TypedDict):
     a: ComparedRun
     b: ComparedRun
     plan_sha256: str | None
+    run_log_commit: str
+    run_log_path: str
     files: list[BoundFile]
     datasets: list[ComparisonDataset]
     languages: list[ComparisonLanguage]

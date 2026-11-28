@@ -228,6 +228,15 @@
         "null"
       ]
     },
+    "run_log_commit": {
+      "pattern": "^[0-9a-f]{40}$",
+      "type": "string"
+    },
+    "run_log_path": {
+      "minLength": 1,
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+      "type": "string"
+    },
     "schema": {
       "const": "ser.bench.comparison/v1"
     }
@@ -239,6 +248,8 @@
     "a",
     "b",
     "plan_sha256",
+    "run_log_commit",
+    "run_log_path",
     "files",
     "datasets",
     "languages"

@@ -25,6 +25,7 @@ type BenchErrorCode = Literal[
     "comparator_invalid",
     "cost_evidence_invalid",
     "environment_mismatch",
+    "late_designation",
     "model_card_invalid",
     "model_card_required",
     "model_load_failed",
@@ -38,6 +39,8 @@ type BenchErrorCode = Literal[
     "plan_uncommitted",
     "protocol_mismatch",
     "run_invalid",
+    "run_log_invalid",
+    "run_not_logged",
     "usage",
 ]
 
@@ -85,7 +88,7 @@ class ModelCardError(BenchError):
 
 
 class PlanError(BenchError):
-    """The selection plan, own-recordings status or cost evidence is invalid or stale."""
+    """The selection plan, run log, own-recordings status or cost evidence is invalid or stale."""
 
 
 class EnvironmentMismatchError(BenchError):
