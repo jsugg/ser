@@ -799,9 +799,12 @@ def test_a_pair_whose_shares_are_unsorted_is_refused_at_l6(tmp_path: Path) -> No
     )
 
 
-def test_a_kept_train_dev_test_row_without_a_group_is_refused_at_l8(tmp_path: Path) -> None:
+@pytest.mark.parametrize("split", ["train", "dev", "test"])
+def test_a_kept_train_dev_test_row_without_a_group_is_refused_at_l8(
+    tmp_path: Path, split: str
+) -> None:
     spec = synth.clean_spec()
-    row = next(r for r in spec.rows if r.dataset == "synth-alpha" and r.split == "test")
+    row = next(r for r in spec.rows if r.dataset == "synth-alpha" and r.split == split)
     row.speaker = None
     _expect("bundle_invalid", _write(tmp_path, spec).root, "L8")
 
