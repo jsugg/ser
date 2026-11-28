@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import random
 import sys
@@ -100,6 +101,12 @@ Coarse axis mapping from SER's 8 labels:
     pleasant:   calm, happy
     unpleasant: angry, disgust, fearful, sad
     unmapped (excluded from pleasantness agreement): neutral, surprised
+
+Benchmark status export (--status-output):
+  The JSON lists en, es, and pt. The turn count includes only scored rows.
+  A positive count is recorded, even if the text report says too few to conclude.
+  Zero scored rows is not_recorded; no valid CSV rows for a language gives null.
+  Use --model and --expected-sha256 to match the benchmark candidate artifact.
 """
 
 
@@ -404,6 +411,21 @@ def _format_report(
     return "\n".join(lines) + "\n"
 
 
+def _format_status(accumulators: Mapping[LanguageHint, LanguageAccumulator]) -> str:
+    languages = []
+    for language in SUPPORTED_LANGUAGES:
+        acc = accumulators.get(language)
+        turns = None if acc is None else len(acc.scored or ())
+        languages.append(
+            {
+                "language": language,
+                "status": "recorded" if turns else "not_recorded",
+                "turns": turns,
+            }
+        )
+    return json.dumps({"schema": "ser.bench.own-recordings/v1", "languages": languages}) + "\n"
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="own_recordings_eval.py",
@@ -464,6 +486,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional path to write the aggregate report (also printed to stdout).",
+    )
+    parser.add_argument(
+        "--status-output",
+        type=Path,
+        help="Optional JSON path for the benchmark's --own-recordings input (counts only).",
     )
     return parser
 
@@ -558,6 +585,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output.write_text(report, encoding="utf-8")
         except OSError:
             return _error_exit("could not write the output report.")
+
+    if args.status_output is not None:
+        try:
+            args.status_output.parent.mkdir(parents=True, exist_ok=True)
+            args.status_output.write_bytes(_format_status(accumulators).encode("utf-8"))
+        except OSError:
+            return _error_exit("could not write the benchmark status file.")
 
     sys.stdout.write(report)
     return 0

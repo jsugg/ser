@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import csv
+import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 from tests.suites.unit.analysis._stand_ins import (
     CANONICAL_RATE_HZ,
     LABELS,
@@ -24,6 +26,9 @@ from ser._internal.features.feature_extractor import extract_feature_from_signal
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "own_recordings_eval.py"
 TEMPLATE_PATH = REPO_ROOT / "scripts" / "own_recordings_template.csv"
+STATUS_SCHEMA_PATH = (
+    REPO_ROOT / "ser" / "_internal" / "bench" / "schemas" / "own-recordings.schema.json"
+)
 
 
 @pytest.fixture(scope="module")
@@ -82,9 +87,16 @@ def test_template_and_help_document_usage_and_coarse_mapping() -> None:
     result = _run_eval("--help")
     assert result.returncode == 0, result.stderr
     help_text = result.stdout
-    assert "own_recordings_template.csv" in help_text
-    for label in LABELS:
-        assert label in help_text
+    heading = "How to fill scripts/own_recordings_template.csv:\n"
+    assert heading in help_text
+    instructions = help_text.split(heading, 1)[1].split("\n\n", 1)[0].splitlines()
+    assert len(instructions) == 10
+    assert all(line.lstrip().startswith(f"{i}. ") for i, line in enumerate(instructions, start=1))
+    assert "high: angry, disgust, fearful, happy, surprised" in help_text
+    assert "low:  calm, neutral, sad" in help_text
+    assert "pleasant:   calm, happy" in help_text
+    assert "unpleasant: angry, disgust, fearful, sad" in help_text
+    assert "unmapped (excluded from pleasantness agreement): neutral, surprised" in help_text
 
 
 def test_no_marker_leaks_to_stdout_stderr_or_output_file(
@@ -104,6 +116,7 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
         "LEAK_MARKER_BAD_LANG_7a3d",
         "LEAK_MARKER_CSV_FILE_8b2e",
         "LEAK_MARKER_OUT_FILE_9c1f",
+        "LEAK_MARKER_STATUS_FILE_9c2f",
     ]
     audio_dir = tmp_path / "LEAK_MARKER_AUDIO_DIR_1a9e"
     ok_clip = write_wav(audio_dir / "LEAK_MARKER_CLIP_OK_2b8d.wav", tone(1.5))
@@ -130,6 +143,7 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
         encoding="utf-8",
     )
     out_path = tmp_path / "LEAK_MARKER_OUT_FILE_9c1f.txt"
+    status_path = tmp_path / "LEAK_MARKER_STATUS_FILE_9c2f.json"
 
     result = _run_eval(
         "--csv",
@@ -143,6 +157,8 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
         "inline",
         "--output",
         str(out_path),
+        "--status-output",
+        str(status_path),
     )
     assert result.returncode == 0, result.stderr
     assert out_path.is_file()
@@ -151,7 +167,9 @@ def test_no_marker_leaks_to_stdout_stderr_or_output_file(
     assert "too few to conclude" in result.stdout
     assert "unreadable rows: 2" in result.stdout.lower()
 
-    combined = result.stdout + "\n" + result.stderr + "\n" + report_text
+    combined = "\n".join(
+        (result.stdout, result.stderr, report_text, status_path.read_text(encoding="utf-8"))
+    )
     for marker in markers:
         assert marker not in combined, f"Marker leaked: {marker}"
 
@@ -242,6 +260,8 @@ def test_identical_inputs_produce_byte_identical_output(
 
     out_1 = tmp_path / "out1.txt"
     out_2 = tmp_path / "out2.txt"
+    status_1 = tmp_path / "status1.json"
+    status_2 = tmp_path / "status2.json"
     common_args = [
         "--csv",
         str(csv_path),
@@ -257,13 +277,82 @@ def test_identical_inputs_produce_byte_identical_output(
         "--bootstrap-samples",
         "500",
     ]
-    run_1 = _run_eval(*common_args, "--output", str(out_1))
-    run_2 = _run_eval(*common_args, "--output", str(out_2))
+    run_1 = _run_eval(*common_args, "--output", str(out_1), "--status-output", str(status_1))
+    run_2 = _run_eval(*common_args, "--output", str(out_2), "--status-output", str(status_2))
 
     assert run_1.returncode == 0, run_1.stderr
     assert run_2.returncode == 0, run_2.stderr
     assert run_1.stdout.encode("utf-8") == run_2.stdout.encode("utf-8")
     assert out_1.read_bytes() == out_2.read_bytes()
+    assert status_1.read_bytes() == status_2.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("recordings", "expected_turns"),
+    [
+        ("clip.wav,pt,calm\nclip.wav,es,sad\nclip.wav,en,happy\n", (1, 1, 1)),
+        ("clip.wav,en,happy\nclip.wav,en,unsure\nmissing.wav,es,sad\n", (1, 0, None)),
+    ],
+    ids=("all-recorded", "recorded-zero-and-unknown"),
+)
+def test_status_export_validates_against_benchmark_schema(
+    tmp_path: Path,
+    stand_in_model: Path,
+    recordings: str,
+    expected_turns: tuple[int | None, ...],
+) -> None:
+    write_wav(tmp_path / "clip.wav", tone(1.5))
+    csv_path = tmp_path / "labels.csv"
+    csv_path.write_text(f"recording,language,label\n{recordings}", encoding="utf-8")
+    status_path = tmp_path / "status.json"
+    result = _run_eval(
+        "--csv",
+        str(csv_path),
+        "--audio-dir",
+        str(tmp_path),
+        "--model",
+        str(stand_in_model),
+        "--allow-legacy-baseline",
+        "--isolation",
+        "inline",
+        "--status-output",
+        str(status_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "too few to conclude" in result.stdout
+    schema = json.loads(STATUS_SCHEMA_PATH.read_bytes())
+    assert not unsupported_keywords(schema)
+    status = json.loads(status_path.read_bytes())
+    assert not validate(status, schema)
+    assert status["languages"] == [
+        {"language": lang, "status": "recorded" if turns else "not_recorded", "turns": turns}
+        for lang, turns in zip(("en", "es", "pt"), expected_turns, strict=True)
+    ]
+    assert all(
+        entry["turns"] is None or type(entry["turns"]) is int for entry in status["languages"]
+    )
+
+
+def test_status_write_error_does_not_echo_output_path(tmp_path: Path, stand_in_model: Path) -> None:
+    csv_path = tmp_path / "labels.csv"
+    csv_path.write_text("recording,language,label\n", encoding="utf-8")
+    status_path = tmp_path / "LEAK_MARKER_STATUS_DIRECTORY"
+    status_path.mkdir()
+    result = _run_eval(
+        "--csv",
+        str(csv_path),
+        "--model",
+        str(stand_in_model),
+        "--allow-legacy-baseline",
+        "--isolation",
+        "inline",
+        "--status-output",
+        str(status_path),
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1] == "error: could not write the benchmark status file."
+    assert status_path.name not in result.stderr
 
 
 def test_thirty_scored_rows_omits_small_sample_notice(tmp_path: Path, stand_in_model: Path) -> None:
