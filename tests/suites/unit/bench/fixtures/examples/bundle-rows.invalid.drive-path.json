@@ -1,0 +1,10 @@
+{
+  "audio_path": "C:/audio/take-1.wav",
+  "dataset": "synth-alpha",
+  "native_sample_rate_hz": 48000,
+  "official_split": null,
+  "raw_category": "ANG",
+  "sample_id": "synth-alpha:C:/audio/take-1.wav",
+  "segment": null,
+  "source_sha256": "d7439bee24773bcbfa2d0a97947ee36227b10d1022b1a55847e928965bb6bfde"
+}

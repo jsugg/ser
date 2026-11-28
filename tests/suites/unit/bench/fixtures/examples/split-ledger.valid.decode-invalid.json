@@ -1,0 +1,10 @@
+{
+  "audio_sha256": null,
+  "dataset": "synth-alpha",
+  "label": "angry",
+  "language": "en",
+  "reason": "decode_invalid",
+  "sample_id": "synth-alpha:s01/take-1.wav",
+  "speaker_group": "synth-alpha:speaker:s01",
+  "split": "excluded"
+}

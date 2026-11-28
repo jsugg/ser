@@ -1,0 +1,113 @@
+{
+  "bundle_id": "synth-v1",
+  "contracts": {
+    "audio_hash": "pcm16k-s16le-v1",
+    "dataset_card": "ser.bench.dataset-card/v1",
+    "identity_ledger": "ser.bench.identity-ledger/v1",
+    "preprocessing": "ser-preproc-v1",
+    "rows": "ser.bench.bundle-rows/v1",
+    "split_ledger": "ser.bench.split-ledger/v1"
+  },
+  "datasets": [
+    {
+      "card_sha256": "bcbcd0e08237a023609f00c5590105199dae2bf88ab03975197285276889aa99",
+      "id": "synth-alpha",
+      "label_set_id": "synth-alpha-6-v1",
+      "language": "en",
+      "qualification_record_sha256": null,
+      "role": "train_dev_test",
+      "source_listing_sha256": "4b0e73c141556b168d4f7b74e575c158396b1f3b2293d814f92c6f433e1dd110",
+      "speaker_identity": true
+    },
+    {
+      "card_sha256": "8afda738cc98563604ce00de5de3b4be2c51adecb8730e614b930a383ccef1a7",
+      "id": "synth-gamma",
+      "label_set_id": "synth-gamma-6-v1",
+      "language": "es",
+      "qualification_record_sha256": "8e35c2cd3bf6641bdb0e2050b76932cbb2e6034a0ddacc1d9bea82a6ba57f7cf",
+      "role": "test_only",
+      "source_listing_sha256": "cc6f88ae5da67188b87531ef45c0982adaef42d50f6978b8c1e4df3edaa09a3d",
+      "speaker_identity": false
+    }
+  ],
+  "identity_ledger_sha256": "689f6a627384c7dcb2dcc1487e540223e77bdf9dcd0d8be8a326eda65b0ce9a4",
+  "label_sets": {
+    "ser-8-v1": [
+      "angry",
+      "calm",
+      "disgust",
+      "fearful",
+      "happy",
+      "neutral",
+      "sad",
+      "surprised"
+    ],
+    "synth-alpha-6-v1": [
+      "angry",
+      "disgust",
+      "fearful",
+      "happy",
+      "neutral",
+      "sad"
+    ],
+    "synth-gamma-6-v1": [
+      "angry",
+      "disgust",
+      "fearful",
+      "happy",
+      "neutral",
+      "sad"
+    ]
+  },
+  "preprocessing": {
+    "call": {
+      "analysis_config": {
+        "isolation": "worker",
+        "max_duration_s": 120.0,
+        "max_threads": 2,
+        "min_duration_s": 0.3,
+        "silence_rms_dbfs": -60.0,
+        "timeout_floor_s": 120.0,
+        "timeout_per_audio_second": 1.0,
+        "worker_nice": 19,
+        "worker_start_timeout_s": 60.0
+      },
+      "language": null
+    },
+    "contract": "ser-preproc-v1",
+    "decoder": {
+      "components": {
+        "libsndfile": "1.2.2"
+      },
+      "name": "soundfile",
+      "options": {
+        "always_2d": true,
+        "dtype": "float64"
+      },
+      "version": "0.13.1"
+    },
+    "resampler": {
+      "components": {
+        "soxr": "0.5.0.post1"
+      },
+      "name": "librosa",
+      "options": {
+        "fix": true,
+        "res_type": "soxr_hq",
+        "scale": false
+      },
+      "version": "0.11.0"
+    },
+    "target_sample_rate_hz": 16000,
+    "timeout_seconds": 120
+  },
+  "protocol": {
+    "document_sha256": "6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797",
+    "id": "ser-bench-protocol",
+    "version": 1
+  },
+  "rows_sha256": "bc51e9e65d79e1c90ba544ab2eae1044ccdf8c1af7a559ba375cba4276f7d99e",
+  "schema": "ser.bench.bundle/v1",
+  "split_ledger_sha256": "fe14010b4fe83303852f0467c919ef9a7ca089b91e96e3aad7d426dd87079297",
+  "split_seed": 18
+}

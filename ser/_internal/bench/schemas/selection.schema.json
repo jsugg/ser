@@ -1,0 +1,260 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.selection/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "candidates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "ineligible_because": {
+            "items": {
+              "enum": [
+                "label_set",
+                "provenance",
+                "model_flags",
+                "acceptance",
+                "missing_run"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "predictions_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "report_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wins": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "artifact_sha256",
+          "report_sha256",
+          "predictions_sha256",
+          "eligible",
+          "ineligible_because",
+          "wins"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "comparisons": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          },
+          "a_beats_b": {
+            "type": "boolean"
+          },
+          "b": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          },
+          "b_beats_a": {
+            "type": "boolean"
+          },
+          "contrasts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "basis": {
+                  "enum": [
+                    "language",
+                    "dataset"
+                  ],
+                  "type": "string"
+                },
+                "id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "lower": {
+                  "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "upper": {
+                  "pattern": "^-?(0|[1-9][0-9]*)\\.[0-9]{6}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "basis",
+                "id",
+                "lower",
+                "upper"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "a",
+          "b",
+          "contrasts",
+          "a_beats_b",
+          "b_beats_a"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "cost_evidence_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "files": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "minLength": 1,
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+            "type": "string"
+          },
+          "role": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "plan_commit": {
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$(?!\\n)",
+      "type": "string"
+    },
+    "plan_path": {
+      "minLength": 1,
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+      "type": "string"
+    },
+    "plan_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "run_log_commit": {
+      "maxLength": 40,
+      "minLength": 40,
+      "pattern": "^[0-9a-f]{40}$(?!\\n)",
+      "type": "string"
+    },
+    "run_log_path": {
+      "minLength": 1,
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+      "type": "string"
+    },
+    "run_log_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "schema": {
+      "const": "ser.bench.selection/v1"
+    },
+    "selected": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tail_levels": {
+      "items": {
+        "pattern": "^[0-9]+/[0-9]+$",
+        "type": "string"
+      },
+      "minItems": 2,
+      "type": "array"
+    },
+    "tie_break": {
+      "items": {
+        "maxLength": 64,
+        "minLength": 64,
+        "pattern": "^[0-9a-f]{64}$(?!\\n)",
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema",
+    "plan_commit",
+    "plan_path",
+    "plan_sha256",
+    "run_log_commit",
+    "run_log_path",
+    "run_log_sha256",
+    "cost_evidence_sha256",
+    "files",
+    "tail_levels",
+    "candidates",
+    "comparisons",
+    "selected",
+    "tie_break"
+  ],
+  "title": "Confirmatory selection result (protocol 10.5)",
+  "type": "object"
+}
