@@ -46,6 +46,14 @@ def test_both_sample_id_forms_parse(sample_id: str, parts: SampleIdParts) -> Non
         "synth-alpha:/a.wav",
         "synth-alpha:a.wav#01-2",
         "synth-alpha!07",
+        "synth-alpha:a\nb.wav",
+        "synth-alpha:a\\b.wav",
+        "synth-alpha:a#b.wav",
+        "synth-alpha:a//b.wav",
+        "synth-alpha:a/./b.wav",
+        "synth-alpha:a/../b.wav",
+        "synth-alpha:cafe\u0301.wav",
+        "synth-alpha:",
     ],
 )
 def test_malformed_sample_ids_are_refused(sample_id: str) -> None:

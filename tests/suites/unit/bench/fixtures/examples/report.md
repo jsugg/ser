@@ -5,8 +5,8 @@
 - split ledger: `ec120a9d63135996aaf48d7004f3fe11de24b64f7548441d181869fec9d7b66b`
 - identity ledger: `c62907d207560e079bc1a1bb6d5255e5b658b7fa4d85a3827277b28bd52e17f2`
 - code: commit `9505cacb7c710ed17125fcc6cb3669e8ddca6c8c`, clean tree yes, ser 0.0.0, numpy 2.2.6, python 3.12.11
-- model: toy-model, artifact `cbb2fcd53d749ead041321dd13da7f27d74b1999efa168641e62985939abc7a9`, profile medium, label set toy-3-v1, provenance declared, distribution private, card `caa8a7629525454cb13eb866f2c524326a474ca2d2ab9da2b707faaf2216606e`, inventory `97e0161ae2f6882b277069cb13bb14cf6135e639e2a2163b03e13ba499e66a33`
-- comparator: toy-fast, artifact `d3e8c044f1a0c6f75ef6fad1ff13485bf092da2e87a45a8cec8c50871918b2c3`, profile fast, label set toy-3-v1, provenance declared, distribution private, card `d7788613ae349401e09aa911c75f6ba6b30afd796d67e0669039fe027fc69a73`, inventory `—`
+- model: toy-model, artifact `cbb2fcd53d749ead041321dd13da7f27d74b1999efa168641e62985939abc7a9`, profile medium, label set toy-3-v1, public label set `toy-3-v1`, provenance declared, distribution private, card `caa8a7629525454cb13eb866f2c524326a474ca2d2ab9da2b707faaf2216606e`, inventory `97e0161ae2f6882b277069cb13bb14cf6135e639e2a2163b03e13ba499e66a33`
+- comparator: toy-fast, artifact `d3e8c044f1a0c6f75ef6fad1ff13485bf092da2e87a45a8cec8c50871918b2c3`, profile fast, label set toy-3-v1, public label set `labels:c4fa0fca2d3f70f6225262f8f0670d7120454ca2dc4d9cc6e7d927ff704e7e1b`, provenance declared, distribution private, card `d7788613ae349401e09aa911c75f6ba6b30afd796d67e0669039fe027fc69a73`, inventory `—`
 - replay manifest: `42737ab24d7f7bf4ca526dff3b977e7e410eef4dfba01dcffff5323d80722740`
 
 ## Configurations

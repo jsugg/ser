@@ -32,8 +32,8 @@ def _record(status: str, labels: dict[str, float] | None) -> UtteranceRecord:
         "model_sha256": "0" * 64,
         "label_set_id": "synth-4-v1",
         "labels": labels,
-        "top_label": None if labels is None else max(labels, key=lambda k: labels[k]),
-        "confidence": None if labels is None else max(labels.values()),
+        "top_label": max(labels, key=lambda k: labels[k]) if labels else None,
+        "confidence": max(labels.values()) if labels else None,
         "frames": None,
         "dimensions": None,
         "audio": {"duration_s": 0.5, "input_sample_rate_hz": 16000},
@@ -100,11 +100,12 @@ def _toy_archive() -> PredictionsArchive:
             "label_set_id": toy.LABEL_SET_ID,
             "labels": list(toy.LABELS),
             "profile": "medium",
+            "public_label_set_id": toy.LABEL_SET_ID,
         },
         "input_rate": "16k",
         "call": synth.CALL,  # type: ignore[typeddict-item]
         "timeout_seconds": 120,
-        "code": _runs.CODE,  # type: ignore[typeddict-item]
+        "code": _runs.CODE,
         "rows": 20,
     }
     return PredictionsArchive(header=header, rows=tuple(toy.prediction_rows()))  # type: ignore[arg-type]
@@ -133,3 +134,32 @@ def test_a_non_canonical_archive_is_refused() -> None:
     archive = _toy_archive()
     with pytest.raises(RunIntegrityError):
         parse_predictions(serialise_predictions(archive).replace(b'"outcome":', b'"outcome": '))
+
+
+@PENDING
+def test_an_ok_row_with_a_wrong_length_vector_is_archived_as_returned() -> None:
+    row = row_from_record("synth-alpha", SAMPLE, _record("ok", {}))
+    assert (row["outcome"], row["status"], row["probabilities"]) == ("returned", "ok", {})
+    archive = _toy_archive()
+    rows = list(archive.rows)
+    rows[0] = {**rows[0], "probabilities": {}}
+    edited = PredictionsArchive(archive.header, tuple(rows))
+    assert parse_predictions(serialise_predictions(edited)) == edited
+
+
+@PENDING
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b'"timeout_seconds":120', b'"timeout_seconds":NaN'),
+        (b'"rows":20', b'"rows":19'),
+        (b'"0.95"', b'"0.950"'),
+        (b'"outcome":"returned"', b'"outcome":"returned","outcome":"returned"'),
+    ],
+    ids=["nan-timeout", "row-count", "probability-repr", "duplicate-key"],
+)
+def test_a_malformed_archive_is_refused(old: bytes, new: bytes) -> None:
+    data = serialise_predictions(_toy_archive())
+    assert old in data
+    with pytest.raises(RunIntegrityError):
+        parse_predictions(data.replace(old, new, 1))

@@ -6,14 +6,14 @@
   },
   "candidates": [
     {
-      "artifact_sha256": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
-      "card_sha256": "d022eae1f8eebd4164ef0f87f731c28d8c46b246b79f74d741f6c9d9cbad623f",
-      "label_set_id": "ser-8-v1",
-      "provenance": "verified"
-    },
-    {
       "artifact_sha256": "715dcac653cde2c0ad533ca6ca39a86d55be41aeee7516797cf37c16cd42adbf",
       "card_sha256": "82be18d985fd1aee2e6ba4f338e1507bf91f4b66c12dc888d8ed7416f6c62db7",
+      "label_set_id": "ser-8-v1",
+      "provenance": "declared"
+    },
+    {
+      "artifact_sha256": "985299dad50052024f21f8d2b8e1b0d316f1bd62edea3f3f423acdb03f06731b",
+      "card_sha256": "d022eae1f8eebd4164ef0f87f731c28d8c46b246b79f74d741f6c9d9cbad623f",
       "label_set_id": "ser-8-v1",
       "provenance": "declared"
     }
@@ -38,7 +38,7 @@
     "code_revision": "9505cacb7c710ed17125fcc6cb3669e8ddca6c8c",
     "timeout_seconds": 120
   },
-  "cost_evidence_sha256": "9f82f7b375f4aa1bd7d50abe0f760c4ca5a8f0208aa68555489c39dd7c7aeeaa",
+  "cost_evidence_sha256": "a1511f561c25ba3223b9535f18085251ce7834917401830602a2583e0fa68f99",
   "familywise": {
     "candidate_pairs": 1,
     "m": 2,

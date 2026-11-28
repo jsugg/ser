@@ -18,9 +18,10 @@ def _block(
     *,
     bundle_id: str,
     recorded_ledger: str | None = None,
-    counts: str = "manifest_rows=16 ledger_rows=16 missing_from_ledger=0 missing_from_manifest=0",
-    splits: str = "rows=16 train=6 dev=2 test=8 excluded=0",
+    counts: str = "manifest_rows=19 ledger_rows=19 missing_from_ledger=0 missing_from_manifest=0",
+    splits: str = "rows=19 train=6 dev=2 test=10 excluded=1",
     speakers: str = "train/dev=0 train/test=0 dev/test=0",
+    unresolved: int = 0,
     audio: str = "train/dev=0 train/test=0 dev/test=0",
     duplicates: int = 0,
     provenance: str = "model_provenance=not_checked test_overlap_datasets=null",
@@ -36,7 +37,7 @@ def _block(
         f"identity_ledger_sha256={identity} recomputed={identity} match=true",
         counts,
         splits,
-        f"shared_speakers {speakers} unresolved_pairs=0",
+        f"shared_speakers {speakers} unresolved_pairs={unresolved}",
         f"shared_audio {audio}",
         f"duplicate_audio_scored={duplicates}",
         provenance,
@@ -83,7 +84,7 @@ def test_a_speaker_shared_between_train_and_test_fails(tmp_path: Path) -> None:
     assert text == _block(
         written,
         bundle_id="synth-shared-speaker-v1",
-        splits="rows=16 train=5 dev=2 test=9 excluded=0",
+        splits="rows=19 train=5 dev=2 test=11 excluded=1",
         speakers="train/dev=0 train/test=1 dev/test=0",
         offending=(group,),
     )
@@ -107,8 +108,8 @@ def test_a_manifest_row_missing_from_the_ledger_fails(tmp_path: Path) -> None:
     assert text == _block(
         written,
         bundle_id="synth-missing-row-v1",
-        counts="manifest_rows=16 ledger_rows=15 missing_from_ledger=1 missing_from_manifest=0",
-        splits="rows=15 train=6 dev=2 test=7 excluded=0",
+        counts="manifest_rows=19 ledger_rows=18 missing_from_ledger=1 missing_from_manifest=0",
+        splits="rows=18 train=6 dev=2 test=9 excluded=1",
         offending=(synth.MISSING_SAMPLE_ID,),
     )
 
@@ -158,4 +159,23 @@ def test_a_model_assessment_fills_the_provenance_line(tmp_path: Path) -> None:
         written,
         bundle_id="synth-clean-v1",
         provenance="model_provenance=declared test_overlap_datasets=1",
+    )
+
+
+@PENDING
+def test_an_unresolved_pair_is_counted_and_never_fails(tmp_path: Path) -> None:
+    written, text, passed = _audit(tmp_path, synth.declared_pair_spec())
+    assert passed
+    assert text == _block(written, bundle_id="synth-pair-unresolved-v1", unresolved=1)
+
+
+@PENDING
+def test_source_nodes_on_a_dataset_without_speaker_identity_still_pass(tmp_path: Path) -> None:
+    written, text, passed = _audit(tmp_path, synth.source_nodes_spec())
+    assert passed
+    assert text == _block(
+        written,
+        bundle_id="synth-nospk-sources-v1",
+        counts="manifest_rows=14 ledger_rows=14 missing_from_ledger=0 missing_from_manifest=0",
+        splits="rows=14 train=6 dev=2 test=6 excluded=0",
     )

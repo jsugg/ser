@@ -6,6 +6,7 @@
     "languages": [
       {
         "chance": null,
+        "comparator_datasets": [],
         "comparator_uar": null,
         "conditions": {
           "ece": false,
@@ -23,6 +24,7 @@
       },
       {
         "chance": null,
+        "comparator_datasets": [],
         "comparator_uar": null,
         "conditions": {
           "ece": false,
@@ -83,6 +85,7 @@
     "model_id": "toy-fast",
     "profile": "fast",
     "provenance": "declared",
+    "public_label_set_id": "toy-3-v1",
     "training_inventory_sha256": null
   },
   "configurations": [
@@ -1073,6 +1076,7 @@
     "model_id": "toy-model",
     "profile": "medium",
     "provenance": "declared",
+    "public_label_set_id": "toy-3-v1",
     "training_inventory_sha256": "97e0161ae2f6882b277069cb13bb14cf6135e639e2a2163b03e13ba499e66a33"
   },
   "protocol": {

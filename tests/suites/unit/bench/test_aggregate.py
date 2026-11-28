@@ -57,3 +57,39 @@ def test_mean_of_an_empty_or_null_cohort_is_null() -> None:
     assert mean_or_none([]) is None
     assert mean_or_none([Fraction(1, 2), None]) is None
     assert mean_or_none([Fraction(1, 2), Fraction(1, 4)]) == Fraction(3, 8)
+
+
+@PENDING
+def test_a_speaker_whose_only_label_a_model_lacks_stays_a_unit(tmp_path: Path) -> None:
+    bundle = load_bundle(synth.write_bundle(synth.unsupported_label_spec(), tmp_path / "b").root)
+    units = resampling_units(bundle, "synth-beta")
+    assert len(units) == 3
+    assert ("synth-beta:c/clip-1.wav", "synth-beta:c/clip-2.wav") in units
+
+
+@PENDING
+def test_units_hold_test_rows_only_and_excluded_rows_never(tmp_path: Path) -> None:
+    bundle = load_bundle(
+        synth.write_bundle(synth.no_speaker_with_excluded_row_spec(), tmp_path / "b").root
+    )
+    units = resampling_units(bundle, "synth-gamma")
+    assert units == tuple((f"synth-gamma:c/{k:04d}.wav",) for k in range(1, 5))
+    assert (synth.UNSCORED_SAMPLE_ID,) not in units
+
+
+@PENDING
+def test_source_nodes_do_not_turn_row_units_into_groups(tmp_path: Path) -> None:
+    bundle = load_bundle(synth.write_bundle(synth.source_nodes_spec(), tmp_path / "b").root)
+    assert resampling_unit(bundle, "synth-gamma") == "row"
+    assert len(resampling_units(bundle, "synth-gamma")) == 4
+
+
+@PENDING
+def test_a_dataset_whose_every_row_is_excluded_is_degenerate_and_not_required(
+    tmp_path: Path,
+) -> None:
+    bundle = load_bundle(synth.write_bundle(synth.too_few_groups_spec(), tmp_path / "b").root)
+    flags = dataset_flags(bundle, frozenset())
+    assert "degenerate_label_set" in flags["synth-delta"]
+    assert resampling_units(bundle, "synth-delta") == ()
+    assert required_datasets(bundle, "en", flags) == ("synth-alpha",)

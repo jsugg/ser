@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
+import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
-from ser._internal.bench.cli import run_bench_command
+from ser._internal.bench.cli import USAGE, run_bench_command
+from ser._internal.bench.run import RunRequest, run_benchmark
+
+USAGE_TEXT = (
+    "usage: ser bench audit --bundle DIR\n"
+    "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
+    " [--selection-plan FILE] [--own-recordings FILE] [--native-archive FILE] --out DIR\n"
+    "       ser bench replay --bundle DIR --run DIR --out DIR\n"
+    "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
+    " --basis {reference,common} --out DIR\n"
+    "       ser bench select --bundle DIR --plan FILE --cost-evidence FILE"
+    " --run DIR [--run DIR ...] --out DIR\n"
+)
 
 
 def _call(*argv: str | Path) -> tuple[int, str, str]:
@@ -51,11 +65,40 @@ def test_a_missing_bundle_is_one_error_line_and_exit_1(tmp_path: Path) -> None:
     )
 
 
+def test_the_usage_text_is_pinned() -> None:
+    assert USAGE == USAGE_TEXT
+
+
 @PENDING
-def test_an_unknown_flag_is_a_usage_error(tmp_path: Path) -> None:
-    status, out, err = _call("audit", "--bundle", tmp_path, "--verbose")
-    assert (status, out) == (1, "")
-    assert err.startswith("usage: ")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("audit", "--bundle", "b", "--verbose"),
+        ("audit",),
+        ("audit", "--bundle", "b", "--bundle", "c"),
+        ("audit", "--bundle", "b", "stray"),
+        ("run", "--bundle", "b", "--out", "o"),
+        ("verify", "--bundle", "b"),
+        (),
+    ],
+    ids=[
+        "unknown-flag",
+        "missing-flag",
+        "repeated-flag",
+        "stray-argument",
+        "run-without-model",
+        "unknown-command",
+        "empty",
+    ],
+)
+def test_a_usage_error_prints_the_usage_then_one_error_line(argv: tuple[str, ...]) -> None:
+    assert _call(*argv) == (1, "", USAGE_TEXT + "ser-bench: error: usage\n")
+
+
+@PENDING
+@pytest.mark.parametrize("argv", [("--help",), ("run", "--bundle", "b", "--help")])
+def test_help_prints_the_usage_on_stdout(argv: tuple[str, ...]) -> None:
+    assert _call(*argv) == (0, USAGE_TEXT, "")
 
 
 @PENDING
@@ -107,3 +150,151 @@ def test_replay_prints_the_report_digest(tmp_path: Path) -> None:
     assert (status, err) == (0, "")
     digest = synth.sha256_hex((tmp_path / "out" / "report.json").read_bytes())
     assert out == f"report_sha256={digest}\n"
+
+
+def _full_run(tmp_path: Path, name: str, bundle: synth.WrittenBundle) -> Path:
+    models = tmp_path / "models"
+    out = tmp_path / name
+    run_benchmark(
+        RunRequest(
+            bundle=bundle.root,
+            model=_runs.write_model(models, f"synth-{name}"),
+            comparator=_runs.write_model(models, "synth-fast", profile="fast"),
+            out=out,
+            selection_plan=None,
+            own_recordings=None,
+        ),
+        observer_factory=_runs.RecordingFactory(),
+        code_version_provider=lambda: _runs.CODE,
+    )
+    return out
+
+
+@PENDING
+def test_run_with_a_failed_audit_prints_the_block_exits_2_and_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    spec = synth.shared_audio_spec()
+    bundle = synth.write_bundle(spec, tmp_path / "bundle")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate")
+    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    status, out, err = _call(
+        "run",
+        "--bundle",
+        bundle.root,
+        "--model",
+        model,
+        "--comparator",
+        comparator,
+        "--out",
+        tmp_path / "out",
+    )
+    assert (status, err) == (2, "")
+    lines = out.splitlines()
+    assert lines[0] == "ser-bench leakage-audit protocol=1 bundle=synth-shared-audio-v1"
+    assert lines[8] == "model_provenance=declared test_overlap_datasets=0"
+    assert lines[9] == "result=FAIL"
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "out.incomplete").exists()
+
+
+@PENDING
+def test_run_refused_after_its_audit_passed_prints_nothing_on_stdout(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    (bundle.root / "audio/synth-beta/a/clip-1.wav").unlink()
+    model = _runs.write_model(tmp_path / "models", "synth-candidate")
+    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    assert _call(
+        "run",
+        "--bundle",
+        bundle.root,
+        "--model",
+        model,
+        "--comparator",
+        comparator,
+        "--out",
+        tmp_path / "out",
+    ) == (1, "", "ser-bench: error: bundle_audio_missing\n")
+    assert not (tmp_path / "out").exists()
+
+
+@PENDING
+@pytest.mark.parametrize("command", ["replay", "compare", "select"])
+def test_every_writing_command_refuses_an_existing_output_first(
+    tmp_path: Path, command: str
+) -> None:
+    (tmp_path / "out").mkdir()
+    absent = tmp_path / "absent"
+    argv = {
+        "replay": ("--bundle", absent, "--run", absent),
+        "compare": ("--bundle", absent, "--run-a", absent, "--run-b", absent, "--basis", "common"),
+        "select": (
+            "--bundle",
+            absent,
+            "--plan",
+            absent,
+            "--cost-evidence",
+            absent,
+            "--run",
+            absent,
+        ),
+    }[command]
+    assert _call(command, *argv, "--out", tmp_path / "out") == (
+        1,
+        "",
+        "ser-bench: error: output_exists\n",
+    )
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+@PENDING
+def test_compare_prints_the_comparison_digest(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    run_a = _full_run(tmp_path, "a", bundle)
+    run_b = _full_run(tmp_path, "b", bundle)
+    status, out, err = _call(
+        "compare",
+        "--bundle",
+        bundle.root,
+        "--run-a",
+        run_a,
+        "--run-b",
+        run_b,
+        "--basis",
+        "reference",
+        "--out",
+        tmp_path / "cmp",
+    )
+    assert (status, err) == (0, "")
+    digest = synth.sha256_hex((tmp_path / "cmp" / "comparison.json").read_bytes())
+    assert out == f"comparison_sha256={digest}\n"
+
+
+@PENDING
+def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    run_a = _full_run(tmp_path, "a", bundle)
+    examples = Path(__file__).parent / "fixtures/examples"
+    plan, cost = tmp_path / "plan.json", tmp_path / "cost.json"
+    cost.write_bytes((examples / "cost-evidence.valid.json").read_bytes())
+    document = json.loads((examples / "selection-plan.valid.json").read_bytes())
+    document["bundle"] = {
+        "id": bundle.manifest["bundle_id"],
+        "manifest_sha256": bundle.manifest_sha256,
+        "split_ledger_sha256": bundle.split_ledger_sha256,
+    }
+    plan.write_bytes(synth.dumps_document(document))
+    assert _call(
+        "select",
+        "--bundle",
+        bundle.root,
+        "--plan",
+        plan,
+        "--cost-evidence",
+        cost,
+        "--run",
+        run_a,
+        "--out",
+        tmp_path / "sel",
+    ) == (1, "", "ser-bench: error: plan_mismatch\n")
+    assert not (tmp_path / "sel").exists()

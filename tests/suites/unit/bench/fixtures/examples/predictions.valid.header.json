@@ -33,7 +33,8 @@
       "neutral"
     ],
     "model_id": "toy-model",
-    "profile": "medium"
+    "profile": "medium",
+    "public_label_set_id": "toy-3-v1"
   },
   "rows": 20,
   "schema": "ser.bench.predictions/v1",

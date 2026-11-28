@@ -10,11 +10,13 @@ from tests.suites.unit.bench import _toy as toy
 from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.canonical_json import (
+    check_probability_text,
     dumps_document,
     dumps_line,
     dumps_lines,
     format_decimal,
     format_probability,
+    loads_strict,
     parse_probability,
     round_half_even,
     sha256_hex,
@@ -87,3 +89,55 @@ def test_probabilities_are_lossless_repr_strings() -> None:
 def test_non_finite_probabilities_are_refused(value: float) -> None:
     with pytest.raises(ValueError):
         format_probability(value)
+
+
+@PENDING
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"a": 1, "a": 2}',
+        b'{"timeout_seconds": NaN}',
+        b'{"x": Infinity}',
+        b"[-Infinity]",
+        b'{"x": 1e999}',
+        b"\xef\xbb\xbf{}",
+        b'{"x": "\xff"}',
+        b'{"x": 1',
+    ],
+    ids=[
+        "duplicate-key",
+        "nan",
+        "infinity",
+        "minus-infinity",
+        "overflow",
+        "bom",
+        "utf8",
+        "truncated",
+    ],
+)
+def test_strict_json_refuses_what_python_json_would_accept_or_mangle(data: bytes) -> None:
+    with pytest.raises(ValueError):
+        loads_strict(data)
+
+
+@PENDING
+def test_strict_json_reads_a_canonical_document() -> None:
+    assert loads_strict(dumps_document({"a": [1, "ñ", None], "b": 0.5})) == {
+        "a": [1, "ñ", None],
+        "b": 0.5,
+    }
+
+
+@PENDING
+@pytest.mark.parametrize("text", ["0.1", "1e-05", "0.30000000000000004", "1.0", "0.0", "5e-324"])
+def test_canonical_probability_text_passes(text: str) -> None:
+    check_probability_text(text)
+
+
+@PENDING
+@pytest.mark.parametrize(
+    "text", ["00.10", "0.10", "1E-05", "1e-5", "nan", "inf", "1e999", "+0.1", ".5", "1"]
+)
+def test_non_canonical_probability_text_is_refused(text: str) -> None:
+    with pytest.raises(ValueError):
+        check_probability_text(text)

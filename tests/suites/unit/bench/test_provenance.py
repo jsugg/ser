@@ -12,7 +12,15 @@ from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.bundle import load_bundle
 from ser._internal.bench.errors import ModelCardError
-from ser._internal.bench.provenance import assess_provenance, load_model_card
+from ser._internal.bench.provenance import (
+    assess_provenance,
+    check_against_manifest,
+    derive_comparator_card,
+    effective_level,
+    legacy_fast_named,
+    load_model_card,
+)
+from ser.runtime.contracts import ModelIdentity, ModelManifest
 
 
 def _expect(code: str, path: Path) -> None:
@@ -46,11 +54,19 @@ def test_a_changed_inventory_is_refused(tmp_path: Path) -> None:
 
 
 @PENDING
-def test_a_verified_claim_cannot_be_bound_to_the_artifact(tmp_path: Path) -> None:
-    _expect(
-        "provenance_unverifiable",
-        _runs.write_model(tmp_path, "synth-candidate", level="verified", inventory=[]),
+def test_a_verified_claim_gets_only_the_level_its_evidence_supports(tmp_path: Path) -> None:
+    with_list = load_model_card(
+        _runs.write_model(tmp_path / "a", "synth-a", level="verified", inventory=[])
     )
+    assert effective_level(with_list.card) == "declared"
+    without = load_model_card(
+        _runs.write_model(
+            tmp_path / "b", "synth-b", level="verified", inventory=[], publisher_list=False
+        )
+    )
+    assert effective_level(without.card) == "unknown"
+    written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    assert assess_provenance(without, load_bundle(written.root)).level == "unknown"
 
 
 @PENDING
@@ -96,16 +112,215 @@ def test_a_named_dataset_sets_test_overlap(tmp_path: Path) -> None:
     )
 
 
+def _separation(tmp_path: Path, name: str, **card: object) -> frozenset[str]:
+    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
+    loaded = load_model_card(_runs.write_model(tmp_path / name, name, **card))  # type: ignore[arg-type]
+    return assess_provenance(loaded, load_bundle(written.root)).separation_unverified
+
+
+def _alpha_train(tmp_path: Path) -> list[dict[str, object]]:
+    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "rows")
+    return _runs.separating_inventory(written)
+
+
 @PENDING
-def test_separation_from_a_dataset_without_speaker_identity_needs_known_rows(
+def test_a_claim_that_all_rows_are_known_without_an_inventory_proves_nothing(
     tmp_path: Path,
 ) -> None:
-    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
-    bundle = load_bundle(written.root)
-    unknown = [{"all_rows_known": False, "name": "fit", "source_collections": ["synth-external"]}]
-    card = load_model_card(_runs.write_model(tmp_path / "a", "synth-a", stages=unknown))
-    assessment = assess_provenance(card, bundle)
-    assert assessment.separation_unverified == frozenset({"synth-gamma"})
-    assert "separation_unverified" in assessment.result_flags("synth-gamma")
-    known = load_model_card(_runs.write_model(tmp_path / "b", "synth-b"))
-    assert assess_provenance(known, bundle).separation_unverified == frozenset()
+    assert _separation(tmp_path, "synth-claim", stages=_runs.SEPARATING_STAGES) == frozenset(
+        {"synth-gamma"}
+    )
+
+
+@PENDING
+def test_rows_not_all_known_leave_separation_unverified(tmp_path: Path) -> None:
+    stages = [{**_runs.SEPARATING_STAGES[0], "all_rows_known": False}]
+    assert _separation(
+        tmp_path, "synth-partial", stages=stages, inventory=_alpha_train(tmp_path)
+    ) == frozenset({"synth-gamma"})
+
+
+@PENDING
+def test_a_listed_inventory_away_from_the_dataset_verifies_separation(tmp_path: Path) -> None:
+    assert (
+        _separation(
+            tmp_path,
+            "synth-clear",
+            stages=_runs.SEPARATING_STAGES,
+            inventory=_alpha_train(tmp_path),
+        )
+        == frozenset()
+    )
+
+
+@PENDING
+def test_a_stage_without_inventory_rows_leaves_separation_unverified(tmp_path: Path) -> None:
+    stages = [
+        *_runs.SEPARATING_STAGES,
+        {"all_rows_known": True, "name": "tune", "source_collections": ["synth-alpha-studio"]},
+    ]
+    assert _separation(
+        tmp_path, "synth-tune", stages=stages, inventory=_alpha_train(tmp_path)
+    ) == frozenset({"synth-gamma"})
+
+
+@PENDING
+def test_a_stage_drawing_on_the_datasets_collection_leaves_separation_unverified(
+    tmp_path: Path,
+) -> None:
+    stages = [
+        {
+            "all_rows_known": True,
+            "name": "fit",
+            "source_collections": sorted(["synth-alpha-studio", synth.GAMMA.source_collection]),
+        }
+    ]
+    assert _separation(
+        tmp_path, "synth-shared", stages=stages, inventory=_alpha_train(tmp_path)
+    ) == frozenset({"synth-gamma"})
+
+
+@PENDING
+def test_naming_a_test_speaker_node_sets_test_overlap(tmp_path: Path) -> None:
+    written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    node = synth.first_in([r for r in written.rows if r.dataset == "synth-alpha"], "test").nodes[0]
+    card = load_model_card(_runs.write_model(tmp_path / "m", "synth-candidate", named=[node]))
+    assert assess_provenance(card, load_bundle(written.root)).test_overlap == frozenset(
+        {"synth-alpha"}
+    )
+
+
+@PENDING
+def test_training_on_a_training_only_dataset_that_may_share_sets_overlap_unverified(
+    tmp_path: Path,
+) -> None:
+    spec = synth.training_only_spec()
+    spec.datasets = [
+        (
+            synth.replace(d, may_share=(("synth-alpha", ("speakers",)),))
+            if d.id == "synth-epsilon"
+            else (
+                synth.replace(d, may_share=(("synth-epsilon", ("speakers",)),))
+                if d.id == "synth-alpha"
+                else d
+            )
+        )
+        for d in spec.datasets
+    ]
+    spec.pairs.append(
+        {
+            "datasets": ["synth-alpha", "synth-epsilon"],
+            "kind": "pair",
+            "shares": ["speakers"],
+            "status": "unresolved",
+        }
+    )
+    written = synth.write_bundle(spec, tmp_path / "bundle")
+    card = load_model_card(
+        _runs.write_model(tmp_path / "m", "synth-candidate", named=["synth-epsilon"])
+    )
+    assessment = assess_provenance(card, load_bundle(written.root))
+    assert assessment.overlap_unverified == frozenset({"synth-alpha"})
+    assert "overlap_unverified" in assessment.result_flags("synth-alpha")
+    assert assessment.result_flags("synth-beta") == ("provenance_declared",)
+
+
+LEGACY_LABELS = ("angry", "happy", "neutral", "sad")
+LEGACY_LABEL_SET = "labels:" + synth.sha256_hex(
+    json.dumps(sorted(LEGACY_LABELS), separators=(",", ":")).encode()
+)
+LEGACY_SHA = synth.sha256_hex(_runs.artifact_bytes("synth-fast"))
+
+
+def _legacy_manifest(**changes: object) -> ModelManifest:
+    identity = ModelIdentity(
+        "fast",
+        f"baseline:fast-handcrafted@{LEGACY_SHA}",
+        LEGACY_SHA,
+        LEGACY_LABEL_SET,
+        LEGACY_LABELS,
+    )
+    fields: dict[str, object] = {
+        "identity": identity,
+        "artifact_format": "legacy-pickle",
+        "training_audio": None,
+        "provenance": None,
+        "baseline": True,
+    }
+    fields.update(changes)
+    return ModelManifest(**fields)  # type: ignore[arg-type]
+
+
+def _legacy_card(tmp_path: Path, public_id: str = LEGACY_LABEL_SET) -> Path:
+    path = _runs.write_model(tmp_path, "synth-fast", profile="fast")
+    card = json.loads(path.read_bytes())
+    card["model_id"] = f"baseline:fast-handcrafted@{LEGACY_SHA}"
+    card["label_set"]["public_id"] = public_id
+    path.write_bytes(synth.dumps_document(card))
+    return path
+
+
+@PENDING
+def test_a_legacy_card_carries_the_loaders_label_set_id(tmp_path: Path) -> None:
+    card = load_model_card(_legacy_card(tmp_path))
+    assert card.card["label_set"] == {
+        "id": "synth-4-v1",
+        "labels": list(LEGACY_LABELS),
+        "public_id": LEGACY_LABEL_SET,
+    }
+    check_against_manifest(card, _legacy_manifest())
+
+
+@PENDING
+def test_a_legacy_label_set_id_that_is_not_the_labels_digest_is_refused(tmp_path: Path) -> None:
+    _expect("model_card_invalid", _legacy_card(tmp_path, public_id="labels:" + "0" * 64))
+
+
+@PENDING
+def test_a_manifest_reporting_another_label_set_is_a_mismatch(tmp_path: Path) -> None:
+    card = load_model_card(_legacy_card(tmp_path))
+    other = ModelIdentity("fast", card.card["model_id"], LEGACY_SHA, "synth-4-v1", LEGACY_LABELS)
+    with pytest.raises(ModelCardError) as caught:
+        check_against_manifest(card, _legacy_manifest(identity=other))
+    assert caught.value.code == "model_mismatch"
+
+
+@PENDING
+def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
+    card = derive_comparator_card(
+        _legacy_manifest(),
+        Path("models") / "fast.pkl",
+        {"ser-8-v1": list(synth.REFERENCE_LABELS), "synth-4-v1": list(LEGACY_LABELS)},
+    )
+    assert card["artifact"] == {
+        "allow_legacy_baseline": True,
+        "path": "fast.pkl",
+        "profile": "fast",
+        "sha256": LEGACY_SHA,
+    }
+    assert card["label_set"] == {
+        "id": "synth-4-v1",
+        "labels": list(LEGACY_LABELS),
+        "public_id": LEGACY_LABEL_SET,
+    }
+    assert (card["distribution"], card["model_id"]) == (
+        "public",
+        f"baseline:fast-handcrafted@{LEGACY_SHA}",
+    )
+    assert dict(card["provenance"]) == {
+        "calibrator_sha256": None,
+        "inventory": None,
+        "level": "unknown",
+        "named": list(legacy_fast_named()),
+        "publisher_list": None,
+        "stages": [],
+    }
+
+
+@PENDING
+def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
+    with pytest.raises(ModelCardError) as caught:
+        derive_comparator_card(
+            _legacy_manifest(artifact_format="safe", baseline=False), Path("fast.ser"), {}
+        )
+    assert caught.value.code == "comparator_invalid"
