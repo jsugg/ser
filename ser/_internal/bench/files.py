@@ -55,6 +55,7 @@ MAX_FILE_BYTES = 1 << 29
 
 _CHUNK = 1 << 20
 _DRIVE = re.compile(r"[A-Za-z]:")
+_DIR_FD_CALLS = frozenset({os.open, os.stat})
 
 
 def path_ok(path: str) -> bool:
@@ -83,22 +84,46 @@ def read_regular_file(root: Path, relative: str, limit: int | None = None) -> by
     Raises:
         BundleError: ``bundle_invalid`` if ``relative`` breaks ``path_ok``, any component
             under ``root`` is a symbolic link, or the file exceeds ``limit``;
-            ``bundle_unreadable`` if it is missing or not a regular file. A caller
-            reading audio re-raises the latter as ``bundle_audio_missing``.
+            ``bundle_unreadable`` if it is missing, not a regular file or fails to stat
+            or read, or the platform lacks descriptor-relative opens (``dir_fd`` with
+            ``O_DIRECTORY``, ``O_NOFOLLOW`` and ``O_NONBLOCK``). A caller reading audio
+            re-raises ``bundle_unreadable`` as ``bundle_audio_missing``.
     """
     budget = MAX_FILE_BYTES if limit is None else limit
     if not path_ok(relative):
         raise BundleError("bundle_invalid", "files", "path breaks the path rule")
+    directory_flag, nofollow, nonblock = _platform_flags()
     *directories, name = relative.split("/")
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     opened: list[int] = []
     try:
-        opened.append(_open(root, os.O_RDONLY | os.O_DIRECTORY, None))
+        opened.append(_open(root, os.O_RDONLY | directory_flag, None))
         for directory in directories:
-            flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
+            flags = os.O_RDONLY | directory_flag | nofollow
             opened.append(_open(directory, flags, opened[-1]))
-        fd = _open(name, os.O_RDONLY | nofollow | os.O_NONBLOCK, opened[-1])
+        fd = _open(name, os.O_RDONLY | nofollow | nonblock, opened[-1])
         opened.append(fd)
+        return _read_open(fd, budget)
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+
+
+def _platform_flags() -> tuple[int, int, int]:
+    """``O_DIRECTORY``, ``O_NOFOLLOW`` and ``O_NONBLOCK``, refused without ``dir_fd``."""
+    flags = [getattr(os, n, None) for n in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")]
+    if not _DIR_FD_CALLS <= os.supports_dir_fd:
+        flags.append(None)
+    match flags:
+        case [int() as directory, int() as nofollow, int() as nonblock]:
+            return directory, nofollow, nonblock
+        case _:
+            raise BundleError(
+                "bundle_unreadable", "files", "platform lacks descriptor-relative opens"
+            )
+
+
+def _read_open(fd: int, budget: int) -> bytes:
+    try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise BundleError("bundle_unreadable", "files", "not a regular file")
@@ -111,10 +136,9 @@ def read_regular_file(root: Path, relative: str, limit: int | None = None) -> by
             if total > budget:
                 raise BundleError("bundle_invalid", "files", "file exceeds its read budget")
             chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        for descriptor in reversed(opened):
-            os.close(descriptor)
+    except OSError:
+        raise BundleError("bundle_unreadable", "files", "file cannot be read") from None
+    return b"".join(chunks)
 
 
 def _open(path: Path | str, flags: int, directory: int | None) -> int:

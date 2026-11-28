@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import threading
 from collections.abc import Callable
@@ -165,3 +166,33 @@ def test_a_path_breaking_a_lexical_rule_is_refused_before_it_is_opened(
     with pytest.raises(BundleError) as caught:
         read_regular_file(tmp_path, relative)
     assert caught.value.code == "bundle_invalid"
+
+
+@pytest.mark.parametrize("call", ["fstat", "read"])
+def test_a_failed_stat_or_read_on_the_open_file_is_the_refusal_of_a_failed_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    (tmp_path / "f").write_bytes(b"x")
+
+    def failing(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.EIO, "input/output error")
+
+    with monkeypatch.context() as patch, pytest.raises(BundleError) as caught:
+        patch.setattr(os, call, failing)
+        read_regular_file(tmp_path, "f")
+    assert (caught.value.code, caught.value.check) == ("bundle_unreadable", "files")
+
+
+@pytest.mark.parametrize("missing", ["supports_dir_fd", "O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"])
+def test_a_platform_without_descriptor_relative_opens_is_refused_clearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    (tmp_path / "f").write_bytes(b"x")
+    if missing == "supports_dir_fd":
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    else:
+        monkeypatch.delattr(os, missing)
+    with pytest.raises(BundleError) as caught:
+        read_regular_file(tmp_path, "f")
+    assert (caught.value.code, caught.value.check) == ("bundle_unreadable", "files")
+    assert "platform" in str(caught.value)
