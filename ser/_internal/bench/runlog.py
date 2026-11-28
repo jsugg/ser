@@ -10,12 +10,13 @@ designation. It cannot see an attempt nobody logged.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TypedDict
+from collections.abc import Mapping, Sequence
+from typing import TypedDict, cast
 
+from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.contracts import ReplayManifest, SelectionPlan, SelectionPlanRef
 from ser._internal.bench.designation import GitRepository, PlanRef
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.errors import PlanError
 from ser._internal.bench.provenance import LoadedModelCard
 
 
@@ -53,7 +54,76 @@ def line_of_run(
     cards: ``attempt``, ``bundle.id`` and ``bundle.manifest_sha256``,
     ``observation_code.commit`` and ``clean_tree``, each card's ``artifact.sha256``,
     and ``selection_plan``; ``None`` when ``attempt`` is null, a run that has no line."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    attempt = replay["attempt"]
+    if attempt is None:
+        return None
+    code = replay["observation_code"]
+    plan = replay["selection_plan"]
+    return {
+        "attempt": attempt,
+        "bundle": {
+            "id": replay["bundle"]["id"],
+            "manifest_sha256": replay["bundle"]["manifest_sha256"],
+        },
+        "code": {"commit": code["commit"], "clean_tree": code["clean_tree"]},
+        "model_artifact_sha256": model.card["artifact"]["sha256"],
+        "comparator_artifact_sha256": comparator.card["artifact"]["sha256"],
+        "selection_plan": (
+            None if plan is None else {"commit": plan["commit"], "path": plan["path"]}
+        ),
+    }
+
+
+def _log_at(repository: GitRepository, commit: str, path: str) -> bytes:
+    """The log as ``commit`` holds it: empty bytes when its tree has no blob at ``path``."""
+    data = repository.blob(commit, path)
+    return b"" if data is None else data
+
+
+def _history(repository: GitRepository, ref: PlanRef) -> Mapping[str, tuple[str, ...]]:
+    history = repository.history(ref.commit)
+    if history is None:
+        raise PlanError("run_log_invalid")
+    return history
+
+
+class _AddingCommits:
+    """``adding_commits`` for one log, its history and line counts read once."""
+
+    def __init__(self, repository: GitRepository, ref: PlanRef) -> None:
+        self._history = _history(repository, ref)
+        self._counts = {
+            commit: _log_at(repository, commit, ref.path).count(b"\n") for commit in self._history
+        }
+
+    def __call__(self, index: int) -> frozenset[str]:
+        counts = self._counts
+        return frozenset(
+            commit
+            for commit, parents in self._history.items()
+            if counts[commit] > index and all(counts[parent] <= index for parent in parents)
+        )
+
+
+def _parse(data: bytes) -> tuple[RunLogLine, ...]:
+    if data and not data.endswith(b"\n"):
+        raise PlanError("run_log_invalid")
+    lines: list[RunLogLine] = []
+    attempts: set[str] = set()
+    for text in data.split(b"\n")[:-1]:
+        try:
+            line = canonical_json.loads_strict(text)
+            schemas.validate("ser.bench.run-log/v1", line)
+        except ValueError:
+            raise PlanError("run_log_invalid") from None
+        if canonical_json.dumps_line(line) != text + b"\n":
+            raise PlanError("run_log_invalid")
+        parsed = cast(RunLogLine, line)
+        if parsed["attempt"] in attempts:
+            raise PlanError("run_log_invalid")
+        attempts.add(parsed["attempt"])
+        lines.append(parsed)
+    return tuple(lines)
 
 
 def read_run_log(repository: GitRepository, ref: PlanRef) -> tuple[RunLogLine, ...]:
@@ -74,7 +144,16 @@ def read_run_log(repository: GitRepository, ref: PlanRef) -> tuple[RunLogLine, .
             ``history_incomplete`` (``GitRepository.history``) if the repository does not
             hold the complete parent history of ``ref.commit``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    data = repository.blob(ref.commit, ref.path)
+    if data is None:
+        raise PlanError("run_log_invalid")
+    lines = _parse(data)
+    history = _history(repository, ref)
+    logs = {commit: _log_at(repository, commit, ref.path) for commit in history}
+    for commit, parents in history.items():
+        if any(not logs[commit].startswith(logs[parent]) for parent in parents):
+            raise PlanError("run_log_invalid")
+    return lines
 
 
 def adding_commits(repository: GitRepository, ref: PlanRef, index: int) -> frozenset[str]:
@@ -84,7 +163,7 @@ def adding_commits(repository: GitRepository, ref: PlanRef, index: int) -> froze
     ``index`` lines while the log of each of its parents has at most ``index``. Called
     only on a log ``read_run_log`` accepted, so the line has the same bytes in each.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return _AddingCommits(repository, ref)(index)
 
 
 def cohort_lines(lines: Sequence[RunLogLine], plan: SelectionPlan) -> tuple[int, ...]:
@@ -93,7 +172,18 @@ def cohort_lines(lines: Sequence[RunLogLine], plan: SelectionPlan) -> tuple[int,
     a candidate's or the comparator's ``artifact_sha256``, or
     ``comparator_artifact_sha256`` is the comparator's. A line with no plan is part of
     the cohort as much as a planned one."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    manifest = plan["bundle"]["manifest_sha256"]
+    comparator = plan["comparator"]["artifact_sha256"]
+    models = {c["artifact_sha256"] for c in plan["candidates"]} | {comparator}
+    return tuple(
+        i
+        for i, line in enumerate(lines)
+        if line["bundle"]["manifest_sha256"] == manifest
+        and (
+            line["model_artifact_sha256"] in models
+            or line["comparator_artifact_sha256"] == comparator
+        )
+    )
 
 
 def is_late(
@@ -111,7 +201,11 @@ def is_late(
     is an ancestor of the designation, the designation's own commit, or on history that
     does not contain it.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    adding = _AddingCommits(repository, ref)
+    commits = {commit for index in cohort_lines(lines, plan) for commit in adding(index)}
+    return any(
+        not repository.is_proper_ancestor(designation.commit, commit) for commit in sorted(commits)
+    )
 
 
 __all__ = [

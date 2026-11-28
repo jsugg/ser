@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.suites.unit.bench import _runs
-from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench import designation
 from ser._internal.bench.designation import (
     GitRepository,
     PlanRef,
@@ -20,12 +23,10 @@ PLAN = b'{"schema": "ser.bench.selection-plan/v1"}\n'
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
-@PENDING
 def test_a_plan_reference_is_a_full_commit_id_and_a_relative_path() -> None:
     assert parse_plan_ref(f"{COMMIT}:bench/plan.json") == PlanRef(COMMIT, "bench/plan.json")
 
 
-@PENDING
 @pytest.mark.parametrize(
     "text",
     [
@@ -35,6 +36,7 @@ def test_a_plan_reference_is_a_full_commit_id_and_a_relative_path() -> None:
         "HEAD:bench/plan.json",
         f"{COMMIT}:",
         f"{COMMIT}:/bench/plan.json",
+        f"{COMMIT}:C:/bench/plan.json",
         f"{COMMIT}:bench/../plan.json",
         f"{COMMIT}:bench//plan.json",
         f"{COMMIT}:bench\\plan.json",
@@ -48,7 +50,6 @@ def test_a_reference_that_does_not_name_one_object_is_refused(text: str) -> None
         parse_plan_ref(text)
 
 
-@PENDING
 def test_the_repository_reads_objects_not_the_working_tree(tmp_path: Path) -> None:
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     ref = repo.commit_plan(PLAN)
@@ -66,7 +67,6 @@ def test_the_repository_reads_objects_not_the_working_tree(tmp_path: Path) -> No
     assert not git.is_proper_ancestor("f" * 40, ref.commit)
 
 
-@PENDING
 def test_the_plan_is_read_from_its_designated_commit(tmp_path: Path) -> None:
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     ref = repo.commit_plan(PLAN)
@@ -87,7 +87,6 @@ def _designations(repo: _runs.PlanRepository) -> dict[str, tuple[PlanRef, str | 
     }
 
 
-@PENDING
 @pytest.mark.parametrize(
     "case",
     [
@@ -107,7 +106,6 @@ def test_a_plan_outside_the_workflow_is_refused(tmp_path: Path, case: str) -> No
     assert caught.value.code == "plan_uncommitted"
 
 
-@PENDING
 @pytest.mark.parametrize("case", ["shallow", "grafted"])
 def test_ancestry_and_history_are_refused_without_complete_parent_history(
     tmp_path: Path, case: str
@@ -143,7 +141,6 @@ def test_ancestry_and_history_are_refused_without_complete_parent_history(
     assert caught.value.code == "history_incomplete"
 
 
-@PENDING
 @pytest.mark.parametrize("commit_graph", [True, False], ids=["commit-graph", "no-commit-graph"])
 def test_a_missing_parent_object_is_refused_whatever_the_commit_graph_says(
     tmp_path: Path, commit_graph: bool
@@ -165,3 +162,122 @@ def test_a_missing_parent_object_is_refused_whatever_the_commit_graph_says(
     with pytest.raises(PlanError) as caught:
         read_designated_plan(git, ref, repo.scoring, True)
     assert caught.value.code == "history_incomplete"
+
+
+def test_a_replacement_ref_does_not_change_what_a_commit_holds(tmp_path: Path) -> None:
+    """``P`` on ``scoring``; ``Q`` holds other bytes on ``earlier``. Replaced by ``Q``,
+    ``P`` would lose its plan and its ancestry; replaced by ``P``, ``Q`` would gain an
+    ancestry it does not have."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    ref = repo.commit_plan(PLAN)
+    other = repo.commit_plan(b"other\n", parent=repo.earlier, message="other plan")
+    git = repo.repository
+    _runs.git(repo.root, "replace", ref.commit, other.commit)
+    assert _runs.git(repo.root, "cat-file", "blob", f"{ref.commit}:{ref.path}") == "other"
+    assert git.blob(ref.commit, ref.path) == PLAN
+    assert git.history(ref.commit) == {
+        ref.commit: (repo.scoring,),
+        repo.scoring: (repo.earlier,),
+        repo.earlier: (),
+    }
+    assert git.is_proper_ancestor(repo.scoring, ref.commit)
+    assert read_designated_plan(git, ref, repo.scoring, True) == PLAN
+    _runs.git(repo.root, "replace", "-d", ref.commit)
+    _runs.git(repo.root, "replace", other.commit, ref.commit)
+    assert _runs.git(repo.root, "rev-list", "--parents", "-n1", other.commit).endswith(repo.scoring)
+    assert git.blob(other.commit, other.path) == b"other\n"
+    assert git.history(other.commit) == {other.commit: (repo.earlier,), repo.earlier: ()}
+    assert not git.is_proper_ancestor(repo.scoring, other.commit)
+
+
+def test_the_history_walk_disables_the_commit_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every Git call reads objects only: replacement refs off and lazy fetching off; the
+    parent walk also with the commit-graph off."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    ref = repo.commit_plan(PLAN)
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    run = subprocess.run
+
+    def spy(command: list[str], **options: Any) -> Any:
+        calls.append((list(command), dict(options["env"])))
+        return run(command, **options)
+
+    monkeypatch.setattr(designation.subprocess, "run", spy)
+    assert read_designated_plan(repo.repository, ref, repo.scoring, True) == PLAN
+    walks = [command for command, _ in calls if "rev-list" in command]
+    assert walks
+    for command in walks:
+        at = command.index("rev-list")
+        assert command[at + 1] == "--parents"
+        assert command[at - 2 : at] == ["-c", "core.commitGraph=false"]
+    for command, environment in calls:
+        assert command[:2] == ["git", "--no-replace-objects"]
+        assert environment["GIT_NO_LAZY_FETCH"] == "1"
+
+
+def _remove_object(root: Path, oid: str) -> None:
+    (root / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+
+
+def test_a_promisor_repository_is_never_asked_for_a_missing_object(tmp_path: Path) -> None:
+    """A promisor remote that holds every object,     and records each request: ``later`` on
+    ``P`` on ``scoring`` on ``earlier``, and ``absent`` on ``scoring``; then ``absent``,
+    the blob of ``P``'s plan and ``earlier`` are removed from the repository."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    ref = repo.commit_plan(PLAN)
+    later = repo.commit_plan(b"later\n", parent=ref.commit, message="later")
+    absent = repo.commit_plan(b"absent\n", parent=repo.scoring, message="absent")
+    shutil.copytree(repo.root / ".git", tmp_path / "remote.git")
+    plan_blob = _runs.git(repo.root, "rev-parse", f"{ref.commit}:{ref.path}")
+    for oid in (absent.commit, plan_blob, repo.earlier):
+        _remove_object(repo.root, oid)
+    asked = tmp_path / "asked"
+    upload_pack = tmp_path / "upload-pack"
+    upload_pack.write_text(f'#!/bin/sh\ntouch "{asked}"\nexec git-upload-pack "$@"\n')
+    upload_pack.chmod(0o755)
+    for key, value in (
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", str(tmp_path / "remote.git")),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.uploadpack", str(upload_pack)),
+    ):
+        _runs.git(repo.root, "config", key, value)
+    git = repo.repository
+    assert git.blob(absent.commit, absent.path) is None
+    assert not git.is_proper_ancestor(repo.scoring, absent.commit)
+    assert git.blob(ref.commit, ref.path) is None
+    assert git.blob(later.commit, later.path) == b"later\n"
+    with pytest.raises(PlanError) as caught:
+        git.history(later.commit)
+    assert caught.value.code == "history_incomplete"
+    with pytest.raises(PlanError) as caught:
+        git.is_proper_ancestor(repo.scoring, later.commit)
+    assert caught.value.code == "history_incomplete"
+    assert not asked.exists()
+    _runs.git(repo.root, "cat-file", "-e", repo.earlier)
+    assert asked.exists()
+
+
+def test_a_partial_clone_holding_every_required_object_is_accepted(tmp_path: Path) -> None:
+    """A blob-less clone of ``P`` holds every commit, and the plan blob it checked out."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    ref = repo.commit_plan(PLAN)
+    _runs.git(repo.root, "branch", "designated", ref.commit)
+    _runs.git(repo.root, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    source = repo.root.as_uri()
+    _runs.git(
+        tmp_path, "clone", "-q", "--filter=blob:none", "--branch", "designated", source, str(clone)
+    )
+    assert _runs.git(clone, "config", "remote.origin.promisor") == "true"
+    git = GitRepository(clone)
+    assert git.history(ref.commit) == {
+        ref.commit: (repo.scoring,),
+        repo.scoring: (repo.earlier,),
+        repo.earlier: (),
+    }
+    assert read_designated_plan(git, ref, repo.scoring, True) == PLAN
+    assert git.blob(repo.earlier, "src.txt") is None

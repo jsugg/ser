@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 from tests.suites.unit.bench import _runs
@@ -11,10 +12,14 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.audit import run_audit
-from ser._internal.bench.bundle import load_bundle
+from ser._internal.bench.bundle import LoadedBundle, load_bundle
+from ser._internal.bench.contracts import BundleManifest
 from ser._internal.bench.errors import ModelCardError
 from ser._internal.bench.provenance import (
+    LoadedModelCard,
+    ProvenanceAssessment,
     assess_provenance,
+    check_against_bundle,
     check_against_manifest,
     derive_comparator_card,
     effective_level,
@@ -55,6 +60,33 @@ def test_a_changed_inventory_is_refused(tmp_path: Path) -> None:
     _expect("model_card_invalid", path)
 
 
+def _staged(tmp_path: Path, card_name: str, inventory_stage: str) -> Path:
+    return _runs.write_model(
+        tmp_path,
+        "synth-candidate",
+        stages=[{"all_rows_known": True, "name": card_name, "source_collections": ["synth-x"]}],
+        inventory=[
+            {
+                "audio_sha256": None,
+                "sample_id": "synth-alpha:s01/take-1.wav",
+                "stage": inventory_stage,
+            }
+        ],
+    )
+
+
+@PENDING
+def test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule(tmp_path: Path) -> None:
+    for index, (card_name, inventory_stage) in enumerate(
+        [("fit\n", "fit\n"), ("fit", "fit\n"), ("fit\n", "fit")]
+    ):
+        _expect("model_card_invalid", _staged(tmp_path / str(index), card_name, inventory_stage))
+    for name in ("fit\nfine", " fit", "étape"):
+        card = load_model_card(_staged(tmp_path / f"ok-{len(name)}{name[0]!r}", name, name))
+        assert card.card["provenance"]["stages"][0]["name"] == name
+        assert card.inventory is not None and card.inventory[0]["stage"] == name
+
+
 @PENDING
 def test_a_verified_claim_gets_only_the_level_its_evidence_supports(tmp_path: Path) -> None:
     with_list = load_model_card(
@@ -93,8 +125,12 @@ def test_known_rows_in_a_test_partition_set_test_overlap(tmp_path: Path) -> None
             "stage": "calibrate",
         },
     ]
+    stages = [
+        {"all_rows_known": True, "name": name, "source_collections": ["synth-external"]}
+        for name in ("calibrate", "fit")
+    ]
     card = load_model_card(
-        _runs.write_model(tmp_path / "m", "synth-candidate", inventory=inventory)
+        _runs.write_model(tmp_path / "m", "synth-candidate", inventory=inventory, stages=stages)
     )
     assessment = assess_provenance(card, load_bundle(written.root))
     assert assessment.level == "declared"
@@ -369,7 +405,6 @@ def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
     }
 
 
-@PENDING
 def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
     with pytest.raises(ModelCardError) as caught:
         derive_comparator_card(
@@ -399,3 +434,100 @@ def test_a_label_set_alias_that_is_not_the_labels_digest_is_refused(tmp_path: Pa
     card["label_set"]["id"] = "labels-" + "0" * 64 + "-4-v1"
     path.write_bytes(synth.dumps_document(card))
     _expect("model_card_invalid", path)
+
+
+def _loaded(card: dict[str, object]) -> LoadedModelCard:
+    return LoadedModelCard(card, b"", "", Path("x.ser"), None, None, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("level", "publisher_list", "effective"),
+    [
+        ("verified", True, "declared"),
+        ("verified", False, "unknown"),
+        ("declared", True, "declared"),
+        ("declared", False, "unknown"),
+        ("unknown", True, "unknown"),
+    ],
+)
+def test_the_effective_level_follows_the_evidence(
+    level: str, publisher_list: bool, effective: str
+) -> None:
+    card = _runs.model_card("synth-a", b"a", level=level, publisher_list=publisher_list)
+    assert effective_level(card) == effective  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("field", "change"),
+    [
+        ("artifact.sha256", {"model_sha256": "0" * 64}),
+        ("artifact.profile", {"profile": "medium"}),
+        ("model_id", {"model_id": "baseline:other"}),
+        ("label_set.public_id", {"label_set_id": "synth-4-v1"}),
+        ("label_set.labels", {"labels": tuple(reversed(LEGACY_LABELS))}),
+        ("artifact.allow_legacy_baseline", {"baseline": False}),
+    ],
+)
+def test_the_first_field_a_manifest_disagrees_on_is_named(
+    field: str, change: dict[str, object]
+) -> None:
+    card = _runs.model_card(
+        f"baseline:fast-handcrafted@{LEGACY_SHA}",
+        _runs.artifact_bytes("synth-fast"),
+        profile="fast",
+        labels=LEGACY_LABELS,
+    )
+    card["label_set"]["public_id"] = LEGACY_LABEL_SET
+    check_against_manifest(_loaded(card), _legacy_manifest())
+    baseline = change.pop("baseline", True)
+    identity = _legacy_manifest().identity
+    fields = {
+        "profile": identity.profile,
+        "model_id": identity.model_id,
+        "model_sha256": identity.model_sha256,
+        "label_set_id": identity.label_set_id,
+        "labels": identity.labels,
+        **change,
+    }
+    manifest = _legacy_manifest(identity=ModelIdentity(**fields), baseline=baseline)  # type: ignore[arg-type]
+    with pytest.raises(ModelCardError) as caught:
+        check_against_manifest(_loaded(card), manifest)
+    assert (caught.value.code, str(caught.value)) == ("model_mismatch", field)
+
+
+def test_result_flags_are_in_code_point_order() -> None:
+    every = frozenset({"synth-alpha"})
+    assessment = ProvenanceAssessment("unknown", every, every, every)
+    assert assessment.result_flags("synth-alpha") == (
+        "overlap_unverified",
+        "provenance_unknown",
+        "separation_unverified",
+        "test_overlap",
+    )
+    assert ProvenanceAssessment("verified", every, every, every).result_flags("synth-beta") == ()
+
+
+def test_a_card_label_set_named_by_the_bundle_must_carry_its_labels() -> None:
+    label_sets = {"synth-4-v1": sorted(synth.SYNTH_LABELS)}
+    bundle = LoadedBundle(
+        Path("b"),
+        cast(BundleManifest, {"label_sets": label_sets}),
+        "",
+        (),
+        (),
+        (),
+        {},
+        {},
+        "",
+        "",
+        {},
+    )
+    check_against_bundle(_loaded(_runs.model_card("synth-a", b"a")), bundle)
+    check_against_bundle(
+        _loaded(_runs.model_card("synth-b", b"b", label_set_id="other-v1")), bundle
+    )
+    with pytest.raises(ModelCardError) as caught:
+        check_against_bundle(
+            _loaded(_runs.model_card("synth-c", b"c", labels=synth.SYNTH_LABELS[:3])), bundle
+        )
+    assert caught.value.code == "model_card_invalid"
