@@ -1,0 +1,114 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.bundle-rows/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "sample_id": {
+        "pattern": "^[a-z0-9][a-z0-9-]*!"
+      }
+    }
+  },
+  "properties": {
+    "audio_path": {
+      "minLength": 1,
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?![A-Za-z]:)(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!.*//)[^\\\\]+$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dataset": {
+      "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+      "type": "string"
+    },
+    "native_sample_rate_hz": {
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "official_split": {
+      "enum": [
+        "train",
+        "dev",
+        "test",
+        null
+      ],
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "raw_category": {
+      "minLength": 1,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sample_id": {
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])[a-z0-9][a-z0-9-]*(:[^#]+(#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))$",
+      "type": "string"
+    },
+    "segment": {
+      "additionalProperties": false,
+      "properties": {
+        "end": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "start": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "source_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "sample_id",
+    "dataset",
+    "audio_path",
+    "segment",
+    "source_sha256",
+    "native_sample_rate_hz",
+    "official_split",
+    "raw_category"
+  ],
+  "then": {
+    "properties": {
+      "audio_path": {
+        "type": "null"
+      },
+      "native_sample_rate_hz": {
+        "type": "null"
+      },
+      "segment": {
+        "type": "null"
+      },
+      "source_sha256": {
+        "type": "null"
+      }
+    }
+  },
+  "title": "One line of manifest-rows.jsonl",
+  "type": "object"
+}

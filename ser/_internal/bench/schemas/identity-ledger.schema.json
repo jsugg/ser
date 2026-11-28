@@ -1,0 +1,132 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.identity-ledger/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "else": {
+    "else": {
+      "additionalProperties": false,
+      "properties": {
+        "datasets": {
+          "items": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+            "type": "string"
+          },
+          "minItems": 2,
+          "type": "array"
+        },
+        "kind": {
+          "const": "pair"
+        },
+        "shares": {
+          "items": {
+            "enum": [
+              "recordings",
+              "speakers"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "resolved",
+            "unresolved"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "datasets",
+        "shares",
+        "status"
+      ],
+      "type": "object"
+    },
+    "if": {
+      "properties": {
+        "kind": {
+          "const": "alias"
+        }
+      }
+    },
+    "then": {
+      "additionalProperties": false,
+      "properties": {
+        "card": {
+          "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+          "type": "string"
+        },
+        "kind": {
+          "const": "alias"
+        },
+        "nodes": {
+          "items": {
+            "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$(?!\\n)",
+            "type": "string"
+          },
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "nodes",
+        "card"
+      ],
+      "type": "object"
+    }
+  },
+  "if": {
+    "properties": {
+      "kind": {
+        "const": "row"
+      }
+    }
+  },
+  "properties": {
+    "kind": {
+      "enum": [
+        "row",
+        "alias",
+        "pair"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind"
+  ],
+  "then": {
+    "additionalProperties": false,
+    "properties": {
+      "dataset": {
+        "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+        "type": "string"
+      },
+      "kind": {
+        "const": "row"
+      },
+      "nodes": {
+        "items": {
+          "pattern": "^([a-z0-9][a-z0-9-]*:(speaker|session):.+|source:.+)$(?!\\n)",
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "sample_id": {
+        "pattern": "^(?!.*[\\x00-\\x1f\\x7f])[a-z0-9][a-z0-9-]*(:[^#]+(#(0|[1-9][0-9]*)-(0|[1-9][0-9]*))?|!(0|[1-9][0-9]*))$",
+        "type": "string"
+      }
+    },
+    "required": [
+      "kind",
+      "dataset",
+      "sample_id",
+      "nodes"
+    ],
+    "type": "object"
+  },
+  "title": "One line of identity-ledger.jsonl",
+  "type": "object"
+}
