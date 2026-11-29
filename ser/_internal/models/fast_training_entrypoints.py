@@ -28,7 +28,10 @@ def load_fast_model_for_evaluation(settings: AppConfig) -> LoadedModel:
     from ser._internal.models.emotion_model import load_model
 
     loaded = load_model(
-        settings=settings, expected_profile="fast", expected_backend_id="handcrafted"
+        settings=settings,
+        expected_profile="fast",
+        expected_backend_id="handcrafted",
+        require_legacy_opt_in=True,
     )
     validate_fast_feature_contract(loaded.artifact_metadata, settings.feature_flags)
     return loaded

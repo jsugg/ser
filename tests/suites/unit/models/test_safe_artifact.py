@@ -565,3 +565,29 @@ def test_read_is_bounded_when_size_is_underreported(
         with pytest.raises(AnalysisModelLoadError, match="size"):
             read_model_file(path)
         assert reader.tell() == artifact_safe.MAX_FILE_SIZE + 1
+
+
+def test_read_only_conversion_directory_is_refused_before_legacy_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.models import artifact_cli
+
+    if os.geteuid() == 0:
+        pytest.skip("Root can write to read-only directories.")
+    source = tmp_path / "legacy.pkl"
+    source.write_bytes(b"legacy model")
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    monkeypatch.setattr(
+        artifact_cli, "read_model_file", lambda _: pytest.fail("opened the legacy model")
+    )
+    readonly.chmod(0o555)
+    try:
+        assert (
+            artifact_cli.run_models_command(
+                ["convert", "--trust-pickle", str(source), str(readonly / "out.ser")]
+            )
+            == 1
+        )
+    finally:
+        readonly.chmod(0o755)

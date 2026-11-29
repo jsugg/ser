@@ -14,14 +14,12 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.analysis.pipeline import top_label
 from ser._internal.data.data_loader import extract_ravdess_speaker_id_from_path
 from ser._internal.models.emotion_model import load_model, predict_emotions
+from ser._internal.models.fast_model import CanonicalFastModel, load_fast_model_for_prediction
 from ser._internal.repr import XLSRBackend
 from ser._internal.runtime.environment_plan import build_runtime_environment_plan
-from ser._internal.runtime.fast_public_boundary import (
-    ensure_legacy_fast_scoring,
-    raise_for_invalid_fast_revision,
-)
 from ser._internal.runtime.medium_inference import run_medium_inference
 from ser._internal.runtime.process_env import temporary_process_env
 from ser._internal.runtime.quality_gate_cli import (
@@ -538,14 +536,20 @@ def _build_fast_predictor(
         secure_model_file_name=secure_model_file_name,
         training_report_file_name=training_report_file_name,
     )
-    try:
-        loaded_model = load_model(settings=artifact_settings)
-    except ValueError as err:
-        raise_for_invalid_fast_revision(err)
-        raise
-    ensure_legacy_fast_scoring(loaded_model)
+    loaded_model = load_fast_model_for_prediction(
+        artifact_settings,
+        load_legacy=lambda named: load_model(
+            settings=artifact_settings, require_legacy_opt_in=True, named_model_file=named
+        ),
+    )
 
     def _predict(audio_path: str) -> Sequence[SegmentLike]:
+        if isinstance(loaded_model, CanonicalFastModel):
+            outcome = loaded_model.score(audio_path)
+            if outcome.scores is None or outcome.duration_s is None:
+                return []
+            emotion, _ = top_label(outcome.scores.labels)
+            return [NormalizedSegment(emotion, 0.0, outcome.duration_s)]
         return predict_emotions(audio_path, loaded_model=loaded_model)
 
     return _predict

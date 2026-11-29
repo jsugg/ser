@@ -156,7 +156,7 @@ def predict_emotions_detailed_with_model(
     """Runs fast-path inference with preloaded model and returns detailed predictions."""
     feature_frames = list(extract_feature_frames_fn(file))
     if not feature_frames:
-        logger.warning("No features extracted for file %s.", file)
+        logger.warning("No features extracted.")
         return InferenceResult(
             schema_version=output_schema_version,
             segments=[],
@@ -196,7 +196,7 @@ def predict_emotions_detailed_with_model(
         len(predicted_emotions),
     )
     if not predicted_emotions:
-        logger.warning("No emotions predicted for file %s.", file)
+        logger.warning("No emotions predicted.")
         return InferenceResult(
             schema_version=output_schema_version,
             segments=[],

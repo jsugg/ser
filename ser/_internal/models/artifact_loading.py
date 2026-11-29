@@ -12,6 +12,8 @@ from typing import Literal, Protocol, TypeVar, cast
 
 from sklearn.exceptions import InconsistentVersionWarning
 
+from ser._internal.analysis.legacy import LegacyModelOptInRequired
+
 type ArtifactFormat = Literal["pickle", "skops"]
 
 _LOGGER = logging.getLogger(__name__)
@@ -188,15 +190,18 @@ def report_sklearn_version_mismatch(
     _REPORTED_VERSION_MISMATCHES.add(key)
     estimators = sorted({mismatch.estimator_name for mismatch in mismatches})
     logger.warning(
-        "Model artifact %s was saved with scikit-learn %s and is loaded with %s "
+        "Model artifact was saved with scikit-learn %s and is loaded with %s "
         "(estimators: %s). Predictions are not guaranteed to match; re-train with "
         "`ser --train` or re-save the artifact under scikit-learn %s to remove this warning.",
-        candidate_path,
         saved_version,
         running_version,
         ", ".join(estimators),
         running_version,
     )
+
+
+class LegacyPickleUnpicklingError(ValueError):
+    """The bytes of a legacy pickle could not be unpickled."""
 
 
 def load_pickle_model_artifact(
@@ -210,7 +215,14 @@ def load_pickle_model_artifact(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with candidate_path.open("rb") as model_fh:
-            payload = pickle.load(model_fh)
+            try:
+                payload = pickle.load(model_fh)
+            except MemoryError:
+                raise
+            except Exception as err:
+                raise LegacyPickleUnpicklingError(
+                    "The legacy pickle could not be unpickled."
+                ) from err
     report_sklearn_version_mismatch(candidate_path, caught, logger=logger or _LOGGER)
     return deserialize_payload(payload)
 
@@ -238,15 +250,24 @@ def model_load_candidates(
     secure_model_file: Path,
     model_file: Path,
     candidate_factory: Callable[[Path, ArtifactFormat], ModelCandidateT],
+    named_model_file: bool = False,
 ) -> tuple[ModelCandidateT, ...]:
-    """Returns model artifacts in preferred load order from primary storage."""
+    """Returns model artifacts in preferred load order from primary storage.
+
+    A configured ``.ser`` file is a safe model and is never a pickle candidate.
+    A model file the user named is the only candidate, so it never gives way.
+    """
+    if named_model_file:
+        return (
+            candidate_factory(model_file, "skops" if model_file.suffix == ".skops" else "pickle"),
+        )
     discovered_primary = discover_model_candidates(
         folder,
         candidate_factory=candidate_factory,
     )
     ordered: tuple[ModelCandidateT, ...] = (
         candidate_factory(secure_model_file, "skops"),
-        candidate_factory(model_file, "pickle"),
+        *(() if model_file.suffix == ".ser" else (candidate_factory(model_file, "pickle"),)),
         *discovered_primary,
     )
 
@@ -277,6 +298,7 @@ def resolve_model_for_loading_from_settings(
     expected_backend_id: str | None = None,
     expected_profile: str | None = None,
     expected_backend_model_id: str | None = None,
+    named_model_file: bool = False,
 ) -> tuple[ModelCandidateT, LoadedModelT]:
     """Resolves one compatible model artifact using settings-derived paths."""
     candidates = model_load_candidates(
@@ -284,6 +306,7 @@ def resolve_model_for_loading_from_settings(
         secure_model_file=secure_model_file,
         model_file=model_file,
         candidate_factory=candidate_factory,
+        named_model_file=named_model_file,
     )
 
     def load_secure_model(candidate: ModelCandidateT) -> LoadedModelT:
@@ -349,13 +372,11 @@ def resolve_model_for_loading(
         candidate for candidate in candidates if candidate.path.exists()
     ]
     if not existing_candidates:
-        candidate_list = ", ".join(str(candidate.path) for candidate in candidates)
-        raise FileNotFoundError(
-            "Model not found. Checked: " f"{candidate_list}. Train it first with `ser --train`."
-        )
+        raise FileNotFoundError("Model not found. Train it first with `ser --train`.")
 
     last_error: Exception | None = None
-    rejected_candidates: list[str] = []
+    rejected_candidate = False
+    refused_legacy = False
     for candidate in existing_candidates:
         try:
             loaded_model: LoadedModelT = (
@@ -373,17 +394,18 @@ def resolve_model_for_loading(
                 expected_backend_model_id=expected_backend_model_id,
             ):
                 return candidate, loaded_model
-            rejected_candidates.append(str(candidate.path))
+            rejected_candidate = True
+        except LegacyModelOptInRequired:
+            refused_legacy = True
+        except MemoryError:
+            raise
         except Exception as err:
             last_error = err
-            logger.debug(
-                "Failed to load %s model artifact at %s: %s",
-                candidate.artifact_format,
-                candidate.path,
-                err,
-            )
+            logger.debug("Failed to load %s model artifact.", candidate.artifact_format)
 
-    if rejected_candidates:
+    if refused_legacy:
+        raise LegacyModelOptInRequired()
+    if rejected_candidate:
         expected_constraints: list[str] = []
         if expected_backend_id is not None:
             expected_constraints.append(f"backend_id={expected_backend_id!r}")
@@ -392,17 +414,12 @@ def resolve_model_for_loading(
         if expected_backend_model_id is not None:
             expected_constraints.append(f"backend_model_id={expected_backend_model_id!r}")
         constraint_text = ", ".join(expected_constraints)
-        checked = ", ".join(rejected_candidates)
         raise FileNotFoundError(
-            "No compatible model artifact is available for "
-            f"{constraint_text}. Checked: {checked}. "
+            f"No compatible model artifact is available for {constraint_text}. "
             "Train/select a matching artifact and retry."
         )
 
-    candidate_list = ", ".join(str(candidate.path) for candidate in existing_candidates)
-    raise ValueError(
-        f"Failed to deserialize model from any candidate path: {candidate_list}."
-    ) from last_error
+    raise ValueError("Failed to deserialize model from any candidate path.") from last_error
 
 
 def load_model_with_resolution(
@@ -425,13 +442,12 @@ def load_model_with_resolution(
             expected_backend_model_id=expected_backend_model_id,
         )
         logger.info(
-            "Model loaded from %s (%s).",
-            candidate.path,
+            "Model loaded (%s).",
             candidate.artifact_format,
         )
         return loaded_model
-    except FileNotFoundError:
+    except (FileNotFoundError, LegacyModelOptInRequired, MemoryError):
         raise
     except Exception as err:
-        logger.error("Failed to load model: %s", err)
+        logger.error("Failed to load model from configured locations.")
         raise ValueError("Failed to load model from configured locations.") from err

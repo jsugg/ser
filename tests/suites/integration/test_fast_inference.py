@@ -6,6 +6,7 @@ import pickle
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -17,7 +18,8 @@ import ser._internal.models.training_support as training_support
 import ser.config as config
 from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models import emotion_model
-from ser._internal.models.artifact_envelope import build_model_artifact
+from ser._internal.models.artifact_envelope import LoadedModel, build_model_artifact
+from ser._internal.models.fast_model import FastArtifactLoadError
 from ser._internal.runtime import fast_public_boundary as fast_boundary
 from ser._internal.runtime.commands import classify_inference_exception
 from ser._internal.runtime.fast_inference import (
@@ -34,7 +36,14 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("reset_ambient_se
 
 
 _CONTRACT_REFUSAL = (
-    "This fast model was trained on canonical audio. This command path does not score it yet."
+    "This fast pickle records a feature contract. Convert it with matching training provenance "
+    "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
+    "ser_model.ser`."
+)
+_CUSTOM_CONTRACT_REFUSAL = (
+    "This fast pickle records a feature contract. Convert it with matching training provenance "
+    "into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl "
+    "converted.ser`, then set SER_MODEL_FILE_NAME=converted.ser."
 )
 
 
@@ -100,8 +109,9 @@ def test_fast_inference_returns_expected_schema(
 
 @pytest.mark.parametrize("canonical", [True, False], ids=["canonical", "legacy"])
 def test_fast_inference_checks_model_feature_contract(
-    monkeypatch: pytest.MonkeyPatch, canonical: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, canonical: bool
 ) -> None:
+    monkeypatch.setenv("SER_MODELS_DIR", str(tmp_path))
     settings = config.reload_settings()
     metadata = _fast_metadata()
     if canonical:
@@ -132,8 +142,9 @@ def test_fast_inference_checks_model_feature_contract(
 
 @pytest.mark.parametrize("canonical", [True, False], ids=["canonical", "legacy"])
 def test_isolated_worker_checks_contract_during_setup(
-    monkeypatch: pytest.MonkeyPatch, canonical: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, canonical: bool
 ) -> None:
+    monkeypatch.setenv("SER_MODELS_DIR", str(tmp_path))
     settings = config.reload_settings()
     metadata = _fast_metadata()
     if canonical:
@@ -149,15 +160,20 @@ def test_isolated_worker_checks_contract_during_setup(
         assert str(refused.value) == _CONTRACT_REFUSAL
     else:
         prepared = fast_boundary._prepare_fast_process_operation(payload)
-        assert prepared.loaded_model.artifact_metadata == metadata
+        legacy = cast(LoadedModel, prepared.loaded_model)
+        assert legacy.artifact_metadata == metadata
 
 
 def test_isolated_model_refusal_reaches_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SER_ENABLE_PROFILE_PIPELINE", "true")
     monkeypatch.setenv("SER_FAST_PROCESS_ISOLATION", "true")
 
-    def refuse(**_kwargs: object) -> InferenceResult:
-        raise FastModelLoadError(_CONTRACT_REFUSAL)
+    def refuse(
+        *,
+        parse_worker_completion_message: Callable[[fast_boundary.WorkerMessage], InferenceResult],
+        **_kwargs: object,
+    ) -> InferenceResult:
+        return parse_worker_completion_message(("err", "FastModelLoadError", _CONTRACT_REFUSAL))
 
     monkeypatch.setattr(fast_boundary, "_run_with_process_timeout_impl", refuse)
     request = InferenceRequest(file_path="sample.wav", language="en", save_transcript=False)
@@ -174,14 +190,26 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
     tmp_path: Path, revision: object, path: str
 ) -> None:
     base = config.reload_settings()
-    settings = replace(base, models=replace(base.models, folder=tmp_path))
+    settings = replace(
+        base,
+        models=replace(
+            base.models,
+            folder=tmp_path,
+            model_file_name="ser_model.pkl",
+            allow_legacy_baseline=True,
+        ),
+    )
     artifact = build_model_artifact(MLPClassifier(), 193, 8, ["happy", "sad"])
     metadata = artifact["metadata"]
     assert isinstance(metadata, dict)
     metadata["model_revision"] = revision
     settings.models.model_file.write_bytes(pickle.dumps(artifact))
     request = InferenceRequest(file_path="sample.wav", language="en", save_transcript=False)
-    error_type = FastModelLoadError if path == "inference" else fast_boundary.FastModelLoadError
+    error_type = {
+        "inference": FastModelLoadError,
+        "worker": fast_boundary.FastModelLoadError,
+        "gate": FastArtifactLoadError,
+    }[path]
 
     with pytest.raises(error_type) as refused:
         if path == "inference":
@@ -197,7 +225,7 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
                 training_report_file_name=settings.models.training_report_file_name,
                 settings=settings,
             )
-    assert str(refused.value) == _CONTRACT_REFUSAL
+    assert str(refused.value) == f"ser_model.pkl: {_CUSTOM_CONTRACT_REFUSAL}"
 
 
 def test_fast_timeout_retries_up_to_configured_budget(
