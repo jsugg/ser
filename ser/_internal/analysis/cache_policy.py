@@ -419,7 +419,8 @@ def _rebind(policy: CompileCache, modules: tuple[str, ...] | None) -> None:
     kinds = tuple(candidates)
     candidate: Any
     for candidate in gc.get_objects():
-        if not isinstance(candidate, kinds):
+        # type(), unlike isinstance(), does not dereference a dead weak proxy.
+        if not issubclass(type(candidate), kinds):
             continue
         attribute = "_cache" if hasattr(candidate, "_cache") else "cache"
         current = getattr(candidate, attribute, None)
