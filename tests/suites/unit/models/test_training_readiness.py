@@ -7,7 +7,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType, ModuleType
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -330,6 +330,36 @@ def test_missing_media_is_contained_before_backend_smoke(tmp_path: Path) -> None
     assert report.ready is True
     assert smoke_called is True
     assert FailureReasonCode.MEDIA_MISSING in {item.reason_code for item in report.findings}
+
+
+def test_a_sample_whose_metadata_reports_no_sample_rate_is_quarantined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path, ratio=0.5)
+    samples = [
+        *_inventory(tmp_path),
+        _utterance(tmp_path, "calm-5", "calm", value=0.14),
+        _utterance(tmp_path, "happy-5", "happy", value=0.24),
+    ]
+    broken = samples[0].audio_path.name
+    real_info = sf.info
+
+    def info_without_rate(path: str) -> object:
+        info = real_info(path)
+        if Path(path).name != broken:
+            return info
+        return SimpleNamespace(samplerate=0, channels=info.channels, frames=info.frames)
+
+    monkeypatch.setattr("ser._internal.models.training_readiness.sf.info", info_without_rate)
+
+    report, effective = run_training_readiness(
+        settings=settings,
+        load_utterances=lambda: samples,
+    )
+
+    assert report.ready is True
+    assert [record.sample_id for record in report.quarantine] == [samples[0].sample_id]
+    assert samples[0].sample_id not in {item.sample_id for item in effective}
 
 
 def test_one_isolated_corrupt_sample_is_quarantined_and_revalidated(tmp_path: Path) -> None:
