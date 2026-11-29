@@ -37,7 +37,12 @@ from ..data.application.registry_snapshot import (  # noqa: TID251
     collect_dataset_registry_snapshot,
 )
 from ..data.manifest import Utterance  # noqa: TID251
-from ..utils.audio_utils import AudioDecodeError, AudioIntegrityError  # noqa: TID251
+from ..utils.audio_utils import (  # noqa: TID251
+    CANONICAL_SAMPLE_RATE,
+    AudioDecodeError,
+    AudioIntegrityError,
+)
+from .artifact_envelope import DEFAULT_FRAME_SIZE_SECONDS, DEFAULT_FRAME_STRIDE_SECONDS
 
 logger: logging.Logger = logging.getLogger(__name__)
 READINESS_SCHEMA_VERSION = 1
@@ -1386,10 +1391,28 @@ def _contain_readiness_sample_failures(
     return resolved_findings, tuple(records), effective
 
 
+def _fast_clip_size(
+    utterance: Utterance, *, frames: int, rate: int, channels: int
+) -> tuple[int, int]:
+    start = round((utterance.start_seconds or 0) * rate)
+    segment_frames = max(0, frames - start)
+    if utterance.duration_seconds is not None:
+        segment_frames = min(segment_frames, round(utterance.duration_seconds * rate))
+    canonical_frames = (segment_frames * CANONICAL_SAMPLE_RATE + rate - 1) // rate
+    duration = canonical_frames / CANONICAL_SAMPLE_RATE
+    windows = 1 + max(
+        0, math.ceil((duration - DEFAULT_FRAME_SIZE_SECONDS) / DEFAULT_FRAME_STRIDE_SECONDS)
+    )
+    # Whole-file decode, then conversion, mixing and resampling of the segment.
+    audio_bytes = 4 * frames * channels + 24 * segment_frames * channels + 16 * canonical_frames
+    return windows, audio_bytes
+
+
 def _media_findings(
     utterances: Sequence[Utterance],
     *,
     allowed_roots: Sequence[Path],
+    fast_clip_sizes: dict[str, tuple[int, int]] | None,
 ) -> list[ReadinessFinding]:
     findings: list[ReadinessFinding] = []
     seen_ids: set[str] = set()
@@ -1582,6 +1605,7 @@ def _media_findings(
                     corpus=item.corpus,
                 )
             )
+            continue
         media_duration = float(info.frames) / float(info.samplerate)
         segment_end = float(item.start_seconds or 0.0) + float(
             item.duration_seconds or media_duration
@@ -1598,6 +1622,10 @@ def _media_findings(
                     sample_id=item.sample_id,
                     corpus=item.corpus,
                 )
+            )
+        elif fast_clip_sizes is not None:
+            fast_clip_sizes[item.sample_id] = _fast_clip_size(
+                item, frames=info.frames, rate=info.samplerate, channels=info.channels
             )
         if item.normalized_audio_sha256:
             content_hash = item.normalized_audio_sha256
@@ -1774,7 +1802,41 @@ def _available_memory_bytes() -> int | None:
     return available_bytes if available_bytes >= 0 else None
 
 
-def _resource_findings(settings: AppConfig, sample_count: int) -> list[ReadinessFinding]:
+_MIB = 1024 * 1024
+
+
+def _fast_training_memory_bytes(
+    settings: AppConfig, clips: Sequence[tuple[int, int]], *, class_count: int
+) -> int:
+    """Estimate peak bytes from each clip's window count and transient audio bytes."""
+    from ..repr.handcrafted import HandcraftedBackend  # noqa: TID251
+
+    width = HandcraftedBackend(feature_flags=settings.feature_flags).feature_dim
+    classes = max(class_count, 2)
+    layers = (width, *settings.nn.hidden_layer_sizes, classes)
+    weights = sum(
+        (inputs + 1) * outputs for inputs, outputs in zip(layers, layers[1:], strict=False)
+    )
+    windows = sum(count for count, _ in clips)
+    batch_size = settings.nn.batch_size
+    batch = min(windows, 200 if batch_size == "auto" else max(1, batch_size))
+    # Feature matrix copies, prediction activations, probability/label arrays and row metadata.
+    row_bytes = 8 * (3 * width + 2 * max(layers) + 2 * classes) + 256
+    fit_bytes = 8 * (8 * weights + 4 * batch * sum(layers))
+    # The checked fast loader decodes one clip at a time.
+    audio_bytes = max((audio for _, audio in clips), default=0)
+    # Allow 448 MiB for native libraries, DSP workspaces and runtime, then add 25% headroom.
+    estimated = 448 * _MIB + 4096 * len(clips) + row_bytes * windows + fit_bytes + audio_bytes
+    return estimated + (estimated + 3) // 4
+
+
+def _resource_findings(
+    settings: AppConfig,
+    sample_count: int,
+    *,
+    fast_clips: Sequence[tuple[int, int]],
+    class_count: int,
+) -> list[ReadinessFinding]:
     findings: list[ReadinessFinding] = []
     required_paths = {
         settings.models.folder,
@@ -1829,7 +1891,13 @@ def _resource_findings(settings: AppConfig, sample_count: int) -> list[Readiness
             )
         )
     available_memory = _available_memory_bytes()
-    required_memory = max(512 * 1024 * 1024, sample_count * 2 * 1024 * 1024)
+    profile = resolve_profile_name(settings)
+    # Retain the conservative estimate for profiles with unmeasured embedding backends.
+    required_memory = (
+        _fast_training_memory_bytes(settings, fast_clips, class_count=class_count)
+        if profile == "fast"
+        else max(512 * _MIB, sample_count * 2 * _MIB)
+    )
     if available_memory is None:
         findings.append(
             ReadinessFinding(
@@ -1841,15 +1909,19 @@ def _resource_findings(settings: AppConfig, sample_count: int) -> list[Readiness
             )
         )
     elif available_memory < required_memory:
+        message = (
+            f"Available memory is {available_memory / _MIB:.1f} MiB. "
+            f"Training profile {profile} needs an estimated {required_memory / _MIB:.1f} MiB "
+            f"for {sample_count:,} clips. Free memory, use fewer clips, "
+            "or train on a machine with more available memory."
+        )
+        logger.error("%s", message)
         findings.append(
             ReadinessFinding(
                 check="filesystem_resources",
                 reason_code=FailureReasonCode.RESOURCE_LIMIT,
                 severity=FailureSeverity.ERROR,
-                message=(
-                    f"Available memory {available_memory} is below conservative requirement "
-                    f"{required_memory}."
-                ),
+                message=message,
                 blocking=True,
             )
         )
@@ -2290,6 +2362,7 @@ def run_training_readiness(
         )
 
         effective_utterances = resolved_utterances
+        fast_clip_sizes: dict[str, tuple[int, int]] | None = {} if profile == "fast" else None
         if resolved_utterances:
             phase_started_at = time.perf_counter()
             logger.info(
@@ -2307,7 +2380,9 @@ def run_training_readiness(
                 len(allowed_roots),
                 time.perf_counter() - roots_started_at,
             )
-            media_findings = _media_findings(resolved_utterances, allowed_roots=allowed_roots)
+            media_findings = _media_findings(
+                resolved_utterances, allowed_roots=allowed_roots, fast_clip_sizes=fast_clip_sizes
+            )
             contained, quarantine_records, effective_utterances = (
                 _contain_readiness_sample_failures(
                     settings=settings,
@@ -2355,7 +2430,23 @@ def run_training_readiness(
             "READINESS_PHASE_START phase=filesystem_resources effective=%d",
             len(effective_utterances),
         )
-        resource_findings = _resource_findings(settings, len(effective_utterances))
+        fast_clips = (
+            [
+                fast_clip_sizes[item.sample_id]
+                for item in effective_utterances
+                if item.sample_id in fast_clip_sizes
+            ]
+            if fast_clip_sizes is not None
+            else []
+        )
+        resource_findings = _resource_findings(
+            settings,
+            len(effective_utterances),
+            fast_clips=fast_clips,
+            class_count=len(
+                {item.label for item in effective_utterances if item.label is not None}
+            ),
+        )
         findings.extend(resource_findings)
         resource_status = _readiness_status(resource_findings)
         logger.log(

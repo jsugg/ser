@@ -7,7 +7,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType, ModuleType
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -40,6 +40,8 @@ from ser._internal.models.training_readiness import (  # noqa: TID251
     TrainingMode,
     TrainingOperation,
     WindowContainmentError,
+    _fast_training_memory_bytes,
+    _resource_findings,
     atomic_write_json,
     build_prepared_plan,
     build_quarantine_record,
@@ -190,6 +192,16 @@ def _readiness_report(tmp_path: Path) -> ReadinessReport:
     return report
 
 
+@given(st.integers(min_value=1, max_value=20_000), st.integers(min_value=1, max_value=100))
+def test_fast_memory_estimate_grows_with_inventory(clip_count: int, added: int) -> None:
+    settings = AppConfig(emotions={"01": "calm", "02": "happy"})
+    clips = [(3, _MIB)] * clip_count
+
+    assert _fast_training_memory_bytes(
+        settings, [*clips, *([(4, 2 * _MIB)] * added)], class_count=2
+    ) > _fast_training_memory_bytes(settings, clips, class_count=2)
+
+
 def test_readiness_ignores_low_free_memory_when_page_cache_is_reclaimable(
     tmp_path: Path,
     readiness_host: ReadinessHost,
@@ -204,11 +216,25 @@ def test_readiness_ignores_low_free_memory_when_page_cache_is_reclaimable(
     assert report.ready is True
 
 
-@pytest.mark.parametrize("available_mib", [200, 0], ids=["low", "zero"])
+def test_fast_readiness_accepts_full_inventory_on_16_gb_host(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+) -> None:
+    readiness_host.available_memory_bytes = 15_600_000_000
+
+    findings = _resource_findings(
+        _settings(tmp_path), 8_875, fast_clips=[(3, _MIB)] * 8_875, class_count=8
+    )
+
+    assert [finding.message for finding in findings if finding.blocking] == []
+
+
+@pytest.mark.parametrize("available_mib", [64, 500, 0], ids=["low", "headroom", "zero"])
 def test_readiness_blocks_when_available_memory_is_below_requirement(
     tmp_path: Path,
     readiness_host: ReadinessHost,
     available_mib: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     readiness_host.free_memory_bytes = available_mib * _MIB
     readiness_host.available_memory_bytes = available_mib * _MIB
@@ -216,14 +242,15 @@ def test_readiness_blocks_when_available_memory_is_below_requirement(
     report = _readiness_report(tmp_path)
 
     assert report.ready is False
-    assert _memory_findings(report) == [
-        (
-            FailureSeverity.ERROR,
-            True,
-            f"Available memory {available_mib * _MIB} is below conservative requirement "
-            f"{512 * _MIB}.",
-        )
-    ]
+    [(severity, blocking, message)] = _memory_findings(report)
+    assert severity is FailureSeverity.ERROR
+    assert blocking is True
+    assert message.startswith(f"Available memory is {available_mib:.1f} MiB.")
+    assert "profile fast needs an estimated" in message
+    assert message.count(" MiB") == 2
+    assert "for 8 clips" in message
+    assert "Free memory" in message
+    assert message in caplog.messages
 
 
 def test_readiness_reports_unreadable_memory_without_blocking(
@@ -303,6 +330,36 @@ def test_missing_media_is_contained_before_backend_smoke(tmp_path: Path) -> None
     assert report.ready is True
     assert smoke_called is True
     assert FailureReasonCode.MEDIA_MISSING in {item.reason_code for item in report.findings}
+
+
+def test_a_sample_whose_metadata_reports_no_sample_rate_is_quarantined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path, ratio=0.5)
+    samples = [
+        *_inventory(tmp_path),
+        _utterance(tmp_path, "calm-5", "calm", value=0.14),
+        _utterance(tmp_path, "happy-5", "happy", value=0.24),
+    ]
+    broken = samples[0].audio_path.name
+    real_info = sf.info
+
+    def info_without_rate(path: str) -> object:
+        info = real_info(path)
+        if Path(path).name != broken:
+            return info
+        return SimpleNamespace(samplerate=0, channels=info.channels, frames=info.frames)
+
+    monkeypatch.setattr("ser._internal.models.training_readiness.sf.info", info_without_rate)
+
+    report, effective = run_training_readiness(
+        settings=settings,
+        load_utterances=lambda: samples,
+    )
+
+    assert report.ready is True
+    assert [record.sample_id for record in report.quarantine] == [samples[0].sample_id]
+    assert samples[0].sample_id not in {item.sample_id for item in effective}
 
 
 def test_one_isolated_corrupt_sample_is_quarantined_and_revalidated(tmp_path: Path) -> None:
