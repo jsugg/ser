@@ -117,10 +117,11 @@ like any other. An empty or blank value counts as unset, not as a name. A named
 model is used or the command refuses with exit code 2; it never gives way to
 another file, so a mistyped name cannot produce results from a different model.
 The refusal gives the file name and the reason, never a directory the user did
-not give or the file's content. The file is chosen once: with process isolation
-the caller chooses it and hands the worker its path and digest, and the worker
-loads exactly that file and never discovers. If the file is gone or its bytes
-changed in between, the command refuses with its name. The reasons of the
+not give or the file's content. The file is chosen once. With process
+isolation the caller never unpickles a model: it reads and hashes a named file
+and hands the worker its path and digest, and the worker loads exactly that
+file. If the file is gone or its bytes changed in between, the command refuses
+with its name. The reasons of the
 medium and accurate profiles are [listed with them](#medium-accurate-and-accurate-research);
 those of the fast profile are:
 
@@ -258,9 +259,12 @@ what the encoder gives:
 A named `.skops` file is opened as skops, with its trust checks, never as a
 pickle. With no name, discovery is unchanged: the profile's default skops
 file and pickle, then other `ser_model*.skops` and `ser_model*.pkl` files,
-the first that loads and matches the profile and encoder. A file other than the profile's
-default is named on stderr at WARNING level, inline and with process
-isolation:
+the first that loads and matches the profile and encoder. Telling which
+pickle matches needs its metadata, so with process isolation this discovery
+runs in the worker, once: the worker sends the chosen file's name and digest
+with its setup message, before it scores, and scores with the model it found.
+A file other than the profile's default is named on stderr at WARNING level,
+inline and with process isolation:
 
 > Using the discovered medium model ser_model_backup.pkl; set SER_MODEL_FILE_NAME to choose another.
 

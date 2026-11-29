@@ -84,7 +84,9 @@ after its first published distribution.
   replaced by another file, inline and with process isolation. Without a name a
   discovered file other than the profile's default is named in a warning. A
   model whose feature vector size differs from the encoder's is refused with
-  exit code 2 and its file name instead of failing with exit code 1.
+  exit code 2 and its file name instead of failing with exit code 1. With
+  process isolation the caller never unpickles the model; without a name the
+  worker discovers it once and reports it before it scores.
 - The default fast model file (`ModelsConfig.model_file_name`,
   `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
   without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set
