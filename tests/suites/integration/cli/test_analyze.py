@@ -529,7 +529,10 @@ def test_batch_sigkill_resume_keeps_every_row_once(tmp_path: Path, batch_model: 
         "--progress",
         "--summary",
     )
-    rng = random.Random(913)
+    # The kill points differ per run; SER_TEST_RESUME_SEED replays the seed a failure printed.
+    seed = int(os.environ.get("SER_TEST_RESUME_SEED", random.SystemRandom().randrange(2**32)))
+    print(f"resume seed {seed}")
+    rng = random.Random(seed)
     saved = b""
     rows: list[dict[str, Any]] = []
     for start, stop in windows:
