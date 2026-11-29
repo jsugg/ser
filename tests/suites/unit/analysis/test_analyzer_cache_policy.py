@@ -102,34 +102,25 @@ def _content(path: Path, info: os.stat_result) -> str:
     return ""
 
 
-def _snapshot(root: Path) -> list[tuple[str, int, int, int, str]]:
-    """Name, mode, size, modification time and content digest of everything below ``root``."""
+def _snapshot(root: Path) -> list[tuple[str, int, int, int, int, int, str]]:
+    """Name, inode, mode, size, modification and change time and content digest of
+    everything below ``root``."""
     return [
         (
             name,
-            (info := (root / name).lstat()).st_mode,
+            (info := (root / name).lstat()).st_ino,
+            info.st_mode,
             info.st_size,
             info.st_mtime_ns,
+            info.st_ctime_ns,
             _content(root / name, info),
         )
         for name in tree(root)
     ]
 
 
-def _entries(root: Path) -> dict[int, tuple[int, int, int, int, str]]:
-    """Every file or link below ``root`` by inode, whatever its name now."""
-    found = {}
-    for name in tree(root):
-        info = (root / name).lstat()
-        if not stat.S_ISDIR(info.st_mode):
-            found[info.st_ino] = (
-                info.st_mode,
-                info.st_nlink,
-                info.st_size,
-                info.st_mtime_ns,
-                _content(root / name, info),
-            )
-    return found
+def _open_descriptors() -> int:
+    return len(os.listdir("/proc/self/fd"))
 
 
 # Placement ------------------------------------------------------------------------
@@ -430,28 +421,39 @@ def test_a_file_that_fails_the_check_is_not_read_and_said_once(
     cache, entry = _trusted_tree(tmp_path)
     spoil(entry)
     root = tmp_path / "root"
-    before = _entries(root)
-    parent = entry.parent.lstat()
-    in_directory = stat.S_ISLNK(parent.st_mode) or bool(parent.st_mode & 0o077)
+    before = _snapshot(root)
 
-    with pytest.raises(OSError) as raised:
-        cache.read(str(entry))
-    assert not isinstance(raised.value, FileNotFoundError)
-    # A rejected file is set aside under a name numba never reads; one in a rejected
-    # directory stays where it is. Neither is changed.
-    if in_directory:
-        with pytest.raises(OSError) as again:
+    for _ in range(2):
+        with pytest.raises(OSError) as raised:
             cache.read(str(entry))
-        assert not isinstance(again.value, FileNotFoundError)
-        assert entry.name in os.listdir(entry.parent)
-    else:
-        with pytest.raises(FileNotFoundError):
-            cache.read(str(entry))
-        assert [n for n in os.listdir(entry.parent) if n.startswith(f"{entry.name}.rejected.")]
-    assert _entries(root) == before
+        assert not isinstance(raised.value, FileNotFoundError)
+
+    assert _snapshot(root) == before
     assert len(cache.notices()) == 1
     assert reason in cache.notices()[0]
     assert str(root) in cache.notices()[0]
+
+
+@_POSIX
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="counts descriptors in /proc")
+def test_a_directory_at_an_entry_name_is_refused_untouched_without_leaking_descriptors(
+    tmp_path: Path,
+) -> None:
+    cache, entry = _trusted_tree(tmp_path)
+    entry.unlink()
+    _private(entry)
+    (entry / "inside").write_bytes(b"kept")
+    root = tmp_path / "root"
+    before, descriptors = _snapshot(root), _open_descriptors()
+
+    for _ in range(20):
+        with pytest.raises(OSError) as raised:
+            cache.read(str(entry))
+        assert not isinstance(raised.value, FileNotFoundError)
+
+    assert _open_descriptors() == descriptors
+    assert _snapshot(root) == before
+    assert "not a regular file" in cache.notices()[0]
 
 
 @_POSIX
@@ -493,6 +495,10 @@ from types import SimpleNamespace
 mode, root_hint, source = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, source)
 notices = []
+from ser._internal.utils import numerical as _numerical
+
+# The analyser's policy covers its own numerical packages; here it covers tiny as well.
+_numerical.PACKAGES = (*_numerical.PACKAGES, "tiny")
 above = os.environ["SER_TEST_ABOVE"]
 if above:
     import stat
@@ -711,23 +717,27 @@ def test_a_cache_others_could_write_is_not_read_and_the_code_compiles_in_memory(
 @_MODES
 @_FRESH[0]
 @_FRESH[1]
-@pytest.mark.parametrize("spoil", ["shared-files", "linked-file", "hard-linked-file"])
-def test_rejected_entries_are_set_aside_unchanged_and_the_code_compiled_again(
+@pytest.mark.parametrize(
+    "spoil", ["shared-files", "linked-file", "hard-linked-file", "directory-at-entry"]
+)
+def test_rejected_entries_are_left_as_they_are_and_the_code_compiles_in_memory(
     tmp_path: Path, mode: str, spoil: str
 ) -> None:
-    # A rejected file keeps its inode, bytes, mode and time under a name numba never
-    # reads; its own name gets a new private entry, so making the old file private
-    # later cannot make another user's bytes trusted.
+    # Trust comes from the namespace having been private since it was created; an entry
+    # that fails is its owner's to remove, never renamed, rewritten or replaced here.
     case = _Compile(tmp_path)
     case.prepare(mode)
     entries = [case.namespace / name for name in tree(case.namespace)]
     files = [path for path in entries if path.is_file()]
     keep = _private(tmp_path / "keep")
-    if spoil == "shared-files":
-        for path in files:
+    for path in files:
+        if spoil == "shared-files":
             path.chmod(0o666)
-    else:
-        for path in files:
+        elif spoil == "directory-at-entry":
+            path.unlink()
+            _private(path)
+            (path / "inside").write_bytes(b"kept")
+        else:
             copy = keep / path.name
             copy.write_bytes(path.read_bytes())
             copy.chmod(0o600)
@@ -736,27 +746,18 @@ def test_rejected_entries_are_set_aside_unchanged_and_the_code_compiled_again(
                 path.symlink_to(copy)
             else:
                 os.link(copy, path)
-    rejected, kept = _entries(case.namespace), _snapshot(keep)
+    before, kept = _snapshot(case.namespace), _snapshot(keep)
 
-    spoiled = case.run(mode, allow=[case.namespace])
-    after_spoiled = _entries(case.namespace)
-    again = case.run(mode, allow=[case.namespace])
+    for _ in range(2):
+        result = case.run(mode, allow=[case.namespace])
 
-    assert (spoiled["value"], spoiled["hits"]) == (2, 0)
-    assert len(spoiled["notices"]) == 1
-    assert str(case.namespace) in spoiled["notices"][0]
-    assert (again["hits"], again["notices"]) == (1, [])
-    for entries_now in (after_spoiled, _entries(case.namespace)):
-        assert {inode: entries_now.get(inode) for inode in rejected} == rejected
-    assert _snapshot(keep) == kept
-    for name in tree(case.namespace):
-        path = case.namespace / name
-        if path.lstat().st_ino in rejected:
-            assert ".rejected." in name, name
-        elif not path.is_dir():
-            info = path.lstat()
-            assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1, name
-            assert stat.S_IMODE(info.st_mode) == 0o600, name
+        assert (result["value"], result["hits"]) == (2, 0)
+        assert len(result["notices"]) == 1
+        assert str(case.namespace) in result["notices"][0]
+        assert "must be removed by its owner" in result["notices"][0]
+        assert case.accepted() == []
+        assert _snapshot(case.namespace) == before
+        assert _snapshot(keep) == kept
 
 
 @_MODES
