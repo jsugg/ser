@@ -118,7 +118,9 @@ def test_no_entry_path_reads_compiled_code_before_the_policy(
     }
     env |= {"PYTHONPATH": str(probe), "SER_IMPORT_PROBE_LOG": str(log)}
     if eager:
-        env["EAGER_IMPORT"] = "1"
+        # librosa's eager import order follows string hashing, and some orders end in a
+        # circular import inside librosa itself; a fixed seed keeps the run reproducible.
+        env |= {"EAGER_IMPORT": "1", "PYTHONHASHSEED": "0"}
 
     completed = subprocess.run(
         _argv(path, tmp_path, fast_model_path),
