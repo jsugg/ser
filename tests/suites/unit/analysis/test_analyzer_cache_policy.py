@@ -425,6 +425,10 @@ else:
     request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
     session = analyzer._InlineSession(request, loader, 600.0)
     value = session._backend.value
+    if os.environ.get("SER_TEST_DECORATE_AFTER"):
+        import later
+
+        print(json.dumps({"later": later.plus_one(1), "cache": type(later.plus_one._cache).__name__}))
 
 function = tiny.plus_one
 print(json.dumps({
@@ -487,6 +491,7 @@ class _Compile:
             check=False,
         )
         assert completed.returncode == 0, completed.stderr[-4000:]
+        self.log.parent.joinpath("stdout").write_text(completed.stdout)
         result: dict[str, Any] = json.loads(completed.stdout.splitlines()[-1])
         return result
 
@@ -653,6 +658,25 @@ def test_a_fresh_process_compiles_again_after_the_source_changed(tmp_path: Path,
     result = case.run(mode, allow=[case.namespace])
 
     assert (result["value"], result["hits"]) == (3, 0)
+
+
+@_FRESH[0]
+@_FRESH[1]
+def test_after_an_inline_load_the_callers_own_functions_keep_their_settings(
+    tmp_path: Path,
+) -> None:
+    case = _Compile(tmp_path)
+    del case.env["NUMBA_CACHE_LOCATOR_CLASSES"]
+    case.env["SER_TEST_DECORATE_AFTER"] = "1"
+    (case.dirs["src"] / "later.py").write_text(_TINY)
+    caller = case.dirs["caller"]
+
+    case.run("inline", allow=[caller])
+
+    later = json.loads(case.log.parent.joinpath("stdout").read_text().splitlines()[0])
+    assert later == {"later": 2, "cache": "FunctionCache"}
+    outside = [name for name in tree(caller) if not under(str(caller / name), case.namespace)]
+    assert any("later.plus_one" in name and name.endswith(".nbi") for name in outside)
 
 
 @_FRESH[0]
