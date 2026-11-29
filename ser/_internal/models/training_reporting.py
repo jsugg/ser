@@ -130,7 +130,7 @@ def build_training_report(
     test_samples: int,
     feature_vector_size: int,
     labels: list[str],
-    artifacts: PersistedArtifactsLike,
+    artifacts: PersistedArtifactsLike | Path,
     artifact_metadata: dict[str, object],
     data_controls: dict[str, object] | None = None,
     provenance: dict[str, object] | None = None,
@@ -141,9 +141,12 @@ def build_training_report(
     corpus_samples = len(resolved_globber(dataset_glob_pattern))
     effective_samples = train_samples + test_samples
     label_distribution = dict(Counter(labels))
-    model_artifacts: dict[str, str] = {"pickle": str(artifacts.pickle_path)}
-    if artifacts.secure_path is not None:
-        model_artifacts["secure"] = str(artifacts.secure_path)
+    if isinstance(artifacts, Path):
+        model_artifacts = {"safe": str(artifacts)}
+    else:
+        model_artifacts = {"pickle": str(artifacts.pickle_path)}
+        if artifacts.secure_path is not None:
+            model_artifacts["secure"] = str(artifacts.secure_path)
 
     report: dict[str, object] = {
         "artifact_version": artifact_version,
@@ -183,7 +186,7 @@ def build_training_report_for_settings(
     test_samples: int,
     feature_vector_size: int,
     labels: list[str],
-    artifacts: PersistedArtifactsLike,
+    artifacts: PersistedArtifactsLike | Path,
     artifact_metadata: dict[str, object],
     data_controls: dict[str, object] | None = None,
     provenance: dict[str, object] | None = None,

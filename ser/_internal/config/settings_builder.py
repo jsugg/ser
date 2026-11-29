@@ -110,6 +110,7 @@ def build_settings_from_inputs(
             model_cache_dir=inputs.model_cache_dir,
             num_cores=inputs.cores,
             model_file_name=inputs.model_file_name,
+            allow_legacy_baseline=inputs.allow_legacy_baseline,
             secure_model_file_name=inputs.secure_model_file_name,
             training_report_file_name=inputs.training_report_file_name,
             whisper_model=config_schema.WhisperModelConfig(name=inputs.whisper_model_name),
