@@ -2,7 +2,9 @@
 
 Writes into `scripts/workflows/core_install_reference/`:
 - `clip.npy`: a 0.3 s, 8 kHz voiced tone with vibrato, int16;
-- `model.ser`: a stand-in StandardScaler and MLP model in the data-only format;
+- `model.ser`: a stand-in StandardScaler and MLP model in the data-only format, fitted on
+  the handcrafted feature version that training writes, extracted per analysis window as
+  training extracts it;
 - `expected.json`: the record the locked environment gives for that clip and model;
 and the SHA-256 of all three into the `reference_sha256` block of
 `check_core_install.sh`, which refuses files that do not match it.
@@ -14,11 +16,15 @@ Run it in the locked Python 3.12 environment, from the repository root:
 It refuses any other environment. Rerun it, and commit the three files and the
 script, when the feature code or `uv.lock` changes on purpose. With `--verify` it
 writes nothing and exits non-zero unless it reproduces the stored files and digests
-byte for byte.
+byte for byte. Expect that in the locked environment on the machine that generated
+them. On another CPU the BLAS kernels chosen for it can change the last bits of the
+features and of the fitted weights, so `--verify` can fail there while
+`check_core_install.sh --reference`, which compares scores within 1e-9, passes.
 
-Every native thread pool is limited to one thread: with more, the BLAS matrix
-products of the mel and MFCC features sum in another order and the training
-features, and so the model, change.
+Version 2 features do not depend on the BLAS thread count: with four and with eight
+threads per native pool this script wrote the same bytes as with one. Every pool is
+still limited to one thread because fitting the stand-in classifier sums
+double-precision BLAS products, whose order can depend on the thread count.
 """
 
 import os
@@ -95,9 +101,13 @@ def build(out: Path) -> None:
     from sklearn.preprocessing import StandardScaler
     from threadpoolctl import threadpool_limits
 
+    from ser._internal.analysis.audio_input import DecodedAudio, canonicalize
+    from ser._internal.analysis.fast import extract_fast_windows
     from ser._internal.config.schema import FeatureFlags
-    from ser._internal.features.feature_extractor import extract_feature_from_signal
+    from ser._internal.features.feature_extractor import fast_feature_contract
     from ser._internal.models.artifact_safe import encode_model
+    from ser._internal.repr.handcrafted import HandcraftedBackend
+    from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
     from ser.api import AnalysisConfig, UtteranceAnalyzer
     from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
@@ -116,6 +126,8 @@ def build(out: Path) -> None:
         signal = np.fft.irfft(spectrum, white.size)
         return 0.1 * signal / np.abs(signal).max()
 
+    flags = FeatureFlags()
+    extractor = HandcraftedBackend(feature_flags=flags, feature_version=CURRENT_FEATURE_VERSION)
     with threadpool_limits(limits=1):
         labels = ("angry", "calm", "happy", "sad")
         train = []
@@ -129,7 +141,10 @@ def build(out: Path) -> None:
                 signal = voiced(16_000, 1.5, rng.uniform(250, 380), vibrato=7.0)
             else:
                 signal = 0.3 * pink(16_000, 1.5) + 0.2 * voiced(16_000, 1.5, 100.0)
-            train.append(extract_feature_from_signal(signal.astype(np.float32), 16_000))
+            audio = canonicalize(DecodedAudio(signal.astype(np.float32)[:, None], 16_000))
+            train.extend(
+                extract_fast_windows(audio, extractor, deadline_monotonic_s=float("inf")).vectors
+            )
         classifier = make_pipeline(
             StandardScaler(),
             MLPClassifier(hidden_layer_sizes=(4,), alpha=3.0, max_iter=400, random_state=0),
@@ -140,8 +155,8 @@ def build(out: Path) -> None:
         (out / "model.ser").write_bytes(
             encode_model(
                 classifier,
-                model_id="core-install-reference",
-                feature_version=1,
+                model_id=fast_feature_contract(flags, feature_version=CURRENT_FEATURE_VERSION),
+                feature_version=CURRENT_FEATURE_VERSION,
                 enabled_features=tuple(field.name for field in fields(FeatureFlags)),
                 training_audio=TrainingAudioForm(16_000, 1, True),
                 datasets=(LicenceRecord("generated", "MIT", "open", "generated"),),

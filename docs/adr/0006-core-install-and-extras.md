@@ -44,14 +44,20 @@ setup-python installed, as part of `required-ci`.
 
 With `--reference`, the script instead analyses the stored clip in
 `scripts/workflows/core_install_reference/` with the stored model and requires the
-status, top label and label scores (within 1e-6) that the locked Python 3.12
-environment gives. The comparison is allowed to fail until the open defect on
-features that change with the NumPy version is fixed; the allowance is removed in the
-change that fixes it, which also regenerates the expectation. The clip is stored
-rather than generated because generated audio is not guaranteed to be bit-identical
-across NumPy versions and CPUs. `scripts/workflows/generate_core_install_reference.py`
-regenerates the clip, the model and the expected scores in the locked environment,
-with one thread per native thread pool so that the result does not depend on the
-machine, and writes their digests into the check, which refuses any file that does
-not match; rerun it when the feature code or `uv.lock` changes on purpose. The job
-summary states whether the comparison passed.
+status, top label and label scores that the locked Python 3.12 environment gives,
+within 1e-9. The model is a handcrafted feature version 2 model
+([ADR 0007](0007-feature-versions.md)), and the check refuses any other version. On
+the generating machine the clean installs on Python 3.12 and 3.13, which resolve
+NumPy 2, gave the locked scores exactly. Scores move about as much as the features:
+version 2 features agree within 3.6e-15 across the measured NumPy versions, thread
+counts and platforms, while the version 1 MFCC drift of 1.9e-6 between CI runners
+moves these scores by 6.5e-7, which 1e-9 rejects. The comparison is a required step of
+the `core-install` job. The clip is stored rather than generated because generated
+audio is not guaranteed to be bit-identical across NumPy versions and CPUs.
+`scripts/workflows/generate_core_install_reference.py` regenerates the clip, the model
+and the expected scores in the locked environment and writes their digests into the
+check, which refuses any file that does not match; rerun it when the feature code or
+`uv.lock` changes on purpose. Its `--verify` mode reproduces the files byte for byte
+in the locked environment on the machine that generated them; on another CPU the
+fitted weights can differ in their last bits. The job summary states whether the
+comparison passed.

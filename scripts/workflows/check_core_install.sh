@@ -8,8 +8,8 @@ set -euo pipefail
 # Written by generate_core_install_reference.py together with the files it names.
 reference_sha256=(
   clip.npy=75f00efbd134089e6a47c1622e372260abb6a5b9d78648a60d78c0f306256fdc
-  model.ser=60498d03385a97e0b94ad40a634458d9129346891c95e84321f9653aa2a3658a
-  expected.json=7bc1344eca903d3ac6f6ac6b3cb7b0e725191adb491d2f8393e35950f359e22e
+  model.ser=78f9e39a9bb356c5a0a6be1c8d3f03429e355a4172c97a0a475c5d2d37546a4d
+  expected.json=918b0eb48806a8d2f5ec5f5c86215756e3ec5bbc200b4bf8c1a0f67f4b35b9f4
 )
 
 mode=check
@@ -56,7 +56,8 @@ import os
 import sys
 from pathlib import Path
 
-TOLERANCE = 1e-6
+TOLERANCE = 1e-9
+REGENERATE = "regenerate the reference with scripts/workflows/generate_core_install_reference.py."
 reference = Path(sys.argv[1])
 
 
@@ -73,13 +74,22 @@ for name, digest in (entry.split("=", 1) for entry in sys.argv[2:]):
     if hashlib.sha256((reference / name).read_bytes()).hexdigest() != digest:
         finish(
             False,
-            f"Refused: {name} does not match its digest in check_core_install.sh;"
-            " regenerate the reference with scripts/workflows/generate_core_install_reference.py.",
+            f"Refused: {name} does not match its digest in check_core_install.sh; {REGENERATE}",
         )
 
 import numpy as np
 
+from ser._internal.models.artifact_safe import verify_artifact
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
 from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+version = verify_artifact((reference / "model.ser").read_bytes()).manifest["features"]["version"]
+if version != CURRENT_FEATURE_VERSION:
+    finish(
+        False,
+        f"Refused: model.ser uses handcrafted feature version {version}, whose scores depend on"
+        f" the machine; the reference needs version {CURRENT_FEATURE_VERSION}; {REGENERATE}",
+    )
 
 expected = json.loads((reference / "expected.json").read_text(encoding="utf-8"))
 clip = np.load(reference / "clip.npy", allow_pickle=False).astype(np.float32) / 32768
@@ -106,7 +116,8 @@ finish(
     f"Scores {'match' if same and largest <= TOLERANCE else 'differ from'} the locked"
     f" environment: largest per-label difference {largest:.3e} (tolerance {TOLERANCE:.0e}),"
     f" status {record['status']} (expected {expected['status']}),"
-    f" top label {record['top_label']} (expected {expected['top_label']}).",
+    f" top label {record['top_label']} (expected {expected['top_label']})."
+    + ("" if same and largest <= TOLERANCE else f" If the change is intended, {REGENERATE}"),
 )
 PY
   "$venv_python" -I reference.py "$repo_root/scripts/workflows/core_install_reference" \
