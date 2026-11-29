@@ -18,7 +18,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ser import __version__
-from ser._internal.analysis import artifact, backend, worker
+from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
@@ -105,17 +105,69 @@ def _open_model(
 
 
 class _InlineSession:
-    def __init__(self, request: backend.BackendLoadRequest, loader: backend.BackendLoader) -> None:
+    def __init__(
+        self,
+        request: backend.BackendLoadRequest,
+        loader: backend.BackendLoader,
+        start_timeout_s: float,
+    ) -> None:
+        # librosa decides per function, when its module loads, whether to cache results
+        # on disk; nested calls go through those module globals, so no uncached form
+        # can be chosen per call here.
+        if cache_policy.audio_cache_enabled(os.environ):
+            raise AnalysisUsageError(
+                "In-process analysis cannot run while LIBROSA_CACHE_DIR turns on librosa's"
+                " data cache; unset it or use worker isolation."
+            )
+        # Checked between stages only: a stage already running is not interrupted.
+        deadline = time.monotonic() + start_timeout_s
+        try:
+            compile_cache = cache_policy.compile_cache(os.environ)
+        except cache_policy.UnsupportedCompiler as error:
+            raise AnalysisModelLoadError(str(error)) from None
+        try:
+            with cache_policy.installed(compile_cache):
+                self._start(request, loader, deadline)
+        except cache_policy.UnsupportedCompiler as error:
+            raise AnalysisModelLoadError(str(error)) from None
+        except (AnalysisModelLoadError, MemoryError):
+            raise
+        except Exception:
+            raise AnalysisModelLoadError("The analysis backend could not start.") from None
+        finally:
+            for notice in compile_cache.notices():
+                _LOGGER.warning(notice)
+        self._labels = request.manifest.identity.labels
+        self._condition = Condition()
+        self._queue: deque[object] = deque()
+        self._busy = self._closing = self._closed = False
+
+    def _start(
+        self, request: backend.BackendLoadRequest, loader: backend.BackendLoader, deadline: float
+    ) -> None:
         try:
             self._backend = loader(request)
         except MemoryError:
             raise
         except Exception:
             raise AnalysisModelLoadError("The analysis backend could not start.") from None
-        self._labels = request.manifest.identity.labels
-        self._condition = Condition()
-        self._queue: deque[object] = deque()
-        self._busy = self._closing = self._closed = False
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            warm_up = getattr(self._backend, "warm_up", None)
+            if callable(warm_up):
+                warm_up(deadline_monotonic_s=deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+        except BaseException as error:
+            self._backend.close()
+            if isinstance(error, MemoryError) or not isinstance(error, Exception):
+                raise
+            if isinstance(error, TimeoutError):
+                raise AnalysisModelLoadError(
+                    "The analysis backend did not start within worker_start_timeout_s."
+                ) from None
+            raise AnalysisModelLoadError("The analysis backend could not start.") from None
 
     def check_open(self) -> None:
         with self._condition:
@@ -309,7 +361,9 @@ def _start(
     )
     worker_runner: worker.WorkerSupervisor | None = None
     if config.isolation == "inline":
-        runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(request, loader)
+        runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(
+            request, loader, config.worker_start_timeout_s
+        )
     else:
         worker_runner = worker.WorkerSupervisor(
             request,

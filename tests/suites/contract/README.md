@@ -35,9 +35,8 @@ run that never reached the end of a session (`--help`, a crash, the plugin switc
 file and fails.
 
 The release checks are skipped outside the target. Inside it, U1 clean install, U7 p95 and U8
-release default model run through command lines only (`_release_checks.py`), and the two strict
-U5 xfails under "Product defects" block a release until their defects are fixed, because an xfail
-is not a pass. `test_release_gate.py` runs the
+release default model run through command lines only (`_release_checks.py`). The two U5 defects
+under "Product defects" are fixed and no longer block it. `test_release_gate.py` runs the
 plugin on suites of its own with each evasion, runs the real target from this repository's
 Makefile on a stand-in project for every route the review of round 3 found (`--help`, the plugin
 switched off, a narrowed selection, `python_functions` overridden, `--runxfail`, a plugin or an
@@ -152,19 +151,21 @@ release target fails on the skip. Its limits: what is stored through a shared me
 
 ## Product defects
 
-ADR 0001 lets a worker write its numerical dependencies' compile cache at load and nothing else,
-and nothing at all during analysis. Two defects contradict it and are strict xfails naming the
-defect, so each fails loudly once the change fixing it lands and the marker must go:
+ADR 0001 lets the analyser write its numerical dependencies' compile cache at load, in the
+private location D3 states, and nothing else, and nothing at all during analysis. Two defects
+contradicted it and were strict xfails; the change that fixed both (brief A1-6: inline warm-up at
+load, and a worker that becomes ready with no writable compile cache) removed the markers, and
+both are now plain tests:
 
-| Test | Defect |
+| Test | Checks that |
 |---|---|
-| `test_u05_quiet_offline.py::test_a_first_inline_analysis_writes_nothing` | an inline analyser writes the compile cache during its first analysis |
-| `test_u05_quiet_offline.py::test_with_no_writable_compile_cache_a_worker_becomes_ready` | with no writable compile cache a worker does not become ready |
+| `test_u05_quiet_offline.py::test_a_first_inline_analysis_writes_nothing` | an inline analyser's first analysis writes nothing |
+| `test_u05_quiet_offline.py::test_with_no_writable_compile_cache_a_worker_becomes_ready` | with no writable compile cache a worker becomes ready |
 
-Each expected exception is a class of the test module, raised by the test body only after its
-own assertions (for the worker: some write was refused, and only compile cache writes were). A
-failure anywhere else, such as the shared worker's setup, is reported as an error, not as the
-expected failure.
+Each still raises an exception class of the test module, from the test body and only after its
+own assertions (for the worker: some write was refused, and only compile cache writes were), so a
+return of the defect fails with that class's name, and a failure anywhere else, such as the shared
+worker's setup, is a different error.
 
 ## Notes on single lines
 
@@ -190,7 +191,10 @@ expected failure.
   same load reads that much through descriptors of the model file and maps it never.
 - U7: the ratio is measured on every whole second from 2 to 30 s and on odd and non-integral
   lengths between them (2.25 s to 29.9 s, 14.96 s and 15.04 s around 15 s), after the loads of
-  the other started analysers have settled.
+  the other started analysers have settled. Each test session has its own private, initially
+  empty compile cache (`tests/fixtures/settings.py`); before the shared analyser starts, one worker
+  load of the every-feature model fills it, as a deployment prepares its cache (ADR 0001, D3), so
+  the first call is timed on a prepared cache, not on the compile.
 - U8: besides each worker's peak, a fresh process measures its whole tree from before the public
   `load`: its own peak above its memory before `load` and every worker's lifetime peak.
 - U9 and T8-3: each deadline overrun has its own analyser, because a timeout evicts the worker and

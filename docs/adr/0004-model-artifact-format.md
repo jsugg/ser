@@ -72,6 +72,36 @@ the ADR 0001 three-second frames and one-second stride. The manifest's
 accepts feature versions 1 and 2 and rejects unknown feature versions. The
 file format version is independent of the feature version.
 
+Training writes no reading policy; its values are chosen afterwards from the
+model's held-out results. `ser models set-policy --policy FILE MODEL.ser OUT.ser`
+declares them on a finished safe model. The policy file holds only the two keys
+above, at least one, with the same validation as conversion provenance. The
+command reads the input once, verifies it, and builds the output from those
+verified bytes. The weights payload is copied byte for byte, and `required` lists
+the declared keys as conversion does. Every other manifest field is kept byte for
+byte when the input manifest is in this writer's canonical encoding, which is
+what training and conversion produce. Any other valid manifest is written in the
+canonical encoding with every retained field equal as a parsed value, and the
+command says on stderr that it re-encoded the manifest. An input that fails
+verification, including one with an unknown `required` entry, is refused, and so
+is any input without the safe magic; nothing is unpickled. An input that already
+declares a policy is refused unless `--replace-policy` is given; the output then
+declares exactly the file's policy.
+
+The output's directory is opened once, and the look-up of an existing output, the
+comparison of its device and inode with the input's, the staging file and the
+publication all go through that directory descriptor. The identities are compared
+again just before publication, so an output that is the input is refused however
+its path was redirected. The copy is staged as `.OUT.set-policy-partial` beside
+`OUT`, then linked into place, or renamed over an existing output only with
+`--overwrite`; an output that appears in between is kept and the command refuses.
+The staging file is removed on an error, SIGINT or SIGTERM. A kill can leave it;
+it is safe to delete, and the next run for the same output deletes a file of
+exactly that name. Both whole-file digests are printed; a changed policy changes
+the digest, so a caller that pins one must take the new one. Every refusal,
+including a path that cannot be resolved or inspected, exits with code 2 and one
+line on stderr.
+
 ## Dataset licence classes
 
 Each dataset record has one class: `open`, `non-commercial`, `research-only`,

@@ -327,6 +327,15 @@ def read_conversion_provenance(data: bytes) -> ConversionProvenance:
     return ConversionProvenance(audio, datasets, _reading_policy(metadata))
 
 
+def read_reading_policy(data: bytes) -> ReadingPolicy:
+    fields = _decode_json(data, "reading policy")
+    if not fields or fields.keys() - set(_READING_EXTENSIONS):
+        raise ValueError(
+            "A policy file declares confidence_floor, proven_language_set or both, and no other key."
+        )
+    return _reading_policy(fields)
+
+
 def _label_set_id(labels: tuple[str, ...] | list[str]) -> str:
     return "labels:" + hashlib.sha256(_encode_json(sorted(labels))).hexdigest()
 
@@ -444,6 +453,48 @@ def load_classifier_payload(
     )
 
 
+def _policy_extensions(reading_policy: ReadingPolicy) -> dict[str, object]:
+    extensions: dict[str, object] = {}
+    if reading_policy.confidence_floor is not None:
+        extensions["confidence_floor"] = reading_policy.confidence_floor
+    if (
+        reading_policy.proven_language_set_id is not None
+        or reading_policy.proven_languages is not None
+    ):
+        extensions["proven_language_set"] = {
+            "id": reading_policy.proven_language_set_id,
+            "languages": reading_policy.proven_languages,
+        }
+    return extensions
+
+
+def _frame(manifest: dict[str, object], payload: bytes) -> bytes:
+    header = _encode_json(manifest)
+    body = _HEADER.pack(MAGIC, VERSION, len(header)) + header + payload
+    artifact = body + hashlib.sha256(body).digest()
+    verify_artifact(artifact)
+    return artifact
+
+
+def manifest_is_canonical(data: bytes, verified: VerifiedArtifact) -> bool:
+    """Whether ``data`` holds ``verified``'s manifest in this writer's encoding."""
+    _, _, size = _HEADER.unpack_from(data)
+    return data[_HEADER.size : _HEADER.size + size] == _encode_json(verified.manifest)
+
+
+def declare_reading_policy(verified: VerifiedArtifact, reading_policy: ReadingPolicy) -> bytes:
+    """The verified model with only its reading policy replaced by ``reading_policy``."""
+    extensions = _policy_extensions(reading_policy)
+    if not extensions:
+        raise ValueError("A reading policy declares a confidence floor or a proven-language set.")
+    kept = {
+        key: value
+        for key, value in verified.manifest.items()
+        if key != "required" and key not in _READING_EXTENSIONS
+    }
+    return _frame({**kept, "required": list(extensions), **extensions}, verified.payload)
+
+
 def encode_model(
     model: object,
     *,
@@ -496,17 +547,7 @@ def encode_model(
             "scale": _array_json(scaler.scale_) if scaler is not None and scaler.with_std else None,
         }
     )
-    extensions: dict[str, object] = {}
-    if reading_policy.confidence_floor is not None:
-        extensions["confidence_floor"] = reading_policy.confidence_floor
-    if (
-        reading_policy.proven_language_set_id is not None
-        or reading_policy.proven_languages is not None
-    ):
-        extensions["proven_language_set"] = {
-            "id": reading_policy.proven_language_set_id,
-            "languages": reading_policy.proven_languages,
-        }
+    extensions = _policy_extensions(reading_policy)
     manifest = _encode_json(
         {
             "format_version": VERSION,

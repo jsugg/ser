@@ -196,9 +196,9 @@ def test_fast_dsp_failure_does_not_log_dependency_content(
     def fail(*args: object, **kwargs: object) -> None:
         raise RuntimeError(_scripted_backend.SECRET)
 
-    monkeypatch.setattr(dsp.librosa, "stft", fail)
     caplog.set_level(logging.DEBUG)
     with load_baseline(fast_model_path, INLINE) as analyzer:
+        monkeypatch.setattr(dsp.librosa, "stft", fail)
         assert _analyse(analyzer, tone(1.0))["status"] == "model_error"
     assert all(_scripted_backend.SECRET not in message for message in caplog.messages)
 

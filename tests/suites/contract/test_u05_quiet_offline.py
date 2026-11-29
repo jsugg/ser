@@ -7,12 +7,11 @@ stderr on a tap file, in a read-only working and temporary directory, and with t
 probe that records its file writes and network use (``_probe/sitecustomize.py``)
 from interpreter start.
 
-ADR 0001 (D14, output): at load a worker may write the compile cache of its
-numerical dependencies, in their own cache locations; the analyser writes nothing
-else at load, and nothing at all during analysis. ``is_compile_cache_path`` says
-which files those are. Two defects against that ruling are strict xfails: an inline
-analyser writes the compile cache during its first analysis, and a worker with no
-writable compile cache does not become ready.
+ADR 0001 (D14, output): at load the analyser may write the compile cache of its
+numerical dependencies, in the private location D3 states; it writes nothing else at
+load, and nothing at all during analysis. ``is_compile_cache_path`` says which files
+those are. Two tests check what used to break that ruling: an inline analyser's first
+analysis writes nothing, and a worker with no writable compile cache becomes ready.
 
 A write by native code is not an audit event. So a fresh caller also runs under
 ``strace`` (``_fs_trace.py``), which sees every file system change of the whole process
@@ -176,21 +175,16 @@ def test_the_process_tree_changes_only_the_compile_cache_before_ready_and_nothin
 
 
 class CompileCacheWrittenDuringAnalysis(AssertionError):
-    """The defect pinned below, and only it: the first inline analysis wrote, and wrote
+    """The defect checked below, and only it: the first inline analysis wrote, and wrote
     nothing but the compile cache."""
 
 
 class NotReadyWithoutWritableCompileCache(AssertionError):
-    """The defect pinned below, and only it: the worker, refused only compile cache
+    """The defect checked below, and only it: the worker, refused only compile cache
     writes, did not become ready. Raised by the test body, so a failure of the shared
-    fixture's setup is an error, not this expected failure."""
+    fixture's setup is an error, not this defect."""
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=NotReadyWithoutWritableCompileCache,
-    reason="defect: with no writable compile cache a worker fails to load",
-)
 def test_with_no_writable_compile_cache_a_worker_becomes_ready(served: Served) -> None:
     load = served.load_of("no-writable-cache")
     try:
@@ -216,15 +210,10 @@ print(loaded, time.monotonic_ns(), record["status"])
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=CompileCacheWrittenDuringAnalysis,
-    reason="defect: an inline analyser writes the compile cache during its first analysis",
-)
 def test_a_first_inline_analysis_writes_nothing(models: Models, tmp_path: Path) -> None:
-    """An inline analyser imports the feature stack on its first analysis, not at load,
-    so today the compile cache is written during that analysis, and with a cold cache
-    that analysis can outlast its own deadline."""
+    """An inline analyser compiles at load, so its first analysis writes nothing; if it
+    compiled then instead, the compile cache would be written during that analysis, and
+    with a cold cache that analysis could outlast its own deadline."""
     probe = tmp_path / "probe.txt"
     probe.touch()
     result = subprocess.run(

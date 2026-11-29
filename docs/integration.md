@@ -448,6 +448,35 @@ floor, yet without a hint or with `es` the status is `language_unproven`, becaus
 first. Only with `en` does the confidence rule decide. With your own model, `en` returns
 `low_confidence` only if its top score falls below 0.9.
 
+Training declares no policy, and a trained safe model has no pickle to convert. Choose the values
+from the model's held-out results, then declare them on a copy of the finished model. The policy file
+holds `confidence_floor`, `proven_language_set` or both, with the same rules as in the provenance file.
+A floor does not protect a language the model was never shown, because a model can be confidently
+wrong there; only the proven-language set withholds those readings.
+
+<!-- example: policy.json -->
+```json
+{"confidence_floor": 0.9, "proven_language_set": {"id": "stand-in-en", "languages": ["en"]}}
+```
+
+<!-- example: run-set-policy -->
+```bash
+ser models set-policy --policy policy.json model.ser declared.ser
+python policy.py declared.ser a.wav
+```
+
+`ser models set-policy` prints the SHA-256 of the input and of the copy as `input_sha256` and
+`output_sha256`; then `policy.py` prints the same four lines as above. The copy has the same weights
+payload, byte for byte, and gives the same scores for the same audio. Its other manifest fields are kept
+byte for byte when the input was written by training or conversion; for any other valid manifest they
+keep their values and the command says on stderr that it re-encoded the manifest. A changed policy
+changes the digest, so take the new one wherever you pin one. The command never unpickles, never
+writes over its input, and replaces an existing output only with `--overwrite`. A model that already
+declares a policy is refused unless you pass `--replace-policy`; the copy then declares exactly the
+file's policy, and a key absent from the file is absent from the copy. If the command is killed, it can
+leave `.declared.ser.set-policy-partial` beside the output; that file is safe to delete, and the next
+run for the same output deletes it.
+
 ## The record and what to store
 
 Store the whole record as returned, plus your own key for the source and how you passed it. The record

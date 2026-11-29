@@ -49,6 +49,7 @@ _FILES = {
     "inline.py": "python",
     "policy-provenance.json": "json",
     "policy.py": "python",
+    "policy.json": "json",
 }
 _SHELL = (
     "publisher-digest",
@@ -57,6 +58,7 @@ _SHELL = (
     "sample-audio",
     "run-service",
     "run-policy",
+    "run-set-policy",
     "run-recheck",
     "batch-first",
     "batch-resume",
@@ -74,6 +76,8 @@ _ONLY = {
     "policy-provenance.json": "convert",
     "policy.py": "convert",
     "run-policy": "convert",
+    "policy.json": "convert",
+    "run-set-policy": "convert",
     "batch-no-hint": "convert",
 }
 _READERS = ("publisher", "convert")
@@ -324,6 +328,19 @@ def test_the_policy_example_withholds_the_reading_language_first(converted: _Gui
         f"en: {_RECORD_VERSION} low_confidence, top_label None, {withheld}",
     ]
     _shown(printed)
+
+
+def test_the_set_policy_example_declares_the_same_policy_on_a_copy(converted: _Guide) -> None:
+    printed = converted.outputs["run-set-policy"].stdout
+    end = printed.index("}") + 1
+    model, declared = (converted.work / name for name in ("model.ser", "declared.ser"))
+    assert json.loads(printed[:end]) == {
+        "input_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+        "output_sha256": hashlib.sha256(declared.read_bytes()).hexdigest(),
+    }
+    assert printed[end:].strip().splitlines() == (
+        converted.outputs["run-policy"].stdout.strip().splitlines()
+    )
 
 
 def _summary(stderr: str) -> dict[str, object]:
