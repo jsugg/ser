@@ -131,6 +131,7 @@ def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
             "after": {"load_1m": 1.0},
         },
         "other_busy_cores": 0.0,
+        "settle": {"load_before_wait": 3.5, "settle_wait_s": 40.0},
         "cells": [
             {"duration_s": d, "times_s": [0.1] * cfg["repeats"], "statuses": {"ok": cfg["repeats"]}}
             for d in cfg["durations_s"]
@@ -163,6 +164,9 @@ def test_release_safe_identity_and_schema(
     assert result["clean_host"] is False and result["passed"] is True
     assert result["measurements"][0]["cells"][0]["calls"] == 30
     assert result["measurements"][0]["peak_rss_bytes"] == 100
+    assert result["measurements"][0]["load_before_wait"] == 3.5
+    assert result["measurements"][0]["settle_wait_s"] == 40.0
+    assert result["measurements"][0]["load_before"] == 2.0
     assert "private-process" not in json.dumps(result)
     schema = json.loads(Path(run.__file__).with_name("release.schema.json").read_text())
     assert not unsupported_keywords(schema)

@@ -235,16 +235,20 @@ def _pin_prefix(threads: int, pin: bool) -> tuple[list[str], str | None]:
     return ["taskset", "-c", cpus], cpus
 
 
-def _settle(max_load: float, limit_s: float) -> None:
-    deadline = time.monotonic() + limit_s
-    while system.load_average() > max_load and time.monotonic() < deadline:
+def _settle(max_load: float, limit_s: float) -> dict[str, float]:
+    started = time.monotonic()
+    first = load = system.load_average()
+    while load > max_load and time.monotonic() < started + limit_s:
         time.sleep(SETTLE_POLL_S)
+        load = system.load_average()
+    return {"load_before_wait": first, "settle_wait_s": time.monotonic() - started}
 
 
 def run_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
     """Runs one child and returns its result with parent-side cold start and CPU use."""
+    settle = None
     if cfg.get("settle_load") is not None:
-        _settle(cfg["settle_load"], SETTLE_LIMIT_S)
+        settle = _settle(cfg["settle_load"], SETTLE_LIMIT_S)
     prefix, cpus = _pin_prefix(cfg["threads"], pin)
     child_cfg = {**cfg, "parent_pid": os.getpid()}
     command = [*prefix, sys.executable, "-m", "perf.run", "--cell-child", json.dumps(child_cfg)]
@@ -295,6 +299,7 @@ def run_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
     done["other_busy_cores"] = max(other, 0.0)
     done["intentional_busy_cores"] = load_cpu / wall
     done["pinned_cpus"] = cpus
+    done["settle"] = settle
     done["host_load"] = {"before": before, "after": system.load_snapshot()}
     return done
 
@@ -559,6 +564,8 @@ def _release_measurement(number: int, run: dict[str, Any]) -> dict[str, Any]:
         "pinned_cpus": run["pinned_cpus"],
         "cold_status": cold.get("status"),
         "cold_ready_s": cold.get("seconds"),
+        "load_before_wait": run["settle"]["load_before_wait"],
+        "settle_wait_s": run["settle"]["settle_wait_s"],
         "load_before": run["host_load"]["before"]["load_1m"],
         "load_after": run["host_load"]["after"]["load_1m"],
         "other_busy_cores": run["other_busy_cores"],

@@ -452,6 +452,14 @@
             ],
             "minimum": 0
           },
+          "load_before_wait": {
+            "type": "number",
+            "minimum": 0
+          },
+          "settle_wait_s": {
+            "type": "number",
+            "minimum": 0
+          },
           "load_before": {
             "type": "number",
             "minimum": 0
@@ -523,6 +531,8 @@
           "pinned_cpus",
           "cold_status",
           "cold_ready_s",
+          "load_before_wait",
+          "settle_wait_s",
           "load_before",
           "load_after",
           "other_busy_cores",

@@ -278,6 +278,7 @@ def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
         "pinned_cpus": "2,3",
         "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
         "other_busy_cores": 0.25,
+        "settle": {"load_before_wait": 2.0, "settle_wait_s": 0.0},
         "cells": [
             {
                 "duration_s": duration,
@@ -550,7 +551,7 @@ def test_settle_waits_for_the_load_average_to_fall_to_the_limit(
     monkeypatch.setattr(system, "load_average", lambda: next(loads))
     monkeypatch.setattr(run.time, "sleep", slept.append)
     monkeypatch.setattr(run.time, "monotonic", FakeClock([0.0, 5.0, 10.0, 15.0]))
-    run._settle(1.0, 600.0)
+    assert run._settle(1.0, 600.0) == {"load_before_wait": 2.3, "settle_wait_s": 30.0}
     assert slept == [run.SETTLE_POLL_S] * 2
 
 
@@ -558,8 +559,8 @@ def test_settle_gives_up_at_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     slept: list[float] = []
     monkeypatch.setattr(system, "load_average", lambda: 3.0)
     monkeypatch.setattr(run.time, "sleep", slept.append)
-    monkeypatch.setattr(run.time, "monotonic", FakeClock([0.0, 5.0, 4.0, 5.0]))
-    run._settle(1.0, 10.0)
+    monkeypatch.setattr(run.time, "monotonic", FakeClock([0.0, 5.0, 4.0, 5.0, 1.0]))
+    assert run._settle(1.0, 10.0) == {"load_before_wait": 3.0, "settle_wait_s": 15.0}
     assert len(slept) == 2
 
 
@@ -596,3 +597,41 @@ def test_release_runs_ask_to_settle_and_other_runs_do_not(
     run.main(["--stand-in", "--threads", "1", "--runs", "1", "--out-dir", str(tmp_path)])
     assert seen == [None]
     capsys.readouterr()
+
+
+class _FakeChild:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        events = [
+            {"event": "cold", "status": "ready", "seconds": 1.0},
+            {"event": "first_result", "status": "ok"},
+            {"event": "done", "peak_rss_bytes": 1, "cells": [], "cpu_seconds": 0.0},
+        ]
+        self.stdout = iter(run.MARKER + json.dumps(event) + "\n" for event in events)
+        self.returncode = 0
+        self.pid = 0
+
+    def __enter__(self) -> _FakeChild:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def wait(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize(
+    ("settle_load", "expected"),
+    [(1.0, {"load_before_wait": 2.3, "settle_wait_s": 45.0}), (None, None)],
+)
+def test_a_cell_records_how_long_it_waited_for_the_load_to_settle(
+    monkeypatch: pytest.MonkeyPatch, settle_load: float | None, expected: object
+) -> None:
+    monkeypatch.setattr(
+        run, "_settle", lambda limit, timeout_s: {"load_before_wait": 2.3, "settle_wait_s": 45.0}
+    )
+    monkeypatch.setattr(run.subprocess, "Popen", _FakeChild)
+    monkeypatch.setattr(system, "load_snapshot", lambda: {"load_1m": 0.5})
+    monkeypatch.setattr(system, "system_busy_cores_seconds", lambda: 0.0)
+    done = run.run_cell({"threads": 2, "settle_load": settle_load}, pin=False)
+    assert done["settle"] == expected
