@@ -130,12 +130,13 @@ def _load_fast_model(
             return loaded_model
         resolved = load_fast_model_for_prediction(
             settings,
-            load_legacy=lambda named: load_model(
+            load_legacy=lambda named, sha256: load_model(
                 settings=settings,
                 expected_backend_id="handcrafted",
                 expected_profile="fast",
                 require_legacy_opt_in=True,
                 named_model_file=named,
+                expected_sha256=sha256,
             ),
             choice=choice,
             announce=announce,

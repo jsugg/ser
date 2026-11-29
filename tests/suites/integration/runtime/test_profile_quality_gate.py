@@ -337,8 +337,9 @@ def test_build_fast_predictor_checks_contract_and_loads_once(
         settings: object | None = None,
         require_legacy_opt_in: bool = False,
         named_model_file: bool = False,
+        expected_sha256: str | None = None,
     ) -> object:
-        del settings
+        del settings, expected_sha256
         assert require_legacy_opt_in
         assert named_model_file
         loaded_calls.append(loaded_model)

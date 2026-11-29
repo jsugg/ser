@@ -26,15 +26,21 @@ class RuntimeEnvironmentPlanLike(Protocol):
 def load_fast_model_for_evaluation(settings: AppConfig) -> LoadedModel:
     """Load a trusted trained artifact only if its feature semantics match this evaluator."""
     from ser._internal.models.emotion_model import load_model
-    from ser._internal.models.fast_model import _named_model
+    from ser._internal.models.fast_model import _named_model, named_legacy_refusal
 
-    loaded = load_model(
-        settings=settings,
-        expected_profile="fast",
-        expected_backend_id="handcrafted",
-        require_legacy_opt_in=True,
-        named_model_file=_named_model(settings) is not None,
-    )
+    named = _named_model(settings)
+    try:
+        loaded = load_model(
+            settings=settings,
+            expected_profile="fast",
+            expected_backend_id="handcrafted",
+            require_legacy_opt_in=True,
+            named_model_file=named is not None,
+        )
+    except (FileNotFoundError, ValueError) as err:
+        if named is None:
+            raise
+        raise named_legacy_refusal(err, named) from None
     validate_fast_feature_contract(loaded.artifact_metadata, settings.feature_flags)
     return loaded
 

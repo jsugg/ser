@@ -31,6 +31,7 @@ from ser._internal.models import (
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_persistence import persist_pickle_artifact
 from ser._internal.models.artifact_safe import verify_artifact
+from ser._internal.models.fast_model import FastArtifactLoadError
 from ser._internal.repr import HandcraftedBackend
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 from ser.config import AppConfig, FeatureFlags
@@ -553,5 +554,10 @@ def test_fast_evaluation_loads_only_its_named_model(tmp_path: Path) -> None:
         ),
     )
     (tmp_path / "mine.pkl").write_bytes(b"sentinel content")
-    with pytest.raises(ValueError, match="Failed to load model"):
+    with pytest.raises(FastArtifactLoadError) as refused:
         fast_training_entrypoints.load_fast_model_for_evaluation(settings)
+    assert str(refused.value) == "mine.pkl: The legacy pickle could not be unpickled."
+    (tmp_path / "mine.pkl").unlink()
+    with pytest.raises(FastArtifactLoadError) as refused:
+        fast_training_entrypoints.load_fast_model_for_evaluation(settings)
+    assert str(refused.value) == "mine.pkl: The model file does not exist."

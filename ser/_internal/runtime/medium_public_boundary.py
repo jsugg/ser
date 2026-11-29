@@ -379,7 +379,8 @@ def _build_medium_boundary_dependencies(
 
     def _is_setup_complete_message(message: WorkerMessage) -> bool:
         if len(message) == 3 and message[:2] == ("phase", "setup_complete"):
-            notice = message[2][2]
+            name, digest, notice = cast(tuple[str, str, str | None], message[2])
+            logger.info("Worker loaded model %s (sha256 %s).", name, digest)
             if notice is not None:
                 logger.warning("%s", notice)
             message = ("phase", "setup_complete")
@@ -592,12 +593,13 @@ def run_medium_inference_from_public_boundary(
 def _medium_loader[ModelT](
     load_model_fn: Callable[..., ModelT], backend_model_id: str
 ) -> LoadProfileModel[ModelT]:
-    return lambda settings, named: load_model_fn(
+    return lambda settings, named, sha256: load_model_fn(
         settings=settings,
         expected_backend_id="hf_xlsr",
         expected_profile="medium",
         expected_backend_model_id=backend_model_id,
         named_model_file=named,
+        expected_sha256=sha256,
     )
 
 

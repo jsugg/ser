@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import sys
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -17,7 +18,11 @@ from numpy.typing import NDArray
 from ser._internal.analysis.pipeline import top_label
 from ser._internal.data.data_loader import extract_ravdess_speaker_id_from_path
 from ser._internal.models.emotion_model import load_model, predict_emotions
-from ser._internal.models.fast_model import CanonicalFastModel, load_fast_model_for_prediction
+from ser._internal.models.fast_model import (
+    CanonicalFastModel,
+    FastArtifactLoadError,
+    load_fast_model_for_prediction,
+)
 from ser._internal.models.profile_model import load_named_profile_model
 from ser._internal.models.profile_runtime import resolve_medium_model_id
 from ser._internal.repr import XLSRBackend
@@ -540,8 +545,11 @@ def _build_fast_predictor(
     )
     loaded_model = load_fast_model_for_prediction(
         artifact_settings,
-        load_legacy=lambda named: load_model(
-            settings=artifact_settings, require_legacy_opt_in=True, named_model_file=named
+        load_legacy=lambda named, sha256: load_model(
+            settings=artifact_settings,
+            require_legacy_opt_in=True,
+            named_model_file=named,
+            expected_sha256=sha256,
         ),
     )
 
@@ -578,12 +586,13 @@ def _build_medium_predictor(
     loaded_model = load_named_profile_model(
         artifact_settings,
         "medium",
-        lambda active_settings, named: load_model(
+        lambda active_settings, named, sha256: load_model(
             settings=active_settings,
             expected_backend_id="hf_xlsr",
             expected_profile="medium",
             expected_backend_model_id=backend_model_id,
             named_model_file=named,
+            expected_sha256=sha256,
         ),
     )
     runtime_environment = build_runtime_environment_plan(artifact_settings)
@@ -703,5 +712,13 @@ def main() -> None:
     print(serialized)
 
 
+def _run() -> None:
+    try:
+        main()
+    except FastArtifactLoadError as err:
+        print(err, file=sys.stderr)
+        raise SystemExit(2) from None
+
+
 if __name__ == "__main__":
-    main()
+    _run()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pickle
 import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -13,9 +15,11 @@ from tests.suites.integration.cli.test_safe_fast_workflow import (
     _CANONICAL,
     _ENCODER_STAND_INS,
     _cli,
+    _discovery,
     _generated_corpus,
     _legacy_one_hot_bytes,
     _one_hot_bytes,
+    _tone,
 )
 
 from ser._internal.config.schema import ArtifactProfileName, profile_artifact_file_names
@@ -329,3 +333,132 @@ def test_with_isolation_only_the_worker_unpickles_and_it_discovers_once(
     assert discoveries == ([] if named else ["worker"])
     notice = _discovered(profile, "ser_model_backup.pkl")
     assert used.stderr.count(notice) == (0 if named else 1)
+
+
+_SWAP_AFTER_FIRST_READ = """
+import builtins
+import io
+import os
+
+os.environ.setdefault("SER_TEST_PARENT_PID", str(os.getpid()))
+_target = os.path.realpath({target!r})
+_replacement = {replacement!r}
+_open = io.open
+_swapped = []
+
+
+def _swapping_open(file, mode="r", *args, **kwargs):
+    worker = os.getpid() != int(os.environ["SER_TEST_PARENT_PID"])
+    if (
+        worker
+        and not _swapped
+        and "r" in mode
+        and "b" in mode
+        and isinstance(file, (str, os.PathLike))
+        and os.path.realpath(file) == _target
+    ):
+        first_read = _target + ".first-read"
+        os.replace(_target, first_read)
+        with _open(_replacement, "rb") as stream:
+            replacement = stream.read()
+        with _open(_target, "wb") as stream:
+            stream.write(replacement)
+        _swapped.append(True)
+        return _open(first_read, mode, *args, **kwargs)
+    return _open(file, mode, *args, **kwargs)
+
+
+io.open = _swapping_open
+builtins.open = _swapping_open
+"""
+
+
+def _forced(content: bytes, label: str) -> bytes:
+    envelope = pickle.loads(content)
+    classifier = envelope["model"].steps[-1][1]
+    assert list(classifier.classes_) == ["happy", "sad"]
+    classifier.coefs_[-1][:] = 0.0
+    classifier.intercepts_[-1][:] = 1000.0 if label == "sad" else -1000.0
+    return pickle.dumps(envelope)
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
+@pytest.mark.parametrize("profile", _PROFILES)
+def test_the_isolated_worker_scores_the_bytes_it_verified(
+    tmp_path: Path, trained: dict[str, bytes], profile: str, named: bool
+) -> None:
+    happy = _forced(trained[profile], "happy")
+    name = "mine.pkl" if named else "ser_model_backup.pkl"
+    replacement = tmp_path / "replacement.pkl"
+    replacement.write_bytes(_forced(trained[profile], "sad"))
+    hook = _SWAP_AFTER_FIRST_READ.format(
+        target=str(tmp_path / "models" / name), replacement=str(replacement)
+    )
+    sample = _setup(tmp_path, {name: happy}, hook)
+    options = {"SER_MODEL_FILE_NAME": name} if named else {}
+    used = _predict(tmp_path, sample, profile, True, **options)
+    assert (tmp_path / "models" / name).read_bytes() == replacement.read_bytes()
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "0.65s", "Happy"]
+    if not named:
+        digest = hashlib.sha256(happy).hexdigest()
+        assert f"Worker loaded model {name} (sha256 {digest})." in used.stderr
+
+
+def test_the_isolated_fast_worker_scores_the_named_pickle_it_verified(tmp_path: Path) -> None:
+    folder, sample = _discovery(tmp_path)
+    named = folder / "mine.pkl"
+    named.write_bytes(_legacy_one_hot_bytes(1))
+    replacement = tmp_path / "replacement.pkl"
+    replacement.write_bytes(_legacy_one_hot_bytes(2))
+    (tmp_path / "sitecustomize.py").write_text(
+        _SWAP_AFTER_FIRST_READ.format(target=str(named), replacement=str(replacement))
+    )
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    used = _cli(
+        tmp_path,
+        *args,
+        "--allow-legacy-baseline",
+        use_worker=True,
+        SER_MODEL_FILE_NAME="mine.pkl",
+    )
+    assert named.read_bytes() == replacement.read_bytes()
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+
+
+def test_the_release_gate_refuses_its_named_medium_model_with_exit_2(
+    tmp_path: Path, trained: dict[str, bytes]
+) -> None:
+    _setup(tmp_path, {"ser_model_backup.pkl": trained["medium"]})
+    (tmp_path / "models" / "ser_model.ser").write_bytes(_one_hot_bytes(1, _CANONICAL))
+    (tmp_path / "models" / "mine.pkl").write_bytes(b"sentinel content")
+    audio = tmp_path / "gate"
+    audio.mkdir()
+    for actor in (1, 2):
+        _tone(audio / f"03-01-03-01-01-01-{actor:02d}.wav", rate=16_000, seconds=3.0)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SER_")}
+    env.update(SER_DATA_DIR=str(tmp_path), PYTHONPATH=str(tmp_path), **_OFFLINE)
+    refused = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ser._internal.runtime.profile_quality_gate",
+            "--dataset-glob",
+            str(audio / "*.wav"),
+            "--medium-model-file-name",
+            "mine.pkl",
+            "--out",
+            str(tmp_path / "report.json"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert refused.returncode == 2, refused.stderr
+    assert refused.stdout == ""
+    assert refused.stderr.strip() == "mine.pkl: The pickle could not be unpickled."
+    assert not (tmp_path / "report.json").exists()

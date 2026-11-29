@@ -10,23 +10,30 @@ from pathlib import Path
 from ser._internal.analysis.artifact import SafeModelFormat, read_model_file
 from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelUnavailableError
 from ser._internal.config.schema import ArtifactProfileName, profile_artifact_file_names
-from ser._internal.models.artifact_loading import LegacyPickleUnpicklingError
+from ser._internal.models.artifact_loading import (
+    LegacyPickleUnpicklingError,
+    ModelFileChangedError,
+)
 from ser._internal.models.fast_model import (
+    _CHANGED,
     _MISSING,
     _NOT_LOADABLE_SKOPS,
     FastArtifactLoadError,
     FastModelChoice,
     _digest,
     _named_model,
-    _read_chosen,
     _refusal,
 )
 from ser.config import AppConfig
 
 _LOGGER = logging.getLogger(__name__)
 
-type LoadProfileModel[ModelT] = Callable[[AppConfig, bool], ModelT]
-"""Loads the configured model for a profile; the flag says to load only the named file."""
+type LoadProfileModel[ModelT] = Callable[[AppConfig, bool, str | None], ModelT]
+"""Loads the configured model for a profile.
+
+The flag says to load only the named file, and the digest, when given, is the one
+the bytes it reads must have before they are deserialized.
+"""
 
 type ReportChoice = Callable[[str, str, str | None], object]
 """Receives the chosen file's name, its digest and the notice for a discovered file."""
@@ -53,9 +60,9 @@ def choose_profile_model[ModelT](
     """
     named = _named_model(settings, (_default_name(settings, profile),))
     if named is not None:
-        data = _read_named(named)
-        choice = FastModelChoice(named=True, file=named, sha256=_digest(data))
-        return choice, _load_exactly(settings, profile, named, data, load)
+        choice = choose_isolated_profile_model(settings, profile)
+        assert choice.sha256 is not None
+        return choice, _load_exactly(settings, profile, named, choice.sha256, load)
     return _discover(settings, profile, load, lambda _name, _digest, notice: _warn(notice))
 
 
@@ -86,12 +93,12 @@ def _discover[ModelT](
     load: LoadProfileModel[ModelT],
     report: ReportChoice,
 ) -> tuple[FastModelChoice, ModelT]:
-    loaded = load(settings, False)
+    loaded = load(settings, False, None)
     source_name = getattr(loaded, "source_name", None)
-    if not isinstance(source_name, str):
+    digest = getattr(loaded, "source_sha256", None)
+    if not isinstance(source_name, str) or not isinstance(digest, str):
         return FastModelChoice(named=False), loaded
     file = settings.models.folder / source_name
-    digest = _digest(read_model_file(file))
     notice = (
         None
         if source_name in (_default_name(settings, profile), settings.models.secure_model_file_name)
@@ -109,7 +116,9 @@ def load_named_profile_model[ModelT](
 ) -> ModelT:
     """Loads the configured model file alone, as a named model, or refuses it with its name."""
     file = settings.models.model_file
-    return _load_exactly(settings, profile, file, _read_named(file), load)
+    data = _read_named(file)
+    _refuse_safe_format(file, data, profile)
+    return _load_exactly(settings, profile, file, _digest(data), load)
 
 
 def _read_named(file: Path) -> bytes:
@@ -130,31 +139,27 @@ def load_chosen_profile_model[ModelT](
 ) -> ModelT:
     """What an isolated worker loads: exactly the named file, or the one it discovers.
 
-    A named file is refused if it is gone or its bytes changed since it was chosen.
-    Without a name the model is discovered here, once, and `report` receives it.
+    A named file is read once and refused, before it is deserialized, if it is gone
+    or its bytes changed since it was chosen. Without a name the model is discovered
+    here, once, and `report` receives the digest of the bytes it was made from.
     """
     if choice is not None and not choice.named:
         return _discover(settings, profile, load, report)[1]
     if choice is None or choice.file is None or choice.sha256 is None:
         raise FastArtifactLoadError("No model file was chosen for this worker.")
-    try:
-        data = _read_chosen(choice.file, choice.sha256)
-    except FastArtifactLoadError as err:
-        raise _refusal(choice.file, err) from None
-    return _load_exactly(settings, profile, choice.file, data, load)
+    return _load_exactly(settings, profile, choice.file, choice.sha256, load)
 
 
 def _load_exactly[ModelT](
     settings: AppConfig,
     profile: ArtifactProfileName,
     file: Path,
-    data: bytes,
+    sha256: str,
     load: LoadProfileModel[ModelT],
 ) -> ModelT:
-    _refuse_safe_format(file, data, profile)
     exact = replace(settings, models=replace(settings.models, model_file_name=str(file)))
     try:
-        return load(exact, True)
+        return load(exact, True, sha256)
     except FileNotFoundError as err:
         raise _refusal(file, _MISSING if not file.exists() else err) from None
     except ValueError as err:
@@ -170,11 +175,17 @@ def _refuse_safe_format(file: Path, data: bytes, profile: str) -> None:
 
 
 def _load_failure(err: BaseException, file: Path, profile: str) -> str:
-    if file.suffix == ".skops":
-        return _NOT_LOADABLE_SKOPS
+    causes: list[BaseException] = []
     cause: BaseException | None = err
     while cause is not None:
-        if isinstance(cause, LegacyPickleUnpicklingError):
-            return "The pickle could not be unpickled."
+        causes.append(cause)
         cause = cause.__cause__
+    if any(isinstance(cause, ModelFileChangedError) for cause in causes):
+        return _CHANGED
+    if any(isinstance(cause, FileNotFoundError) for cause in causes):
+        return _MISSING
+    if file.suffix == ".skops":
+        return _NOT_LOADABLE_SKOPS
+    if any(isinstance(cause, LegacyPickleUnpicklingError) for cause in causes):
+        return "The pickle could not be unpickled."
     return f"The pickle does not hold a model artifact for the {profile} profile."

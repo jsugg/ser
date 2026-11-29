@@ -405,7 +405,8 @@ def _build_accurate_boundary_dependencies(
 
     def _is_setup_complete_message(message: WorkerMessage) -> bool:
         if len(message) == 3 and message[:2] == ("phase", "setup_complete"):
-            notice = message[2][2]
+            name, digest, notice = cast(tuple[str, str, str | None], message[2])
+            logger.info("Worker loaded model %s (sha256 %s).", name, digest)
             if notice is not None:
                 logger.warning("%s", notice)
             message = ("phase", "setup_complete")
@@ -772,12 +773,13 @@ def _accurate_loader[ModelT](
     expected_profile: str,
     expected_backend_model_id: str | None,
 ) -> LoadProfileModel[ModelT]:
-    return lambda settings, named: load_model_fn(
+    return lambda settings, named, sha256: load_model_fn(
         settings=settings,
         expected_backend_id=expected_backend_id,
         expected_profile=expected_profile,
         expected_backend_model_id=expected_backend_model_id,
         named_model_file=named,
+        expected_sha256=sha256,
     )
 
 
