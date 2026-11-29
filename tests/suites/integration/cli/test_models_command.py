@@ -205,7 +205,9 @@ def _hooked(tmp_path: Path, hook: str, *argv: str | Path) -> subprocess.Complete
         check=False,
         env={
             **os.environ,
-            "PYTHONPATH": str(directory),
+            "PYTHONPATH": os.pathsep.join(
+                filter(None, [str(directory), os.environ.get("PYTHONPATH")])
+            ),
             "OMP_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
         },
