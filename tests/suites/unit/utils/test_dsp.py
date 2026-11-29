@@ -180,8 +180,18 @@ def test_v1_feature_vectors(seed: int) -> None:
     golden = np.asarray(expected[f"1-numpy{major}"][seed])
     # MFCC, chroma and mel go through single-precision BLAS kernels chosen per CPU.
     np.testing.assert_allclose(actual[:180], golden[:180], atol=1e-5, rtol=1e-6)
-    np.testing.assert_allclose(actual[180:187], golden[180:187], atol=1e-9, rtol=0)
+    # Contrast (180:187) is rounding residue that differs per CPU; its input is pinned below.
     np.testing.assert_allclose(actual[187:], golden[187:], atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_v1_contrast_uses_the_decibel_spectrogram(seed: int) -> None:
+    audio = _versioned_test_signal(seed)
+    magnitude = np.abs(dsp.librosa.stft(audio, n_fft=2048))
+    decibels = dsp.librosa.power_to_db(np.square(magnitude), ref=np.max)
+    expected = dsp.librosa.feature.spectral_contrast(S=decibels, sr=16000, n_fft=2048)
+    actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=1)
+    np.testing.assert_allclose(actual[180:187], expected.mean(axis=1), atol=1e-9, rtol=0)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
