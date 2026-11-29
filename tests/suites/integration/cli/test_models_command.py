@@ -192,7 +192,10 @@ def _hooked(tmp_path: Path, hook: str, *argv: str | Path) -> subprocess.Complete
     (directory / "sitecustomize.py").write_text(
         "import builtins, os, signal, sys\n"
         "from pathlib import Path\n"
-        "builtins_open = builtins.open\n" + hook + "\nsys.addaudithook(hook)\n",
+        "builtins_open = builtins.open\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        + hook
+        + "\nsys.addaudithook(hook)\n",
         encoding="utf-8",
     )
     return subprocess.run(
@@ -559,15 +562,27 @@ def test_set_policy_compares_identities_again_at_publication(tmp_path: Path) -> 
     assert sorted(path.name for path in out.parent.iterdir()) == ["out.ser"]
 
 
-def test_set_policy_keeps_an_output_that_appears_before_publication(tmp_path: Path) -> None:
+@pytest.mark.parametrize("moment", ["staging", "publication"])
+def test_set_policy_keeps_an_output_that_appears_before_publication(
+    tmp_path: Path, moment: str
+) -> None:
     model, out = tmp_path / "model.ser", tmp_path / "out" / "out.ser"
     _trained_model(model)
     out.parent.mkdir()
     policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
     appear = f"builtins_open({str(out)!r}, 'wb').write(b'keep')"
+    hook = (
+        _staging_open_hook("out.ser", appear)
+        if moment == "staging"
+        else f"""
+def hook(event, args):
+    if event in ("os.link", "os.rename"):
+        {appear}
+"""
+    )
     result = _hooked(
         tmp_path,
-        _staging_open_hook("out.ser", appear),
+        hook,
         "set-policy",
         "--policy",
         policy,
