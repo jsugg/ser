@@ -12,4 +12,4 @@ from ser._internal.features.feature_extractor import extract_feature_from_signal
 def write_stand_in(path: Path, *, seed: int = 0) -> Path:
     """Writes a small legacy-format ``fast`` model fitted on random vectors."""
     size = int(extract_feature_from_signal(tone(3.0), CANONICAL_RATE_HZ).shape[0])
-    return write_model(path, feature_size=size, seed=seed)
+    return write_model(path, feature_size=size, seed=seed, model_revision="perf-stand-in")

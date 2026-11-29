@@ -28,8 +28,10 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
+from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from perf import report, system
 from perf.clips import DURATIONS_S, SAMPLE_RATE_HZ, make_clip
@@ -42,6 +44,13 @@ from perf.stats import (
     check_budget,
     percentile,
 )
+
+if TYPE_CHECKING:
+    from ser.api import ModelManifest
+
+
+RELEASE_SCHEMA = "ser.perf.release/v1"
+RELEASE_LIBRARIES = ("numpy", "numba", "llvmlite", "scipy", "scikit-learn", "librosa")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MARKER = "PERF-JSON "
@@ -289,6 +298,7 @@ def _parser() -> argparse.ArgumentParser:
     source = p.add_mutually_exclusive_group()
     source.add_argument("--model-path", type=Path, help="model file to measure")
     source.add_argument("--stand-in", action="store_true", help="measure a tiny generated model")
+    p.add_argument("--model-sha256", help="SHA-256 from the release record")
     p.add_argument("--allow-legacy", action="store_true", help="accept a legacy baseline model")
     p.add_argument("--threads", type=_csv_ints)
     p.add_argument("--durations", type=_csv_floats)
@@ -390,6 +400,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("release checks require at least 3 runs and 30 timed calls per clip per run")
     if args.contention and args.repeats < 30:
         parser.error("contention requires at least 30 timed calls per clip per run")
+    if args.release_check and not args.stand_in:
+        if args.model_path is None or not re.fullmatch(r"[a-fA-F0-9]{64}", args.model_sha256 or ""):
+            parser.error("release checks require --model-path and a 64-digit --model-sha256")
+        args.model_sha256 = args.model_sha256.lower()
+    if args.release_check and any(
+        not math.isfinite(limit) or limit < 0
+        for limit in (args.max_load_before, args.max_other_busy_cores)
+    ):
+        parser.error("release noise thresholds must be finite and non-negative")
     if args.release_check and args.stand_in:
         return _release_mode(args, None)
     if args.worker_nice is not None and args.worker_nice < os.nice(0):
@@ -426,12 +445,126 @@ def main(argv: list[str] | None = None) -> int:
         return _full_run(args, model_path)
 
 
-def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
-    from ser.api import AnalysisConfig
+def _release_model(manifest: ModelManifest) -> dict[str, Any]:
+    identity = manifest.identity
+    assert manifest.provenance is not None  # Required by inspection of safe artifacts.
+    return {
+        "model_id": identity.model_id,
+        "model_sha256": identity.model_sha256,
+        "profile": identity.profile,
+        "label_set_id": identity.label_set_id,
+        "artifact_format": manifest.artifact_format,
+        "provenance": asdict(manifest.provenance),
+        "policy": {
+            "confidence_floor": manifest.confidence_floor,
+            "proven_language_set_id": manifest.proven_language_set_id,
+            "proven_languages": manifest.proven_languages,
+        },
+    }
 
+
+def _inspect_release_model(
+    args: argparse.Namespace, path: Path
+) -> tuple[ModelManifest | None, str | None]:
+    from ser.api import AnalysisModelLoadError, AnalysisModelUnavailableError, UtteranceAnalyzer
+
+    try:
+        manifest = UtteranceAnalyzer.inspect_model(
+            profile=args.profile, model_path=path, allow_legacy_baseline=False
+        )
+    except (AnalysisModelLoadError, AnalysisModelUnavailableError) as exc:
+        error = (
+            "legacy_model"
+            if str(exc) == "The legacy model requires baseline opt-in."
+            else "model_inspection_failed"
+        )
+        return None, error
+    if manifest.identity.model_sha256 != args.model_sha256:
+        return None, "model_digest_mismatch"
+    if manifest.artifact_format != "safe":
+        return None, "legacy_model"
+    return manifest, None
+
+
+def _stand_in_manifest(manifest: ModelManifest) -> bool:
+    identity = manifest.identity.model_id.casefold()
+    if manifest.baseline or identity.startswith("baseline:"):
+        return True
+    if re.search(r"(^|[^a-z0-9])stand[-_]in([^a-z0-9]|$)", identity):
+        return True
+    provenance = manifest.provenance
+    if provenance is None:
+        return False
+    records = provenance.datasets
+    if not isinstance(provenance.encoder, str) and provenance.encoder is not None:
+        records += (provenance.encoder,)
+    return any(
+        record.source.casefold() in {"generated", "fixture", "synthetic", "stand-in"}
+        or record.name.casefold() in {"generated", "fixture", "synthetic", "stand-in"}
+        for record in records
+    )
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+
+
+def _print_release(result: dict[str, Any]) -> int:
+    from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
+
+    result["ended_utc"] = _utc_now()
+    report.assert_no_private_data(result, [str(Path.home()), getpass.getuser()])
+    schema = json.loads(Path(__file__).with_name("release.schema.json").read_text())
+    encoded = json.dumps(result, allow_nan=False)
+    keywords = unsupported_keywords(schema)
+    if keywords:
+        raise ValueError(f"unsupported release schema keywords: {sorted(keywords)}")
+    errors = validate(json.loads(encoded), schema)
+    if errors:
+        raise ValueError("invalid release verdict: " + "; ".join(errors))
+    print(encoded)
+    return 0 if result["passed"] else 1
+
+
+def _release_measurement(number: int, run: dict[str, Any]) -> dict[str, Any]:
+    cold = run.get("starts", {}).get("cold", {})
+    return {
+        "run": number,
+        "first_result_s": run["cold_start_s"],
+        "first_status": run["first_status"],
+        "peak_rss_bytes": run["peak_rss_bytes"],
+        "pinned_cpus": run["pinned_cpus"],
+        "cold_status": cold.get("status"),
+        "cold_ready_s": cold.get("seconds"),
+        "load_before": run["host_load"]["before"]["load_1m"],
+        "load_after": run["host_load"]["after"]["load_1m"],
+        "other_busy_cores": run["other_busy_cores"],
+        "cells": [
+            {
+                "duration_s": cell["duration_s"],
+                "calls": len(cell["times_s"]),
+                "times_s": cell["times_s"],
+                "statuses": [
+                    {"status": status, "count": count} for status, count in cell["statuses"].items()
+                ],
+            }
+            for cell in run["cells"]
+        ],
+    }
+
+
+def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
+    from ser import __version__
+    from ser.api import UTTERANCE_SCHEMA_VERSION, AnalysisConfig
+
+    started = _utc_now()
+    commit, dirty = system.git_commit(REPO_ROOT, include_untracked=True)
     targets = AnalysisConfig().targets
     latency = args.release_check == "u7"
+    machine = _machine(os.cpu_count() or 0)
+    machine.pop("thread_env")
     result: dict[str, Any] = {
+        "schema": RELEASE_SCHEMA,
         "check": args.release_check,
         "limit": targets.p95_real_time_factor if latency else targets.steady_memory_bytes,
         "unit": "real_time_factor" if latency else "bytes",
@@ -439,7 +572,26 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         "runs": 0,
         "requested_runs": args.runs,
         "passed": False,
-        "model_source": "stand_in" if args.stand_in else "explicit" if model_path else "default",
+        "model_source": "stand_in" if args.stand_in else "explicit",
+        "requested_model_sha256": None if args.stand_in else args.model_sha256,
+        "model": None,
+        "ser": {"commit": commit, "dirty": dirty},
+        "analyser": {"record_version": UTTERANCE_SCHEMA_VERSION, "version": __version__},
+        "machine": machine,
+        "libraries": {name: version(name) for name in RELEASE_LIBRARIES},
+        "started_utc": started,
+        "threads": 2,
+        "pinned_cpus": None,
+        "repeats": args.repeats,
+        "warmup": args.warmup,
+        "max_load_before": args.max_load_before,
+        "max_other_busy_cores": args.max_other_busy_cores,
+        "clip_durations": DURATIONS_S,
+        "noisy": False,
+        "clean_host": None,
+        "noisy_reasons": [],
+        "measurements": [],
+        "failures": [],
     }
     cfg = _cell_config(args, model_path, DURATIONS_S)
     result.update(
@@ -449,8 +601,17 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
     )
     if args.stand_in:
         result.update(error="stand_in_model")
-        print(json.dumps(result, allow_nan=False))
-        return 1
+        return _print_release(result)
+    assert model_path is not None
+    manifest, error = _inspect_release_model(args, model_path)
+    if manifest is None:
+        result.update(error=error)
+        return _print_release(result)
+    result["model"] = _release_model(manifest)
+    if _stand_in_manifest(manifest):
+        result.update(error="stand_in_model")
+        return _print_release(result)
+    cfg.update(model_sha256=manifest.identity.model_sha256, allow_legacy=False)
     runs: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     try:
@@ -461,20 +622,24 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         result["error"] = "measurement_failed"
         failures.append({"run": len(runs) + 1, "phase": "measurement", "status": "error"})
     result["runs"] = len(runs)
-    result["host_load"] = [r["host_load"] for r in runs]
+    result["measurements"] = [_release_measurement(i, run) for i, run in enumerate(runs, 1)]
+    if runs:
+        result["pinned_cpus"] = runs[0]["pinned_cpus"]
     reasons = [
         f"run={number}: {reason}"
         for number, run in enumerate(runs, start=1)
         for reason in _noise_reasons(args, run)
     ]
-    result.update(noisy=bool(reasons), noisy_reasons=reasons)
+    result.update(
+        noisy=bool(reasons), clean_host=not reasons if runs else None, noisy_reasons=reasons
+    )
     with_result = [r for r in runs if r["first_status"] is not None]
     for number, run in enumerate(runs, start=1):
         failures.extend(
             {"run": number, **failure}
             for failure in _analysis_failures(run, DURATIONS_S, args.repeats)
         )
-    valid = not failures
+    valid = len(runs) == args.runs and not failures
     if not valid:
         result.setdefault("error", "incomplete_or_non_ok_analysis")
         result["failures"] = failures
@@ -513,8 +678,7 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
             measured=peak,
             passed=valid and peak is not None and peak <= targets.steady_memory_bytes,
         )
-    print(json.dumps(result, allow_nan=False))
-    return 0 if result["passed"] else 1
+    return _print_release(result)
 
 
 def _analysis_failures(

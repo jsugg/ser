@@ -1,0 +1,222 @@
+"""Release identity and verdict checks with real artifacts and simulated timings."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from perf import run
+from sklearn.neural_network import MLPClassifier
+from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
+from tests.suites.unit.analysis._stand_ins import write_model
+
+from ser._internal.models.artifact_safe import encode_model  # noqa: TID251
+from ser.api import AnalysisModelLoadError, LicenceRecord, TrainingAudioForm, UtteranceAnalyzer
+
+
+def safe_model(path: Path, *, source: str = "https://example.org") -> Path:
+    classifier = MLPClassifier(hidden_layer_sizes=(4,), solver="lbfgs", random_state=1)
+    samples = np.random.default_rng(1).normal(size=(18, 7))
+    classifier.fit(samples, ["happy", "sad"] * 9)
+    path.write_bytes(
+        encode_model(
+            classifier,
+            model_id="small-fast",
+            enabled_features=("contrast",),
+            training_audio=TrainingAudioForm(16_000, 1, True),
+            datasets=(LicenceRecord("example-corpus", "MIT", "open", source),),
+        )
+    )
+    return path
+
+
+def release_args(path: Path) -> list[str]:
+    return [
+        "--model-path",
+        str(path),
+        "--model-sha256",
+        hashlib.sha256(path.read_bytes()).hexdigest(),
+    ]
+
+
+def _unexpected_run(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+    pytest.fail("refused artifact reached measurement")
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        ("renamed", "legacy_model"),
+        ("digest", "model_digest_mismatch"),
+        ("legacy", "legacy_model"),
+        ("safe-stand-in", "stand_in_model"),
+    ],
+)
+def test_release_rejects_artifact_before_measurement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    error: str,
+) -> None:
+    if kind in ("renamed", "legacy"):
+        path = write_model(
+            tmp_path / "stand-in.pkl", feature_size=5, model_revision="perf-stand-in"
+        )
+        if kind == "renamed":
+            renamed = tmp_path / "release-candidate.ser"
+            renamed.write_bytes(path.read_bytes())
+            path = renamed
+    else:
+        path = safe_model(
+            tmp_path / "candidate.ser",
+            source="generated" if kind == "safe-stand-in" else "https://example.org",
+        )
+    opts = release_args(path)
+    if kind == "digest":
+        opts[-1] = "0" * 64
+    inspect_model = UtteranceAnalyzer.inspect_model
+
+    def inspect_without_opt_in(**kwargs: Any) -> Any:
+        assert kwargs["allow_legacy_baseline"] is False
+        return inspect_model(**kwargs)
+
+    monkeypatch.setattr(UtteranceAnalyzer, "inspect_model", inspect_without_opt_in)
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    assert run.main(["--release-check", "u8", "--allow-legacy", *opts]) == 1
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["error"] == error and not verdict["passed"] and verdict["runs"] == 0
+
+
+def test_release_requires_explicit_digest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    with pytest.raises(SystemExit) as exc:
+        run.main(["--release-check", "u8", "--model-path", "model.ser"])
+    assert exc.value.code == 2
+
+
+def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+    assert pin and cfg["threads"] == 2 and cfg["allow_legacy"] is False
+    return {
+        "cold_start_s": 1.0,
+        "first_status": "ok",
+        "peak_rss_bytes": 100,
+        "pinned_cpus": "4,5",
+        "host_load": {
+            "before": {"load_1m": 2.0, "busiest": ["private-process"]},
+            "after": {"load_1m": 1.0},
+        },
+        "other_busy_cores": 0.0,
+        "cells": [
+            {"duration_s": d, "times_s": [0.1] * cfg["repeats"], "statuses": {"ok": cfg["repeats"]}}
+            for d in cfg["durations_s"]
+        ],
+    }
+
+
+def test_release_safe_identity_and_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = safe_model(tmp_path / "candidate.ser")
+    opts = release_args(path)
+
+    def measured(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert cfg["model_sha256"] == opts[-1]
+        return measure(cfg, pin)
+
+    monkeypatch.setattr(run, "run_cell", measured)
+    assert run.main(["--release-check", "u8", *opts]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["model"]["model_id"] == "small-fast"
+    assert result["model"]["model_sha256"] == opts[-1]
+    assert result["model"]["artifact_format"] == "safe"
+    assert result["model"]["provenance"]["datasets"][0]["licence_class"] == "open"
+    assert result["analyser"]["record_version"] == "ser.utterance/v2"
+    assert result["clean_host"] is False and result["passed"] is True
+    assert result["measurements"][0]["cells"][0]["calls"] == 30
+    assert result["measurements"][0]["peak_rss_bytes"] == 100
+    assert "private-process" not in json.dumps(result)
+    schema = json.loads(Path(run.__file__).with_name("release.schema.json").read_text())
+    assert not unsupported_keywords(schema)
+    assert not validate(result, schema)
+
+
+def test_release_refuses_missing_provenance_field_before_printing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    opts = release_args(safe_model(tmp_path / "candidate.ser"))
+    monkeypatch.setattr(run, "run_cell", measure)
+    original = run._release_model
+
+    def incomplete(manifest: Any) -> dict[str, Any]:
+        model = original(manifest)
+        del model["provenance"]["payload_sha256"]
+        return model
+
+    monkeypatch.setattr(run, "_release_model", incomplete)
+    with pytest.raises(ValueError, match="payload_sha256"):
+        run.main(["--release-check", "u8", *opts])
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("check", ["u7", "u8"])
+def test_release_cannot_pass_with_a_missing_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    check: str,
+) -> None:
+    opts = release_args(safe_model(tmp_path / "candidate.ser"))
+    attempts = 0
+
+    def partial(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 3:
+            raise RuntimeError("lost cell")
+        return measure(cfg, pin)
+
+    monkeypatch.setattr(run, "run_cell", partial)
+    assert run.main(["--release-check", check, *opts]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["runs"] == 2 and result["requested_runs"] == 3
+    assert result["error"] == "measurement_failed" and not result["passed"]
+    assert result["failures"] == [{"run": 3, "phase": "measurement", "status": "error"}]
+
+
+@pytest.mark.parametrize(("elapsed", "status"), [(1.0, "error"), (5.0, "timeout")])
+def test_start_distinguishes_early_error_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    elapsed: float,
+    status: str,
+) -> None:
+    times = iter([0.0, elapsed])
+
+    def failed(cfg: dict[str, Any], threads: int) -> Any:
+        raise AnalysisModelLoadError("The analysis worker did not become ready.")
+
+    monkeypatch.setattr(run.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(run, "_load", failed)
+    assert run._load_attempt({"threads": 1}, "cold", 5.0) is None
+    assert json.loads(capsys.readouterr().out.removeprefix(run.MARKER))["status"] == status
+
+
+def test_release_private_metadata_is_not_printed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = safe_model(tmp_path / "candidate.ser", source=str(Path.home() / "private"))
+    monkeypatch.setattr(run, "run_cell", measure)
+    with pytest.raises(ValueError, match="private"):
+        run.main(["--release-check", "u8", *release_args(path)])
+    assert not capsys.readouterr().out

@@ -13,9 +13,9 @@ uv run --frozen --extra dev python -B -m perf.run --stand-in
 uv run --frozen --extra dev python -B -m perf.run --profile fast --model-path PATH [--allow-legacy]
 # CI budget check: load + one 2 s clip must finish in the limit; exit code 1 otherwise
 uv run --frozen --extra dev python -B -m perf.run --stand-in --budget 60
-# Release checks: omit --model-path to resolve the default fast model
-uv run --frozen --extra dev python -B -m perf.run --release-check u7
-uv run --frozen --extra dev python -B -m perf.run --release-check u8
+# Model path and SHA-256 come from the release record
+uv run --frozen --extra dev python -B -m perf.run --release-check u7 --model-path MODEL --model-sha256 DIGEST
+uv run --frozen --extra dev python -B -m perf.run --release-check u8 --model-path MODEL --model-sha256 DIGEST
 # Contention: choose two allowed logical CPUs on distinct physical cores
 taskset -c 2,3 uv run --frozen --extra dev python -B -m perf.run --stand-in --contention
 # print the Markdown table of an existing result
@@ -29,16 +29,25 @@ Use `--threads`, `--durations`, `--repeats` and `--runs` to shorten a trial; a r
 
 ### Release checks
 
-`--release-check` writes one JSON object to stdout and exits 1 on failure. Both checks use two
-pinned CPUs and require at least three runs with 30 timed calls per clip in each run.
+`--release-check` writes one JSON verdict conforming to `release.schema.json` and exits 1
+on failure. Both checks use two pinned CPUs and require at least three runs with 30 timed calls
+per clip in each run. The release target reads the expected SHA-256 from the release record
+and supplies it with `--model-sha256` and `--model-path`. The harness compares it with the digest
+computed by model inspection and verifies that digest again at each worker load. It refuses
+legacy pickles and artifacts marked as a baseline or stand-in in their identity or provenance.
+A person who deliberately supplies a different artifact and its matching digest can still
+measure that artifact. Consumers should compare the verdict's model digest to the release record.
+
 `--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 19 and 60 s.
-The JSON records both options and the clip encoding. U7 takes the maximum p95 real-time factor across the
-fixed 2, 5, 10 and 30 s clips, pooling repeats per length. This must be at most 0.5 and the
-slowest first result at most 20 s. U8 compares the largest whole-run sampled tree RSS in bytes
-against 1,000,000,000 bytes. Either check is invalid if a first or timed call is missing or returns a status other than `ok`.
-The JSON identifies the run, clip and status, including v2 records with `language_unproven` or
-`low_confidence`. An explicit `--model-path` exercises a candidate. `--stand-in` returns
-`passed: false` and `error: stand_in_model` without a measurement. The verdict includes the noise mark.
+U7 takes the maximum p95 real-time factor across the fixed 2, 5, 10 and 30 s clips, pooling
+repeats per length. It requires at most 0.5 and a slowest first result of at most 20 s.
+U8 compares the largest whole-run sampled tree RSS against 1,000,000,000 bytes.
+A missing result or a status other than `ok` invalidates either check. The JSON names the run,
+clip and status, including `language_unproven` and `low_confidence`.
+
+For release evidence require both `passed: true` and `clean_host: true`. The first field is the
+budget verdict. The second reports whether the host stayed within the noise thresholds.
+`--stand-in` returns `passed: false` and `error: stand_in_model` without a measurement.
 
 ### Contention
 

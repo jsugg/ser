@@ -17,6 +17,7 @@ from perf import load, report, run, system
 from perf.clips import SAMPLE_RATE_HZ, make_clip
 from perf.measure import ThreadedPeakSampler, measure_cell
 from perf.stats import agreement, assess_noise, check_budget, percentile, summarise
+from tests.suites.unit.perf.test_release import release_args, safe_model
 
 
 class FakeClock:
@@ -235,6 +236,7 @@ def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
         "cold_start_s": 2.0,
         "first_status": "ok",
         "peak_rss_bytes": 1_000_000_000,
+        "pinned_cpus": "2,3",
         "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
         "other_busy_cores": 0.25,
         "cells": [
@@ -248,6 +250,11 @@ def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@pytest.fixture
+def candidate_args(tmp_path: Path) -> list[str]:
+    return release_args(safe_model(tmp_path / "model.ser"))
+
+
 @pytest.mark.parametrize(("gate", "ratio", "rc"), [("u7", 0.4, 0), ("u7", 0.51, 1), ("u8", 0.4, 0)])
 def test_release_check_prints_one_json_verdict(
     monkeypatch: pytest.MonkeyPatch,
@@ -255,15 +262,16 @@ def test_release_check_prints_one_json_verdict(
     gate: str,
     ratio: float,
     rc: int,
+    candidate_args: list[str],
 ) -> None:
     def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
-        assert pin and cfg["threads"] == 2 and cfg["model_path"] is None
+        assert pin and cfg["threads"] == 2 and cfg["model_path"].endswith("model.ser")
         result = _release_run(cfg)
         result["cells"][2]["times_s"] = [10 * ratio] * cfg["repeats"]
         return result
 
     monkeypatch.setattr(run, "run_cell", measure)
-    assert run.main(["--release-check", gate]) == rc
+    assert run.main(["--release-check", gate, *candidate_args]) == rc
     result = json.loads(capsys.readouterr().out)
     assert result["check"] == gate and result["passed"] is (rc == 0)
     assert result["runs"] == 3
@@ -275,11 +283,22 @@ def test_release_check_prints_one_json_verdict(
 
 @pytest.mark.parametrize("option", ["--runs", "--repeats"])
 def test_release_refuses_too_few_samples(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    candidate_args: list[str],
 ) -> None:
     monkeypatch.setattr(run, "run_cell", lambda cfg, pin: _release_run(cfg))
     with pytest.raises(SystemExit) as exc:
-        run.main(["--release-check", "u7", option, "2"])
+        run.main(
+            [
+                "--release-check",
+                "u7",
+                option,
+                "29" if option == "--repeats" else "2",
+                *candidate_args,
+            ]
+        )
     assert exc.value.code == 2
     assert not capsys.readouterr().out
 
@@ -296,23 +315,23 @@ def test_release_fails_for_stand_in(
 
 
 def test_release_checks_first_call_limit(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], candidate_args: list[str]
 ) -> None:
     monkeypatch.setattr(
         run, "run_cell", lambda cfg, pin: _release_run(cfg) | {"cold_start_s": 20.01}
     )
-    assert run.main(["--release-check", "u7"]) == 1
+    assert run.main(["--release-check", "u7", *candidate_args]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["first_result_s"] == 20.01 and result["passed"] is False
 
 
 def test_release_rejects_non_ok_first_result(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], candidate_args: list[str]
 ) -> None:
     monkeypatch.setattr(
         run, "run_cell", lambda cfg, pin: _release_run(cfg) | {"first_status": "low_confidence"}
     )
-    assert run.main(["--release-check", "u8"]) == 1
+    assert run.main(["--release-check", "u8", *candidate_args]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["failures"][0] == {
         "run": 1,
@@ -324,7 +343,10 @@ def test_release_rejects_non_ok_first_result(
 
 @pytest.mark.parametrize("status", ["language_unproven", "low_confidence"])
 def test_release_identifies_non_ok_timed_call(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: str
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    candidate_args: list[str],
 ) -> None:
     def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
         result = _release_run(cfg)
@@ -332,7 +354,7 @@ def test_release_identifies_non_ok_timed_call(
         return result
 
     monkeypatch.setattr(run, "run_cell", measure)
-    assert run.main(["--release-check", "u8"]) == 1
+    assert run.main(["--release-check", "u8", *candidate_args]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["failures"][0] == {
         "run": 1,
@@ -403,7 +425,7 @@ def test_failed_cold_start_has_no_warm_start(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_worker_options_are_forwarded(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], candidate_args: list[str]
 ) -> None:
     monkeypatch.setattr(run.os, "nice", lambda _: 0)
 
@@ -413,7 +435,17 @@ def test_worker_options_are_forwarded(
 
     monkeypatch.setattr(run, "run_cell", measure)
     assert (
-        run.main(["--release-check", "u8", "--worker-nice", "5", "--worker-start-timeout", "300"])
+        run.main(
+            [
+                "--release-check",
+                "u8",
+                "--worker-nice",
+                "5",
+                "--worker-start-timeout",
+                "300",
+                *candidate_args,
+            ]
+        )
         == 0
     )
     result = json.loads(capsys.readouterr().out)

@@ -35,16 +35,16 @@ setup-runtime:
 	SER_SETUP_INCLUDE_DEV=false ./scripts/setup_compatible_env.sh
 
 fmt:
-	uv run --frozen --extra dev pyupgrade --py312-plus --exit-zero-even-if-changed $$(rg --files ser tests -g '*.py')
-	uv run --frozen --extra dev ruff check --fix --ignore TID251 ser tests
-	uv run --frozen --extra dev isort ser tests
-	uv run --frozen --extra dev black ser tests
+	uv run --frozen --extra dev pyupgrade --py312-plus --exit-zero-even-if-changed $$(rg --files ser tests perf -g '*.py')
+	uv run --frozen --extra dev ruff check --fix --ignore TID251 ser tests perf
+	uv run --frozen --extra dev isort ser tests perf
+	uv run --frozen --extra dev black ser tests perf
 
 lint:
-	uv run --frozen --extra dev ruff check --ignore TID251 ser tests
+	uv run --frozen --extra dev ruff check --ignore TID251 ser tests perf
 	bash ./scripts/run_import_lint.sh
-	uv run --frozen --extra dev black --check ser tests
-	uv run --frozen --extra dev isort --check-only ser tests
+	uv run --frozen --extra dev black --check ser tests perf
+	uv run --frozen --extra dev isort --check-only ser tests perf
 
 type:
 	uv run --frozen --extra dev mypy ser tests perf
