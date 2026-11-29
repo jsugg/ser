@@ -326,34 +326,41 @@ def test_the_policy_example_withholds_the_reading_language_first(converted: _Gui
     _shown(printed)
 
 
+def _summary(stderr: str) -> dict[str, object]:
+    """The batch summary: the last line on stderr. A library may print warnings before it."""
+    summary = json.loads(stderr.splitlines()[-1])
+    assert isinstance(summary, dict)
+    return summary
+
+
 def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> None:
     text = _GUIDE.read_text(encoding="utf-8")
     first = guide.outputs["batch-first"]
     resumed = guide.outputs["batch-resume"]
     assert first.stdout == "" and resumed.stdout == ""
-    assert json.loads(first.stderr) == {
+    assert _summary(first.stderr) == {
         "analyzed": 32,
         "read": 32,
         "skipped": 0,
         "statuses": {"ok": 32},
     }
-    assert json.loads(resumed.stderr) == {
+    assert _summary(resumed.stderr) == {
         "analyzed": 30,
         "read": 62,
         "skipped": 32,
         "statuses": {"ok": 60, "silent": 1, "unreadable": 1},
     }
     for printed in (first.stderr, resumed.stderr):
-        assert f"`{printed.strip()}`" in text
+        assert f"`{printed.splitlines()[-1]}`" in text
     if guide.reader == "convert":
         unhinted = guide.outputs["batch-no-hint"]
-        assert json.loads(unhinted.stderr) == {
+        assert _summary(unhinted.stderr) == {
             "analyzed": 2,
             "read": 2,
             "skipped": 0,
             "statuses": {"language_unproven": 2},
         }
-        _shown(unhinted.stderr)
+        _shown(unhinted.stderr.splitlines()[-1])
         for row in _rows(guide.work / "results" / "hinted.jsonl"):
             record = row["record"]
             assert (record["confidence_floor"], record["proven_language_set_id"]) == (
@@ -414,7 +421,7 @@ def test_an_interrupted_batch_resumes_to_a_complete_output(
 
     resumed = _run([*argv, "--summary"], tmp_path)
     assert resumed.returncode == 0, resumed.stderr
-    summary = json.loads(resumed.stderr)
+    summary = _summary(resumed.stderr)
     assert (summary["read"], summary["skipped"]) == (62, len(held))
     assert summary["analyzed"] == 62 - len(held)
     assert summary["statuses"] == {"ok": 60, "silent": 1, "unreadable": 1}

@@ -657,7 +657,8 @@ ser analyze --model model.ser --manifest first-32.jsonl --out results/readings.j
 ```
 
 With the policy-free stand-in model of this guide, this exits 0 and prints on stderr
-`{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`. A publisher model can give
+`{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`. The summary is the last line
+on stderr; a library may print its own warnings before it. A publisher model can give
 different statuses. If it declares a proven-language set, the command counts successfully scored rows
 as `language_unproven`.
 Then run the same command over the full list:
