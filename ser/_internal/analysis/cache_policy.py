@@ -435,6 +435,12 @@ def _rebind(policy: CompileCache, modules: tuple[str, ...] | None) -> None:
             setattr(candidate, attribute, caching.NullCache())
 
 
+def _plain_new(cls: Any, *args: Any, **kwargs: Any) -> Any:
+    # Deleting an assigned __new__ leaves a slot that passes the arguments on to
+    # object.__new__, which refuses them.
+    return object.__new__(cls)
+
+
 def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> Callable[[], None]:
     """Makes every numba cache created from now on follow ``policy``; returns the undo.
 
@@ -442,7 +448,7 @@ def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> 
     """
     from numba.core import caching
 
-    previous = caching.Cache.__dict__.get("__new__")
+    previous = caching.Cache.__dict__.get("__new__", _plain_new)
 
     def _cache_new(cls: Any, py_func: Any, *args: Any, **kwargs: Any) -> Any:
         if getattr(cls, "_set_up", None) is not None:
@@ -453,10 +459,7 @@ def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> 
     _rebind(policy, modules)
 
     def restore() -> None:
-        if previous is None:
-            del caching.Cache.__new__
-        else:
-            caching.Cache.__new__ = previous
+        caching.Cache.__new__ = previous
 
     return restore
 
