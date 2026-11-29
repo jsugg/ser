@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Generator
+from typing import Any, cast
 
 import pytest
 
@@ -19,7 +20,8 @@ def pytest_configure(config: pytest.Config) -> None:
     Set before collection, so code decorated at import uses it too. A test that needs
     another location sets ``NUMBA_CACHE_DIR`` for its own scope.
     """
-    cache = config._tmp_path_factory.mktemp("compile-cache", numbered=False)  # type: ignore[attr-defined]
+    factory: pytest.TempPathFactory = cast(Any, config)._tmp_path_factory
+    cache = factory.mktemp("compile-cache", numbered=False)
     cache.chmod(0o700)
     setattr(config, _EXPORTED_COMPILE_CACHE, os.environ.get("NUMBA_CACHE_DIR"))
     os.environ["NUMBA_CACHE_DIR"] = str(cache)
