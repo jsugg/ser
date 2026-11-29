@@ -31,6 +31,7 @@ from tests.suites.contract._release_gate import in_release_gate
 from tests.suites.unit.analysis._json_schema_subset import validate
 
 RECORD_ENV = "SER_RELEASE_RECORD"
+RECORD_DIR_ENV = "SER_RELEASE_RECORD_DIR"
 ARTEFACTS_ENV = "SER_RELEASE_ARTEFACTS"
 RECORD_SCHEMA = Path(__file__).with_name("release_record.schema.json")
 ROOT = Path(__file__).resolve().parents[3]
@@ -59,8 +60,9 @@ def release_record() -> ReleaseRecord:
     given = os.environ.get(RECORD_ENV, "")
     if not given:
         _fail("no release record: run make test-release-gate RELEASE_RECORD=<record.json>")
+    path = Path(os.environ.get(RECORD_DIR_ENV, "")) / given
     try:
-        record = json.loads(Path(given).read_text(encoding="utf-8"))
+        record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         _fail(f"the release record {given} cannot be read: {error}")
     errors = validate(record, json.loads(RECORD_SCHEMA.read_text(encoding="utf-8")))

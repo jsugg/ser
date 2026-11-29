@@ -641,6 +641,21 @@ def test_the_release_target_checks_its_own_tree(tmp_path: Path, variable: str) -
     assert "uncommitted changes" in output, output[-3000:]
 
 
+@_needs_make
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute-with-space", "relative"])
+def test_the_release_target_reads_the_record_at_the_supplied_path(
+    tmp_path: Path, relative: bool
+) -> None:
+    project, record = _release_project(tmp_path)
+    if relative:
+        given = Path("..") / record.name
+    else:
+        given = record.rename(record.with_name("my record.json"))
+    result = _make(project, "test-release-gate", f"RELEASE_RECORD={given}")
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    assert "release gate: passed" in result.stdout
+
+
 def _patch(*changes: tuple[list[str], object]) -> dict[str, str]:
     return {"STAND_IN_PATCH": json.dumps([list(change) for change in changes])}
 

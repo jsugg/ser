@@ -74,9 +74,10 @@ override RELEASE_GATE_ROOT := $(abspath .)
 override RELEASE_GATE_ARTEFACTS := $(RELEASE_GATE_ROOT)/reports/release-gate
 test-release-gate: override SHELL := /bin/sh
 test-release-gate: override .SHELLFLAGS := -c
+test-release-gate: override export SER_RELEASE_RECORD = $(RELEASE_RECORD)
 test-release-gate:
 	@root='$(RELEASE_GATE_ROOT)'; suite="$$root/tests/suites/contract"; \
-	artefacts='$(RELEASE_GATE_ARTEFACTS)'; record='$(if $(RELEASE_RECORD),$(abspath $(RELEASE_RECORD)))'; \
+	artefacts='$(RELEASE_GATE_ARTEFACTS)'; invocation_dir=$$(pwd); \
 	clean=$$(env | sed -n \
 		-e 's/^\(PYTEST_[A-Za-z0-9_]*\)=.*/-u \1/p' \
 		-e 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/-u \1/p' \
@@ -87,7 +88,8 @@ test-release-gate:
 	nonce=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); \
 	cd "$$root" || exit 1; \
 	env $$clean SER_RELEASE_GATE_RESULT="$$result" SER_RELEASE_GATE_NONCE="$$nonce" \
-		SER_RELEASE_RECORD="$$record" SER_RELEASE_ARTEFACTS="$$artefacts" \
+		SER_RELEASE_RECORD="$$SER_RELEASE_RECORD" SER_RELEASE_RECORD_DIR="$$invocation_dir" \
+		SER_RELEASE_ARTEFACTS="$$artefacts" \
 		uv run --frozen --extra dev python -m pytest -c "$$root/pyproject.toml" \
 		--rootdir="$$root" -p no:cacheprovider -p tests.suites.contract._release_gate \
 		-q -s "$$suite"; \
