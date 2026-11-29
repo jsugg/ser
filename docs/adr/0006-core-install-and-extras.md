@@ -45,6 +45,8 @@ features that change with the NumPy version is fixed; the allowance is removed i
 change that fixes it, which also regenerates the expectation. The clip is stored
 rather than generated because generated audio is not guaranteed to be bit-identical
 across NumPy versions and CPUs. `scripts/workflows/generate_core_install_reference.py`
-regenerates the clip, the model and the expected scores, which carry the digests of
-the other two, in the locked environment; rerun it when the feature code or
-`uv.lock` changes on purpose.
+regenerates the clip, the model and the expected scores in the locked environment,
+with one thread per native thread pool so that the result does not depend on the
+machine, and writes their digests into the check, which refuses any file that does
+not match; rerun it when the feature code or `uv.lock` changes on purpose. The job
+summary states whether the comparison passed.
