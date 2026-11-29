@@ -60,6 +60,10 @@ after its first published distribution.
 
 ### Changed
 
+- The analysis worker now runs at nice 5 by default (`AnalysisConfig.worker_nice`), not 19.
+  At the lowest priority a worker sharing one core with a single busy process could not start
+  within the 60 s limit; at 5 it starts and answers, and the other process keeps most of the
+  core. Pass `worker_nice=19` to keep the old behaviour. The start limit stays 60 s.
 - Fast training writes `ser_model.ser` with verified provenance. Fast prediction
   and the release quality gate score it with the canonical analysis backend.
   A model named by `SER_MODEL_FILE_NAME` is used or refused with its file name,

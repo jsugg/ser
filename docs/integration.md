@@ -619,7 +619,7 @@ Why:
 ## Running beside a busy application
 
 Leave the worker's priority and thread cap at their defaults unless you have measured otherwise. Where
-supported, workers use nice 19 by default and cap their native pools at two threads; this lowers CPU
+supported, workers use nice 5 by default and cap their native pools at two threads; this lowers CPU
 scheduling priority, not a strict execution order or latency guarantee. A nice value can only be
 raised, so the worker runs at the larger of `worker_nice` and your process's nice value. The worker sees
 no GPU (D3, D13, D15). To give it less, pass `AnalysisConfig(max_threads=1)`. Under contention, an
