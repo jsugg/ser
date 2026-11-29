@@ -8,6 +8,7 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.models.artifact_loading import ModelFeatureMismatchError
 from ser._internal.pool import mean_std_pool, temporal_pooling_windows
 from ser._internal.repr import EncodedSequence, PoolingWindow
 from ser._internal.runtime.postprocessing import (
@@ -67,8 +68,10 @@ def run_medium_inference_once(
 
     expected_size = loaded_model.expected_feature_size
     if expected_size is not None and int(feature_matrix.shape[1]) != expected_size:
-        raise ValueError(
-            "Feature vector size mismatch for medium-profile model. "
+        source = getattr(loaded_model, "source_name", None)
+        raise ModelFeatureMismatchError(
+            (f"{source}: " if source else "")
+            + "Feature vector size mismatch for medium-profile model. "
             f"Expected {expected_size}, got {int(feature_matrix.shape[1])}."
         )
 

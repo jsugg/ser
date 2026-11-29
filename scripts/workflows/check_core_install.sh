@@ -7,9 +7,10 @@ set -euo pipefail
 
 # Written by generate_core_install_reference.py together with the files it names.
 reference_sha256=(
-  clip.npy=75f00efbd134089e6a47c1622e372260abb6a5b9d78648a60d78c0f306256fdc
-  model.ser=60498d03385a97e0b94ad40a634458d9129346891c95e84321f9653aa2a3658a
-  expected.json=7bc1344eca903d3ac6f6ac6b3cb7b0e725191adb491d2f8393e35950f359e22e
+  clip_8k.npy=75f00efbd134089e6a47c1622e372260abb6a5b9d78648a60d78c0f306256fdc
+  clip_16k.npy=096ba2450c4a1b41ab098ee44540657c3847873a416a64b9d2a8c3394ae30b3b
+  model.ser=78f9e39a9bb356c5a0a6be1c8d3f03429e355a4172c97a0a475c5d2d37546a4d
+  expected.json=e57137b85493bbf8842bbe9c796d6141ad331d21d17b940113d0f80752145ef4
 )
 
 mode=check
@@ -53,10 +54,17 @@ import hashlib
 import importlib.metadata as md
 import json
 import os
+import platform
 import sys
 from pathlib import Path
 
-TOLERANCE = 1e-6
+PLATFORM = (platform.system(), platform.machine())
+# Linux x86_64 generated the reference. Elsewhere the resampler rounds differently and,
+# on this stand-in model, moved the resampled clip's scores by 9.4e-3 on an Intel Mac.
+EXACT_PLATFORM = ("Linux", "x86_64")
+TOLERANCE = 1e-9
+RESAMPLED_BOUND = 0.1
+REGENERATE = "regenerate the reference with scripts/workflows/generate_core_install_reference.py."
 reference = Path(sys.argv[1])
 
 
@@ -73,41 +81,78 @@ for name, digest in (entry.split("=", 1) for entry in sys.argv[2:]):
     if hashlib.sha256((reference / name).read_bytes()).hexdigest() != digest:
         finish(
             False,
-            f"Refused: {name} does not match its digest in check_core_install.sh;"
-            " regenerate the reference with scripts/workflows/generate_core_install_reference.py.",
+            f"Refused: {name} does not match its digest in check_core_install.sh; {REGENERATE}",
         )
 
 import numpy as np
 
+from ser._internal.models.artifact_safe import verify_artifact
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 
+version = verify_artifact((reference / "model.ser").read_bytes()).manifest["features"]["version"]
+if version != CURRENT_FEATURE_VERSION:
+    finish(
+        False,
+        f"Refused: model.ser uses handcrafted feature version {version}, whose scores depend on"
+        f" the machine; the reference needs version {CURRENT_FEATURE_VERSION}; {REGENERATE}",
+    )
+
 expected = json.loads((reference / "expected.json").read_text(encoding="utf-8"))
-clip = np.load(reference / "clip.npy", allow_pickle=False).astype(np.float32) / 32768
+print(
+    f"numpy {md.version('numpy')} on {' '.join(PLATFORM)}; reference from {expected['source']}"
+)
+results: list[tuple[bool, bool, str]] = []
 config = AnalysisConfig(isolation="inline", timeout_floor_s=120)
 with UtteranceAnalyzer.load(
     profile="fast", model_path=reference / "model.ser", config=config
 ) as analyzer:
-    record = analyzer.analyze(clip, sample_rate_hz=expected["sample_rate_hz"])
+    for name, want in expected["clips"].items():
+        rate = want["sample_rate_hz"]
+        clip = np.load(reference / name, allow_pickle=False).astype(np.float32) / 32768
+        record = analyzer.analyze(clip, sample_rate_hz=rate)
+        exact = rate == CANONICAL_SAMPLE_RATE or PLATFORM == EXACT_PLATFORM
+        limit = TOLERANCE if exact else RESAMPLED_BOUND
+        print(f"{name} ({rate} Hz):")
+        print(f"  status {record['status']} (expected {want['status']})")
+        print(f"  top label {record['top_label']} (expected {want['top_label']})")
+        scores = record["labels"] or {}
+        largest = float("inf") if scores.keys() != want["labels"].keys() else 0.0
+        for label, value in want["labels"].items():
+            got = scores.get(label)
+            print(f"    {label}: {got} (expected {value})")
+            if got is not None and largest != float("inf"):
+                largest = max(largest, abs(got - value))
+        allowed = "tolerance" if exact else "bound for resampled input off Linux x86_64"
+        print(f"  largest per-label difference {largest:.3e} ({allowed} {limit:g})")
+        same = (record["status"], record["top_label"]) == (want["status"], want["top_label"])
+        results.append(
+            (
+                same and largest <= limit,
+                exact,
+                f"{name}: largest per-label difference {largest:.3e} ({allowed} {limit:g}),"
+                f" status {record['status']} (expected {want['status']}),"
+                f" top label {record['top_label']} (expected {want['top_label']})",
+            )
+        )
 
-print(f"numpy {md.version('numpy')}; reference from {expected['source']}")
-print(f"status {record['status']} (expected {expected['status']})")
-print(f"top label {record['top_label']} (expected {expected['top_label']})")
-scores = record["labels"] or {}
-largest = float("inf") if scores.keys() != expected["labels"].keys() else 0.0
-for label, want in expected["labels"].items():
-    got = scores.get(label)
-    print(f"  {label}: {got} (expected {want})")
-    if got is not None and largest != float("inf"):
-        largest = max(largest, abs(got - want))
-print(f"largest per-label difference {largest:.3e} (tolerance {TOLERANCE:.0e})")
-same = (record["status"], record["top_label"]) == (expected["status"], expected["top_label"])
-finish(
-    same and largest <= TOLERANCE,
-    f"Scores {'match' if same and largest <= TOLERANCE else 'differ from'} the locked"
-    f" environment: largest per-label difference {largest:.3e} (tolerance {TOLERANCE:.0e}),"
-    f" status {record['status']} (expected {expected['status']}),"
-    f" top label {record['top_label']} (expected {expected['top_label']}).",
-)
+details = "; ".join(summary for _, _, summary in results)
+if all(passed for passed, _, _ in results):
+    finish(True, f"Scores match the locked environment: {details}.")
+elif any(not passed and exact for passed, exact, _ in results):
+    finish(
+        False,
+        f"Scores differ from the locked environment: {details}."
+        f" If the change is intended, {REGENERATE}",
+    )
+else:
+    finish(
+        False,
+        f"Scores of resampled input differ from the locked environment by more than"
+        f" resampling rounding on {' '.join(PLATFORM)} explains: {details}. The reference"
+        " is still valid; compare the resampled audio with Linux x86_64 (docs/adr/0006).",
+    )
 PY
   "$venv_python" -I reference.py "$repo_root/scripts/workflows/core_install_reference" \
     "${reference_sha256[@]}"

@@ -63,12 +63,15 @@ def resolve_model_for_loading_from_public_boundary(
     logger: logging.Logger,
     require_legacy_opt_in: bool = False,
     named_model_file: bool = False,
+    expected_sha256: str | None = None,
 ) -> ResolveModelFn:
     """Builds the public-boundary model resolver from injected collaborators.
 
     With ``require_legacy_opt_in`` (fast-profile loads), a pickle loads only when
     ``settings.models.allow_legacy_baseline`` is set, with one deprecation notice.
-    With ``named_model_file`` the configured model file is the only candidate.
+    With ``named_model_file`` the configured model file is the only candidate;
+    ``expected_sha256`` refuses its bytes, before they are deserialized, unless they
+    have that digest.
     """
 
     warned = False
@@ -91,7 +94,7 @@ def resolve_model_for_loading_from_public_boundary(
             folder=settings.models.folder,
             secure_model_file=settings.models.secure_model_file,
             model_file=settings.models.model_file,
-            candidate_factory=ModelCandidate,
+            candidate_factory=partial(ModelCandidate, sha256=expected_sha256),
             load_secure_model_for_settings=load_secure_model_for_settings_fn,
             load_pickle_model=load_trusted_pickle,
             logger=logger,
