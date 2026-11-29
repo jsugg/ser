@@ -120,6 +120,58 @@ def test_a_library_another_thread_is_importing_is_returned_only_once_it_is_initi
     assert result == {"waited": True, "initializing": False, "resample": True}
 
 
+_REENTRY = r"""
+import importlib, importlib.abc, importlib.machinery, json, sys
+
+from ser._internal.utils import numerical
+
+out = {}
+
+
+class Reentering(importlib.abc.Loader):
+    def __init__(self, loader):
+        self.loader = loader
+
+    def create_module(self, spec):
+        return self.loader.create_module(spec)
+
+    def exec_module(self, module):
+        try:
+            got = numerical.import_numerical("librosa")
+            out["reentry"] = ["returned", hasattr(got, "resample")]
+        except ImportError as error:
+            out["reentry"] = ["refused", str(error)]
+        self.loader.exec_module(module)
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name != "librosa":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        spec.loader = Reentering(spec.loader)
+        return spec
+
+
+sys.meta_path.insert(0, Finder())
+importlib.import_module("librosa")
+after = numerical.import_numerical("librosa")
+out["after"] = [bool(getattr(after.__spec__, "_initializing", False)), hasattr(after, "resample")]
+print(json.dumps(out))
+"""
+
+
+@_FRESH
+def test_a_library_this_thread_is_still_importing_is_refused_not_handed_out(
+    tmp_path: Path,
+) -> None:
+    result = _run(tmp_path, _REENTRY)
+
+    assert result["reentry"][0] == "refused", result
+    assert "still being imported" in result["reentry"][1]
+    assert result["after"] == [False, True]
+
+
 # Ruling: functions the host compiles ------------------------------------------------
 
 _HOST = r"""
@@ -226,6 +278,10 @@ if case == "missing-dispatcher":
     from numba.core import dispatcher
 
     del dispatcher.Dispatcher
+if case == "missing-ufunc-dispatcher":
+    from numba.np.ufunc import ufuncbuilder
+
+    del ufuncbuilder.UFuncDispatcher
 if case in ("missing-class-eager", "missing-name-before-numba"):
     os.environ["EAGER_IMPORT"] = "1"
     try:
@@ -283,7 +339,9 @@ def _numba_version() -> str:
 
 
 @_FRESH
-@pytest.mark.parametrize("case", ["missing-class", "missing-dispatcher"])
+@pytest.mark.parametrize(
+    "case", ["missing-class", "missing-dispatcher", "missing-ufunc-dispatcher"]
+)
 def test_an_unknown_compiler_interface_refuses_the_load_and_changes_nothing(
     tmp_path: Path, case: str
 ) -> None:

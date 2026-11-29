@@ -257,7 +257,8 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   (`_load_index`, `_load_data`, `_save_index`, `_save_data`, `_data_name`, `_data_path`,
   `_open_for_write`), `UserProvidedCacheLocator` (`from_function`, `get_cache_path`,
   `get_source_stamp`, `get_suitable_cache_subpath`) and `_cache_log`; in `numba.core.dispatcher`,
-  `Dispatcher.enable_caching`. They are checked before any process state changes. If one is
+  `Dispatcher.enable_caching`; in `numba.np.ufunc.ufuncbuilder`, `UFuncDispatcher.enable_caching`.
+  They are checked before any process state changes. If one is
   missing nothing is changed, and the load raises `AnalysisModelLoadError` naming the installed
   numba version and saying this SER version cannot guarantee its compiled-code rule with it; an
   import that would compile at once (`EAGER_IMPORT`) raises `ImportError` with the same text, since

@@ -24,6 +24,7 @@ from typing import Any
 
 __all__ = [
     "INTERFACE",
+    "INTERFACE_MODULES",
     "LOCK",
     "PACKAGES",
     "TESTED_NUMBA",
@@ -64,7 +65,10 @@ INTERFACE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
     ("numba.core.caching", "_cache_log", ()),
     ("numba.core.dispatcher", "Dispatcher", ("enable_caching",)),
+    ("numba.np.ufunc.ufuncbuilder", "UFuncDispatcher", ("enable_caching",)),
 )
+# The modules of INTERFACE that importing numba's caching module does not promise to load.
+INTERFACE_MODULES: tuple[str, ...] = ("numba.core.dispatcher", "numba.np.ufunc.ufuncbuilder")
 TESTED_NUMBA = ("0.63.1",)
 
 LOCK = threading.RLock()
@@ -209,29 +213,46 @@ class _AfterCaching(importlib.abc.MetaPathFinder):
         return spec
 
 
+def _initialised(name: str, module: ModuleType) -> ModuleType:
+    """Refuses a module whose import this very thread has not finished.
+
+    Another thread's import is waited for by the import lock. That lock is re-entrant, so
+    a call made from inside the module's own import gets the module before it has run.
+    """
+    if getattr(getattr(module, "__spec__", None), "_initializing", False):
+        raise ImportError(
+            f"{name} is still being imported by this thread; SER cannot use it before its"
+            " import has finished.",
+            name=name,
+        )
+    return module
+
+
 def import_numerical(name: str) -> ModuleType:
     """Imports ``name`` so that nothing it compiles reads numba's cache outside the policy.
 
-    The standard import machinery does the waiting when another thread is importing it.
+    The standard import machinery does the waiting when another thread is importing it;
+    a module this thread is still importing is refused.
     """
     caching = sys.modules.get("numba.core.caching")
     if caching is None and os.environ.get("EAGER_IMPORT"):
         # An eager import compiles at once: numba is imported and checked first, so an
         # unknown interface refuses the import before anything compiles.
         caching = importlib.import_module("numba.core.caching")
-        importlib.import_module("numba.core.dispatcher")
+        for module_name in INTERFACE_MODULES:
+            importlib.import_module(module_name)
     if caching is not None:
         problem = _prepare(caching)
         if problem is not None and os.environ.get("EAGER_IMPORT"):
             raise ImportError(problem)
-        return importlib.import_module(name)
+        return _initialised(name, importlib.import_module(name))
     # Otherwise nothing should compile while the package is imported; should numba be
     # imported meanwhile after all, its caching module is prepared as soon as it has run.
     finder = _AfterCaching()
     with LOCK:
         sys.meta_path.insert(0, finder)
     try:
-        return importlib.import_module(name)
+        return _initialised(name, importlib.import_module(name))
     finally:
         with LOCK:
             sys.meta_path.remove(finder)

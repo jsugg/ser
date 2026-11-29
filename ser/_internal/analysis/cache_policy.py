@@ -477,7 +477,7 @@ def compile_cache(environ: MutableMapping[str, str]) -> CompileCache:
     from ser._internal.config.schema import _platform_cache_base_dir
 
     import_module("numba.core.caching")
-    problem = numerical.interface_problem(modules=("numba.core.dispatcher",))
+    problem = numerical.interface_problem(modules=numerical.INTERFACE_MODULES)
     if problem is not None:
         raise UnsupportedCompiler(problem)
 
@@ -544,7 +544,7 @@ def install(policy: CompileCache) -> Callable[[], None]:
     """
     from numba.core import caching
 
-    problem = numerical.interface_problem(modules=("numba.core.dispatcher",))
+    problem = numerical.interface_problem(modules=numerical.INTERFACE_MODULES)
     if problem is not None:
         raise UnsupportedCompiler(problem)
     undo_constructor = numerical.ensure_constructor(caching)
