@@ -180,13 +180,27 @@ def extract_feature_from_signal(
                 feature_parts.append(np.asarray(spectral_contrast, dtype=np.float64))
 
             if active_feature_flags.tonnetz:
-                # Keep both harmonic separation and the CQT at double precision in v2.
                 tonnetz_audio = prepared_audio if legacy else prepared_audio.astype(np.float64)
                 harmonic = librosa.effects.harmonic(tonnetz_audio)
-                tonnetz: NDArray[np.float64] = np.mean(
-                    librosa.feature.tonnetz(y=harmonic, sr=sample_rate),
-                    axis=1,
-                )
+                if legacy:
+                    tonnetz_frames = librosa.feature.tonnetz(y=harmonic, sr=sample_rate)
+                else:
+                    # SoXR HQ can filter in single precision even with float64 input.
+                    # Use VHQ and keep chroma_cqt's seven octaves and tuning estimate.
+                    bins_per_octave = 36
+                    cqt = librosa.cqt(
+                        harmonic,
+                        sr=sample_rate,
+                        n_bins=7 * bins_per_octave,
+                        bins_per_octave=bins_per_octave,
+                        tuning=None,
+                        res_type="soxr_vhq",
+                    )
+                    chroma_cqt = librosa.feature.chroma_cqt(
+                        C=np.abs(cqt), sr=sample_rate, bins_per_octave=bins_per_octave
+                    )
+                    tonnetz_frames = librosa.feature.tonnetz(chroma=chroma_cqt)
+                tonnetz: NDArray[np.float64] = np.mean(tonnetz_frames, axis=1)
                 feature_parts.append(np.asarray(tonnetz, dtype=np.float64))
     except Exception:
         logger.debug("Feature extraction failed.")

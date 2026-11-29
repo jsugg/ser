@@ -14,7 +14,8 @@ New training writes a version 2 safe model. Spectral contrast uses the STFT
 magnitude. Mel and chroma use fixed-order filter-bank reductions. MFCC uses
 the same mel spectrogram and performs decibel conversion and the DCT in
 float64. Tonnetz uses float64 for harmonic separation and the constant-Q
-transform. These steps avoid amplifying float32 rounding differences in the
+transform and selects SoXR VHQ for double-precision resampling between
+octaves. These steps avoid amplifying float32 rounding differences in the
 math library. Extraction leaves the BLAS thread pool alone.
 
 On a given platform, version 2 vectors agree within 1e-9 across the tested

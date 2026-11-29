@@ -211,6 +211,18 @@ def test_v2_mfcc_and_harmonic_use_float64(monkeypatch: pytest.MonkeyPatch) -> No
     dsp.extract_feature_from_signal(_versioned_test_signal(0), 16000, feature_version=2)
 
 
+def test_v2_tonnetz_uses_double_precision_resampling() -> None:
+    audio = _versioned_test_signal(0)
+    harmonic = dsp.librosa.effects.harmonic(audio.astype(np.float64))
+    cqt = dsp.librosa.cqt(
+        harmonic, sr=16000, n_bins=252, bins_per_octave=36, tuning=None, res_type="soxr_vhq"
+    )
+    chroma = dsp.librosa.feature.chroma_cqt(C=np.abs(cqt), sr=16000)
+    expected = dsp.librosa.feature.tonnetz(chroma=chroma).mean(axis=1)
+    actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
+    np.testing.assert_allclose(actual[187:], expected, atol=1e-9, rtol=0)
+
+
 def test_v2_contrast_uses_magnitude() -> None:
     audio = _versioned_test_signal(0)
     magnitude = np.abs(dsp.librosa.stft(audio, n_fft=2048))
