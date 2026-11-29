@@ -9,6 +9,7 @@ compiles the analyser's feature code.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -55,6 +56,31 @@ def _private(path: Path, mode: int = 0o700) -> Path:
     return path
 
 
+def _faked_ancestors(base: Path, owners: dict[Path, int] | None = None) -> Any:
+    """``os.lstat`` for the placement checks: every directory above ``base`` appears as a
+    root-owned 0755 directory, and each path in ``owners`` with that owner, so no test
+    depends on who owns the directories of the machine it runs on."""
+    real = os.lstat
+    above = str(base)
+    faked = {str(path): uid for path, uid in (owners or {}).items()}
+
+    def lstat(path: Any) -> os.stat_result:
+        name = os.path.abspath(os.fspath(path))
+        if name in faked:
+            info = tuple(real(name))
+            return os.stat_result(info[:4] + (faked[name],) + info[5:10])
+        if name != above and (name == os.sep or above.startswith(name.rstrip(os.sep) + os.sep)):
+            return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 0, 0, 0, 0))
+        return real(path)
+
+    return lstat
+
+
+@pytest.fixture(autouse=True)
+def _own_hierarchy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache_policy, "_lstat", _faked_ancestors(tmp_path))
+
+
 def _choose(
     tmp_path: Path, caller: Path | None, *, uid: int | None = None
 ) -> cache_policy.Placement:
@@ -68,11 +94,42 @@ def _default(tmp_path: Path) -> str:
     return str(tmp_path / "user-cache" / cache_policy.NAMESPACE)
 
 
-def _snapshot(root: Path) -> list[tuple[str, int, int, int]]:
+def _content(path: Path, info: os.stat_result) -> str:
+    if stat.S_ISLNK(info.st_mode):
+        return os.readlink(path)
+    if stat.S_ISREG(info.st_mode):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    return ""
+
+
+def _snapshot(root: Path) -> list[tuple[str, int, int, int, str]]:
+    """Name, mode, size, modification time and content digest of everything below ``root``."""
     return [
-        (name, (info := (root / name).lstat()).st_mode, info.st_size, info.st_mtime_ns)
+        (
+            name,
+            (info := (root / name).lstat()).st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            _content(root / name, info),
+        )
         for name in tree(root)
     ]
+
+
+def _entries(root: Path) -> dict[int, tuple[int, int, int, int, str]]:
+    """Every file or link below ``root`` by inode, whatever its name now."""
+    found = {}
+    for name in tree(root):
+        info = (root / name).lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            found[info.st_ino] = (
+                info.st_mode,
+                info.st_nlink,
+                info.st_size,
+                info.st_mtime_ns,
+                _content(root / name, info),
+            )
+    return found
 
 
 # Placement ------------------------------------------------------------------------
@@ -142,14 +199,48 @@ def test_locations_owned_by_another_user_are_refused(tmp_path: Path) -> None:
 
 @_POSIX
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes anywhere")
-@pytest.mark.skipif(not Path("/usr").is_dir(), reason="needs a directory owned by root")
 def test_a_root_owned_location_that_cannot_hold_the_namespace_falls_back_silently(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    placement = _choose(tmp_path, Path("/usr"))
+    system = _private(tmp_path / "system", 0o555)
+    monkeypatch.setattr(cache_policy, "_lstat", _faked_ancestors(tmp_path, {system: 0}))
+
+    placement = _choose(tmp_path, system)
 
     assert placement.root == _default(tmp_path)
     assert placement.warnings == ()
+
+
+@_POSIX
+def test_a_root_owned_ancestor_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    system = _private(tmp_path / "system", 0o755)
+    caller = _private(system / "caller")
+    monkeypatch.setattr(cache_policy, "_lstat", _faked_ancestors(tmp_path, {system: 0}))
+
+    placement = _choose(tmp_path, caller)
+
+    assert placement.root == str(caller / cache_policy.NAMESPACE)
+    assert placement.warnings == ()
+
+
+@_POSIX
+@pytest.mark.parametrize("kind", ["overflow-uid", "other-account"])
+def test_an_ancestor_owned_by_any_other_account_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # 65534 is how a user namespace shows the real root's files.
+    owner = 65534 if kind == "overflow-uid" and os.getuid() != 65534 else os.getuid() + 1
+    system = _private(tmp_path / "system", 0o755)
+    caller = _private(system / "caller")
+    monkeypatch.setattr(cache_policy, "_lstat", _faked_ancestors(tmp_path, {system: owner}))
+
+    placement = _choose(tmp_path, caller)
+
+    assert placement.root == _default(tmp_path)
+    assert len(placement.warnings) == 1
+    assert "can be changed by another user" in placement.warnings[0]
+    assert str(system) in placement.warnings[0]
+    assert tree(caller) == []
 
 
 @_POSIX
@@ -338,15 +429,29 @@ def test_a_file_that_fails_the_check_is_not_read_and_said_once(
 ) -> None:
     cache, entry = _trusted_tree(tmp_path)
     spoil(entry)
+    root = tmp_path / "root"
+    before = _entries(root)
+    parent = entry.parent.lstat()
+    in_directory = stat.S_ISLNK(parent.st_mode) or bool(parent.st_mode & 0o077)
 
-    for _ in range(2):
-        with pytest.raises(OSError) as raised:
+    with pytest.raises(OSError) as raised:
+        cache.read(str(entry))
+    assert not isinstance(raised.value, FileNotFoundError)
+    # A rejected file is set aside under a name numba never reads; one in a rejected
+    # directory stays where it is. Neither is changed.
+    if in_directory:
+        with pytest.raises(OSError) as again:
             cache.read(str(entry))
-        assert not isinstance(raised.value, FileNotFoundError)
-
+        assert not isinstance(again.value, FileNotFoundError)
+        assert entry.name in os.listdir(entry.parent)
+    else:
+        with pytest.raises(FileNotFoundError):
+            cache.read(str(entry))
+        assert [n for n in os.listdir(entry.parent) if n.startswith(f"{entry.name}.rejected.")]
+    assert _entries(root) == before
     assert len(cache.notices()) == 1
     assert reason in cache.notices()[0]
-    assert str(tmp_path / "root") in cache.notices()[0]
+    assert str(root) in cache.notices()[0]
 
 
 @_POSIX
@@ -388,6 +493,21 @@ from types import SimpleNamespace
 mode, root_hint, source = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, source)
 notices = []
+above = os.environ["SER_TEST_ABOVE"]
+if above:
+    import stat
+
+    from ser._internal.analysis import cache_policy as _policy
+
+    _real = os.lstat
+
+    def _above(path):
+        name = os.path.abspath(os.fspath(path))
+        if name != above and (name == os.sep or above.startswith(name.rstrip(os.sep) + os.sep)):
+            return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 0, 0, 0, 0))
+        return _real(path)
+
+    _policy._lstat = _above
 
 
 class _Keep(logging.Handler):
@@ -468,6 +588,8 @@ class _Compile:
             "SER_PROBE_LOG": str(self.log),
             "NUMBA_CACHE_LOCATOR_CLASSES": "InTreeCacheLocator",
             "NUMBA_CACHE_DIR": str(self.dirs["caller"]),
+            # Directories above the case's own are not the test's to judge.
+            "SER_TEST_ABOVE": str(tmp_path),
         }
 
     @property
@@ -590,18 +712,21 @@ def test_a_cache_others_could_write_is_not_read_and_the_code_compiles_in_memory(
 @_FRESH[0]
 @_FRESH[1]
 @pytest.mark.parametrize("spoil", ["shared-files", "linked-file", "hard-linked-file"])
-def test_entries_that_fail_the_file_check_are_ignored_and_compiled_again(
+def test_rejected_entries_are_set_aside_unchanged_and_the_code_compiled_again(
     tmp_path: Path, mode: str, spoil: str
 ) -> None:
+    # A rejected file keeps its inode, bytes, mode and time under a name numba never
+    # reads; its own name gets a new private entry, so making the old file private
+    # later cannot make another user's bytes trusted.
     case = _Compile(tmp_path)
     case.prepare(mode)
     entries = [case.namespace / name for name in tree(case.namespace)]
     files = [path for path in entries if path.is_file()]
+    keep = _private(tmp_path / "keep")
     if spoil == "shared-files":
         for path in files:
             path.chmod(0o666)
     else:
-        keep = _private(tmp_path / "keep")
         for path in files:
             copy = keep / path.name
             copy.write_bytes(path.read_bytes())
@@ -611,14 +736,48 @@ def test_entries_that_fail_the_file_check_are_ignored_and_compiled_again(
                 path.symlink_to(copy)
             else:
                 os.link(copy, path)
+    rejected, kept = _entries(case.namespace), _snapshot(keep)
 
     spoiled = case.run(mode, allow=[case.namespace])
+    after_spoiled = _entries(case.namespace)
     again = case.run(mode, allow=[case.namespace])
 
     assert (spoiled["value"], spoiled["hits"]) == (2, 0)
     assert len(spoiled["notices"]) == 1
     assert str(case.namespace) in spoiled["notices"][0]
     assert (again["hits"], again["notices"]) == (1, [])
+    for entries_now in (after_spoiled, _entries(case.namespace)):
+        assert {inode: entries_now.get(inode) for inode in rejected} == rejected
+    assert _snapshot(keep) == kept
+    for name in tree(case.namespace):
+        path = case.namespace / name
+        if path.lstat().st_ino in rejected:
+            assert ".rejected." in name, name
+        elif not path.is_dir():
+            info = path.lstat()
+            assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1, name
+            assert stat.S_IMODE(info.st_mode) == 0o600, name
+
+
+@_MODES
+@_FRESH[0]
+@_FRESH[1]
+def test_a_rejected_subdirectory_is_not_read_written_or_changed(tmp_path: Path, mode: str) -> None:
+    case = _Compile(tmp_path)
+    case.prepare(mode)
+    subdirectory = case.namespace / tree(case.namespace)[0]
+    subdirectory.chmod(0o770)
+    before = _snapshot(case.namespace)
+
+    for _ in range(2):
+        result = case.run(mode, allow=[case.namespace], watch=[subdirectory])
+
+        assert (result["value"], result["hits"], result["cache"]) == (2, 0, "NullCache")
+        assert len(result["notices"]) == 1
+        assert str(case.namespace) in result["notices"][0]
+        assert case.reads() == []
+        assert case.accepted() == []
+        assert _snapshot(case.namespace) == before
 
 
 @_MODES
