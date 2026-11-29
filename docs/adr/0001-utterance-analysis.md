@@ -213,14 +213,15 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   each directory is checked on its open descriptor (owned by the user, no group or other access).
   The file is opened without following a link, without blocking, and checked on that descriptor:
   a regular file, owned by the user, not writable by group or others, link count 1. The same
-  descriptor is then read. A file that fails is not read and is renamed, unchanged, to
-  `<name>.rejected.<random>` in its directory, a name numba never reads; the code compiles and its
-  own name gets a new 0600 entry, with one WARNING per start naming both. Moving it aside rather
-  than leaving it means that making the old file private later, by `chmod` for instance, cannot
-  make bytes another user may have written trusted; it is never rewritten or deleted, so it stays
-  for whoever investigates. A file already at a name about to be written is checked the same way
-  first, and if it cannot be moved aside nothing is written over it. A per-source directory that
-  fails the check is neither read nor written: that code compiles in memory, with one WARNING.
+  descriptor is then read. A file or anything else at an entry name that fails is not read, and is never renamed,
+  rewritten, deleted or replaced: that function compiles in memory for the rest of the process
+  and nothing is written for it, and one WARNING per start names the entry and says its owner must
+  remove it. Trust comes from the namespace having been private since this version created it,
+  not from a file's current mode, so the WARNING says remove, not repair: making such a file
+  private later does not make its bytes trustworthy. Before an entry is written, an existing one at
+  that name is checked the same way and, if it fails, nothing is written for that function. A
+  per-source directory that fails the check is neither read nor written, with one WARNING. The
+  descriptor of every opened entry is closed on every path.
   Files are written 0600 to a new name and renamed into place, directories are created 0700.
 - **Only there.** The analyser's cache class picks its location itself: `NUMBA_CACHE_LOCATOR_CLASSES`,
   `.numba_config.yaml` and numba's own fallbacks (the package `__pycache__`, numba's user-wide
@@ -228,22 +229,43 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   or nowhere; it never goes beside the installed packages. When no location qualifies, or the
   per-source subdirectory below the namespace is not private or not writable, that code gets
   numba's `NullCache`, which neither reads nor writes, and is compiled on each start.
-- **Imports.** Importing librosa can compile, and so read the cache, at once (with
-  `EAGER_IMPORT` set it compiles its vectorised functions while `import ser.api` runs). SER
-  therefore imports librosa and numba only through `ser._internal.utils.numerical.import_numerical`
-  (a test checks every module): unless the policy below is in force, every cache numba makes during
-  that import compiles in memory and reads and writes nothing, and the next load rebinds those
-  caches to its policy. This holds for `import ser.api`, inline and worker loads, deployment
-  preparation and `ser analyze`. A library the caller imported before SER is the caller's.
-- **How it is installed.** The worker installs the policy for its whole process before the loader
-  runs, and rebinds cached functions that already exist (a spawned worker first re-imports the
-  caller's main module, which may import numba). Inline, the policy is installed only while
-  `load` runs the loader and the warm-up, under a lock; caches created meanwhile keep it, so later
-  compiles of those functions in the caller's process go through the same check. Functions that
-  existed before an inline `load` are rebound only if they belong to `librosa` or `ser`; the
-  caller's own numba functions keep the caller's settings, except that one compiled by another
-  thread while an inline `load` runs follows the analyser's policy. Code already compiled in the
-  caller's process before `load` is the caller's.
+- **Whose functions.** The policy governs only functions defined in `librosa`, the numerical
+  package SER imports (`ser._internal.utils.numerical.PACKAGES`). numba's cache constructor is
+  replaced once, process-wide, by one that, for those functions, returns the trusted cache while a
+  policy is in force and otherwise a deferred cache that compiles in memory and reads and writes
+  nothing, and that the next load gives the policy. For every other function, in every thread,
+  inside a load or not, it returns exactly what numba would: the same class, location and hits.
+  The host's own `@njit(cache=True)` functions are therefore never redirected.
+- **Imports.** SER imports librosa and numba only through `numerical.import_numerical` (a test
+  checks every module), which always goes through Python's import machinery, so a module another
+  thread is still importing is waited for. With `EAGER_IMPORT` set, librosa compiles while it is
+  imported: numba is then imported and checked first, and the constructor replaced, before
+  librosa. Otherwise nothing compiles at that import; if numba is imported meanwhile after all,
+  the constructor is replaced as soon as numba's caching module has run. This covers
+  `import ser.api`, inline and worker loads, deployment preparation and `ser analyze`.
+- **How it is installed.** A load first checks the names below, then makes the trust decision. The
+  worker puts its policy in force for its whole process before the loader runs; inline, the policy
+  is in force only while `load` runs the loader and the warm-up, under a lock. Either way, librosa
+  functions that already exist are given the policy, and functions created meanwhile keep it. If
+  installation fails midway, what it did is undone; numba's constructor cannot be given back an
+  inherited `__new__` once one was assigned (deleting it breaks construction in CPython), so the
+  undo leaves a pass-through that behaves as numba's own. A library the caller imported before
+  SER, and code the caller compiled before `load`, are the caller's.
+- **The compiler's interface.** The policy relies on these numba names
+  (`numerical.INTERFACE`): in `numba.core.caching`, `Cache` (`load_overload`, `save_overload`),
+  `NullCache`, `FunctionCache._impl_class`, `CacheImpl.get_filename_base`, `IndexDataCacheFile`
+  (`_load_index`, `_load_data`, `_save_index`, `_save_data`, `_data_name`, `_data_path`,
+  `_open_for_write`), `UserProvidedCacheLocator` (`from_function`, `get_cache_path`,
+  `get_source_stamp`, `get_suitable_cache_subpath`) and `_cache_log`; in `numba.core.dispatcher`,
+  `Dispatcher.enable_caching`. They are checked before any process state changes. If one is
+  missing nothing is changed, and the load raises `AnalysisModelLoadError` naming the installed
+  numba version and saying this SER version cannot guarantee its compiled-code rule with it; an
+  import that would compile at once (`EAGER_IMPORT`) raises `ImportError` with the same text, since
+  it cannot otherwise avoid numba's own cache. Tested at run time with numba 0.63.1 (the locked
+  version on Linux and Apple silicon); the names were also found, by reading the source, in 0.62.1
+  (locked on Intel macOS) and 0.66.0. `pyproject.toml` allows numba `>=0.62,<0.67` (`>=0.63` on
+  Python 3.13, 0.62 on Intel macOS); a clean install resolved numba 0.66.0 in November 2026, outside
+  the version tested at run time.
 - **Open: code outside the analyser.** Training and feature extraction outside `load` and
   `analyze` (for instance `ser._internal.features.feature_extractor`, which calls the fast
   backend's window extraction) still use numba's own cache settings. With no `NUMBA_CACHE_DIR`,
