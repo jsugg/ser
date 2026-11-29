@@ -183,7 +183,7 @@ def read_model_file(path: str | os.PathLike[str]) -> bytes:
         raise AnalysisModelLoadError("The model file could not be read.") from None
 
 
-_LICENCE_CLASSES = {"open", "non-commercial", "research-only", "academic-only"}
+_LICENCE_CLASSES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 
 
 def _complete_licence(record: object) -> bool:

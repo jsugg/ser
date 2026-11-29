@@ -48,7 +48,9 @@ type BackendInferenceCallable = Callable[[InferenceRequest], InferenceResult]
 type LanguageHint = Literal["en", "es", "pt"]
 type AnalysisIsolation = Literal["worker", "inline"]
 type ModelFormat = Literal["safe", "legacy-pickle"]
-type LicenceClass = Literal["open", "non-commercial", "research-only", "academic-only"]
+type LicenceClass = Literal[
+    "open", "non-commercial", "research-only", "academic-only", "share-alike"
+]
 
 
 @dataclass(frozen=True)

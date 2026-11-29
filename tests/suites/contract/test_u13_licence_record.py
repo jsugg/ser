@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from tests.suites.contract._safe_model import CANONICAL_AUDIO, read_safe_model
+from tests.suites.contract._safe_model import CANONICAL_AUDIO, read_safe_model, write_safe_model
 from tests.suites.contract._support import (
     clean_environment,
     samples_of,
@@ -47,7 +47,7 @@ from ser.api import (
 )
 
 SHOWN_KEYS = {"verified", "model_sha256", "manifest"}
-LICENSED: tuple[LicenceClass, ...] = ("non-commercial", "open")
+LICENSED: tuple[LicenceClass, ...] = ("non-commercial", "open", "share-alike")
 CLI_WAIT_S = 120.0
 
 
@@ -167,9 +167,7 @@ class Converted:
 
 @pytest.fixture(scope="module")
 def converted(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Converted:
-    """The legacy stand-in converted with a non-commercial, an open and no licence
-    record, a copy of the open file with one byte flipped, and ``ser models show`` of all
-    but the non-commercial one."""
+    """Converted stand-ins with distinct licence records, no record or tampering."""
     folder = tmp_path_factory.mktemp("converted")
     files = {name: folder / f"{name}.ser" for name in (*LICENSED, "unlicensed")}
     commands: dict[str, list[str]] = {}
@@ -189,9 +187,11 @@ def converted(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Conve
     tampered[len(tampered) // 2] ^= 0xFF
     files["tampered"] = folder / "tampered.ser"
     files["tampered"].write_bytes(bytes(tampered))
-    # One licensed file is enough for ``show``; the other class is refused through inspection.
     shown = _run_all(
-        {name: ["models", "show", str(files[name])] for name in ("open", "unlicensed", "tampered")}
+        {
+            name: ["models", "show", str(files[name])]
+            for name in ("open", "share-alike", "unlicensed", "tampered")
+        }
     )
     return Converted(files, shown)
 
@@ -210,6 +210,13 @@ def _file_provenance(model: Path) -> ModelProvenance:
 
 
 def _licence(licence_class: LicenceClass) -> LicenceRecord:
+    if licence_class == "share-alike":
+        return LicenceRecord(
+            "crema-d",
+            "odbl-1.0",
+            licence_class,
+            "https://github.com/CheyneyComputerScience/CREMA-D",
+        )
     return LicenceRecord(
         f"stand-in-{licence_class}", "stand-in-licence", licence_class, "generated"
     )
@@ -247,6 +254,11 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
         assert manifest.provenance.datasets == (_licence(name),)
         assert manifest.provenance == _file_provenance(files[name])
 
+    share_alike = _check_shown(files["share-alike"], converted.shown["share-alike"])
+    assert share_alike["manifest"]["provenance"]["datasets"] == [  # type: ignore[index]
+        dataclasses.asdict(_licence("share-alike"))
+    ]
+    assert load_if_allowed(files["share-alike"]) is None
     assert load_if_allowed(files["non-commercial"]) is None
     assert attempts == []
     analyzer = load_if_allowed(files["open"])
@@ -283,3 +295,42 @@ def test_a_converted_pickle_without_a_licence_record_is_refused_at_inspection(
         config=AnalysisConfig(isolation="inline"),
     ) as analyzer:
         assert analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)["status"] == "ok"
+
+
+@pytest.mark.parametrize("other", ["open", "non-commercial", "research-only", "academic-only"])
+def test_inspection_preserves_each_class_in_a_mix(tmp_path: Path, other: LicenceClass) -> None:
+    records = (_licence("share-alike"), _licence(other))
+    model = write_safe_model(
+        tmp_path / "mixed.ser", datasets=[dataclasses.asdict(record) for record in records]
+    )
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+    assert manifest.provenance is not None
+    assert manifest.provenance.datasets == records
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=model.path, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        assert analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)["status"] == "ok"
+
+
+def test_historical_crema_d_record_stays_open(tmp_path: Path) -> None:
+    record = dataclasses.replace(_licence("share-alike"), licence_class="open")
+    model = write_safe_model(tmp_path / "old.ser", datasets=[dataclasses.asdict(record)])
+    shown = _run_all({"old": ["models", "show", str(model.path)]})
+    _check_shown(model.path, shown["old"])
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+    assert manifest.provenance is not None
+    assert manifest.provenance.datasets == (record,)
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=model.path, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        assert analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)["status"] == "ok"
+
+
+def test_unknown_class_is_refused(tmp_path: Path) -> None:
+    dataset = {**dataclasses.asdict(_licence("share-alike")), "licence_class": "unknown"}
+    model = write_safe_model(tmp_path / "unknown.ser", datasets=[dataset])
+    with pytest.raises(AnalysisModelLoadError, match="dataset licence class"):
+        UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+    shown = _run_all({"unknown": ["models", "show", str(model.path)]})
+    assert shown["unknown"].returncode == 1
+    assert "dataset licence class" in shown["unknown"].stderr
