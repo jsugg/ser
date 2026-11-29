@@ -39,6 +39,7 @@ def safe_model(path: Path, *, source: str = "https://example.org") -> Path:
         encode_model(
             classifier,
             model_id="small-fast",
+            feature_version=1,
             enabled_features=("contrast",),
             training_audio=TrainingAudioForm(16_000, 1, True),
             datasets=(LicenceRecord("example-corpus", "MIT", "open", source),),

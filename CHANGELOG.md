@@ -142,6 +142,10 @@ after its first published distribution.
 
 ### Fixed
 
+- New fast models use handcrafted feature version 2, with magnitude-based
+  contrast and vectors that agree within 1e-9 across tested NumPy versions
+  and BLAS thread counts. Existing models retain version 1. Inspect a safe
+  model's version with `ser models show`.
 - Size the fast training memory check from the audio windows and classifier so large clip
   inventories can train on machines with enough available memory.
 

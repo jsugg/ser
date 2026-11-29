@@ -12,11 +12,17 @@ from dataclasses import dataclass
 from typing import Final, Protocol, cast
 
 from ser._internal.analysis.errors import (
+    AnalysisFeatureVersionError,
     AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     AnalysisModelUnavailableError,
 )
 from ser._internal.models import artifact_safe
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    UnsupportedFeatureVersionError,
+    feature_version_from_revision,
+)
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
     LanguageHint,
@@ -50,6 +56,7 @@ class ArtifactMetadata:
     provenance: ModelProvenance | None
     model_revision: str | None = None
     enabled_features: tuple[str, ...] | None = None
+    feature_version: int = LEGACY_FEATURE_VERSION
     confidence_floor: float | None = None
     proven_language_set_id: str | None = None
     proven_languages: tuple[LanguageHint, ...] | None = None
@@ -94,6 +101,8 @@ class SafeModelFormat:
     def open(self, data: bytes) -> OpenedArtifact:
         try:
             verified = artifact_safe.verify_artifact(data)
+        except UnsupportedFeatureVersionError as err:
+            raise AnalysisFeatureVersionError(str(err)) from None
         except ValueError as err:
             raise AnalysisModelLoadError(str(err)) from None
         if verified.enabled_features is None:
@@ -106,6 +115,7 @@ class SafeModelFormat:
                 label_set_id=verified.label_set_id,
                 labels=verified.labels,
                 enabled_features=verified.enabled_features,
+                feature_version=verified.feature_version,
                 training_audio=verified.training_audio,
                 confidence_floor=verified.reading_policy.confidence_floor,
                 proven_language_set_id=verified.reading_policy.proven_language_set_id,
@@ -139,6 +149,11 @@ class LegacyPickleFormat:
         metadata = model.artifact_metadata
         if metadata is None:
             raise ValueError("Missing legacy metadata.")
+        revision = cast(str | None, metadata.get("model_revision"))
+        try:
+            feature_version = feature_version_from_revision(revision)
+        except UnsupportedFeatureVersionError as err:
+            raise AnalysisFeatureVersionError(str(err)) from None
         return OpenedArtifact(
             ArtifactMetadata(
                 profile=cast(ProfileName, metadata["profile"]),
@@ -148,7 +163,8 @@ class LegacyPickleFormat:
                 labels=tuple(cast(list[str], metadata["labels"])),
                 training_audio=None,
                 provenance=None,
-                model_revision=cast(str | None, metadata.get("model_revision")),
+                model_revision=revision,
+                feature_version=feature_version,
             ),
             data,
             legacy_version_mismatch=version_mismatch,
@@ -248,7 +264,7 @@ def open_model(
             legacy_notice(LEGACY_MODEL_NOTICE)
         try:
             opened = artifact_format.open(data)
-        except MemoryError:
+        except (AnalysisFeatureVersionError, MemoryError):
             raise
         except Exception:
             raise AnalysisModelLoadError("The model artifact could not be opened.") from None

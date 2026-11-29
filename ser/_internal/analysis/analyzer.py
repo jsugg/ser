@@ -305,6 +305,7 @@ def _start(
         config.max_threads if config.isolation == "worker" else None,
         feature_flags=settings.feature_flags,
         enabled_features=opened.metadata.enabled_features,
+        feature_version=opened.metadata.feature_version,
     )
     worker_runner: worker.WorkerSupervisor | None = None
     if config.isolation == "inline":

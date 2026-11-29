@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +20,7 @@ from ser._internal.repr import HandcraftedBackend
 from ser._internal.repr.backend import EncodedSequence
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, read_audio_file
 from ser._internal.utils.dsp import extract_feature_from_signal as _extract_feature_from_signal
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, require_feature_version
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, AudioReadConfig, FeatureFlags, reload_settings
 
@@ -28,17 +29,31 @@ if TYPE_CHECKING:
 
 type FeatureVector = NDArray[np.float64]
 logger = get_logger(__name__)
-CANONICAL_FAST_FEATURE_CONTRACT_PREFIX = f"handcrafted-v1-{CANONICAL_SAMPLE_RATE}hz-"
 
 
-def fast_feature_contract(feature_flags: FeatureFlags) -> str:
+def fast_feature_contract(
+    feature_flags: FeatureFlags, *, feature_version: int = CURRENT_FEATURE_VERSION
+) -> str:
     """Revision persisted on fast models and in content-addressed feature keys."""
     names = "+".join(name for name, enabled in asdict(feature_flags).items() if enabled)
-    return CANONICAL_FAST_FEATURE_CONTRACT_PREFIX + names
+    version = require_feature_version(feature_version)
+    return f"handcrafted-v{version}-{CANONICAL_SAMPLE_RATE}hz-{names}"
+
+
+def fast_feature_flags_for_revision(revision: object, *, feature_version: int) -> FeatureFlags:
+    names = revision.rsplit("-", 1)[-1].split("+") if isinstance(revision, str) else []
+    flags = FeatureFlags(**{field.name: field.name in names for field in fields(FeatureFlags)})
+    if revision != fast_feature_contract(flags, feature_version=feature_version):
+        raise ValueError("The model has an invalid fast feature contract.")
+    return flags
 
 
 def fast_training_vectors(
-    sample: Utterance, *, feature_flags: FeatureFlags, cache_dir: Path | None = None
+    sample: Utterance,
+    *,
+    feature_flags: FeatureFlags,
+    cache_dir: Path | None = None,
+    feature_version: int = CURRENT_FEATURE_VERSION,
 ) -> NDArray[np.float64]:
     """Return one exact inference vector per analysis window, without peak normalization."""
     from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
@@ -52,7 +67,7 @@ def fast_training_vectors(
         training_operation_active,
     )
 
-    backend = HandcraftedBackend(feature_flags=feature_flags)
+    backend = HandcraftedBackend(feature_flags=feature_flags, feature_version=feature_version)
     cached = None
     recomputed = False
     if cache_dir is not None:
@@ -64,7 +79,7 @@ def fast_training_vectors(
             ser_version = ser.__version__
         key = json.dumps(
             [
-                fast_feature_contract(feature_flags),
+                fast_feature_contract(feature_flags, feature_version=feature_version),
                 sorted(
                     (
                         pool["prefix"],

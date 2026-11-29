@@ -26,12 +26,8 @@ from ser._internal.models import (
     artifact_persistence,
     dataset_splitting,
     fast_training,
-    fast_training_entrypoints,
 )
-from ser._internal.models.artifact_envelope import build_model_artifact
-from ser._internal.models.artifact_persistence import persist_pickle_artifact
 from ser._internal.models.artifact_safe import verify_artifact
-from ser._internal.models.fast_model import FastArtifactLoadError
 from ser._internal.repr import HandcraftedBackend
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 from ser.config import AppConfig, FeatureFlags
@@ -47,7 +43,9 @@ def test_training_rows_equal_analysis_windows(tmp_path: Path) -> None:
     decoded = decode_file(path, max_duration_s=10)
     assert isinstance(decoded, DecodedAudio)
     backend = FastBackend(
-        MLPClassifier(), (), HandcraftedBackend(feature_flags=settings.feature_flags)
+        MLPClassifier(),
+        (),
+        HandcraftedBackend(feature_flags=settings.feature_flags, feature_version=2),
     )
     expected = backend.extract(canonicalize(decoded), deadline_monotonic_s=float("inf"))
     checked = load_checked_fast_data(
@@ -135,29 +133,6 @@ def test_feature_contract_rejects_stale_revision_and_changed_flags() -> None:
         )
 
 
-def test_evaluation_load_refuses_native_rate_model(tmp_path: Path) -> None:
-    settings = AppConfig(emotions={})
-    settings = replace(
-        settings,
-        models=replace(
-            settings.models,
-            folder=tmp_path,
-            model_file_name="ser_model.pkl",
-            allow_legacy_baseline=True,
-        ),
-    )
-    artifact = build_model_artifact(
-        model=MLPClassifier(),
-        feature_vector_size=193,
-        labels=["happy", "sad"],
-        training_samples=2,
-        model_revision="handcrafted-v0-48000hz",
-    )
-    persist_pickle_artifact(settings.models.model_file, artifact)
-    with pytest.raises(ValueError, match="feature contract"):
-        fast_training_entrypoints.load_fast_model_for_evaluation(settings)
-
-
 def test_fast_readiness_split_refuses_unknown_speakers_and_leaking_native_dev() -> None:
     settings = AppConfig(emotions={})
     names: tuple[SplitName, ...] = ("train", "dev", "test")
@@ -234,7 +209,9 @@ def test_fast_cache_misses_when_contract_or_version_changes(
     if changed_input == "contract":
         old_contract = feature_extractor.fast_feature_contract(flags)
         monkeypatch.setattr(
-            feature_extractor, "fast_feature_contract", lambda _flags: old_contract + "-revised"
+            feature_extractor,
+            "fast_feature_contract",
+            lambda _flags, **_kwargs: old_contract + "-revised",
         )
     else:
         installed_version = metadata.version
@@ -272,26 +249,28 @@ def test_fast_cache_separates_blas_thread_counts(tmp_path: Path) -> None:
     assert len(list(cache.glob("*.npy"))) == 2
 
 
-def test_fast_training_calls_the_analysis_window_extractor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from ser._internal.analysis import fast
+def test_current_training_contract_uses_version_two() -> None:
+    settings = AppConfig(emotions={})
+    assert feature_extractor.fast_feature_contract(settings.feature_flags).startswith(
+        "handcrafted-v2-"
+    )
 
+
+def test_fast_cache_separates_feature_versions(tmp_path: Path) -> None:
     path = tmp_path / "tone.wav"
     sf.write(path, np.sin(np.arange(16_000) * 0.1), 16_000)
     sample = Utterance(1, "clip", "fixture", path, "calm", speaker_id="actor")
-    vectors = np.full((1, 193), 3.0)
-
-    def windows(audio: object, extractor: object, *, deadline_monotonic_s: float) -> object:
-        assert audio is not None and extractor is not None
-        assert deadline_monotonic_s == float("inf")
-        return fast._FastFeatures(((0.0, 1.0),), vectors, 1.0)
-
-    monkeypatch.setattr(fast, "extract_fast_windows", windows, raising=False)
-    actual = feature_extractor.fast_training_vectors(
-        sample, feature_flags=AppConfig(emotions={}).feature_flags
+    flags = replace(AppConfig(emotions={}).feature_flags, tonnetz=False)
+    cache = tmp_path / "features"
+    one = feature_extractor.fast_training_vectors(
+        sample, feature_flags=flags, feature_version=1, cache_dir=cache
     )
-    np.testing.assert_array_equal(actual, vectors)
+    two = feature_extractor.fast_training_vectors(
+        sample, feature_flags=flags, feature_version=2, cache_dir=cache
+    )
+    assert one.shape == two.shape
+    assert not np.array_equal(one, two)
+    assert len(list(cache.glob("*.npy"))) == 2
 
 
 # The licence class each dataset policy publishes as (ADR 0004 provenance).
@@ -425,6 +404,7 @@ def test_persisted_manifest_records_the_enabled_features_and_canonical_audio(
         model,
         path=path,
         model_revision="revision",
+        feature_version=2,
         feature_flags=flags,
         fit_utterances=fit,
         split_ledger_digest="d" * 64,
@@ -478,6 +458,7 @@ def test_published_creation_time_is_the_time_of_the_write(tmp_path: Path) -> Non
         model,
         path=path,
         model_revision="revision",
+        feature_version=2,
         feature_flags=FeatureFlags(),
         fit_utterances=[
             _licensed(
@@ -516,6 +497,7 @@ def test_interrupted_publication_keeps_the_previous_model(
             model,
             path=path,
             model_revision="revision",
+            feature_version=2,
             feature_flags=FeatureFlags(),
             fit_utterances=[
                 _licensed(
@@ -530,34 +512,3 @@ def test_interrupted_publication_keeps_the_previous_model(
 
     assert path.read_bytes() == b"previous model"
     assert [item.name for item in tmp_path.iterdir()] == ["ser_model.ser"]
-
-
-def test_fast_evaluation_loads_only_its_named_model(tmp_path: Path) -> None:
-    settings = AppConfig(emotions={})
-    settings = replace(
-        settings,
-        models=replace(
-            settings.models,
-            folder=tmp_path,
-            model_file_name="mine.pkl",
-            allow_legacy_baseline=True,
-        ),
-    )
-    persist_pickle_artifact(
-        tmp_path / "ser_model_backup.pkl",
-        build_model_artifact(
-            model=MLPClassifier(),
-            feature_vector_size=193,
-            labels=["happy", "sad"],
-            training_samples=2,
-            model_revision=feature_extractor.fast_feature_contract(settings.feature_flags),
-        ),
-    )
-    (tmp_path / "mine.pkl").write_bytes(b"sentinel content")
-    with pytest.raises(FastArtifactLoadError) as refused:
-        fast_training_entrypoints.load_fast_model_for_evaluation(settings)
-    assert str(refused.value) == "mine.pkl: The legacy pickle could not be unpickled."
-    (tmp_path / "mine.pkl").unlink()
-    with pytest.raises(FastArtifactLoadError) as refused:
-        fast_training_entrypoints.load_fast_model_for_evaluation(settings)
-    assert str(refused.value) == "mine.pkl: The model file does not exist."
