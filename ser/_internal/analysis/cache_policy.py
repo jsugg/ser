@@ -351,12 +351,16 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
             if version != self._version:
                 return {}
             source_stamp, overloads = pickle.loads(stream.read())
+            caching._cache_log("[cache] index loaded from %r", self._index_path)
             if source_stamp != self._source_stamp:
                 return {}
             return overloads  # type: ignore[no-any-return]
 
         def _load_data(self, name: str) -> Any:
-            return pickle.loads(policy.read(self._data_path(name)))
+            path = self._data_path(name)
+            data = pickle.loads(policy.read(path))
+            caching._cache_log("[cache] data loaded from %r", path)
+            return data
 
         @contextlib.contextmanager
         def _open_for_write(self, filepath: str) -> Iterator[Any]:
