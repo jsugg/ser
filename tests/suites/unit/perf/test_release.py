@@ -44,7 +44,7 @@ def release_args(path: Path) -> list[str]:
 
 
 def _unexpected_run(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
-    pytest.fail("refused artifact reached measurement")
+    raise AssertionError("refused artifact reached measurement")
 
 
 @pytest.mark.parametrize(
