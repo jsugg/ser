@@ -20,6 +20,8 @@ from ser._internal.models.emotion_model import load_model
 from ser._internal.models.fast_model import FastArtifactLoadError, FastModelChoice
 from ser._internal.models.profile_model import (
     LoadProfileModel,
+    ReportChoice,
+    choose_isolated_profile_model,
     choose_profile_model,
     load_chosen_profile_model,
 )
@@ -152,7 +154,10 @@ class _AccurateLoadedModel(ArtifactMetadataCarrier, _AccurateLoadedModelLike, Pr
 _AccurateLoadedModelT = TypeVar("_AccurateLoadedModelT", bound=_AccurateLoadedModel)
 _AccuratePayloadT = TypeVar("_AccuratePayloadT", bound=_AccuratePayloadLike)
 
-type WorkerPhaseMessage = tuple[Literal["phase"], Literal["setup_complete"]]
+type WorkerPhaseMessage = (
+    tuple[Literal["phase"], Literal["setup_complete"]]
+    | tuple[Literal["phase"], Literal["setup_complete"], tuple[str, str, str | None]]
+)
 type WorkerSuccessMessage = tuple[Literal["ok"], InferenceResult]
 type WorkerErrorMessage = tuple[Literal["err"], str, str]
 type WorkerMessage = WorkerPhaseMessage | WorkerSuccessMessage | WorkerErrorMessage
@@ -226,11 +231,12 @@ def _build_backend_for_worker_profile(
 
 
 def _prepare_accurate_process_operation(
-    payload: AccurateProcessPayload,
+    payload: AccurateProcessPayload, report: ReportChoice
 ) -> PreparedAccurateOperation[_AccurateLoadedModel, FeatureBackend]:
     """Builds one accurate worker operation using module-level collaborators."""
     return prepare_process_operation(
         payload,
+        report=report,
         load_model_fn=load_model,
         read_audio_file_fn=read_audio_file,
         build_backend_for_profile_fn=_build_backend_for_worker_profile,
@@ -275,11 +281,15 @@ def _run_accurate_process_operation(
 
 def _accurate_worker_entry(payload: AccurateProcessPayload, connection: Connection) -> None:
     """Executes one spawned accurate worker using module-level collaborators only."""
+    reports: list[tuple[str, str, str | None]] = []
     _run_worker_entry_binding(
         payload=payload,
         connection=connection,
-        prepare_process_operation=_prepare_accurate_process_operation,
+        prepare_process_operation=lambda active_payload: _prepare_accurate_process_operation(
+            active_payload, lambda *chosen: reports.append(chosen)
+        ),
         run_process_operation=_run_accurate_process_operation,
+        setup_report=lambda: reports[0] if reports else None,
     )
 
 
@@ -394,6 +404,11 @@ def _build_accurate_boundary_dependencies(
         )
 
     def _is_setup_complete_message(message: WorkerMessage) -> bool:
+        if len(message) == 3 and message[:2] == ("phase", "setup_complete"):
+            notice = message[2][2]
+            if notice is not None:
+                logger.warning("%s", notice)
+            message = ("phase", "setup_complete")
         return _is_setup_complete_message_binding(
             message=message,
             impl=_is_setup_complete_message_impl,
@@ -451,16 +466,9 @@ def _build_accurate_boundary_dependencies(
             expected_backend_id=expected_backend_id,
             expected_profile=expected_profile,
             expected_backend_model_id=resolved_expected_backend_model_id,
-            choice=choose_profile_model(
-                settings,
-                cast(ArtifactProfileName, expected_profile),
-                _accurate_loader(
-                    load_model,
-                    expected_backend_id,
-                    expected_profile,
-                    resolved_expected_backend_model_id,
-                ),
-            )[0],
+            choice=choose_isolated_profile_model(
+                settings, cast(ArtifactProfileName, expected_profile)
+            ),
         )
         if use_process_isolation
         else None
@@ -841,6 +849,7 @@ def prepare_process_operation(
     model_load_error_factory: Callable[[str], Exception],
     runtime_dependency_error_factory: Callable[[str], Exception],
     transient_error_factory: Callable[[str], Exception],
+    report: ReportChoice = lambda *_chosen: None,
 ) -> PreparedAccurateOperation[_AccurateLoadedModelT, FeatureBackend]:
     """Performs untimed setup for one process-isolated accurate operation."""
     return _prepare_process_operation_orchestration(
@@ -862,6 +871,7 @@ def prepare_process_operation(
                 active_payload.expected_profile,
                 active_payload.expected_backend_model_id,
             ),
+            report,
         ),
         validate_loaded_model=lambda loaded_model, active_payload: (
             _validate_accurate_loaded_model_runtime_contract_impl(

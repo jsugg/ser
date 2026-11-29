@@ -28,6 +28,9 @@ _LOGGER = logging.getLogger(__name__)
 type LoadProfileModel[ModelT] = Callable[[AppConfig, bool], ModelT]
 """Loads the configured model for a profile; the flag says to load only the named file."""
 
+type ReportChoice = Callable[[str, str, str | None], object]
+"""Receives the chosen file's name, its digest and the notice for a discovered file."""
+
 
 def _default_name(settings: AppConfig, profile: ArtifactProfileName) -> str:
     models = settings.models
@@ -48,24 +51,57 @@ def choose_profile_model[ModelT](
     profile's files are discovered as before; a file other than the profile's default
     is named in a warning.
     """
-    default = _default_name(settings, profile)
-    named = _named_model(settings, (default,))
+    named = _named_model(settings, (_default_name(settings, profile),))
     if named is not None:
         data = _read_named(named)
         choice = FastModelChoice(named=True, file=named, sha256=_digest(data))
         return choice, _load_exactly(settings, profile, named, data, load)
+    return _discover(settings, profile, load, lambda _name, _digest, notice: _warn(notice))
+
+
+def choose_isolated_profile_model(
+    settings: AppConfig, profile: ArtifactProfileName
+) -> FastModelChoice:
+    """The choice an isolated worker is given; it reads and hashes but never unpickles.
+
+    A named model is the choice. Without a name the worker discovers the model once
+    and reports it before it scores.
+    """
+    named = _named_model(settings, (_default_name(settings, profile),))
+    if named is None:
+        return FastModelChoice(named=False)
+    data = _read_named(named)
+    _refuse_safe_format(named, data, profile)
+    return FastModelChoice(named=True, file=named, sha256=_digest(data))
+
+
+def _warn(notice: str | None) -> None:
+    if notice is not None:
+        _LOGGER.warning("%s", notice)
+
+
+def _discover[ModelT](
+    settings: AppConfig,
+    profile: ArtifactProfileName,
+    load: LoadProfileModel[ModelT],
+    report: ReportChoice,
+) -> tuple[FastModelChoice, ModelT]:
     loaded = load(settings, False)
     source_name = getattr(loaded, "source_name", None)
     if not isinstance(source_name, str):
         return FastModelChoice(named=False), loaded
     file = settings.models.folder / source_name
-    if source_name not in (default, settings.models.secure_model_file_name):
-        _LOGGER.warning(
-            "Using the discovered %s model %s; set SER_MODEL_FILE_NAME to choose another.",
-            profile,
-            source_name,
+    digest = _digest(read_model_file(file))
+    notice = (
+        None
+        if source_name in (_default_name(settings, profile), settings.models.secure_model_file_name)
+        else (
+            f"Using the discovered {profile} model {source_name}; "
+            "set SER_MODEL_FILE_NAME to choose another."
         )
-    return FastModelChoice(named=False, file=file, sha256=_digest(read_model_file(file))), loaded
+    )
+    report(source_name, digest, notice)
+    return FastModelChoice(named=False, file=file, sha256=digest), loaded
 
 
 def load_named_profile_model[ModelT](
@@ -90,8 +126,15 @@ def load_chosen_profile_model[ModelT](
     profile: ArtifactProfileName,
     choice: FastModelChoice | None,
     load: LoadProfileModel[ModelT],
+    report: ReportChoice,
 ) -> ModelT:
-    """Loads exactly the chosen file, refusing it if it is gone or its bytes changed."""
+    """What an isolated worker loads: exactly the named file, or the one it discovers.
+
+    A named file is refused if it is gone or its bytes changed since it was chosen.
+    Without a name the model is discovered here, once, and `report` receives it.
+    """
+    if choice is not None and not choice.named:
+        return _discover(settings, profile, load, report)[1]
     if choice is None or choice.file is None or choice.sha256 is None:
         raise FastArtifactLoadError("No model file was chosen for this worker.")
     try:
@@ -108,11 +151,7 @@ def _load_exactly[ModelT](
     data: bytes,
     load: LoadProfileModel[ModelT],
 ) -> ModelT:
-    if file.suffix == ".ser" or SafeModelFormat().claims(data):
-        raise _refusal(
-            file,
-            f"The {profile} profile has no safe model format yet; name a pickle trained for it.",
-        )
+    _refuse_safe_format(file, data, profile)
     exact = replace(settings, models=replace(settings.models, model_file_name=str(file)))
     try:
         return load(exact, True)
@@ -120,6 +159,14 @@ def _load_exactly[ModelT](
         raise _refusal(file, _MISSING if not file.exists() else err) from None
     except ValueError as err:
         raise _refusal(file, _load_failure(err, file, profile)) from None
+
+
+def _refuse_safe_format(file: Path, data: bytes, profile: str) -> None:
+    if file.suffix == ".ser" or SafeModelFormat().claims(data):
+        raise _refusal(
+            file,
+            f"The {profile} profile has no safe model format yet; name a pickle trained for it.",
+        )
 
 
 def _load_failure(err: BaseException, file: Path, profile: str) -> str:

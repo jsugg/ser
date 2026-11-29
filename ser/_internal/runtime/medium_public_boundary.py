@@ -20,6 +20,8 @@ from ser._internal.models.emotion_model import load_model
 from ser._internal.models.fast_model import FastArtifactLoadError, FastModelChoice
 from ser._internal.models.profile_model import (
     LoadProfileModel,
+    ReportChoice,
+    choose_isolated_profile_model,
     choose_profile_model,
     load_chosen_profile_model,
 )
@@ -135,7 +137,10 @@ class _MediumLoadedModel(_MediumExecutionLoadedModelLike, _MediumRuntimeLoadedMo
 _MediumLoadedModelT = TypeVar("_MediumLoadedModelT", bound=_MediumLoadedModel)
 _MediumPayloadT = TypeVar("_MediumPayloadT", bound=_MediumPayloadLike)
 
-type WorkerPhaseMessage = tuple[Literal["phase"], Literal["setup_complete"]]
+type WorkerPhaseMessage = (
+    tuple[Literal["phase"], Literal["setup_complete"]]
+    | tuple[Literal["phase"], Literal["setup_complete"], tuple[str, str, str | None]]
+)
 type WorkerSuccessMessage = tuple[Literal["ok"], InferenceResult]
 type WorkerErrorMessage = tuple[Literal["err"], str, str]
 type WorkerMessage = WorkerPhaseMessage | WorkerSuccessMessage | WorkerErrorMessage
@@ -184,11 +189,12 @@ class _MediumBoundaryDependencies:
 
 
 def _prepare_medium_process_operation(
-    payload: MediumProcessPayload,
+    payload: MediumProcessPayload, report: ReportChoice
 ) -> medium_worker_operation_helpers.PreparedMediumOperation[EmotionLoadedModel, XLSRBackend]:
     """Builds one medium worker operation using only module-level collaborators."""
     return prepare_process_operation(
         payload,
+        report=report,
         load_model_fn=load_model,
         read_audio_file_fn=read_audio_file,
         backend_factory=XLSRBackend,
@@ -243,11 +249,15 @@ def _run_medium_process_operation(
 
 def _medium_worker_entry(payload: MediumProcessPayload, connection: Connection) -> None:
     """Executes one spawned medium worker using module-level collaborators only."""
+    reports: list[tuple[str, str, str | None]] = []
     _run_worker_entry_binding(
         payload=payload,
         connection=connection,
-        prepare_process_operation=_prepare_medium_process_operation,
+        prepare_process_operation=lambda active_payload: _prepare_medium_process_operation(
+            active_payload, lambda *chosen: reports.append(chosen)
+        ),
         run_process_operation=_run_medium_process_operation,
+        setup_report=lambda: reports[0] if reports else None,
     )
 
 
@@ -368,6 +378,11 @@ def _build_medium_boundary_dependencies(
         )
 
     def _is_setup_complete_message(message: WorkerMessage) -> bool:
+        if len(message) == 3 and message[:2] == ("phase", "setup_complete"):
+            notice = message[2][2]
+            if notice is not None:
+                logger.warning("%s", notice)
+            message = ("phase", "setup_complete")
         return _is_setup_complete_message_binding(
             message=message,
             impl=_is_setup_complete_message_impl,
@@ -458,9 +473,7 @@ def _build_medium_boundary_dependencies(
                         runtime_dtype=policy_dtype,
                     ),
                     expected_backend_model_id=backend_model_id,
-                    choice=choose_profile_model(
-                        settings, "medium", _medium_loader(load_model, backend_model_id)
-                    )[0],
+                    choice=choose_isolated_profile_model(settings, "medium"),
                 )
             ),
             logger=logger,
@@ -661,6 +674,7 @@ def prepare_process_operation(
     model_unavailable_error_factory: Callable[[str], Exception],
     model_load_error_factory: Callable[[str], Exception],
     prepare_medium_backend_runtime: Callable[[XLSRBackend], None],
+    report: ReportChoice = lambda *_chosen: None,
 ) -> medium_worker_operation_helpers.PreparedMediumOperation[_MediumLoadedModelT, XLSRBackend]:
     """Performs untimed setup for one process-isolated medium operation."""
     return _prepare_process_operation_impl(
@@ -670,6 +684,7 @@ def prepare_process_operation(
             "medium",
             getattr(payload, "choice", None),
             _medium_loader(load_model_fn, backend_model_id),
+            report,
         ),
         ensure_medium_compatible_model=lambda active_loaded_model, backend_model_id: (
             _ensure_medium_loaded_model_compatibility_impl(

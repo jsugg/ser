@@ -70,11 +70,18 @@ def run_worker_entry(
     connection: Connection,
     prepare_process_operation: Callable[[_PayloadT], _PreparedT],
     run_process_operation: Callable[[_PreparedT], _ResultT],
+    setup_report: Callable[[], object | None] = lambda: None,
 ) -> None:
-    """Executes one process worker using the standard phase/ok/err envelope."""
+    """Executes one process worker using the standard phase/ok/err envelope.
+
+    A non-None `setup_report` is sent with the setup message, before any compute.
+    """
     try:
         prepared_operation = prepare_process_operation(payload)
-        connection.send(("phase", "setup_complete"))
+        report = setup_report()
+        connection.send(
+            ("phase", "setup_complete") if report is None else ("phase", "setup_complete", report)
+        )
         result = run_process_operation(prepared_operation)
         connection.send(("ok", result))
     except BaseException as err:

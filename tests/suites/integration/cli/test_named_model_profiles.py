@@ -229,7 +229,7 @@ _HANDOFF_HOOK = """
 from pathlib import Path
 from ser._internal.runtime import {module} as boundary
 
-original = boundary.choose_profile_model
+original = boundary.choose_isolated_profile_model
 
 
 def choose_then_change(*args, **kwargs):
@@ -243,21 +243,17 @@ def choose_then_change(*args, **kwargs):
     return chosen
 
 
-boundary.choose_profile_model = choose_then_change
+boundary.choose_isolated_profile_model = choose_then_change
 """
 
 
-@pytest.mark.parametrize(
-    ("change", "named"),
-    [("removed", None), ("replaced", None), ("replaced", "mine.pkl")],
-    ids=["default-removed", "default-replaced", "named-replaced"],
-)
+@pytest.mark.parametrize("change", ["removed", "replaced"])
 @pytest.mark.parametrize("profile", _PROFILES)
-def test_the_worker_loads_exactly_the_file_chosen_before_it_starts(
-    tmp_path: Path, trained: dict[str, bytes], profile: str, change: str, named: str | None
+def test_the_worker_loads_exactly_the_named_file_chosen_before_it_starts(
+    tmp_path: Path, trained: dict[str, bytes], profile: str, change: str
 ) -> None:
     content = trained[profile]
-    chosen = named or _default_name(profile)
+    chosen = named = "mine.pkl"
     replacement = tmp_path / "replacement.pkl"
     if change == "replaced":
         replacement.write_bytes(_edited(content, training_samples=5))
@@ -267,8 +263,7 @@ def test_the_worker_loads_exactly_the_file_chosen_before_it_starts(
         replacement=str(replacement),
     )
     sample = _setup(tmp_path, {chosen: content, "ser_model_backup.pkl": content}, hook)
-    options = {"SER_MODEL_FILE_NAME": named} if named else {}
-    refused = _predict(tmp_path, sample, profile, True, **options)
+    refused = _predict(tmp_path, sample, profile, True, SER_MODEL_FILE_NAME=named)
     reason = {
         "removed": "The model file does not exist.",
         "replaced": "The model file changed after it was selected.",
@@ -279,3 +274,58 @@ def test_the_worker_loads_exactly_the_file_chosen_before_it_starts(
     assert f"{chosen}: {reason}" in stderr
     assert str(tmp_path) not in stderr
     assert "ser_model_backup.pkl" not in stderr
+
+
+_AUDIT_HOOK = """
+import os
+import sys
+
+os.environ.setdefault("SER_TEST_PARENT_PID", str(os.getpid()))
+
+
+def _record(kind, detail=""):
+    role = "parent" if os.getpid() == int(os.environ["SER_TEST_PARENT_PID"]) else "worker"
+    with open({events!r}, "a") as stream:
+        print(kind, role, detail, file=stream)
+
+
+def _audit(event, args):
+    if event == "pickle.find_class":
+        _record("unpickle", args[0])
+
+
+sys.addaudithook(_audit)
+
+from ser._internal.models import artifact_loading
+
+_discover = artifact_loading.discover_model_candidates
+
+
+def _counted(*args, **kwargs):
+    _record("discover")
+    return _discover(*args, **kwargs)
+
+
+artifact_loading.discover_model_candidates = _counted
+"""
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["unnamed", "named"])
+@pytest.mark.parametrize("profile", _PROFILES)
+def test_with_isolation_only_the_worker_unpickles_and_it_discovers_once(
+    tmp_path: Path, trained: dict[str, bytes], profile: str, named: bool
+) -> None:
+    events = tmp_path / "events"
+    hook = _AUDIT_HOOK.format(events=str(events))
+    sample = _setup(tmp_path, {"ser_model_backup.pkl": trained[profile]}, hook)
+    options = {"SER_MODEL_FILE_NAME": "ser_model_backup.pkl"} if named else {}
+    used = _predict(tmp_path, sample, profile, True, **options)
+    assert used.returncode == 0, used.stderr
+    recorded = [(line.split() + [""])[:3] for line in events.read_text().splitlines()]
+    unpickled = {(role, module) for kind, role, module in recorded if kind == "unpickle"}
+    assert ("worker", "sklearn.neural_network._multilayer_perceptron") in unpickled
+    assert {module for role, module in unpickled if role == "parent"} <= {"ser.runtime.schema"}
+    discoveries = [role for kind, role, _ in recorded if kind == "discover"]
+    assert discoveries == ([] if named else ["worker"])
+    notice = _discovered(profile, "ser_model_backup.pkl")
+    assert used.stderr.count(notice) == (0 if named else 1)
