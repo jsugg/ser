@@ -3,7 +3,7 @@
 These tests check that a build honours the contract a consumer of `ser.api.UtteranceAnalyzer`
 relies on: checklist U1 to U14 of the SER plan, without U11 (the benchmark), plus the privacy
 checks of brief T8-3. Audio is generated (tones, noise, silence, a voiced mix) and the models are
-tiny stand-ins fitted on random vectors. No test uses real speech, a dataset or the network.
+tiny stand-ins fitted on random vectors. No test uses real speech or a dataset.
 
 Run it with `make test-contract`. It prints the measured numbers and the slowest tests. No test
 in it asserts a wall-clock figure that depends on how busy the machine is: the suite's own run time
@@ -54,17 +54,28 @@ these release checks:
 ### Release record
 
 The release model is private and never in the repository. The gate learns about it from one JSON
-file outside the repository, conforming to `release_record.schema.json`, whose path is the make
-variable `RELEASE_RECORD`; the recipe passes it on to the run in `SER_RELEASE_RECORD`, so it
-survives the recipe dropping `PYTEST_*`, `PYTHON*` and `COVERAGE_*`:
+file outside the repository. Give its path in the make variable `RELEASE_RECORD`.
 
-```json
-{
-  "schema": "ser.release.record/v1",
-  "model_path": "/srv/ser/release/ser_model.ser",
-  "model_sha256": "<64 lowercase hex digits>"
-}
-```
+#### Before you run it
+
+1. Use Linux with GNU make, Bash, Git, `uv`, a system installation of Python 3.12, `taskset`,
+   and `strace`. Without `strace`, the system-call checks skip, and the gate rejects any skip.
+2. Start with a clean checkout at the commit you intend to release.
+3. Reserve two CPUs free of other work on the machine class the project designates for release.
+4. Run `sha256sum /absolute/path/to/model.ser`. Write the record using the model's absolute path
+   and the 64 lowercase hex digits from that command. Replace both placeholders in this example
+   of `release_record.schema.json`.
+
+   ```json
+   {
+     "schema": "ser.release.record/v1",
+     "model_path": "/absolute/path/to/model.ser",
+     "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+   }
+   ```
+
+5. Only the clean-install check needs network access to resolve the wheel's dependencies from
+   the package index.
 
 ```sh
 make test-release-gate RELEASE_RECORD=/srv/ser/release/record.json
@@ -81,8 +92,6 @@ A harness verdict is accepted only if `perf.run` exited 0, its JSON validates ag
 `perf/release.schema.json`, `passed` and `clean_host` are both true, its model digest is the
 record's, and its commit is this checkout's HEAD with a clean tree (`ser.dirty` false and nothing
 uncommitted or untracked now). Each check runs the harness once: three pinned runs on two CPUs.
-U1 builds the wheel and installs it into a fresh environment, so it needs the network to resolve
-the wheel's dependencies from the package index, and an installed Python 3.12.
 
 The target empties `reports/release-gate/` at the start of every run and leaves there what the
 checks wrote, for a release to attach: `u7.json` and `u8.json` (the verdicts), `u7.log` and
