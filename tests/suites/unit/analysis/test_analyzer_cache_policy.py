@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -981,6 +982,29 @@ def test_inline_start_past_its_budget_fails_and_closes_the_backend(
     assert isinstance(outcome, AnalysisModelLoadError)
     assert calls[-1] == "close"
     assert "warm-up" not in calls or warm_up_s > 0
+
+
+def test_inline_load_is_not_upset_by_dead_weak_references_in_the_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numba.core.dispatcher  # noqa: F401
+
+    class Gone:
+        pass
+
+    target = Gone()
+    proxy = weakref.proxy(target)
+    del target
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(_private(tmp_path / "caller")))
+    calls: list[str] = []
+
+    session = analyzer_module._InlineSession(
+        _request(), lambda request: _FakeBackend(_Clock(), calls, 0.0), 10.0  # type: ignore[arg-type,return-value]
+    )
+
+    assert isinstance(session, analyzer_module._InlineSession)
+    assert calls == ["warm-up"]
+    assert type(proxy) is weakref.ProxyType
 
 
 def test_inline_load_refuses_while_the_audio_cache_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
