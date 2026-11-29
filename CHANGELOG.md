@@ -70,6 +70,13 @@ after its first published distribution.
   are refused with their file names. An empty `SER_MODEL_FILE_NAME` is not a name.
   With process isolation the worker loads exactly the file chosen before it
   starts and refuses it if it changed.
+- The `medium`, `accurate` and `accurate-research` profiles, and the release
+  quality gate's `--medium-model-file-name`, follow the same rule: a named model
+  is used or refused with exit code 2, its file name and the reason, never
+  replaced by another file, inline and with process isolation. Without a name a
+  discovered file other than the profile's default is named in a warning. A
+  model whose feature vector size differs from the encoder's is refused with
+  exit code 2 and its file name instead of failing with exit code 1.
 - The default fast model file (`ModelsConfig.model_file_name`,
   `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
   without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set
