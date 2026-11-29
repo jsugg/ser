@@ -10,8 +10,8 @@ The release record is a JSON file outside the repository, conforming to
 ``release_record.schema.json``; the release target passes its path in
 ``SER_RELEASE_RECORD`` and the directory for the verdicts and logs in
 ``SER_RELEASE_ARTEFACTS``. Outside the release target every check skips. Inside it a
-missing, unreadable or invalid record, or a model file with another digest, fails all
-three with one line.
+missing, unreadable or invalid record, or a model file with another digest, fails U7 p95
+and U8 with one line; U1 does not read the record.
 """
 
 from __future__ import annotations
@@ -98,7 +98,6 @@ def check_core_install(config: pytest.Config) -> None:
     """U1: the built wheel, installed with its core dependencies, analyses and scores as
     the locked environment does."""
     _skip_outside_the_release_target(config, "the clean-install check of the built wheel")
-    release_record()
     artefacts = _artefacts()
     script = ROOT / "scripts" / "workflows" / "check_core_install.sh"
     for mode, options in (("check", ()), ("reference", ("--reference",))):

@@ -9,8 +9,9 @@ That leaves out what the caller holds from ``load`` on, so a fresh process also
 measures the whole tree from before the public ``load``: its own peak above its
 resident memory just before ``load``, plus the lifetime peak of every descendant
 alive after the six-second call (each started after that point). The release default
-model on the reference machine is a release check (``release_pending``): the harness's
-own ``perf.run --release-check u8`` on the model the release record names.
+model on the machine class the project designates for release is a release check
+(``release_pending``): the harness's own ``perf.run --release-check u8`` on the model the
+release record names.
 """
 
 from __future__ import annotations

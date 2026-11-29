@@ -4,9 +4,9 @@ call after start returns within 20 s.
 The limits are the plan's (section 2.3), not the implementation's targets. Both
 absolute limits are release checks (``release_pending``), because on a shared machine
 they measure the machine: the 20 s first call runs only in ``make test-release-gate``,
-which is run on reserved cores, and the p95 over 2-30 s clips on the reference
-machine is the harness's own ``perf.run --release-check u7`` on the model the release
-record names. The ordinary suite checks
+which is run on reserved cores of the machine class the project designates for
+release, and the p95 over 2-30 s clips there is the harness's own
+``perf.run --release-check u7`` on the model the release record names. The ordinary suite checks
 that the first call returns ``ok``, and that every sampled clip length of that
 range, analysed by the two-thread worker of this machine, stays within the same
 ratio: every whole second from 2 s to 30 s and a set of lengths between them.

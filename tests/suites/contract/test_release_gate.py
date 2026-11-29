@@ -488,6 +488,8 @@ def _passing_verdict() -> dict[str, object]:
         "pinned_cpus": "0,1",
         "cold_status": "ready",
         "cold_ready_s": 0.5,
+        "load_before_wait": 2.0,
+        "settle_wait_s": 60.0,
         "load_before": 0.1,
         "load_after": 0.5,
         "other_busy_cores": 0.0,
@@ -631,11 +633,16 @@ def _patch(*changes: tuple[list[str], object]) -> dict[str, str]:
 @pytest.mark.parametrize(
     ("record_text", "env", "reasons"),
     [
-        (None, {}, ["no release record"] * 3),
-        ("missing", {}, ["cannot be read"] * 3),
-        ("{not json", {}, ["cannot be read"] * 3),
-        ('{"schema": "ser.release.record/v1"}', {}, ["fails release_record.schema.json"] * 3),
-        ("digest", {}, ["the model file's SHA-256 is"] * 3),
+        (None, {}, ["no release record"] * 2),
+        (
+            None,
+            {"STAND_IN_CHECK": "1"},
+            ["no release record"] * 2 + ["check_core_install.sh 3.12 exited 1"],
+        ),
+        ("missing", {}, ["cannot be read"] * 2),
+        ("{not json", {}, ["cannot be read"] * 2),
+        ('{"schema": "ser.release.record/v1"}', {}, ["fails release_record.schema.json"] * 2),
+        ("digest", {}, ["the model file's SHA-256 is"] * 2),
         ("", {"STAND_IN_CHECK": "1"}, ["check_core_install.sh 3.12 exited 1"]),
         ("", {"STAND_IN_REFERENCE": "1"}, ["check_core_install.sh --reference 3.12 exited 1"]),
         (
@@ -657,6 +664,7 @@ def _patch(*changes: tuple[list[str], object]) -> dict[str, str]:
     ],
     ids=[
         "no-record",
+        "no-record-core-install-fails",
         "record-missing",
         "record-not-json",
         "record-fails-schema",
@@ -691,6 +699,10 @@ def test_the_release_checks_fail_on_every_bad_record_or_verdict(
     failed = [line for line in result.stdout.splitlines() if line.startswith("FAILED ")]
     assert result.returncode != 0, output[-3000:]
     assert len(failed) == len(reasons), output[-3000:]
+    core_install = "test_u01_import.py::test_a_clean_install"
+    assert any(core_install in line for line in failed) == any(
+        "check_core_install.sh" in reason for reason in reasons
+    ), output[-3000:]
     for reason in set(reasons):
         assert result.stdout.count(reason) >= reasons.count(reason), output[-3000:]
         assert f"release gate: {reason}" not in result.stdout, "skipped, not failed"
