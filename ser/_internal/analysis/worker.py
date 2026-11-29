@@ -144,14 +144,14 @@ def _worker_main(
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
         with threadpool_limits(limits=settings.max_threads):
-            notices = _place_compile_cache()
+            compile_cache = _place_compile_cache()
             cache_policy.disable_audio_cache(os.environ)
             backend = loader(request)
             try:
                 warm_up = getattr(backend, "warm_up", None)
                 if callable(warm_up):
                     warm_up(deadline_monotonic_s=start_deadline)
-                connection.send(WorkerEvent("ready", notices=notices))
+                connection.send(WorkerEvent("ready", notices=compile_cache.notices()))
                 while (work := connection.recv()) is not None:
                     if not isinstance(work, _Work):
                         return
@@ -164,21 +164,15 @@ def _worker_main(
         connection.close()
 
 
-def _place_compile_cache() -> tuple[str, ...]:
-    """Keeps compiled code in a private location only, or nowhere (ADR 0001, D3).
+def _place_compile_cache() -> cache_policy.CompileCache:
+    """Reads and keeps compiled code only where the trust decision allows (ADR 0001, D3).
 
-    Tried in order: ``<NUMBA_CACHE_DIR>/ser-analysis-worker``, then
-    ``<user cache>/ser/numba``. Returns why a location was refused, for the parent to
-    log. Runs before the loader, so before the analyser's own numba code is imported.
+    Its notices, for the parent to log, say why a location or a file was not used. Runs
+    before the loader, so before the analyser's own numba code is imported.
     """
-    from ser._internal.config.schema import _default_cache_root
-
-    uid = os.getuid() if hasattr(os, "getuid") else None
-    placement = cache_policy.choose_compile_cache(
-        os.environ, str(_default_cache_root() / "numba"), uid=uid
-    )
-    cache_policy.install_compile_cache(placement.root)
-    return placement.warnings
+    compile_cache = cache_policy.compile_cache(os.environ)
+    cache_policy.install(compile_cache)
+    return compile_cache
 
 
 def _run_work(

@@ -9,22 +9,30 @@ import pytest
 
 import ser.config as config
 
+_EXPORTED_COMPILE_CACHE = "_ser_exported_numba_cache_dir"
 
-@pytest.fixture(autouse=True, scope="session")
-def private_compile_cache(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
-    """Analysis workers started by any suite, CLI runs included, share one private compile cache.
 
-    Without it they use the user's real cache, which a shared parent makes unusable (a
-    WARNING on stderr, and every start compiles from scratch).
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Every test session compiles into its own private cache, whatever the environment says.
+
+    Set before collection, so code decorated at import uses it too. A test that needs
+    another location sets ``NUMBA_CACHE_DIR`` for its own scope.
     """
-    if os.environ.get("NUMBA_CACHE_DIR"):
-        yield
+    cache = config._tmp_path_factory.mktemp("compile-cache", numbered=False)  # type: ignore[attr-defined]
+    cache.chmod(0o700)
+    setattr(config, _EXPORTED_COMPILE_CACHE, os.environ.get("NUMBA_CACHE_DIR"))
+    os.environ["NUMBA_CACHE_DIR"] = str(cache)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    if not hasattr(config, _EXPORTED_COMPILE_CACHE):
         return
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv(
-            "NUMBA_CACHE_DIR", str(tmp_path_factory.getbasetemp().parent / "ser-numba-cache")
-        )
-        yield
+    exported = getattr(config, _EXPORTED_COMPILE_CACHE)
+    if exported is None:
+        os.environ.pop("NUMBA_CACHE_DIR", None)
+    else:
+        os.environ["NUMBA_CACHE_DIR"] = exported
 
 
 @pytest.fixture

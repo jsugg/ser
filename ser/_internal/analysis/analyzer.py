@@ -121,6 +121,21 @@ class _InlineSession:
             )
         # Checked between stages only: a stage already running is not interrupted.
         deadline = time.monotonic() + start_timeout_s
+        compile_cache = cache_policy.compile_cache(os.environ)
+        try:
+            with cache_policy.installed(compile_cache, modules=cache_policy.ANALYSER_MODULES):
+                self._start(request, loader, deadline)
+        finally:
+            for notice in compile_cache.notices():
+                _LOGGER.warning(notice)
+        self._labels = request.manifest.identity.labels
+        self._condition = Condition()
+        self._queue: deque[object] = deque()
+        self._busy = self._closing = self._closed = False
+
+    def _start(
+        self, request: backend.BackendLoadRequest, loader: backend.BackendLoader, deadline: float
+    ) -> None:
         try:
             self._backend = loader(request)
         except MemoryError:
@@ -144,10 +159,6 @@ class _InlineSession:
                     "The analysis backend did not start within worker_start_timeout_s."
                 ) from None
             raise AnalysisModelLoadError("The analysis backend could not start.") from None
-        self._labels = request.manifest.identity.labels
-        self._condition = Condition()
-        self._queue: deque[object] = deque()
-        self._busy = self._closing = self._closed = False
 
     def check_open(self) -> None:
         with self._condition:
