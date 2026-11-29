@@ -387,6 +387,7 @@ def test_build_fast_predictor_checks_contract_and_loads_once(
 
 
 def test_build_medium_predictor_reuses_loaded_resources(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Medium gate predictor should reuse preloaded model/backend across clips."""
@@ -397,7 +398,7 @@ def test_build_medium_predictor_reuses_loaded_resources(
     backend_kwargs: list[dict[str, object]] = []
     run_calls: list[tuple[str, str | None, object, object, bool, bool]] = []
 
-    def _fake_load_model(*, settings: object | None = None) -> object:
+    def _fake_load_model(*, settings: object | None = None, **_filters: object) -> object:
         del settings
         load_calls.append(loaded_model)
         return loaded_model
@@ -444,6 +445,7 @@ def test_build_medium_predictor_reuses_loaded_resources(
         default_language="en",
         models=replace(
             base_settings.models,
+            folder=tmp_path,
             model_cache_dir=Path("cache"),
             model_file_name="default.pkl",
             secure_model_file_name="default.skops",
@@ -455,6 +457,7 @@ def test_build_medium_predictor_reuses_loaded_resources(
         ),
     )
 
+    (tmp_path / "medium.pkl").write_bytes(b"model")
     predictor = _build_medium_predictor(
         model_file_name="medium.pkl",
         secure_model_file_name="medium.skops",
@@ -489,3 +492,38 @@ def test_quality_gate_reporting_writes_deterministic_json(
     assert output_path == tmp_path / "profile_quality_gate_report.json"
     assert output_path.read_text(encoding="utf-8") == serialized + "\n"
     assert serialized.splitlines()[1].lstrip().startswith('"a":')
+
+
+def test_build_medium_predictor_refuses_its_named_model_instead_of_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sklearn.neural_network import MLPClassifier
+
+    from ser._internal.models.artifact_envelope import build_model_artifact
+    from ser._internal.models.artifact_persistence import persist_pickle_artifact
+    from ser._internal.models.fast_model import FastArtifactLoadError
+
+    monkeypatch.setattr(gate_module, "XLSRBackend", lambda **_kwargs: object())
+    persist_pickle_artifact(
+        tmp_path / "ser_model_backup.pkl",
+        build_model_artifact(
+            model=MLPClassifier(),
+            feature_vector_size=16,
+            labels=["happy", "sad"],
+            training_samples=2,
+            backend_id="hf_xlsr",
+            profile="medium",
+        ),
+    )
+    (tmp_path / "mine.pkl").write_bytes(b"sentinel content")
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=tmp_path))
+    with pytest.raises(FastArtifactLoadError) as refused:
+        _build_medium_predictor(
+            model_file_name="mine.pkl",
+            secure_model_file_name="mine.skops",
+            training_report_file_name="mine_report.json",
+            language=None,
+            settings=settings,
+        )
+    assert str(refused.value) == "mine.pkl: The pickle could not be unpickled."

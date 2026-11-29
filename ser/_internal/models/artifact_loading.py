@@ -204,6 +204,10 @@ class LegacyPickleUnpicklingError(ValueError):
     """The bytes of a legacy pickle could not be unpickled."""
 
 
+class ModelFeatureMismatchError(ValueError):
+    """The model expects another feature vector size than its encoder gives."""
+
+
 def load_pickle_model_artifact(
     *,
     candidate_path: Path,

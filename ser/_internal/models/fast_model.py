@@ -92,15 +92,15 @@ def _choice_refusal(failed: list[str], scorable: list[str]) -> str:
     return f"{refusal} Replace or remove them, or retrain with `ser --train`."
 
 
-def _named_model(settings: AppConfig) -> Path | None:
+def _named_model(settings: AppConfig, defaults: tuple[str, ...] = ()) -> Path | None:
     """The model file the user named, as opposed to the built-in default name.
 
-    The settings keep only the resolved file name, so a name equal to the default
-    counts as named only when `SER_MODEL_FILE_NAME` set it. An empty or blank value
-    is not a name.
+    The settings keep only the resolved file name, so a name equal to the default,
+    or to one of a profile's `defaults`, counts as named only when
+    `SER_MODEL_FILE_NAME` set it. An empty or blank value is not a name.
     """
     models = settings.models
-    if models.model_file_name.strip() in ("", DEFAULT_FAST_MODEL_FILE_NAME) and not (
+    if models.model_file_name.strip() in ("", DEFAULT_FAST_MODEL_FILE_NAME, *defaults) and not (
         os.environ.get("SER_MODEL_FILE_NAME", "").strip()
     ):
         return None

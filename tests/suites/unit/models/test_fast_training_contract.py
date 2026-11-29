@@ -522,3 +522,29 @@ def test_interrupted_publication_keeps_the_previous_model(
 
     assert path.read_bytes() == b"previous model"
     assert [item.name for item in tmp_path.iterdir()] == ["ser_model.ser"]
+
+
+def test_fast_evaluation_loads_only_its_named_model(tmp_path: Path) -> None:
+    settings = AppConfig(emotions={})
+    settings = replace(
+        settings,
+        models=replace(
+            settings.models,
+            folder=tmp_path,
+            model_file_name="mine.pkl",
+            allow_legacy_baseline=True,
+        ),
+    )
+    persist_pickle_artifact(
+        tmp_path / "ser_model_backup.pkl",
+        build_model_artifact(
+            model=MLPClassifier(),
+            feature_vector_size=193,
+            labels=["happy", "sad"],
+            training_samples=2,
+            model_revision=feature_extractor.fast_feature_contract(settings.feature_flags),
+        ),
+    )
+    (tmp_path / "mine.pkl").write_bytes(b"sentinel content")
+    with pytest.raises(ValueError, match="Failed to load model"):
+        fast_training_entrypoints.load_fast_model_for_evaluation(settings)

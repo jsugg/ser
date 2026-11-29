@@ -5,6 +5,8 @@ from __future__ import annotations
 import pickle
 import threading
 import time
+from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -13,6 +15,7 @@ from sklearn.neural_network import MLPClassifier
 
 import ser.config as config
 from ser._internal.models import emotion_model
+from ser._internal.models.fast_model import FastModelChoice
 from ser._internal.repr import EncodedSequence
 from ser._internal.runtime import medium_public_boundary as medium_boundary
 from ser._internal.runtime.medium_inference import (
@@ -229,7 +232,9 @@ def test_medium_process_isolation_uses_spawn_safe_worker_target(
         captured.update(kwargs)
         return expected
 
+    choice = FastModelChoice(named=False, file=Path("chosen.pkl"), sha256="0" * 64)
     monkeypatch.setattr(medium_boundary, "load_model", fail_if_called)
+    monkeypatch.setattr(medium_boundary, "choose_profile_model", lambda *_args: (choice, object()))
     monkeypatch.setattr(medium_boundary, "_run_with_process_timeout_impl", fake_process_runner)
 
     result = run_medium_inference(
@@ -239,6 +244,7 @@ def test_medium_process_isolation_uses_spawn_safe_worker_target(
 
     worker_target = captured["worker_target"]
     assert result == expected
+    assert cast(medium_boundary.MediumProcessPayload, captured["payload"]).choice is choice
     assert callable(worker_target)
     qualname = getattr(worker_target, "__qualname__", "")
     assert isinstance(qualname, str)

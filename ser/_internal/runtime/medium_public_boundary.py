@@ -14,8 +14,15 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.models.artifact_loading import ModelFeatureMismatchError
 from ser._internal.models.emotion_model import LoadedModel as EmotionLoadedModel
 from ser._internal.models.emotion_model import load_model
+from ser._internal.models.fast_model import FastArtifactLoadError, FastModelChoice
+from ser._internal.models.profile_model import (
+    LoadProfileModel,
+    choose_profile_model,
+    load_chosen_profile_model,
+)
 from ser._internal.models.profile_runtime import resolve_medium_model_id
 from ser._internal.repr import XLSRBackend
 from ser._internal.repr.runtime_policy import FeatureRuntimePolicy
@@ -146,6 +153,7 @@ class MediumProcessPayload:
     request: InferenceRequest
     settings: AppConfig
     expected_backend_model_id: str
+    choice: FastModelChoice | None = None
 
 
 class MediumModelUnavailableError(FileNotFoundError):
@@ -302,6 +310,8 @@ def _build_medium_boundary_dependencies(
         transient_error_type.__name__: transient_error_type,
         model_unavailable_error_type.__name__: model_unavailable_error_type,
         model_load_error_type.__name__: model_load_error_type,
+        FastArtifactLoadError.__name__: model_unavailable_error_type,
+        ModelFeatureMismatchError.__name__: ModelFeatureMismatchError,
         timeout_error_type.__name__: timeout_error_type,
         "RuntimeError": RuntimeError,
     }
@@ -448,6 +458,9 @@ def _build_medium_boundary_dependencies(
                         runtime_dtype=policy_dtype,
                     ),
                     expected_backend_model_id=backend_model_id,
+                    choice=choose_profile_model(
+                        settings, "medium", _medium_loader(load_model, backend_model_id)
+                    )[0],
                 )
             ),
             logger=logger,
@@ -563,6 +576,18 @@ def run_medium_inference_from_public_boundary(
         )
 
 
+def _medium_loader[ModelT](
+    load_model_fn: Callable[..., ModelT], backend_model_id: str
+) -> LoadProfileModel[ModelT]:
+    return lambda settings, named: load_model_fn(
+        settings=settings,
+        expected_backend_id="hf_xlsr",
+        expected_profile="medium",
+        expected_backend_model_id=backend_model_id,
+        named_model_file=named,
+    )
+
+
 def prepare_in_process_operation(
     *,
     request: InferenceRequest,
@@ -588,12 +613,9 @@ def prepare_in_process_operation(
         expected_backend_model_id=expected_backend_model_id,
         runtime_device=runtime_device,
         runtime_dtype=runtime_dtype,
-        load_medium_model=lambda active_settings, backend_model_id: load_model_fn(
-            settings=active_settings,
-            expected_backend_id="hf_xlsr",
-            expected_profile="medium",
-            expected_backend_model_id=backend_model_id,
-        ),
+        load_medium_model=lambda active_settings, backend_model_id: choose_profile_model(
+            active_settings, "medium", _medium_loader(load_model_fn, backend_model_id)
+        )[1],
         ensure_medium_compatible_model=lambda active_loaded_model, backend_model_id: (
             _ensure_medium_loaded_model_compatibility_impl(
                 active_loaded_model,
@@ -643,11 +665,11 @@ def prepare_process_operation(
     """Performs untimed setup for one process-isolated medium operation."""
     return _prepare_process_operation_impl(
         payload=payload,
-        load_medium_model=lambda settings, backend_model_id: load_model_fn(
-            settings=settings,
-            expected_backend_id="hf_xlsr",
-            expected_profile="medium",
-            expected_backend_model_id=backend_model_id,
+        load_medium_model=lambda settings, backend_model_id: load_chosen_profile_model(
+            settings,
+            "medium",
+            getattr(payload, "choice", None),
+            _medium_loader(load_model_fn, backend_model_id),
         ),
         ensure_medium_compatible_model=lambda active_loaded_model, backend_model_id: (
             _ensure_medium_loaded_model_compatibility_impl(

@@ -14,7 +14,15 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.config.schema import ArtifactProfileName
+from ser._internal.models.artifact_loading import ModelFeatureMismatchError
 from ser._internal.models.emotion_model import load_model
+from ser._internal.models.fast_model import FastArtifactLoadError, FastModelChoice
+from ser._internal.models.profile_model import (
+    LoadProfileModel,
+    choose_profile_model,
+    load_chosen_profile_model,
+)
 from ser._internal.models.profile_runtime import (
     resolve_accurate_model_id,
     resolve_accurate_research_model_id,
@@ -164,6 +172,7 @@ class AccurateProcessPayload:
     expected_backend_id: str
     expected_profile: str
     expected_backend_model_id: str | None
+    choice: FastModelChoice | None = None
 
 
 class AccurateModelUnavailableError(FileNotFoundError):
@@ -337,6 +346,8 @@ def _build_accurate_boundary_dependencies(
         transient_backend_error_type.__name__: transient_backend_error_type,
         model_unavailable_error_type.__name__: model_unavailable_error_type,
         model_load_error_type.__name__: model_load_error_type,
+        FastArtifactLoadError.__name__: model_unavailable_error_type,
+        ModelFeatureMismatchError.__name__: ModelFeatureMismatchError,
         timeout_error_type.__name__: timeout_error_type,
         "RuntimeError": RuntimeError,
     }
@@ -440,6 +451,16 @@ def _build_accurate_boundary_dependencies(
             expected_backend_id=expected_backend_id,
             expected_profile=expected_profile,
             expected_backend_model_id=resolved_expected_backend_model_id,
+            choice=choose_profile_model(
+                settings,
+                cast(ArtifactProfileName, expected_profile),
+                _accurate_loader(
+                    load_model,
+                    expected_backend_id,
+                    expected_profile,
+                    resolved_expected_backend_model_id,
+                ),
+            )[0],
         )
         if use_process_isolation
         else None
@@ -737,6 +758,21 @@ def execute_accurate_inference_with_retry(
     )
 
 
+def _accurate_loader[ModelT](
+    load_model_fn: Callable[..., ModelT],
+    expected_backend_id: str,
+    expected_profile: str,
+    expected_backend_model_id: str | None,
+) -> LoadProfileModel[ModelT]:
+    return lambda settings, named: load_model_fn(
+        settings=settings,
+        expected_backend_id=expected_backend_id,
+        expected_profile=expected_profile,
+        expected_backend_model_id=expected_backend_model_id,
+        named_model_file=named,
+    )
+
+
 def prepare_in_process_accurate_operation(
     *,
     request: _AccurateRequestLike,
@@ -761,12 +797,13 @@ def prepare_in_process_accurate_operation(
         runtime_config=runtime_config,
         loaded_model=loaded_model,
         backend=backend,
-        load_accurate_model=lambda active_settings: load_model_fn(
-            settings=active_settings,
-            expected_backend_id=expected_backend_id,
-            expected_profile=expected_profile,
-            expected_backend_model_id=expected_backend_model_id,
-        ),
+        load_accurate_model=lambda active_settings: choose_profile_model(
+            active_settings,
+            cast(ArtifactProfileName, expected_profile),
+            _accurate_loader(
+                load_model_fn, expected_backend_id, expected_profile, expected_backend_model_id
+            ),
+        )[1],
         validate_loaded_model=lambda active_loaded_model: (
             _validate_accurate_loaded_model_runtime_contract_impl(
                 active_loaded_model,
@@ -815,11 +852,16 @@ def prepare_process_operation(
                 unsupported_profile_error=model_unavailable_error_factory,
             )
         ),
-        load_accurate_model=lambda active_payload: load_model_fn(
-            settings=active_payload.settings,
-            expected_backend_id=active_payload.expected_backend_id,
-            expected_profile=active_payload.expected_profile,
-            expected_backend_model_id=active_payload.expected_backend_model_id,
+        load_accurate_model=lambda active_payload: load_chosen_profile_model(
+            active_payload.settings,
+            cast(ArtifactProfileName, active_payload.expected_profile),
+            getattr(active_payload, "choice", None),
+            _accurate_loader(
+                load_model_fn,
+                active_payload.expected_backend_id,
+                active_payload.expected_profile,
+                active_payload.expected_backend_model_id,
+            ),
         ),
         validate_loaded_model=lambda loaded_model, active_payload: (
             _validate_accurate_loaded_model_runtime_contract_impl(
