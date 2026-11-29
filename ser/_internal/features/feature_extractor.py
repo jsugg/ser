@@ -42,7 +42,7 @@ def fast_training_vectors(
 ) -> NDArray[np.float64]:
     """Return one exact inference vector per analysis window, without peak normalization."""
     from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
-    from ser._internal.analysis.backend import frame_layout
+    from ser._internal.analysis.fast import extract_fast_windows
     from ser._internal.models.artifact_envelope import (
         DEFAULT_FRAME_SIZE_SECONDS,
         DEFAULT_FRAME_STRIDE_SECONDS,
@@ -113,23 +113,7 @@ def fast_training_vectors(
         None if sample.duration_seconds is None else first + round(sample.duration_seconds * rate)
     )
     audio = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
-    rows = np.stack(
-        [
-            backend.extract_vector(
-                audio.samples[
-                    round(start * audio.sample_rate) : (
-                        None if end == audio.duration_seconds else round(end * audio.sample_rate)
-                    )
-                ],
-                audio.sample_rate,
-            )
-            for start, end in frame_layout(
-                audio.duration_seconds,
-                frame_size_s=DEFAULT_FRAME_SIZE_SECONDS,
-                stride_s=DEFAULT_FRAME_STRIDE_SECONDS,
-            )
-        ]
-    )
+    rows = extract_fast_windows(audio, backend, deadline_monotonic_s=float("inf")).vectors
     if cached is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as handle:

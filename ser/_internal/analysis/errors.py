@@ -35,10 +35,10 @@ class AnalysisModelLoadError(AnalysisError):
 
 
 class AnalysisModelNotConformingError(AnalysisModelLoadError):
-    """The model is a baseline and the caller did not pass ``allow_legacy_baseline``.
+    """A model requires baseline opt-in or records no feature subset.
 
-    Raised for legacy pickles (before anything is unpickled) and for models whose
-    recorded training audio is not canonical or is unknown.
+    Legacy pickles and models with noncanonical or unknown training audio require
+    ``allow_legacy_baseline``. A safe model without a feature subset is always refused.
     """
 
 

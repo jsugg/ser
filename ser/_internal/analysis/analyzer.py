@@ -406,7 +406,7 @@ class UtteranceAnalyzer:
             AnalysisUsageError: Unsupported profile or invalid ``config``.
             AnalysisModelUnavailableError: No model file for ``profile``.
             AnalysisModelNotConformingError: A baseline model without
-                ``allow_legacy_baseline``.
+                ``allow_legacy_baseline`` or a safe model that records no feature subset.
             AnalysisModelLoadError: The file is unreadable, fails verification or
                 ``expected_sha256``, or the backend cannot start.
         """
