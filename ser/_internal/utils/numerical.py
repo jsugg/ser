@@ -1,10 +1,12 @@
 """The one way SER imports a library that compiles code with numba (ADR 0001, D3).
 
-Importing such a library can compile, and so read numba's cache, at once: librosa does
-when ``EAGER_IMPORT`` is set. Unless the analyser's trust policy is installed, every
-cache numba makes during the import compiles in memory, reading and writing nothing;
-the analyser's next load rebinds those caches to its policy. Only the standard library
-is imported here, so any module can use it.
+numba's cache constructor is replaced once, by one that acts only for functions defined
+in ``PACKAGES``. For those it applies the analyser's trust policy while one is in force,
+and otherwise defers: the cache compiles in memory and reads and writes nothing until the
+next load rebinds it. For every other function it does exactly what numba would. Before
+anything is replaced, every numba name SER relies on is checked; if one is missing,
+nothing is changed and the analyser refuses to load. Only the standard library is
+imported here, so any module can use it.
 """
 
 from __future__ import annotations
@@ -12,80 +14,189 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import importlib.machinery
+import os
 import sys
 import threading
 from collections.abc import Callable, Sequence
+from importlib.metadata import PackageNotFoundError, version
 from types import ModuleType
 from typing import Any
 
-__all__ = ["LOCK", "deferred_class", "import_numerical", "plain_new", "register_policy"]
+__all__ = [
+    "INTERFACE",
+    "LOCK",
+    "PACKAGES",
+    "TESTED_NUMBA",
+    "deferred_class",
+    "ensure_constructor",
+    "import_numerical",
+    "interface_problem",
+    "owned",
+    "register_policy",
+]
 
-# Held while caches are being switched; reentrant, as a load may import inside it.
+# The packages whose compiled functions the analyser's policy governs; SER imports each
+# only through import_numerical.
+PACKAGES: tuple[str, ...] = ("librosa",)
+# Every numba name the policy relies on: module, attribute, and that attribute's members.
+INTERFACE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("numba.core.caching", "Cache", ("load_overload", "save_overload")),
+    ("numba.core.caching", "NullCache", ()),
+    ("numba.core.caching", "FunctionCache", ("_impl_class",)),
+    ("numba.core.caching", "CacheImpl", ("get_filename_base",)),
+    (
+        "numba.core.caching",
+        "IndexDataCacheFile",
+        (
+            "_load_index",
+            "_load_data",
+            "_save_index",
+            "_save_data",
+            "_data_name",
+            "_data_path",
+            "_open_for_write",
+        ),
+    ),
+    (
+        "numba.core.caching",
+        "UserProvidedCacheLocator",
+        ("from_function", "get_cache_path", "get_source_stamp", "get_suitable_cache_subpath"),
+    ),
+    ("numba.core.caching", "_cache_log", ()),
+    ("numba.core.dispatcher", "Dispatcher", ("enable_caching",)),
+)
+TESTED_NUMBA = ("0.63.1",)
+
 LOCK = threading.RLock()
-_installed: list[object] = []
-_deferred: list[type] = []
+_policies: list[object] = []
+_constructor: dict[str, Any] = {}
 
 
-def plain_new(cls: Any, *args: Any, **kwargs: Any) -> Any:
-    """The constructor numba's cache class has when nothing replaces it.
+def _numba_version() -> str:
+    try:
+        return version("numba")
+    except PackageNotFoundError:
+        return "unknown"
 
-    Deleting an assigned ``__new__`` leaves a slot that passes the arguments on to
-    ``object.__new__``, which refuses them.
+
+def interface_problem(*, modules: Sequence[str] | None = None) -> str | None:
+    """Why this numba cannot be used under the policy, or ``None``.
+
+    Only modules already imported are looked at, unless ``modules`` names them.
     """
-    return object.__new__(cls)
+    for module_name, attribute, members in INTERFACE:
+        module = sys.modules.get(module_name)
+        if module is None and modules is not None and module_name in modules:
+            module = importlib.import_module(module_name)
+        if module is None:
+            continue
+        value = getattr(module, attribute, None)
+        missing = (
+            attribute
+            if value is None
+            else next((member for member in members if not hasattr(value, member)), None)
+        )
+        if missing is not None:
+            name = attribute if missing == attribute else f"{attribute}.{missing}"
+            return (
+                f"numba {_numba_version()} has no {module_name}.{name}: this SER version"
+                " cannot guarantee its compiled-code rule with it (tested with numba"
+                f" {', '.join(TESTED_NUMBA)})."
+            )
+    return None
+
+
+def owned(py_func: Any) -> bool:
+    """Whether ``py_func`` belongs to one of ``PACKAGES``."""
+    module = getattr(py_func, "__module__", None) or ""
+    return any(module == name or module.startswith(name + ".") for name in PACKAGES)
 
 
 def register_policy(policy: object) -> Callable[[], None]:
     """Records that the analyser's trust policy is in force; returns the undo."""
-    _installed.append(policy)
-    return lambda: _installed.remove(policy)
+    with LOCK:
+        _policies.append(policy)
+
+    def unregister() -> None:
+        with LOCK:
+            _policies.remove(policy)
+
+    return unregister
 
 
 def deferred_class(cache: object) -> type | None:
-    """The cache class numba asked for, if ``cache`` was deferred during an import."""
-    if _deferred and isinstance(cache, _deferred[0]):
+    """The cache class numba asked for, if ``cache`` was deferred."""
+    deferred = _constructor.get("deferred")
+    if deferred is not None and isinstance(cache, deferred):
         return getattr(cache, "numba_class", None)
     return None
 
 
-def _defer(caching: ModuleType) -> Callable[[], None]:
-    if not _deferred:
-        _deferred.append(type("_Deferred", (caching.NullCache,), {"numba_class": None}))
-    deferred = _deferred[0]
-    previous = caching.Cache.__dict__.get("__new__", plain_new)
+def ensure_constructor(caching: ModuleType) -> Callable[[], None] | None:
+    """Replaces numba's cache constructor unless done; returns the undo if done now.
 
-    def new(cls: Any, py_func: Any, *args: Any, **kwargs: Any) -> Any:
-        if getattr(cls, "_set_up", None) is not None:
+    The caller has checked the interface.
+    """
+    with LOCK:
+        if _constructor:
+            return None
+        previous = caching.Cache.__dict__.get("__new__")
+        deferred = type("_Deferred", (caching.NullCache,), {"numba_class": None})
+
+        def new(cls: Any, py_func: Any, *args: Any, **kwargs: Any) -> Any:
+            if getattr(cls, "_set_up", None) is None and owned(py_func):
+                policies = tuple(_policies)
+                if policies:
+                    return policies[-1].new_cache(cls, py_func)  # type: ignore[attr-defined]
+                cache = deferred()
+                cache.numba_class = cls
+                return cache
+            if previous is not None:
+                return previous(cls, py_func, *args, **kwargs)
             return object.__new__(cls)
-        cache = deferred()
-        cache.numba_class = cls
-        return cache
 
-    caching.Cache.__new__ = new
+        caching.Cache.__new__ = new
+        _constructor.update(new=new, deferred=deferred)
 
-    def restore() -> None:
-        caching.Cache.__new__ = previous
+        def undo() -> None:
+            with LOCK:
+                if previous is None:
+                    # Deleting an assigned __new__ would leave a slot that passes the
+                    # arguments on to object.__new__.
+                    caching.Cache.__new__ = _plain_new
+                else:
+                    caching.Cache.__new__ = previous
+                _constructor.clear()
 
-    return restore
+        return undo
+
+
+def _plain_new(cls: Any, *args: Any, **kwargs: Any) -> Any:
+    return object.__new__(cls)
+
+
+def _prepare(caching: ModuleType) -> str | None:
+    """Replaces the constructor if every name relied on is there; returns why not."""
+    problem = interface_problem()
+    if problem is None:
+        ensure_constructor(caching)
+    return problem
 
 
 class _Loader(importlib.abc.Loader):
-    def __init__(self, loader: importlib.abc.Loader, done: list[Callable[[], None]]) -> None:
-        self._loader, self._done = loader, done
+    def __init__(self, loader: importlib.abc.Loader) -> None:
+        self._loader = loader
 
     def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType | None:
         return self._loader.create_module(spec)
 
     def exec_module(self, module: ModuleType) -> None:
         self._loader.exec_module(module)
-        self._done.append(_defer(module))
+        _prepare(module)
 
 
 class _AfterCaching(importlib.abc.MetaPathFinder):
-    """Defers numba's caches the moment its caching module has run, before any use."""
-
-    def __init__(self) -> None:
-        self.done: list[Callable[[], None]] = []
+    """Prepares numba's caching module the moment it has run, before it is used."""
 
     def find_spec(
         self, fullname: str, path: Sequence[str] | None, target: ModuleType | None = None
@@ -94,30 +205,33 @@ class _AfterCaching(importlib.abc.MetaPathFinder):
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is not None and spec.loader is not None:
-            spec.loader = _Loader(spec.loader, self.done)
+            spec.loader = _Loader(spec.loader)
         return spec
 
 
 def import_numerical(name: str) -> ModuleType:
-    """Imports ``name`` so that nothing compiled during the import reads numba's cache."""
-    module = sys.modules.get(name)
-    if module is not None:
-        return module
+    """Imports ``name`` so that nothing it compiles reads numba's cache outside the policy.
+
+    The standard import machinery does the waiting when another thread is importing it.
+    """
+    caching = sys.modules.get("numba.core.caching")
+    if caching is None and os.environ.get("EAGER_IMPORT"):
+        # An eager import compiles at once: numba is imported and checked first, so an
+        # unknown interface refuses the import before anything compiles.
+        caching = importlib.import_module("numba.core.caching")
+        importlib.import_module("numba.core.dispatcher")
+    if caching is not None:
+        problem = _prepare(caching)
+        if problem is not None and os.environ.get("EAGER_IMPORT"):
+            raise ImportError(problem)
+        return importlib.import_module(name)
+    # Otherwise nothing should compile while the package is imported; should numba be
+    # imported meanwhile after all, its caching module is prepared as soon as it has run.
+    finder = _AfterCaching()
     with LOCK:
-        if _installed:
-            return importlib.import_module(name)
-        caching = sys.modules.get("numba.core.caching")
-        finder = None
-        if caching is not None:
-            undo = [_defer(caching)]
-        else:
-            finder = _AfterCaching()
-            undo = finder.done
-            sys.meta_path.insert(0, finder)
-        try:
-            return importlib.import_module(name)
-        finally:
-            if finder is not None:
-                sys.meta_path.remove(finder)
-            for restore in undo:
-                restore()
+        sys.meta_path.insert(0, finder)
+    try:
+        return importlib.import_module(name)
+    finally:
+        with LOCK:
+            sys.meta_path.remove(finder)

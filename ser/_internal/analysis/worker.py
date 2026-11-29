@@ -63,11 +63,13 @@ class WorkerEvent:
     """One message from the child about the job in flight.
 
     ``ready``: started; ``notices`` says why a compile-cache location was not used.
+    ``refused``: not started, because the compiler is not one the cache policy supports;
+    ``notices`` says so.
     ``source``: the source duration and rate, sent as soon as the child knows them.
     ``features``: decode, conversion and extraction finished. ``outcome``: the result.
     """
 
-    kind: Literal["ready", "started", "source", "features", "outcome"]
+    kind: Literal["ready", "refused", "started", "source", "features", "outcome"]
     duration_s: float | None = None
     input_sample_rate_hz: int | None = None
     outcome: PipelineOutcome | None = None
@@ -144,7 +146,11 @@ def _worker_main(
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
         with threadpool_limits(limits=settings.max_threads):
-            compile_cache = _place_compile_cache()
+            try:
+                compile_cache = _place_compile_cache()
+            except cache_policy.UnsupportedCompiler as error:
+                connection.send(WorkerEvent("refused", notices=(str(error),)))
+                return
             cache_policy.disable_audio_cache(os.environ)
             backend = loader(request)
             try:
@@ -364,6 +370,8 @@ def start_worker(
                 for notice in ready.notices:
                     _LOGGER.warning(notice)
                 return worker
+            if ready is not None and ready.kind == "refused" and ready.notices:
+                raise AnalysisModelLoadError(ready.notices[0]) from None
             late = ready is not None and ready.received_at is not None
             if late or time.monotonic() >= deadline:
                 raise AnalysisModelLoadError(_OUT_OF_BUDGET) from None

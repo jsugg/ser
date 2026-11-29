@@ -121,10 +121,19 @@ class _InlineSession:
             )
         # Checked between stages only: a stage already running is not interrupted.
         deadline = time.monotonic() + start_timeout_s
-        compile_cache = cache_policy.compile_cache(os.environ)
         try:
-            with cache_policy.installed(compile_cache, modules=cache_policy.ANALYSER_MODULES):
+            compile_cache = cache_policy.compile_cache(os.environ)
+        except cache_policy.UnsupportedCompiler as error:
+            raise AnalysisModelLoadError(str(error)) from None
+        try:
+            with cache_policy.installed(compile_cache):
                 self._start(request, loader, deadline)
+        except cache_policy.UnsupportedCompiler as error:
+            raise AnalysisModelLoadError(str(error)) from None
+        except (AnalysisModelLoadError, MemoryError):
+            raise
+        except Exception:
+            raise AnalysisModelLoadError("The analysis backend could not start.") from None
         finally:
             for notice in compile_cache.notices():
                 _LOGGER.warning(notice)

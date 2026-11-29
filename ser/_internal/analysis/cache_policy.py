@@ -15,6 +15,7 @@ import errno
 import gc
 import inspect
 import io
+import itertools
 import os
 import pickle
 import stat
@@ -22,17 +23,18 @@ import sys
 import threading
 from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 from ser._internal.utils import numerical
 
 __all__ = [
-    "ANALYSER_MODULES",
     "LEGACY_CALLER_SUBDIRECTORY",
     "NAMESPACE",
     "CompileCache",
     "Placement",
+    "UnsupportedCompiler",
     "audio_cache_enabled",
     "choose_compile_cache",
     "compile_cache",
@@ -46,8 +48,6 @@ NAMESPACE = "ser-compiled"
 # Directories earlier versions kept compiled code in, relative to the same base.
 LEGACY_CALLER_SUBDIRECTORY = "ser-analysis-worker"
 _LEGACY_DEFAULT = os.path.join("ser", "numba")
-# Inline, functions decorated before the load are rebound only if they are the analyser's.
-ANALYSER_MODULES = ("librosa", "ser")
 
 _LINK = "it is reached through a symbolic link"
 _PARENT = "a parent directory can be changed by another user"
@@ -214,7 +214,7 @@ class CompileCache:
         self.root = root
         self._uid = uid
         self._notices = list(warnings)
-        self._ignored = False
+        self._refused = False
         self._lock = threading.Lock()
         self._classes: dict[Any, Any] = {}
 
@@ -222,44 +222,29 @@ class CompileCache:
         with self._lock:
             return tuple(self._notices)
 
-    def _ignore(self, path: str, reason: str, aside: str | None = None) -> None:
+    def refuse(self, path: str, reason: str) -> None:
+        """Records once per start why an entry or directory is not used; it is left as it is."""
         with self._lock:
-            if not self._ignored:
-                self._ignored = True
-                kept = f"; it was renamed {aside} and is not read" if aside else ""
+            if not self._refused:
+                self._refused = True
                 self._notices.append(
-                    f"Compiled code in {self.root} was not used and is compiled in memory:"
-                    f" {path}: {reason}{kept}. If this repeats, delete {self.root}; a new"
-                    " private one is created on the next run."
+                    f"Compiled code in {self.root} is not used: {path}: {reason}. It is left as"
+                    " it is and must be removed by its owner; until then that code is compiled"
+                    f" in memory. Removing {self.root} as a whole is safe: a new private one is"
+                    " created on the next run."
                 )
 
-    def _set_aside(self, path: str, reason: str) -> _Untrusted:
-        """Renames a rejected entry, unchanged, to a name numba never reads.
-
-        Its own name then gets a new private entry, so making the rejected file private
-        later cannot make its bytes trusted. Returns the error to raise.
-        """
-        aside = f"{path}.rejected.{os.urandom(4).hex()}"
-        try:
-            os.rename(path, aside)
-        except OSError:
-            self._ignore(path, reason)
-            return _Untrusted(errno.EEXIST, f"{reason}; left in place")
-        self._ignore(path, reason, aside)
-        return _Untrusted(errno.EACCES, reason)
-
-    def set_aside_if_untrusted(self, path: str) -> None:
-        """Before an entry is written: an existing file there that fails the check is kept,
-        and if it cannot be moved aside nothing is written over it."""
+    def refuses(self, path: str) -> bool:
+        """Before a write: whether an entry already at ``path`` fails the check."""
         try:
             info = _lstat(path)
         except FileNotFoundError:
-            return
+            return False
         reason = untrusted_file(info, self._uid) if self._uid is not None else _NOT_OWNED
-        if reason is not None:
-            error = self._set_aside(path, reason)
-            if error.errno == errno.EEXIST:
-                raise error
+        if reason is None:
+            return False
+        self.refuse(path, reason)
+        return True
 
     def read(self, path: str) -> bytes:
         """Reads one cached file if it passes the check, made on the file it then reads."""
@@ -268,13 +253,13 @@ class CompileCache:
         relative = os.path.relpath(path, self.root)
         parts = relative.split(os.sep)
         if os.path.isabs(relative) or os.pardir in parts:
-            self._ignore(path, _OUTSIDE)
+            self.refuse(path, _OUTSIDE)
             raise _Untrusted(errno.EACCES, _OUTSIDE)
         try:
             directory = os.open(self.root, _DIRECTORY_FLAGS)
         except OSError as error:
             if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                self._ignore(path, _LINK)
+                self.refuse(path, _LINK)
                 raise _Untrusted(errno.EACCES, _LINK) from None
             raise
         try:
@@ -284,28 +269,36 @@ class CompileCache:
                         opened = os.open(part, _DIRECTORY_FLAGS, dir_fd=directory)
                     except OSError as error:
                         if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                            self._ignore(path, _LINK)
+                            self.refuse(path, _LINK)
                             raise _Untrusted(errno.EACCES, _LINK) from None
                         raise
                     os.close(directory)
                     directory = opened
                 reason = _private_directory(os.fstat(directory), self._uid)
                 if reason is not None:
-                    self._ignore(path, reason)
+                    self.refuse(path, reason)
                     raise _Untrusted(errno.EACCES, reason)
             try:
                 handle = os.open(parts[-1], _FILE_FLAGS, dir_fd=directory)
             except OSError as error:
                 if error.errno == errno.ELOOP:
-                    raise self._set_aside(path, _LINK) from None
+                    self.refuse(path, _LINK)
+                    raise _Untrusted(errno.EACCES, _LINK) from None
                 raise
         finally:
             os.close(directory)
-        with os.fdopen(handle, "rb") as file:
-            reason = untrusted_file(os.fstat(file.fileno()), self._uid)
-            if reason is None:
+        try:
+            reason = untrusted_file(os.fstat(handle), self._uid)
+            if reason is not None:
+                self.refuse(path, reason)
+                raise _Untrusted(errno.EACCES, reason)
+            file = os.fdopen(handle, "rb")
+            handle = -1
+            with file:
                 return file.read()
-        raise self._set_aside(path, reason)
+        finally:
+            if handle >= 0:
+                os.close(handle)
 
     def ensure_directory(self, path: str) -> None:
         if self.root is None or self._uid is None:
@@ -313,7 +306,7 @@ class CompileCache:
         try:
             _make_private(path, self._uid)
         except _NotPrivate as refused:
-            self._ignore(refused.directory, refused.reason)
+            self.refuse(refused.directory, refused.reason)
             raise OSError(errno.EACCES, refused.reason) from None
         if not os.access(path, os.W_OK | os.X_OK):
             raise OSError(errno.EACCES, "not writable")
@@ -375,10 +368,15 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
             )
 
     class _File(caching.IndexDataCacheFile):
+        # Set once an entry of this function's cache is refused: from then on nothing is
+        # written for it in this process.
+        _refused = False
+
         def _load_index(self) -> dict[Any, Any]:
             try:
                 stream = io.BytesIO(policy.read(self._index_path))
-            except FileNotFoundError:
+            except _Untrusted:
+                self._refused = True
                 return {}
             except OSError:
                 return {}
@@ -393,18 +391,49 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
 
         def _load_data(self, name: str) -> Any:
             path = self._data_path(name)
-            data = pickle.loads(policy.read(path))
+            try:
+                raw = policy.read(path)
+            except _Untrusted:
+                self._refused = True
+                raise
+            data = pickle.loads(raw)
             caching._cache_log("[cache] data loaded from %r", path)
             return data
 
+        def save(self, key: Any, data: Any) -> None:
+            # numba's own order, with nothing written once an entry is refused, and no
+            # existing entry that fails the check written over.
+            overloads = self._load_index()
+            if self._refused:
+                return
+            data_name = overloads.get(key)
+            if data_name is None:
+                existing = set(overloads.values())
+                data_name = next(
+                    name
+                    for name in (self._data_name(number) for number in itertools.count(1))
+                    if name not in existing
+                )
+                overloads[key] = data_name
+                if policy.refuses(self._index_path) or policy.refuses(self._data_path(data_name)):
+                    self._refused = True
+                    return
+                self._save_index(overloads)
+            elif policy.refuses(self._data_path(data_name)):
+                self._refused = True
+                return
+            self._save_data(data_name, data)
+
         @contextlib.contextmanager
         def _open_for_write(self, filepath: str) -> Iterator[Any]:
+            if self._refused or policy.refuses(filepath):
+                self._refused = True
+                raise _Untrusted(errno.EACCES, "an entry here is refused")
             temporary = f"{filepath}.tmp.{os.urandom(8).hex()}"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
             try:
                 with os.fdopen(os.open(temporary, flags, 0o600), "wb") as file:
                     yield file
-                policy.set_aside_if_untrusted(filepath)
                 os.replace(temporary, filepath)
             except Exception:
                 with contextlib.suppress(OSError):
@@ -440,77 +469,101 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
 
 
 def compile_cache(environ: MutableMapping[str, str]) -> CompileCache:
-    """The one trust decision every path that can read compiled code goes through."""
+    """The one trust decision every path that can read compiled code goes through.
+
+    Raises ``UnsupportedCompiler``, before anything is created, if the installed numba
+    lacks a name the policy relies on.
+    """
     from ser._internal.config.schema import _platform_cache_base_dir
+
+    import_module("numba.core.caching")
+    problem = numerical.interface_problem(modules=("numba.core.dispatcher",))
+    if problem is not None:
+        raise UnsupportedCompiler(problem)
 
     uid = os.getuid() if hasattr(os, "getuid") else None
     placement = choose_compile_cache(environ, str(_platform_cache_base_dir()), uid=uid)
     return CompileCache(placement.root, uid, placement.warnings)
 
 
-def _rebind(policy: CompileCache, modules: tuple[str, ...] | None) -> None:
-    from numba.core import caching
+def _rebind(policy: CompileCache) -> list[tuple[Any, str, Any]]:
+    """Gives the caches of ``numerical.PACKAGES`` functions that already exist the policy.
 
-    candidates: list[Any] = []
-    dispatcher = sys.modules.get("numba.core.dispatcher")
-    if dispatcher is not None:
-        candidates.append(dispatcher.Dispatcher)
-    builder = sys.modules.get("numba.np.ufunc.ufuncbuilder")
-    if builder is not None:
-        candidates.append(builder.UFuncDispatcher)
-    if not candidates:
-        return
-    kinds = tuple(candidates)
-    candidate: Any
-    for candidate in gc.get_objects():
-        # type(), unlike isinstance(), does not dereference a dead weak proxy.
-        if not issubclass(type(candidate), kinds):
-            continue
-        attribute = "_cache" if hasattr(candidate, "_cache") else "cache"
-        current = getattr(candidate, attribute, None)
-        wanted = numerical.deferred_class(current) or type(current)
-        if current is None or wanted is type(current) and isinstance(current, caching.NullCache):
-            continue
-        if modules is not None:
-            module = getattr(candidate.py_func, "__module__", None) or ""
-            if not any(module == name or module.startswith(name + ".") for name in modules):
-                continue
-        try:
-            setattr(candidate, attribute, policy.new_cache(wanted, candidate.py_func))
-        except Exception:
-            setattr(candidate, attribute, caching.NullCache())
-
-
-def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> Callable[[], None]:
-    """Makes every numba cache created from now on follow ``policy``; returns the undo.
-
-    Caches that already exist are rebound, all of them or those of ``modules`` only.
+    Returns what it changed; on failure it puts back what it had changed.
     """
     from numba.core import caching
 
-    previous = caching.Cache.__dict__.get("__new__", numerical.plain_new)
+    candidates: list[Any] = []
+    for module_name, attribute in (
+        ("numba.core.dispatcher", "Dispatcher"),
+        ("numba.np.ufunc.ufuncbuilder", "UFuncDispatcher"),
+    ):
+        module = sys.modules.get(module_name)
+        kind = getattr(module, attribute, None) if module is not None else None
+        if kind is not None:
+            candidates.append(kind)
+    changed: list[tuple[Any, str, Any]] = []
+    if not candidates:
+        return changed
+    kinds = tuple(candidates)
+    candidate: Any
+    try:
+        for candidate in gc.get_objects():
+            # type(), unlike isinstance(), does not dereference a dead weak proxy.
+            if not issubclass(type(candidate), kinds):
+                continue
+            if not numerical.owned(getattr(candidate, "py_func", None)):
+                continue
+            attribute = "_cache" if hasattr(candidate, "_cache") else "cache"
+            current = getattr(candidate, attribute, None)
+            wanted = numerical.deferred_class(current) or type(current)
+            if (
+                current is None
+                or wanted is type(current)
+                and isinstance(current, caching.NullCache)
+            ):
+                continue
+            setattr(candidate, attribute, policy.new_cache(wanted, candidate.py_func))
+            changed.append((candidate, attribute, current))
+    except BaseException:
+        for candidate, attribute, previous in reversed(changed):
+            setattr(candidate, attribute, previous)
+        raise
+    return changed
 
-    def _cache_new(cls: Any, py_func: Any, *args: Any, **kwargs: Any) -> Any:
-        if getattr(cls, "_set_up", None) is not None:
-            return object.__new__(cls)
-        return policy.new_cache(cls, py_func)
 
-    caching.Cache.__new__ = _cache_new  # pyright: ignore[reportAttributeAccessIssue]
+class UnsupportedCompiler(RuntimeError):
+    """The installed numba lacks a name the policy relies on; the analyser does not load."""
+
+
+def install(policy: CompileCache) -> Callable[[], None]:
+    """Puts ``policy`` in force for ``numerical.PACKAGES`` functions; returns the undo.
+
+    Every numba name relied on is checked first; if one is missing nothing is changed and
+    ``UnsupportedCompiler`` is raised. A failure midway undoes what was done.
+    """
+    from numba.core import caching
+
+    problem = numerical.interface_problem(modules=("numba.core.dispatcher",))
+    if problem is not None:
+        raise UnsupportedCompiler(problem)
+    undo_constructor = numerical.ensure_constructor(caching)
     unregister = numerical.register_policy(policy)
-    _rebind(policy, modules)
-
-    def restore() -> None:
-        caching.Cache.__new__ = previous
+    try:
+        _rebind(policy)
+    except BaseException:
         unregister()
-
-    return restore
+        if undo_constructor is not None:
+            undo_constructor()
+        raise
+    return unregister
 
 
 @contextlib.contextmanager
-def installed(policy: CompileCache, *, modules: tuple[str, ...]) -> Iterator[None]:
+def installed(policy: CompileCache) -> Iterator[None]:
     """``install`` for one in-process load: caches created meanwhile keep the policy."""
     with _INSTALL_LOCK:
-        restore = install(policy, modules=modules)
+        restore = install(policy)
         try:
             yield
         finally:
