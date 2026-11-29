@@ -336,12 +336,8 @@ jobs:
       - name: Check the core install from the built wheel
         run: ./scripts/workflows/check_core_install.sh "${{ steps.core-python.outputs.python-path }}"
 
-      # Allowed to fail until the open defect on features that change with the NumPy
-      # version is fixed; the change that fixes it removes continue-on-error and
-      # regenerates the expectation with generate_core_install_reference.py.
-      - name: Compare scores with the locked environment (allowed to fail, NumPy 2 drift)
+      - name: Compare scores with the locked environment
         id: core-reference
-        continue-on-error: true
         env:
           CORE_INSTALL_REFERENCE_RESULT: ${{ runner.temp }}/core-reference.txt
         run: ./scripts/workflows/check_core_install.sh --reference "${{ steps.core-python.outputs.python-path }}"
@@ -356,7 +352,7 @@ jobs:
           result="$(cat "$RESULT_FILE" 2>/dev/null || echo "No result was written.")"
           case "$OUTCOME" in
             success) verdict="passed. $result" ;;
-            failure) verdict="**failed**. $result The failure is allowed until the fix for features that change with the NumPy version lands." ;;
+            failure) verdict="**failed**. $result" ;;
             *) verdict="did not run ($OUTCOME)." ;;
           esac
           echo "Score comparison with the locked environment on Python $PYTHON_VERSION: $verdict" >> "$GITHUB_STEP_SUMMARY"

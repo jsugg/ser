@@ -146,6 +146,11 @@ after its first published distribution.
   contrast and vectors that agree within 1e-9 across tested NumPy versions
   and BLAS thread counts. Existing models retain version 1. Inspect a safe
   model's version with `ser models show`.
+- The core-install score comparison is a required CI step. Its stored
+  reference is a feature version 2 model. Clean installs must reproduce the
+  locked environment's scores for a 16 kHz clip within 1e-9 on every
+  platform, and for an 8 kHz clip within 1e-9 on Linux x86_64 and within 0.1,
+  with the same top label, elsewhere, where the resampler rounds differently.
 - Size the fast training memory check from the audio windows and classifier so large clip
   inventories can train on machines with enough available memory.
 
