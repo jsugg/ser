@@ -404,13 +404,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.model_path is None or not re.fullmatch(r"[a-fA-F0-9]{64}", args.model_sha256 or ""):
             parser.error("release checks require --model-path and a 64-digit --model-sha256")
         args.model_sha256 = args.model_sha256.lower()
-    if args.release_check and any(
-        not math.isfinite(limit) or limit < 0
-        for limit in (args.max_load_before, args.max_other_busy_cores)
+    if args.release_check and (args.max_load_before, args.max_other_busy_cores) != (
+        NOISY_LOAD_BEFORE,
+        NOISY_OTHER_BUSY_CORES,
     ):
-        parser.error("release noise thresholds must be finite and non-negative")
-    if args.release_check and args.stand_in:
+        parser.error("release noise thresholds are fixed")
+    if args.release_check and (args.stand_in or args.profile != "fast"):
         return _release_mode(args, None)
+    if args.profile != "fast":
+        parser.error("the harness supports only the fast profile")
     if args.worker_nice is not None and args.worker_nice < os.nice(0):
         parser.error("worker nice cannot be lower than the caller's nice")
     temp_root = Path(tempfile.gettempdir()).resolve()
@@ -599,6 +601,9 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         worker_start_timeout_s=cfg["worker_start_timeout_s"],
         clip_encoding="float32",
     )
+    if args.profile != "fast":
+        result.update(error="unsupported_profile")
+        return _print_release(result)
     if args.stand_in:
         result.update(error="stand_in_model")
         return _print_release(result)

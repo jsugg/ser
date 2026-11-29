@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 from perf import run
+from perf.stats import NOISY_LOAD_BEFORE, NOISY_OTHER_BUSY_CORES
 from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 from tests.suites.unit.analysis._stand_ins import write_model
 
 from ser._internal.models.artifact_safe import encode_model  # noqa: TID251
-from ser.api import AnalysisModelLoadError, LicenceRecord, TrainingAudioForm, UtteranceAnalyzer
+from ser.api import (
+    AnalysisModelLoadError,
+    LicenceRecord,
+    ModelManifest,
+    TrainingAudioForm,
+    UtteranceAnalyzer,
+)
 
 
 def safe_model(path: Path, *, source: str = "https://example.org") -> Path:
@@ -138,6 +147,8 @@ def test_release_safe_identity_and_schema(
     assert result["model"]["artifact_format"] == "safe"
     assert result["model"]["provenance"]["datasets"][0]["licence_class"] == "open"
     assert result["analyser"]["record_version"] == "ser.utterance/v2"
+    assert result["max_load_before"] == NOISY_LOAD_BEFORE
+    assert result["max_other_busy_cores"] == NOISY_OTHER_BUSY_CORES
     assert result["clean_host"] is False and result["passed"] is True
     assert result["measurements"][0]["cells"][0]["calls"] == 30
     assert result["measurements"][0]["peak_rss_bytes"] == 100
@@ -220,3 +231,149 @@ def test_release_private_metadata_is_not_printed(
     with pytest.raises(ValueError, match="private"):
         run.main(["--release-check", "u8", *release_args(path)])
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("field", "mark"),
+    [
+        ("baseline", "true"),
+        ("id", "baseline:small-fast"),
+        ("id", "perf-stand-in"),
+        ("id", "PERF_STAND_IN"),
+        *[
+            (field, mark)
+            for field in ("dataset-source", "dataset-name", "encoder-source", "encoder-name")
+            for mark in ("generated", "fixture", "synthetic", "stand-in")
+        ],
+    ],
+)
+def test_release_refuses_each_stand_in_mark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    mark: str,
+) -> None:
+    path = safe_model(tmp_path / "candidate.ser")
+    inspected = UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
+    if field == "baseline":
+        manifest = replace(inspected, baseline=True)
+    elif field == "id":
+        manifest = replace(inspected, identity=replace(inspected.identity, model_id=mark))
+    else:
+        provenance = inspected.provenance
+        assert provenance is not None
+        kind, attribute = field.split("-")
+        original = provenance.datasets[0]
+        record = (
+            replace(original, source=mark)
+            if attribute == "source"
+            else replace(original, name=mark)
+        )
+        marked = (
+            replace(provenance, datasets=(record,))
+            if kind == "dataset"
+            else replace(provenance, encoder=record)
+        )
+        manifest = replace(inspected, provenance=marked)
+
+    def inspect(**kwargs: Any) -> ModelManifest:
+        return manifest
+
+    monkeypatch.setattr(UtteranceAnalyzer, "inspect_model", inspect)
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    assert run.main(["--release-check", "u8", *release_args(path)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["error"] == "stand_in_model" and result["passed"] is False
+    assert result["runs"] == 0 and result["measurements"] == []
+
+
+def test_release_reports_untracked_files_as_dirty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "test: start repository",
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(run, "REPO_ROOT", repo)
+    assert run.main(["--release-check", "u8", "--stand-in"]) == 1
+    assert json.loads(capsys.readouterr().out)["ser"]["dirty"] is False
+    (repo / "untracked.txt").touch()
+    assert run.main(["--release-check", "u8", "--stand-in"]) == 1
+    assert json.loads(capsys.readouterr().out)["ser"]["dirty"] is True
+
+
+@pytest.mark.parametrize("flag", ["--max-load-before", "--max-other-busy-cores"])
+def test_release_rejects_noise_threshold_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    opts = release_args(safe_model(tmp_path / "candidate.ser"))
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    with pytest.raises(SystemExit) as exc:
+        run.main(["--release-check", "u8", flag, "10000", *opts])
+    assert exc.value.code == 2
+    assert "release noise thresholds are fixed" in capsys.readouterr().err
+
+
+def test_full_run_can_override_noise_thresholds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def full(args: Any, path: Path) -> int:
+        assert args.max_load_before == 7 and args.max_other_busy_cores == 8
+        return 0
+
+    monkeypatch.setattr(run, "_full_run", full)
+    assert (
+        run.main(
+            [
+                "--model-path",
+                str(tmp_path / "candidate.ser"),
+                "--max-load-before",
+                "7",
+                "--max-other-busy-cores",
+                "8",
+            ]
+        )
+        == 0
+    )
+
+
+def test_release_unsupported_profile_has_json_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    opts = release_args(safe_model(tmp_path / "candidate.ser"))
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    assert run.main(["--release-check", "u8", "--profile", "accurate", *opts]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["error"] == "unsupported_profile" and result["passed"] is False
+    assert result["runs"] == 0 and result["measurements"] == []
+
+
+def test_full_run_unsupported_profile_has_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        run.main(["--model-path", "candidate.ser", "--profile", "accurate"])
+    assert exc.value.code == 2
+    assert "only the fast profile" in capsys.readouterr().err

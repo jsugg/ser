@@ -46,7 +46,8 @@ A missing result or a status other than `ok` invalidates either check. The JSON 
 clip and status, including `language_unproven` and `low_confidence`.
 
 For release evidence require both `passed: true` and `clean_host: true`. The first field is the
-budget verdict. The second reports whether the host stayed within the noise thresholds.
+budget verdict. The second reports whether the host stayed within the fixed release noise
+thresholds. Other modes can override the thresholds. The harness measures the fast profile.
 `--stand-in` returns `passed: false` and `error: stand_in_model` without a measurement.
 
 ### Contention
