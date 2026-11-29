@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from tests.suites.unit.analysis import _scripted_backend
 from tests.suites.unit.analysis._contract import (
+    INLINE,
     IoGuard,
     assert_valid_record,
     load_artifact,
@@ -226,9 +227,10 @@ def test_legacy_model_revision_names_the_baseline(revision_model_path: Path) -> 
 def test_baseline_ids_carry_the_digest_and_label_set_ids_follow_the_labels(
     fast_model_path: Path, other_fast_model_path: Path, seven_label_model_path: Path
 ) -> None:
-    first = load_baseline(fast_model_path).model_manifest.identity
-    other = load_baseline(other_fast_model_path).model_manifest.identity
-    seven = load_baseline(seven_label_model_path).model_manifest.identity
+    # The manifest is read in the caller before any backend runs.
+    first = load_baseline(fast_model_path, INLINE).model_manifest.identity
+    other = load_baseline(other_fast_model_path, INLINE).model_manifest.identity
+    seven = load_baseline(seven_label_model_path, INLINE).model_manifest.identity
 
     assert other.model_sha256 != first.model_sha256
     assert other.model_id != first.model_id

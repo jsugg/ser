@@ -135,7 +135,10 @@ def extract_feature_from_signal(
                             y=prepared_audio, sr=sample_rate, n_mfcc=40, n_fft=n_fft
                         )
                         if mel_spectrogram is None
-                        else librosa.feature.mfcc(S=librosa.power_to_db(mel_spectrogram), n_mfcc=40)
+                        else librosa.feature.mfcc(
+                            S=librosa.power_to_db(mel_spectrogram.astype(np.float64)),
+                            n_mfcc=40,
+                        )
                     ),
                     axis=1,
                 )
@@ -177,11 +180,11 @@ def extract_feature_from_signal(
                 feature_parts.append(np.asarray(spectral_contrast, dtype=np.float64))
 
             if active_feature_flags.tonnetz:
-                harmonic: NDArray[np.float32] = librosa.effects.harmonic(prepared_audio)
-                # The CQT rescales audio and filters by float64 scalars.
-                tonnetz_audio = harmonic if legacy else harmonic.astype(np.float64)
+                # Keep both harmonic separation and the CQT at double precision in v2.
+                tonnetz_audio = prepared_audio if legacy else prepared_audio.astype(np.float64)
+                harmonic = librosa.effects.harmonic(tonnetz_audio)
                 tonnetz: NDArray[np.float64] = np.mean(
-                    librosa.feature.tonnetz(y=tonnetz_audio, sr=sample_rate),
+                    librosa.feature.tonnetz(y=harmonic, sr=sample_rate),
                     axis=1,
                 )
                 feature_parts.append(np.asarray(tonnetz, dtype=np.float64))

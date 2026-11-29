@@ -11,12 +11,17 @@ version 1 model between NumPy majors changed 39 of 791 held-out window labels
 in the measured RAVDESS fit. Retrain to move to version 2.
 
 New training writes a version 2 safe model. Spectral contrast uses the STFT
-magnitude. Tonnetz uses a float64 harmonic signal for the constant-Q transform.
-Mel and chroma use fixed-order filter-bank reductions, and MFCC uses the same
-mel spectrogram. Extraction leaves the BLAS thread pool alone. Version 2
-vectors agree within 1e-9 across the tested NumPy versions and BLAS thread
-counts. This guarantee compares runs with the same versions of the other
-audio dependencies.
+magnitude. Mel and chroma use fixed-order filter-bank reductions. MFCC uses
+the same mel spectrogram and performs decibel conversion and the DCT in
+float64. Tonnetz uses float64 for harmonic separation and the constant-Q
+transform. These steps avoid amplifying float32 rounding differences in the
+math library. Extraction leaves the BLAS thread pool alone.
+
+On a given platform, version 2 vectors agree within 1e-9 across the tested
+NumPy versions and BLAS thread counts, with the other audio dependencies
+held fixed. The version 2 reference test uses the same tolerance on all
+platforms. Version 1 retains platform-specific rounding and its reference
+vectors apply to the platforms that generated them.
 
 Both versions have the same feature groups, order and dimensions. Version 2
 requires 1,536 samples because harmonic filtering is unreliable

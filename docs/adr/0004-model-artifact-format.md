@@ -72,6 +72,23 @@ the ADR 0001 three-second frames and one-second stride. The manifest's
 accepts feature versions 1 and 2 and rejects unknown feature versions. The
 file format version is independent of the feature version.
 
+## Dataset licence classes
+
+Each dataset record has one class: `open`, `non-commercial`, `research-only`,
+`academic-only` or `share-alike`. Fast training maps CREMA-D's catalogue policy
+`share_alike` to the manifest class `share-alike` and records its licence as
+`odbl-1.0`. Use the same pair in conversion provenance for CREMA-D.
+[ODbL 1.0 licence text](https://opendatacommons.org/licenses/odbl/1-0/).
+
+The manifest carries each dataset's class independently. A mix containing
+`share-alike` and any of the other four classes records both classes on
+their respective datasets. The format defines no overall class or precedence.
+A caller's allow-list checks every dataset record.
+
+Readers preserve historical records that declare CREMA-D as `open`. Older
+readers refuse a manifest that declares `share-alike` because the class is
+outside their known set. The class needs no `required` entry.
+
 ## Fast training and command-line migration
 
 Fast training publishes `ser_model.ser` atomically in the configured model

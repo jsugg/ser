@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 from tests.suites.unit.analysis import _scripted_backend
 from tests.suites.unit.analysis._contract import (
     INLINE,
+    UNHURRIED,
     IoGuard,
     load_artifact,
     load_baseline,
@@ -204,7 +205,7 @@ def test_fast_dsp_failure_does_not_log_dependency_content(
 
 def test_results_are_deterministic(fast_model_path: Path) -> None:
     samples = noise(4.0, seed=7)
-    first, second = load_baseline(fast_model_path), load_baseline(fast_model_path)
+    first, second = (load_baseline(fast_model_path, UNHURRIED) for _ in range(2))
 
     runs = [_analyse(first, samples), _analyse(first, samples), _analyse(second, samples)]
 

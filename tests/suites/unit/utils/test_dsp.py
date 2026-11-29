@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import warnings
 from pathlib import Path
 
@@ -162,21 +163,52 @@ def _versioned_test_signal(seed: int) -> NDArray[np.float32]:
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
-def test_versioned_feature_vectors(seed: int) -> None:
+def test_v1_feature_vectors(seed: int) -> None:
     from threadpoolctl import threadpool_limits
 
+    major = np.__version__.split(".", 1)[0]
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64") or major not in {"1", "2"}:
+        pytest.skip(
+            "Version 1 retains platform-specific rounding; references are Linux x86_64, NumPy 1 and 2."
+        )
     reference = Path(__file__).with_name("handcrafted_vectors.json")
     expected = json.loads(reference.read_text(encoding="utf-8"))
-    audio = _versioned_test_signal(seed)
-    major = np.__version__.split(".", 1)[0]
-
-    # Version 1 preserves the original thread-sensitive BLAS reduction.
     with threadpool_limits(limits=1, user_api="blas"):
-        legacy = dsp.extract_feature_from_signal(audio, 16000, feature_version=1)
-    np.testing.assert_allclose(legacy, expected[f"1-numpy{major}"][seed], atol=1e-9, rtol=0)
+        actual = dsp.extract_feature_from_signal(
+            _versioned_test_signal(seed), 16000, feature_version=1
+        )
+    np.testing.assert_allclose(actual, expected[f"1-numpy{major}"][seed], atol=1e-9, rtol=0)
 
-    current = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
-    np.testing.assert_allclose(current, expected["2"][seed], atol=1e-9, rtol=0)
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_v2_feature_vectors(seed: int) -> None:
+    reference = Path(__file__).with_name("handcrafted_vectors.json")
+    expected = json.loads(reference.read_text(encoding="utf-8"))
+    actual = dsp.extract_feature_from_signal(_versioned_test_signal(seed), 16000, feature_version=2)
+    np.testing.assert_allclose(actual, expected["2"][seed], atol=1e-9, rtol=0)
+
+
+def test_v2_mfcc_and_harmonic_use_float64(monkeypatch: pytest.MonkeyPatch) -> None:
+    power_to_db = dsp.librosa.power_to_db
+    mfcc = dsp.librosa.feature.mfcc
+    harmonic = dsp.librosa.effects.harmonic
+
+    def checked_power_to_db(mel: NDArray[np.float64]) -> NDArray[np.float64]:
+        assert mel.dtype == np.float64
+        return np.asarray(power_to_db(mel), dtype=np.float64)
+
+    def checked_mfcc(*, S: NDArray[np.float64], n_mfcc: int) -> NDArray[np.float64]:
+        assert S.dtype == np.float64
+        return np.asarray(mfcc(S=S, n_mfcc=n_mfcc), dtype=np.float64)
+
+    def checked_harmonic(audio: NDArray[np.float64]) -> NDArray[np.float64]:
+        assert audio.dtype == np.float64
+        return np.asarray(harmonic(audio), dtype=np.float64)
+
+    monkeypatch.setattr(dsp.librosa, "power_to_db", checked_power_to_db)
+    monkeypatch.setattr(dsp.librosa.feature, "mfcc", checked_mfcc)
+    monkeypatch.setattr(dsp.librosa.effects, "harmonic", checked_harmonic)
+    dsp.extract_feature_from_signal(_versioned_test_signal(0), 16000, feature_version=2)
 
 
 def test_v2_contrast_uses_magnitude() -> None:

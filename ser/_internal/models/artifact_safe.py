@@ -25,7 +25,7 @@ MAX_FILE_SIZE = 8 * 1024 * 1024
 _MAX_MANIFEST = 256 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
-_LICENCES = {"open", "non-commercial", "research-only", "academic-only"}
+_LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
 _READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
 

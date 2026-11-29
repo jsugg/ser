@@ -131,7 +131,7 @@ class FastTrainingHooks:
 
 _DATASET_LICENCE_CLASSES: dict[str, LicenceClass] = {
     "open": "open",
-    "share_alike": "open",
+    "share_alike": "share-alike",
     "noncommercial": "non-commercial",
     "research_only": "research-only",
     "academic_only": "academic-only",
