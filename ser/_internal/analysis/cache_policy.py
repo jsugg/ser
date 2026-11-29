@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ser._internal.utils import numerical
+
 __all__ = [
     "ANALYSER_MODULES",
     "LEGACY_CALLER_SUBDIRECTORY",
@@ -60,7 +62,10 @@ _OUTSIDE = "it is outside the compile cache"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | _NOFOLLOW
-_INSTALL_LOCK = threading.Lock()
+_INSTALL_LOCK = numerical.LOCK
+# Every placement check reads directory metadata through this, so tests can describe the
+# directories above their own temporary one instead of depending on the machine's.
+_lstat = os.lstat
 
 
 @dataclass(frozen=True)
@@ -120,12 +125,12 @@ def _check_chain(path: str, uid: int) -> None:
     """Checks every component above ``path`` without following links, creating missing ones 0700."""
     for component in reversed(Path(path).parents):
         try:
-            info = os.lstat(component)
+            info = _lstat(component)
         except FileNotFoundError:
             with contextlib.suppress(FileExistsError):
                 os.mkdir(component, 0o700)
                 os.chmod(component, 0o700)
-            info = os.lstat(component)
+            info = _lstat(component)
         _check_ancestor(str(component), info, uid)
 
 
@@ -133,12 +138,12 @@ def _make_private(path: str, uid: int) -> None:
     """Checks the chain to ``path``; a missing ``path`` is created 0700, an existing one must be."""
     _check_chain(path, uid)
     try:
-        info = os.lstat(path)
+        info = _lstat(path)
     except FileNotFoundError:
         with contextlib.suppress(FileExistsError):
             os.mkdir(path, 0o700)
             os.chmod(path, 0o700)
-        info = os.lstat(path)
+        info = _lstat(path)
     reason = _private_directory(info, uid)
     if reason is not None:
         raise _NotPrivate(reason, path)
@@ -149,13 +154,13 @@ def _namespace(base: str, legacy: str, uid: int, warnings: list[str]) -> str | N
     try:
         _check_chain(namespace, uid)
         try:
-            info: os.stat_result | None = os.lstat(namespace)
+            info: os.stat_result | None = _lstat(namespace)
         except FileNotFoundError:
             info = None
         if info is None:
             os.mkdir(namespace, 0o700)
             os.chmod(namespace, 0o700)
-            info = os.lstat(namespace)
+            info = _lstat(namespace)
             old = os.path.join(os.path.abspath(base), legacy)
             if os.path.lexists(old):
                 warnings.append(
@@ -217,15 +222,44 @@ class CompileCache:
         with self._lock:
             return tuple(self._notices)
 
-    def _ignore(self, path: str, reason: str) -> None:
+    def _ignore(self, path: str, reason: str, aside: str | None = None) -> None:
         with self._lock:
             if not self._ignored:
                 self._ignored = True
+                kept = f"; it was renamed {aside} and is not read" if aside else ""
                 self._notices.append(
-                    f"Compiled code in {self.root} was ignored and compiled again: {path}:"
-                    f" {reason}. If this repeats, delete {self.root}; a new private one is"
-                    " created on the next run."
+                    f"Compiled code in {self.root} was not used and is compiled in memory:"
+                    f" {path}: {reason}{kept}. If this repeats, delete {self.root}; a new"
+                    " private one is created on the next run."
                 )
+
+    def _set_aside(self, path: str, reason: str) -> _Untrusted:
+        """Renames a rejected entry, unchanged, to a name numba never reads.
+
+        Its own name then gets a new private entry, so making the rejected file private
+        later cannot make its bytes trusted. Returns the error to raise.
+        """
+        aside = f"{path}.rejected.{os.urandom(4).hex()}"
+        try:
+            os.rename(path, aside)
+        except OSError:
+            self._ignore(path, reason)
+            return _Untrusted(errno.EEXIST, f"{reason}; left in place")
+        self._ignore(path, reason, aside)
+        return _Untrusted(errno.EACCES, reason)
+
+    def set_aside_if_untrusted(self, path: str) -> None:
+        """Before an entry is written: an existing file there that fails the check is kept,
+        and if it cannot be moved aside nothing is written over it."""
+        try:
+            info = _lstat(path)
+        except FileNotFoundError:
+            return
+        reason = untrusted_file(info, self._uid) if self._uid is not None else _NOT_OWNED
+        if reason is not None:
+            error = self._set_aside(path, reason)
+            if error.errno == errno.EEXIST:
+                raise error
 
     def read(self, path: str) -> bytes:
         """Reads one cached file if it passes the check, made on the file it then reads."""
@@ -263,17 +297,15 @@ class CompileCache:
                 handle = os.open(parts[-1], _FILE_FLAGS, dir_fd=directory)
             except OSError as error:
                 if error.errno == errno.ELOOP:
-                    self._ignore(path, _LINK)
-                    raise _Untrusted(errno.EACCES, _LINK) from None
+                    raise self._set_aside(path, _LINK) from None
                 raise
         finally:
             os.close(directory)
         with os.fdopen(handle, "rb") as file:
             reason = untrusted_file(os.fstat(file.fileno()), self._uid)
-            if reason is not None:
-                self._ignore(path, reason)
-                raise _Untrusted(errno.EACCES, reason)
-            return file.read()
+            if reason is None:
+                return file.read()
+        raise self._set_aside(path, reason)
 
     def ensure_directory(self, path: str) -> None:
         if self.root is None or self._uid is None:
@@ -281,6 +313,7 @@ class CompileCache:
         try:
             _make_private(path, self._uid)
         except _NotPrivate as refused:
+            self._ignore(refused.directory, refused.reason)
             raise OSError(errno.EACCES, refused.reason) from None
         if not os.access(path, os.W_OK | os.X_OK):
             raise OSError(errno.EACCES, "not writable")
@@ -371,11 +404,19 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
             try:
                 with os.fdopen(os.open(temporary, flags, 0o600), "wb") as file:
                     yield file
+                policy.set_aside_if_untrusted(filepath)
                 os.replace(temporary, filepath)
             except Exception:
                 with contextlib.suppress(OSError):
                     os.unlink(temporary)
                 raise
+
+    def save_overload(self: Any, sig: Any, data: Any) -> None:
+        # A directory that fails the check is not written: the code stays in memory.
+        try:
+            cls.save_overload(self, sig, data)
+        except OSError:
+            pass
 
     def _set_up(self: Any, py_func: Any) -> None:
         cls.__init__(self, py_func)
@@ -392,6 +433,7 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
             "_impl_class": _Impl,
             "_numba_class": cls,
             "_set_up": _set_up,
+            "save_overload": save_overload,
             "__init__": lambda self, *args, **kwargs: None,
         },
     )
@@ -426,22 +468,17 @@ def _rebind(policy: CompileCache, modules: tuple[str, ...] | None) -> None:
             continue
         attribute = "_cache" if hasattr(candidate, "_cache") else "cache"
         current = getattr(candidate, attribute, None)
-        if current is None or isinstance(current, caching.NullCache):
+        wanted = numerical.deferred_class(current) or type(current)
+        if current is None or wanted is type(current) and isinstance(current, caching.NullCache):
             continue
         if modules is not None:
             module = getattr(candidate.py_func, "__module__", None) or ""
             if not any(module == name or module.startswith(name + ".") for name in modules):
                 continue
         try:
-            setattr(candidate, attribute, policy.new_cache(type(current), candidate.py_func))
+            setattr(candidate, attribute, policy.new_cache(wanted, candidate.py_func))
         except Exception:
             setattr(candidate, attribute, caching.NullCache())
-
-
-def _plain_new(cls: Any, *args: Any, **kwargs: Any) -> Any:
-    # Deleting an assigned __new__ leaves a slot that passes the arguments on to
-    # object.__new__, which refuses them.
-    return object.__new__(cls)
 
 
 def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> Callable[[], None]:
@@ -451,7 +488,7 @@ def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> 
     """
     from numba.core import caching
 
-    previous = caching.Cache.__dict__.get("__new__", _plain_new)
+    previous = caching.Cache.__dict__.get("__new__", numerical.plain_new)
 
     def _cache_new(cls: Any, py_func: Any, *args: Any, **kwargs: Any) -> Any:
         if getattr(cls, "_set_up", None) is not None:
@@ -459,10 +496,12 @@ def install(policy: CompileCache, *, modules: tuple[str, ...] | None = None) -> 
         return policy.new_cache(cls, py_func)
 
     caching.Cache.__new__ = _cache_new  # pyright: ignore[reportAttributeAccessIssue]
+    unregister = numerical.register_policy(policy)
     _rebind(policy, modules)
 
     def restore() -> None:
         caching.Cache.__new__ = previous
+        unregister()
 
     return restore
 

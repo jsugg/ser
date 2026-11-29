@@ -6,13 +6,19 @@ import logging
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
-import librosa
 import numpy as np
 from numpy.typing import NDArray
 
 from ser._internal.utils.logger import get_logger
+from ser._internal.utils.numerical import import_numerical
 from ser.config import FeatureFlags
+
+if TYPE_CHECKING:
+    import librosa
+else:
+    librosa = import_numerical("librosa")
 
 logger: logging.Logger = get_logger(__name__)
 

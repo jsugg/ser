@@ -5,14 +5,20 @@ import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import librosa
 import numpy as np
 import soundfile as sf
 from numpy.typing import NDArray
 
 from ser._internal.utils.logger import get_logger
+from ser._internal.utils.numerical import import_numerical
 from ser.config import AudioReadConfig
+
+if TYPE_CHECKING:
+    import librosa
+else:
+    librosa = import_numerical("librosa")
 
 CANONICAL_SAMPLE_RATE = 16_000
 
