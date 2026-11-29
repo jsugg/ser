@@ -49,6 +49,21 @@ from ser.api import (
 SHOWN_KEYS = {"verified", "model_sha256", "manifest"}
 LICENSED: tuple[LicenceClass, ...] = ("non-commercial", "open", "share-alike")
 CLI_WAIT_S = 120.0
+WARM_UP = AnalysisConfig(isolation="inline", timeout_floor_s=600.0)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def warm_feature_path(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Compile the feature path once, under a deadline that a cold compile cache cannot reach.
+
+    The first analysis of a process with a cold compile cache takes tens of seconds and returns
+    ``timeout`` under the default deadline. The tests below are about licence records, so their
+    analyses must not depend on whether an earlier module compiled the feature path.
+    """
+    model = write_safe_model(tmp_path_factory.mktemp("warm-up") / "warm-up.ser")
+    with UtteranceAnalyzer.load(profile="fast", model_path=model.path, config=WARM_UP) as analyzer:
+        record = analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)
+    assert record["status"] == "ok"
 
 
 def _resolutions_during(call: Callable[[], object]) -> list[str]:
