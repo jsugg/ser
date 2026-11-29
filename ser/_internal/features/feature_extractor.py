@@ -18,7 +18,7 @@ from threadpoolctl import threadpool_info
 import ser
 from ser._internal.repr import HandcraftedBackend
 from ser._internal.repr.backend import EncodedSequence
-from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalAudio, read_audio_file
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, read_audio_file
 from ser._internal.utils.dsp import extract_feature_from_signal as _extract_feature_from_signal
 from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, require_feature_version
 from ser._internal.utils.logger import get_logger
@@ -57,6 +57,7 @@ def fast_training_vectors(
 ) -> NDArray[np.float64]:
     """Return one exact inference vector per analysis window, without peak normalization."""
     from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
+    from ser._internal.analysis.fast import extract_fast_windows
     from ser._internal.models.artifact_envelope import (
         DEFAULT_FRAME_SIZE_SECONDS,
         DEFAULT_FRAME_STRIDE_SECONDS,
@@ -127,7 +128,7 @@ def fast_training_vectors(
         None if sample.duration_seconds is None else first + round(sample.duration_seconds * rate)
     )
     audio = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
-    rows = np.stack([frame.features for frame in _canonical_fast_frames(audio, backend)])
+    rows = extract_fast_windows(audio, backend, deadline_monotonic_s=float("inf")).vectors
     if cached is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as handle:
@@ -155,48 +156,6 @@ class FeatureFrame:
     start_seconds: float
     end_seconds: float
     features: FeatureVector
-
-
-def canonical_fast_feature_frames(
-    file: str, *, feature_flags: FeatureFlags, feature_version: int
-) -> list[FeatureFrame]:
-    from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
-
-    decoded = decode_file(Path(file), max_duration_s=float("inf"))
-    if not isinstance(decoded, DecodedAudio):
-        raise ValueError("Cannot decode fast inference audio.")
-    backend = HandcraftedBackend(feature_flags=feature_flags, feature_version=feature_version)
-    return _canonical_fast_frames(canonicalize(decoded), backend)
-
-
-def _canonical_fast_frames(
-    audio: CanonicalAudio, backend: HandcraftedBackend
-) -> list[FeatureFrame]:
-    from ser._internal.analysis.backend import frame_layout
-    from ser._internal.models.artifact_envelope import (
-        DEFAULT_FRAME_SIZE_SECONDS,
-        DEFAULT_FRAME_STRIDE_SECONDS,
-    )
-
-    return [
-        FeatureFrame(
-            start,
-            end,
-            backend.extract_vector(
-                audio.samples[
-                    round(start * audio.sample_rate) : (
-                        None if end == audio.duration_seconds else round(end * audio.sample_rate)
-                    )
-                ],
-                audio.sample_rate,
-            ),
-        )
-        for start, end in frame_layout(
-            audio.duration_seconds,
-            frame_size_s=DEFAULT_FRAME_SIZE_SECONDS,
-            stride_s=DEFAULT_FRAME_STRIDE_SECONDS,
-        )
-    ]
 
 
 def _extract_feature_from_signal_for_flags(

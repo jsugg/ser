@@ -35,6 +35,30 @@ class _FastFeatures:
     duration_s: float
 
 
+def extract_fast_windows(
+    audio: CanonicalAudio,
+    extractor: HandcraftedBackend,
+    *,
+    deadline_monotonic_s: float,
+) -> _FastFeatures:
+    """Return the handcrafted feature vector for each fast analysis window."""
+    spans = frame_layout(
+        audio.duration_seconds,
+        frame_size_s=3.0,
+        stride_s=1.0,
+    )
+    vectors: list[NDArray[np.float64]] = []
+    for start, end in spans:
+        if time.monotonic() >= deadline_monotonic_s:
+            raise TimeoutError
+        first = round(start * audio.sample_rate)
+        last = (
+            audio.samples.size if end == audio.duration_seconds else round(end * audio.sample_rate)
+        )
+        vectors.append(extractor.extract_vector(audio.samples[first:last], audio.sample_rate))
+    return _FastFeatures(spans, np.stack(vectors), audio.duration_seconds)
+
+
 class FastBackend:
     def __init__(
         self,
@@ -58,25 +82,9 @@ class FastBackend:
         self.score(features, language=None, deadline_monotonic_s=deadline_monotonic_s)
 
     def extract(self, audio: CanonicalAudio, *, deadline_monotonic_s: float) -> _FastFeatures:
-        spans = frame_layout(
-            audio.duration_seconds,
-            frame_size_s=3.0,
-            stride_s=1.0,
+        return extract_fast_windows(
+            audio, self._extractor, deadline_monotonic_s=deadline_monotonic_s
         )
-        vectors: list[NDArray[np.float64]] = []
-        for start, end in spans:
-            if time.monotonic() >= deadline_monotonic_s:
-                raise TimeoutError
-            first = round(start * audio.sample_rate)
-            last = (
-                audio.samples.size
-                if end == audio.duration_seconds
-                else round(end * audio.sample_rate)
-            )
-            vectors.append(
-                self._extractor.extract_vector(audio.samples[first:last], audio.sample_rate)
-            )
-        return _FastFeatures(spans, np.stack(vectors), audio.duration_seconds)
 
     def score(
         self,

@@ -6,14 +6,11 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
-from ser._internal.models.artifact_envelope import LoadedModel
 from ser._internal.models.fast_training import (
     FastTrainingHooks,
     train_fast_model,
-    validate_fast_feature_contract,
 )
 from ser._internal.runtime.environment_plan import ProcessEnvDelta
-from ser._internal.utils.feature_version import feature_version_from_revision
 from ser.config import AppConfig
 
 
@@ -22,19 +19,6 @@ class RuntimeEnvironmentPlanLike(Protocol):
 
     @property
     def torch_runtime(self) -> ProcessEnvDelta: ...
-
-
-def load_fast_model_for_evaluation(settings: AppConfig) -> LoadedModel:
-    """Load a trusted trained artifact only if its feature semantics match this evaluator."""
-    from ser._internal.models.emotion_model import load_model
-
-    loaded = load_model(
-        settings=settings, expected_profile="fast", expected_backend_id="handcrafted"
-    )
-    metadata = loaded.artifact_metadata or {}
-    version = feature_version_from_revision(metadata.get("model_revision"))
-    validate_fast_feature_contract(metadata, settings.feature_flags, feature_version=version)
-    return loaded
 
 
 def train_model(

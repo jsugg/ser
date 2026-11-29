@@ -45,6 +45,7 @@ def _fit(dimension: int = 5) -> Pipeline:
 def safe_bytes() -> bytes:
     return artifact_safe.encode_model(
         _fit(19),
+        feature_version=1,
         model_id="fixture-fast",
         enabled_features=("chroma", "contrast"),
         training_audio=TrainingAudioForm(16000, 1, True),
@@ -77,7 +78,7 @@ def test_converted_predictions_match_exactly_without_unsafe_loads(
     legacy = pickle.loads(pickle.dumps(model))
     probe = rng.normal(size=(29, 4)).astype(dtype)
     expected_labels, expected_proba = legacy.predict(probe), legacy.predict_proba(probe)
-    data = artifact_safe.encode_model(legacy, model_id="fixture")
+    data = artifact_safe.encode_model(legacy, feature_version=1, model_id="fixture")
 
     def forbid(*args: object, **kwargs: object) -> None:
         raise AssertionError("Unsafe deserializer used")
@@ -170,7 +171,9 @@ def test_reading_policy_extensions_fail_closed(
 
 
 def test_incomplete_conversion_cannot_bypass_analysis_licence_gate() -> None:
-    data = artifact_safe.encode_model(_fit(12), model_id="historical", enabled_features=("chroma",))
+    data = artifact_safe.encode_model(
+        _fit(12), feature_version=1, model_id="historical", enabled_features=("chroma",)
+    )
     with pytest.raises(AnalysisModelLoadError, match="licence"):
         open_model(data, profile="fast", expected_sha256=None, allow_legacy_baseline=True)
 
@@ -282,7 +285,7 @@ def test_scaled_parity(activation: str, dtype: str) -> None:
     clf.coefs_[0] = np.asfortranarray(clf.coefs_[0])
     probe = np.random.default_rng(404).normal(size=(32, 5)).astype(dtype)
     classifier = artifact_safe.verify_artifact(
-        artifact_safe.encode_model(model, model_id="parity")
+        artifact_safe.encode_model(model, feature_version=1, model_id="parity")
     ).classifier
     np.testing.assert_array_equal(classifier.predict_proba(probe), model.predict_proba(probe))
 
@@ -294,13 +297,13 @@ def test_binary_tie_and_extra_pipeline_step() -> None:
     clf.intercepts_[-1].fill(0)
     clf.coefs_[-1].fill(0)
     classifier = artifact_safe.verify_artifact(
-        artifact_safe.encode_model(clf, model_id="tie")
+        artifact_safe.encode_model(clf, feature_version=1, model_id="tie")
     ).classifier
     assert classifier.predict([[1]]).tolist() == ["a"]
     pipeline = _fit()
     pipeline.steps.append(("extra", "passthrough"))
     with pytest.raises(ValueError):
-        artifact_safe.encode_model(pipeline, model_id="extra")
+        artifact_safe.encode_model(pipeline, feature_version=1, model_id="extra")
 
 
 def test_fast_loader_needs_no_legacy_modules(tmp_path: Path) -> None:
@@ -311,6 +314,7 @@ def test_fast_loader_needs_no_legacy_modules(tmp_path: Path) -> None:
     path.write_bytes(
         artifact_safe.encode_model(
             model,
+            feature_version=1,
             model_id="subset",
             enabled_features=("chroma",),
             training_audio=TrainingAudioForm(16000, 1, True),
@@ -629,3 +633,37 @@ def test_conversion_preserves_trained_feature_version(tmp_path: Path) -> None:
     features = verified.manifest["features"]
     assert isinstance(features, dict)
     assert features["version"] == 2
+
+
+def test_read_only_conversion_directory_is_refused_before_legacy_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.models import artifact_cli
+
+    if os.geteuid() == 0:
+        pytest.skip("Root can write to read-only directories.")
+    source = tmp_path / "legacy.pkl"
+    source.write_bytes(b"legacy model")
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    monkeypatch.setattr(
+        artifact_cli, "read_model_file", lambda _: pytest.fail("opened the legacy model")
+    )
+    readonly.chmod(0o555)
+    try:
+        assert (
+            artifact_cli.run_models_command(
+                ["convert", "--trust-pickle", str(source), str(readonly / "out.ser")]
+            )
+            == 1
+        )
+    finally:
+        readonly.chmod(0o755)
+
+
+def test_safe_encoder_requires_the_feature_version() -> None:
+    import inspect
+
+    version = inspect.signature(artifact_safe.encode_model).parameters["feature_version"]
+    assert version.kind is inspect.Parameter.KEYWORD_ONLY
+    assert version.default is inspect.Parameter.empty

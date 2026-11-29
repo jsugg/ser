@@ -213,6 +213,7 @@ def _one_hot_safe_model(path: Path, feature_size: int) -> Path:
     path.write_bytes(
         encode_model(
             model,
+            feature_version=1,
             model_id="one-hot",
             training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
             enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
@@ -375,28 +376,36 @@ def test_legacy_v2_envelope_uses_its_recorded_subset(tmp_path: Path) -> None:
     assert record["top_label"] == "b"
 
 
-def test_single_file_cli_uses_v2_pickle_contract(tmp_path: Path) -> None:
-    path = tmp_path / "ser_model.pkl"
+@pytest.mark.parametrize(("version", "label"), [(1, "A"), (2, "B")])
+def test_single_file_worker_uses_the_selected_safe_feature_version(
+    tmp_path: Path, version: int, label: str
+) -> None:
+    path = tmp_path / "ser_model.ser"
     path.write_bytes(
-        pickle.dumps(
-            build_model_artifact(
-                model=_contrast_model(),
-                feature_vector_size=7,
-                training_samples=4,
-                labels=["a", "b"],
-                model_revision="handcrafted-v2-16000hz-contrast",
-            )
+        encode_model(
+            _contrast_model(),
+            model_id="versioned-contrast",
+            feature_version=version,
+            enabled_features=("contrast",),
+            training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
         )
     )
     audio = tmp_path / "generated.wav"
     sf.write(audio, tone(1.0), CANONICAL_RATE_HZ, subtype="FLOAT")
     result = subprocess.run(
         [sys.executable, "-m", "ser", "--profile", "fast", "--file", str(audio), "--no-transcript"],
-        env=os.environ | {"SER_MODELS_DIR": str(tmp_path)},
+        env=os.environ
+        | {
+            "SER_MODELS_DIR": str(tmp_path),
+            "SER_MODEL_FILE_NAME": path.name,
+            "SER_ENABLE_PROFILE_PIPELINE": "true",
+            "SER_FAST_PROCESS_ISOLATION": "true",
+        },
         capture_output=True,
         text=True,
         check=False,
         timeout=90,
     )
     assert result.returncode == 0, result.stderr
-    assert any(" B " in line for line in result.stdout.splitlines())
+    assert any(f" {label} " in line for line in result.stdout.splitlines())

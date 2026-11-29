@@ -87,9 +87,8 @@ encoders are not substitutes for a trained SER classifier.
 | `accurate` | Frozen Whisper large-v3 encoder, pooled embeddings, and a classifier | None documented | Select `accurate` and train it. Install the `medium` or `full` extra for Transformers; no backend consent required. |
 | `accurate-research` | emotion2vec+ large embeddings via FunASR and a classifier | None documented | Select `accurate-research` and train it. Install the `full` extra for FunASR and ModelScope, and explicitly opt in to the restricted backend. |
 
-The only reported result on real data is for acted English speech. SER's emotion
-pipeline does not resample input audio to the training sample rate (48 kHz for
-that `fast` model); results at other sample rates are unvalidated.
+The only reported result on real data is for acted English speech. The historical
+`fast` model used 48 kHz audio. Its results at other sample rates are unvalidated.
 
 Darwin Intel policy shorthand:
 - `darwin-x86_64-macos13-python3.12` -> full-profile support.
@@ -100,7 +99,7 @@ GitHub-hosted macOS validation uses `macos-15` and `macos-15-intel` runners.
 ### 3) Predict
 Illustrative: run with an artifact trained for the same profile and backend.
 `sample.wav` is included in the source checkout. It is a 16 kHz smoke-test
-input, not a way to evaluate the 48 kHz `fast` model.
+input for the canonical `fast` workflow.
 
 ```bash
 ser --file sample.wav --profile fast --no-transcript
@@ -118,6 +117,22 @@ ser --train --profile medium
 ser --train --profile accurate
 ser --train --profile accurate-research --accept-restricted-backends
 ```
+
+Fast training writes `ser_model.ser` in the models directory. The file records
+the dataset licences, feature subset, canonical 16 kHz mono audio and split
+digest. Inspect it with `ser models show ser_model.ser` from that directory.
+
+For an existing trusted fast pickle, pass `--allow-legacy-baseline` when
+predicting or set `SER_ALLOW_LEGACY_BASELINE=true`. Python callers can set
+`ModelsConfig.allow_legacy_baseline` in the settings passed to `infer`. This
+setting applies to `ser --file` and `infer`; `UtteranceAnalyzer.load` takes its
+own `allow_legacy_baseline` argument. Retrain with `ser --train` to move a fast
+model to the safe format. A fast pickle trained on canonical 16 kHz audio can
+instead be converted into the models directory with
+`ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`; the
+command says when that applies. If `SER_MODEL_FILE_NAME` is set or
+`ser_model.ser` exists, convert to a new name and set `SER_MODEL_FILE_NAME` to it. Medium and accurate training still write pickle
+files, and their prediction loads them as before, without the opt-in.
 
 After `make setup`, prefix `ser` commands with `uv run --no-sync` if the checkout's
 environment is not activated.
@@ -169,6 +184,7 @@ uv run --frozen --extra dev pytest -q \
 - Contributor guide: [CONTRIBUTING.md](https://github.com/jsugg/ser/blob/main/CONTRIBUTING.md)
 - Compatibility details: [docs/compatibility-matrix.md](https://github.com/jsugg/ser/blob/main/docs/compatibility-matrix.md)
 - Public API stability: [docs/api-stability.md](docs/api-stability.md)
+- Integrating the utterance analyser: [docs/integration.md](https://github.com/jsugg/ser/blob/main/docs/integration.md)
 - Hardware validation workflows: [docs/ci/hardware-validation.md](https://github.com/jsugg/ser/blob/main/docs/ci/hardware-validation.md)
 - Security policy: [SECURITY.md](https://github.com/jsugg/ser/blob/main/SECURITY.md)
 - Architecture decisions index: [docs/adr/README.md](https://github.com/jsugg/ser/blob/main/docs/adr/README.md)

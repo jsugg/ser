@@ -163,16 +163,20 @@ def _versioned_test_signal(seed: int) -> NDArray[np.float32]:
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_versioned_feature_vectors(seed: int) -> None:
+    from threadpoolctl import threadpool_limits
 
     reference = Path(__file__).with_name("handcrafted_vectors.json")
-
+    expected = json.loads(reference.read_text(encoding="utf-8"))
     audio = _versioned_test_signal(seed)
-    for version in (1, 2):
-        if version == 1 and np.__version__ != "1.26.4":
-            continue
-        actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=version)
-        expected = json.loads(reference.read_text(encoding="utf-8"))
-        np.testing.assert_allclose(actual, expected[str(version)][seed], atol=1e-9, rtol=0)
+    major = np.__version__.split(".", 1)[0]
+
+    # Version 1 preserves the original thread-sensitive BLAS reduction.
+    with threadpool_limits(limits=1, user_api="blas"):
+        legacy = dsp.extract_feature_from_signal(audio, 16000, feature_version=1)
+    np.testing.assert_allclose(legacy, expected[f"1-numpy{major}"][seed], atol=1e-9, rtol=0)
+
+    current = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
+    np.testing.assert_allclose(current, expected["2"][seed], atol=1e-9, rtol=0)
 
 
 def test_v2_contrast_uses_magnitude() -> None:
@@ -186,5 +190,39 @@ def test_v2_contrast_uses_magnitude() -> None:
 def test_v2_refuses_short_tonnetz_inputs() -> None:
     audio = _versioned_test_signal(0)[:320]
     for _ in range(3):
-        with pytest.raises(ValueError, match="too short for tonnetz"):
+        with pytest.raises(ValueError, match="too short for version 2"):
             dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
+
+
+@pytest.mark.parametrize("threads", range(1, 17))
+def test_v2_vectors_are_thread_independent(threads: int) -> None:
+    from threadpoolctl import threadpool_limits
+
+    audio = _versioned_test_signal(1)
+    with threadpool_limits(limits=1, user_api="blas"):
+        expected = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
+    with threadpool_limits(limits=threads, user_api="blas"):
+        actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
+    np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=0)
+
+
+def test_v2_tonnetz_length_boundary() -> None:
+    audio = _versioned_test_signal(1)
+    for _ in range(20):
+        with pytest.raises(ValueError, match=r"too short for version 2\. Need 1536 samples"):
+            dsp.extract_feature_from_signal(audio[:1535], 16000, feature_version=2)
+    expected = dsp.extract_feature_from_signal(audio[:1536], 16000, feature_version=2)
+    assert np.isfinite(expected).all()
+    for _ in range(19):
+        actual = dsp.extract_feature_from_signal(audio[:1536], 16000, feature_version=2)
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_v2_minimum_applies_when_tonnetz_is_disabled() -> None:
+    with pytest.raises(ValueError, match="too short"):
+        dsp.extract_feature_from_signal(
+            _versioned_test_signal(1)[:1535],
+            16000,
+            feature_version=2,
+            feature_flags=FeatureFlags(tonnetz=False),
+        )

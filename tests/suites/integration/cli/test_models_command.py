@@ -74,6 +74,7 @@ def test_show_prints_the_verified_licence_record(tmp_path: Path) -> None:
     path.write_bytes(
         encode_model(
             model,
+            feature_version=1,
             model_id="fixture",
             training_audio=TrainingAudioForm(16000, 1, True),
             datasets=(

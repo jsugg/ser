@@ -10,31 +10,37 @@ import ser._internal.models.model_loading as _model_loading_entrypoints
 import ser._internal.models.profile_runtime as _profile_runtime
 import ser._internal.models.training_entrypoints as _training_entrypoints
 import ser._internal.models.training_support as _training_support
+from ser._internal.analysis.pipeline import top_label
 from ser._internal.features import extract_feature_frames
-from ser._internal.features.feature_extractor import (
-    canonical_fast_feature_frames,
-    fast_feature_flags_for_revision,
-)
 from ser._internal.models.artifact_envelope import LoadedModel
 from ser._internal.models.artifact_loading import (
     load_model_with_resolution,
     resolve_model_for_loading_from_settings,
 )
+from ser._internal.models.fast_model import (
+    CanonicalFastModel,
+    FastRuntimeModel,
+    load_fast_model_for_prediction,
+)
 from ser._internal.models.fast_path import (
     predict_emotions_detailed_with_model as _fast_predict_emotions_detailed_with_model,
+)
+from ser._internal.models.fast_path import (
+    segment_predictions,
 )
 from ser._internal.models.model_loading import ResolveModelFn
 from ser._internal.models.model_loading import load_model as _load_model_entrypoint
 from ser._internal.runtime.environment_plan import build_runtime_environment_plan
 from ser._internal.runtime.process_env import temporary_process_env
-from ser._internal.utils.feature_version import (
-    LEGACY_FEATURE_VERSION,
-    feature_version_from_revision,
-)
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, reload_settings
 from ser.domain import EmotionSegment
-from ser.runtime.schema import OUTPUT_SCHEMA_VERSION, InferenceResult, to_legacy_emotion_segments
+from ser.runtime.schema import (
+    OUTPUT_SCHEMA_VERSION,
+    FramePrediction,
+    InferenceResult,
+    to_legacy_emotion_segments,
+)
 
 logger: logging.Logger = get_logger(__name__)
 
@@ -97,6 +103,9 @@ def train_model(settings: AppConfig | None = None) -> None:
 
 def _resolve_model_for_loading(
     settings: AppConfig,
+    *,
+    require_legacy_opt_in: bool = False,
+    named_model_file: bool = False,
 ) -> ResolveModelFn:
     """Builds the settings-aware model resolver for artifact loading."""
     return _model_loading_entrypoints.resolve_model_for_loading_from_public_boundary(
@@ -105,6 +114,8 @@ def _resolve_model_for_loading(
         load_secure_model_for_settings_fn=_training_support.load_secure_model,
         load_pickle_model_fn=_training_support.load_pickle_model,
         logger=logger,
+        require_legacy_opt_in=require_legacy_opt_in,
+        named_model_file=named_model_file,
     )
 
 
@@ -114,6 +125,8 @@ def load_model(
     expected_backend_id: str | None = None,
     expected_profile: str | None = None,
     expected_backend_model_id: str | None = None,
+    require_legacy_opt_in: bool = False,
+    named_model_file: bool = False,
 ) -> LoadedModel:
     """Loads the serialized SER model from disk.
 
@@ -122,6 +135,8 @@ def load_model(
         expected_backend_id: Optional backend-id compatibility filter.
         expected_profile: Optional profile compatibility filter.
         expected_backend_model_id: Optional backend-model-id compatibility filter.
+        require_legacy_opt_in: Refuse pickles unless the settings opt in (fast).
+        named_model_file: The user named the model file; load only that file.
 
     Returns:
         The loaded model plus expected feature-vector size.
@@ -134,7 +149,19 @@ def load_model(
     return _load_model_entrypoint(
         active_settings,
         settings_resolver=lambda: active_settings,
-        resolve_model_factory=_resolve_model_for_loading,
+        resolve_model_factory=(
+            partial(
+                _resolve_model_for_loading,
+                require_legacy_opt_in=require_legacy_opt_in,
+                named_model_file=True,
+            )
+            if named_model_file
+            else (
+                partial(_resolve_model_for_loading, require_legacy_opt_in=True)
+                if require_legacy_opt_in
+                else _resolve_model_for_loading
+            )
+        ),
         logger=logger,
         build_runtime_environment_plan_fn=build_runtime_environment_plan,
         temporary_process_env_fn=temporary_process_env,
@@ -148,22 +175,33 @@ def load_model(
 def predict_emotions_detailed(
     file: str,
     *,
-    loaded_model: LoadedModel | None = None,
+    loaded_model: FastRuntimeModel | None = None,
     settings: AppConfig | None = None,
 ) -> InferenceResult:
     """Runs inference and returns detailed frame + segment predictions."""
     active_settings = _resolve_boundary_settings(settings)
     active_loaded_model = (
-        loaded_model if loaded_model is not None else load_model(settings=active_settings)
-    )
-    revision = (active_loaded_model.artifact_metadata or {}).get("model_revision")
-    version = feature_version_from_revision(revision)
-    extract_frames = partial(extract_feature_frames, settings=active_settings)
-    if version != LEGACY_FEATURE_VERSION:
-        flags = fast_feature_flags_for_revision(revision, feature_version=version)
-        extract_frames = partial(
-            canonical_fast_feature_frames, feature_flags=flags, feature_version=version
+        loaded_model
+        if loaded_model is not None
+        else load_fast_model_for_prediction(
+            active_settings,
+            load_legacy=lambda named: load_model(
+                settings=active_settings, require_legacy_opt_in=True, named_model_file=named
+            ),
         )
+    )
+    if isinstance(active_loaded_model, CanonicalFastModel):
+        outcome = active_loaded_model.score(file)
+        frames: list[FramePrediction] = []
+        if outcome.scores is not None:
+            for frame in outcome.scores.frames:
+                emotion, confidence = top_label(frame.labels)
+                frames.append(
+                    FramePrediction(
+                        frame.start_s, frame.end_s, emotion, confidence, dict(frame.labels)
+                    )
+                )
+        return InferenceResult(OUTPUT_SCHEMA_VERSION, segment_predictions(frames), frames)
     runtime_environment = build_runtime_environment_plan(active_settings)
     with temporary_process_env(runtime_environment.torch_runtime):
         return _fast_predict_emotions_detailed_with_model(
@@ -171,7 +209,7 @@ def predict_emotions_detailed(
             model=active_loaded_model.model,
             expected_feature_size=active_loaded_model.expected_feature_size,
             output_schema_version=OUTPUT_SCHEMA_VERSION,
-            extract_feature_frames_fn=extract_frames,
+            extract_feature_frames_fn=partial(extract_feature_frames, settings=active_settings),
             logger=logger,
         )
 
@@ -179,7 +217,7 @@ def predict_emotions_detailed(
 def predict_emotions(
     file: str,
     *,
-    loaded_model: LoadedModel | None = None,
+    loaded_model: FastRuntimeModel | None = None,
     settings: AppConfig | None = None,
 ) -> list[EmotionSegment]:
     """Returns legacy emotion segments derived from the detailed inference result."""

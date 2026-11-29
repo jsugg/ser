@@ -179,7 +179,7 @@ def read_audio_file(
                 "in the dataset checkout."
             )
 
-    logger.debug(msg=f"Starting to read audio file: {file_path}")
+    logger.debug("Starting to read audio file.")
     last_error: Exception | None = None
     for attempt in range(active_config.max_retries):
         logger.debug(msg=f"Attempt {attempt + 1} to read audio file using librosa.")
@@ -194,13 +194,12 @@ def read_audio_file(
                 )
             normalized_audio = _prepare_audio_buffer(np.asarray(audiofile, dtype=np.float32))
 
-            logger.debug(msg=f"Successfully read audio file using librosa: {file_path}")
+            logger.debug("Successfully read audio file using librosa.")
             return normalized_audio, int(current_sample_rate)
 
         except Exception as err:
             last_error = err
-            detail = str(err).strip() or type(err).__name__
-            logger.warning(msg=f"Librosa failed to read audio file: {detail}")
+            logger.warning("Librosa failed to read audio file (%s).", type(err).__name__)
 
             # Segment reads rely on librosa offset/duration.
             if start_seconds is not None or duration_seconds is not None:
@@ -222,13 +221,12 @@ def read_audio_file(
                     current_sample_rate = int(sound_file.samplerate)
                 normalized_audio = _prepare_audio_buffer(raw_audio)
 
-                logger.debug(msg=(f"Successfully read audio file using soundfile: {file_path}"))
+                logger.debug("Successfully read audio file using soundfile.")
                 return normalized_audio, current_sample_rate
 
             except Exception as err:
                 last_error = err
-                detail = str(err).strip() or type(err).__name__
-                logger.warning(msg=f"Soundfile also failed: {detail}")
+                logger.warning("Soundfile also failed (%s).", type(err).__name__)
                 if attempt < active_config.max_retries - 1:
                     logger.info(
                         msg=(
@@ -238,9 +236,7 @@ def read_audio_file(
                     )
                     time.sleep(active_config.retry_delay_seconds)
 
-    logger.error(
-        msg=(f"Failed to read audio file {file_path} after {active_config.max_retries} retries.")
-    )
+    logger.error("Failed to read audio file after %d retries.", active_config.max_retries)
     error = AudioDecodeError(f"Error reading {file_path}")
     if last_error is None:
         raise error

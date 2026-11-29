@@ -11,6 +11,14 @@ from multiprocessing.process import BaseProcess
 from typing import Literal
 
 from ser._internal.models.emotion_model import LoadedModel, load_model, predict_emotions_detailed
+from ser._internal.models.fast_model import (
+    FastArtifactLoadError,
+    FastModelChoice,
+    FastRuntimeModel,
+    choose_fast_model,
+    ensure_legacy_fast_scoring,
+    load_fast_model_for_prediction,
+)
 from ser._internal.runtime.phase_contract import PHASE_EMOTION_INFERENCE, PHASE_EMOTION_SETUP
 from ser._internal.runtime.phase_timing import (
     log_phase_completed,
@@ -51,11 +59,6 @@ from ser._internal.runtime.worker_lifecycle import run_with_timeout as _run_with
 from ser._internal.runtime.worker_lifecycle import (
     terminate_worker_process as _terminate_worker_process_impl,
 )
-from ser._internal.utils.feature_version import (
-    LEGACY_FEATURE_VERSION,
-    UnsupportedFeatureVersionError,
-    feature_version_from_revision,
-)
 from ser.config import AppConfig
 from ser.runtime.contracts import InferenceRequest
 from ser.runtime.schema import InferenceResult
@@ -76,14 +79,31 @@ class FastProcessPayload:
 
     request: InferenceRequest
     settings: AppConfig
+    choice: FastModelChoice | None = None
 
 
 @dataclass(frozen=True)
 class _PreparedFastOperation:
     """Holds setup-complete data for one fast worker compute phase."""
 
-    loaded_model: LoadedModel
+    loaded_model: FastRuntimeModel
     request: InferenceRequest
+    notices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _NoticedResult(InferenceResult):
+    """A worker result carrying model notices for the caller's log."""
+
+    notices: tuple[str, ...] = ()
+
+
+def _forward_notices(result: InferenceResult, logger: logging.Logger) -> InferenceResult:
+    if not isinstance(result, _NoticedResult):
+        return result
+    for notice in result.notices:
+        logger.warning("%s", notice)
+    return InferenceResult(result.schema_version, result.segments, result.frames)
 
 
 class FastModelUnavailableError(FileNotFoundError):
@@ -94,78 +114,65 @@ class FastModelLoadError(RuntimeError):
     """Spawn-safe fast worker error marker for model load failures."""
 
 
-_CONTRACT_REFUSAL = (
-    "This fast model was trained on canonical audio. This command path does not score it yet."
-)
-
-
-def raise_for_invalid_fast_revision(
-    error: ValueError, error_factory: Callable[[str], Exception] = FastModelLoadError
-) -> None:
-    """Recover the revision validation error wrapped by artifact candidate resolution."""
-    cause: BaseException | None = error
-    while cause is not None:
-        if isinstance(cause, ValueError) and cause.args == (
-            "Model artifact metadata contains invalid 'model_revision' value.",
-        ):
-            raise error_factory(_CONTRACT_REFUSAL) from error
-        cause = cause.__cause__
-
-
-def ensure_legacy_fast_scoring(
-    loaded_model: LoadedModel,
-    error_factory: Callable[[str], Exception] = FastModelLoadError,
-) -> None:
-    """Checks that this path understands the recorded audio and feature contract."""
-    revision = (loaded_model.artifact_metadata or {}).get("model_revision")
-    if revision is None:
-        return
-    try:
-        version = feature_version_from_revision(revision)
-    except UnsupportedFeatureVersionError as err:
-        raise error_factory(str(err)) from err
-    if version == LEGACY_FEATURE_VERSION:
-        raise error_factory(_CONTRACT_REFUSAL)
-
-
-def _load_fast_model_for_worker(
+def _load_fast_model(
     settings: AppConfig,
     *,
     loaded_model: LoadedModel | None,
-) -> LoadedModel:
-    """Loads one fast model for the spawned worker process."""
-    if loaded_model is None:
-        try:
-            loaded_model = load_model(
+    model_unavailable_error: type[Exception] = FastModelUnavailableError,
+    model_load_error: type[Exception] = FastModelLoadError,
+    choice: FastModelChoice | None = None,
+    announce: Callable[[str], object] | None = None,
+) -> FastRuntimeModel:
+    try:
+        if loaded_model is not None:
+            _ensure_fast_compatible_model(loaded_model, model_unavailable_error)
+            ensure_legacy_fast_scoring(loaded_model, settings)
+            return loaded_model
+        resolved = load_fast_model_for_prediction(
+            settings,
+            load_legacy=lambda named: load_model(
                 settings=settings,
                 expected_backend_id="handcrafted",
                 expected_profile="fast",
-            )
-        except FileNotFoundError as err:
-            raise FastModelUnavailableError(str(err)) from err
-        except ValueError as err:
-            raise_for_invalid_fast_revision(err)
-            raise FastModelLoadError(
-                "Failed to load fast-profile model artifact from configured paths."
-            ) from err
-    else:
-        _ensure_fast_compatible_model(loaded_model, FastModelUnavailableError)
-    ensure_legacy_fast_scoring(loaded_model)
-    return loaded_model
+                require_legacy_opt_in=True,
+                named_model_file=named,
+            ),
+            choice=choice,
+            announce=announce,
+        )
+        if isinstance(resolved, LoadedModel):
+            _ensure_fast_compatible_model(resolved, model_unavailable_error)
+        return resolved
+    except FastArtifactLoadError as err:
+        raise model_load_error(str(err)) from None
+    except FileNotFoundError as err:
+        raise model_unavailable_error(str(err)) from err
+    except ValueError as err:
+        raise model_load_error(
+            "Failed to load fast-profile model artifact from configured paths."
+        ) from err
 
 
 def _prepare_fast_process_operation(payload: FastProcessPayload) -> _PreparedFastOperation:
     """Builds one fast worker operation using module-level collaborators."""
-    active_loaded_model = _load_fast_model_for_worker(payload.settings, loaded_model=None)
-    return _PreparedFastOperation(loaded_model=active_loaded_model, request=payload.request)
+    notices: list[str] = []
+    active_loaded_model = _load_fast_model(
+        payload.settings, loaded_model=None, choice=payload.choice, announce=notices.append
+    )
+    return _PreparedFastOperation(
+        loaded_model=active_loaded_model, request=payload.request, notices=tuple(notices)
+    )
 
 
 def _run_fast_process_operation(prepared: _PreparedFastOperation) -> InferenceResult:
     """Runs one fast compute phase inside the spawned worker process."""
-    return predict_emotions_detailed(
+    result = predict_emotions_detailed(
         prepared.request.file_path,
         loaded_model=prepared.loaded_model,
     )
+    if not prepared.notices:
+        return result
+    return _NoticedResult(result.schema_version, result.segments, result.frames, prepared.notices)
 
 
 def _fast_worker_entry(payload: FastProcessPayload, connection: Connection) -> None:
@@ -208,40 +215,14 @@ def run_fast_inference_from_public_boundary(
             return 0.0
         return base_delay * float(attempt)
 
-    def _load_fast_model(
-        settings: AppConfig,
-        *,
-        loaded_model: LoadedModel | None,
-    ) -> LoadedModel:
-        if loaded_model is None:
-            try:
-                loaded_model = load_model(
-                    settings=settings,
-                    expected_backend_id="handcrafted",
-                    expected_profile="fast",
-                )
-            except FileNotFoundError as err:
-                raise model_unavailable_error_type(str(err)) from err
-            except ValueError as err:
-                raise_for_invalid_fast_revision(err, model_load_error_type)
-                raise model_load_error_type(
-                    "Failed to load fast-profile model artifact from configured paths."
-                ) from err
-        else:
-            _ensure_fast_compatible_model(loaded_model, model_unavailable_error_type)
-        ensure_legacy_fast_scoring(loaded_model, model_load_error_type)
-        return loaded_model
-
     def _run_fast_inference_once(
         *,
         request: InferenceRequest,
-        loaded_model: LoadedModel | None,
-        settings: AppConfig,
+        loaded_model: FastRuntimeModel | None,
     ) -> InferenceResult:
-        active_loaded_model = _load_fast_model(settings, loaded_model=loaded_model)
         return predict_emotions_detailed(
             request.file_path,
-            loaded_model=active_loaded_model,
+            loaded_model=loaded_model,
         )
 
     def _recv_worker_message(
@@ -330,12 +311,17 @@ def run_fast_inference_from_public_boundary(
     )
 
     process_payload: FastProcessPayload | None = None
-    active_loaded_model: LoadedModel | None = None
+    active_loaded_model: FastRuntimeModel | None = None
     setup_started_at: float | None = None
     if use_process_isolation:
+        try:
+            choice = choose_fast_model(settings)
+        except FastArtifactLoadError as err:
+            raise model_load_error_type(str(err)) from None
         process_payload = FastProcessPayload(
             request=request,
             settings=replace(settings, emotions=dict(settings.emotions)),
+            choice=choice,
         )
     else:
         setup_started_at = log_phase_started(
@@ -344,7 +330,12 @@ def run_fast_inference_from_public_boundary(
             profile="fast",
         )
         try:
-            active_loaded_model = _load_fast_model(settings, loaded_model=loaded_model)
+            active_loaded_model = _load_fast_model(
+                settings,
+                loaded_model=loaded_model,
+                model_unavailable_error=model_unavailable_error_type,
+                model_load_error=model_load_error_type,
+            )
         except Exception:
             log_phase_failed(
                 logger,
@@ -370,9 +361,12 @@ def run_fast_inference_from_public_boundary(
                         raise RuntimeError(
                             "Fast process payload is missing for isolated execution."
                         )
-                    return _run_with_process_timeout(
-                        process_payload,
-                        timeout_seconds=runtime_config.timeout_seconds,
+                    return _forward_notices(
+                        _run_with_process_timeout(
+                            process_payload,
+                            timeout_seconds=runtime_config.timeout_seconds,
+                        ),
+                        logger,
                     )
                 inference_started_at = log_phase_started(
                     logger,
@@ -384,7 +378,6 @@ def run_fast_inference_from_public_boundary(
                         operation=lambda: _run_fast_inference_once(
                             request=request,
                             loaded_model=active_loaded_model,
-                            settings=settings,
                         ),
                         timeout_seconds=runtime_config.timeout_seconds,
                         timeout_error_factory=timeout_error_type,
@@ -414,7 +407,6 @@ def run_fast_inference_from_public_boundary(
                 result = _run_fast_inference_once(
                     request=request,
                     loaded_model=active_loaded_model,
-                    settings=settings,
                 )
             except Exception:
                 log_phase_failed(

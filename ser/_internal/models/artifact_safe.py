@@ -14,7 +14,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
+from ser._internal.utils.feature_version import require_feature_version
 from ser.runtime.contracts import LanguageHint, LicenceClass, LicenceRecord, TrainingAudioForm
 
 MAGIC = b"SER-MODEL\0"
@@ -450,7 +450,7 @@ def encode_model(
     model_id: str,
     training_audio: TrainingAudioForm | None = None,
     enabled_features: tuple[str, ...] | None = None,
-    feature_version: int = LEGACY_FEATURE_VERSION,
+    feature_version: int,
     frame_size_seconds: float = 3.0,
     frame_stride_seconds: float = 1.0,
     pooling_strategy: str = "mean",

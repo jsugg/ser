@@ -47,7 +47,7 @@ def test_predict_emotions_uses_explicit_frame_boundaries(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None: em.LoadedModel(
+        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None, require_legacy_opt_in=False, named_model_file=False: em.LoadedModel(
             model=StaticModel(["angry", "happy", "happy"]),
             expected_feature_size=2,
         ),
@@ -75,7 +75,7 @@ def test_predict_emotions_single_frame_bounds_are_preserved(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None: em.LoadedModel(
+        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None, require_legacy_opt_in=False, named_model_file=False: em.LoadedModel(
             model=StaticModel(["sad"]),
             expected_feature_size=2,
         ),
@@ -100,7 +100,7 @@ def test_predict_emotions_rejects_frame_prediction_length_mismatch(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None: em.LoadedModel(
+        lambda *, settings=None, expected_backend_id=None, expected_profile=None, expected_backend_model_id=None, require_legacy_opt_in=False, named_model_file=False: em.LoadedModel(
             model=StaticModel(["neutral"]),
             expected_feature_size=2,
         ),
