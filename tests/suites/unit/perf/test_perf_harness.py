@@ -17,6 +17,7 @@ from perf import load, report, run, system
 from perf.clips import SAMPLE_RATE_HZ, make_clip
 from perf.measure import ThreadedPeakSampler, measure_cell
 from perf.stats import agreement, assess_noise, check_budget, percentile, summarise
+from tests.suites.unit.analysis._json_schema_subset import validate
 from tests.suites.unit.perf.test_release import release_args, safe_model
 
 if sys.platform != "linux":
@@ -284,6 +285,7 @@ def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
                 "duration_s": duration,
                 "times_s": [duration * 0.4] * cfg["repeats"],
                 "statuses": {"ok": cfg["repeats"]},
+                "warmup_status_counts": {"ok": cfg["warmup"]},
             }
             for duration in cfg["durations_s"]
         ],
@@ -403,6 +405,63 @@ def test_release_identifies_non_ok_timed_call(
         "status": status,
         "count": 1,
     }
+
+
+@pytest.mark.parametrize("check", ["u7", "u8"])
+@pytest.mark.parametrize(("status", "passed"), [("timeout", False), ("low_confidence", True)])
+def test_release_reports_warmup_status_separately(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    candidate_args: list[str],
+    check: str,
+    status: str,
+    passed: bool,
+) -> None:
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        warmup = cfg["warmup"]
+        repeats = cfg["repeats"]
+
+        class ScriptedAnalyzer(FakeAnalyzer):
+            def analyze(
+                self, audio: Any, *, sample_rate_hz: int, language: str | None = None
+            ) -> dict[str, str]:
+                self.status = status if self.calls < warmup else "ok"
+                return super().analyze(audio, sample_rate_hz=sample_rate_hz, language=language)
+
+        result = _release_run(cfg)
+        result["cells"] = [
+            measure_cell(
+                ScriptedAnalyzer(),
+                duration_s=duration,
+                repeats=repeats,
+                warmup=warmup,
+                clock=FakeClock([0.0, duration * 0.25] * repeats),
+                sampler=FakeSampler(),
+            )
+            for duration in cfg["durations_s"]
+        ]
+        return result
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert run.main(["--release-check", check, *candidate_args]) == int(not passed)
+    result = json.loads(capsys.readouterr().out)
+    assert result["passed"] is passed
+    schema = json.loads(Path(run.__file__).with_name("release.schema.json").read_text())
+    assert not validate(result, schema)
+    count = result["warmup"]
+    cell = result["measurements"][0]["cells"][0]
+    assert cell["warmup_status_counts"] == {status: count}
+    assert cell["statuses"] == [{"status": "ok", "count": result["repeats"]}]
+    if passed:
+        assert result["failures"] == []
+    else:
+        assert result["failures"][0] == {
+            "run": 1,
+            "duration_s": 2.0,
+            "phase": "warmup",
+            "status": status,
+            "count": count,
+        }
 
 
 def test_load_worker_exits_when_parent_is_lost(

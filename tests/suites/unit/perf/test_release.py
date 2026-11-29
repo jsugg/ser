@@ -133,7 +133,12 @@ def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
         "other_busy_cores": 0.0,
         "settle": {"load_before_wait": 3.5, "settle_wait_s": 40.0},
         "cells": [
-            {"duration_s": d, "times_s": [0.1] * cfg["repeats"], "statuses": {"ok": cfg["repeats"]}}
+            {
+                "duration_s": d,
+                "times_s": [0.1] * cfg["repeats"],
+                "statuses": {"ok": cfg["repeats"]},
+                "warmup_status_counts": {"ok": cfg["warmup"]},
+            }
             for d in cfg["durations_s"]
         ],
     }

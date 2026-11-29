@@ -48,6 +48,8 @@ completed analysis: the whole computation ran and produced scores, and only the 
 withheld. A missing result or any other status, `language_unproven` included, invalidates either
 check, and `failures` names its run, clip and status. Each run's `cells` give the count of every
 status per clip, and `first_status` the status of its first result.
+Warm-up calls follow the same status rule, and each cell reports their counts separately in
+`warmup_status_counts`.
 
 Before each run a release check waits, for up to 600 s, until the one-minute load average is at
 most 1.0: each run keeps two cores busy for minutes, so without the wait the next run would start

@@ -577,6 +577,7 @@ def _release_measurement(number: int, run: dict[str, Any]) -> dict[str, Any]:
                 "statuses": [
                     {"status": status, "count": count} for status, count in cell["statuses"].items()
                 ],
+                "warmup_status_counts": cell["warmup_status_counts"],
             }
             for cell in run["cells"]
         ],
@@ -724,6 +725,8 @@ def _analysis_failures(
     durations: tuple[float, ...],
     repeats: int,
     completed: frozenset[str] = frozenset({"ok"}),
+    *,
+    check_warmup: bool = True,
 ) -> Iterator[dict[str, Any]]:
     if run["first_status"] not in completed:
         status = run["first_status"] or run.get("starts", {}).get("cold", {}).get("status")
@@ -743,14 +746,18 @@ def _analysis_failures(
         ):
             yield {"phase": "timed", "duration_s": duration, "status": "incomplete"}
         if cell is not None:
-            for status, count in cell["statuses"].items():
-                if status not in completed:
-                    yield {
-                        "phase": "timed",
-                        "duration_s": duration,
-                        "status": status,
-                        "count": count,
-                    }
+            phases = [("timed", cell["statuses"])]
+            if check_warmup:
+                phases.append(("warmup", cell["warmup_status_counts"]))
+            for phase, statuses in phases:
+                for status, count in statuses.items():
+                    if status not in completed:
+                        yield {
+                            "phase": phase,
+                            "duration_s": duration,
+                            "status": status,
+                            "count": count,
+                        }
 
 
 def _cell_config(
@@ -826,7 +833,9 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
                 for status, count in cell["statuses"].items()
                 if status != "ok"
             )
-            failures += any(_analysis_failures(run, args.durations, args.repeats))
+            failures += any(
+                _analysis_failures(run, args.durations, args.repeats, check_warmup=False)
+            )
             pinned[str(threads)] = run["pinned_cpus"]
             runs.append(run)
             print(f"{condition}: measured", file=sys.stderr, flush=True)
