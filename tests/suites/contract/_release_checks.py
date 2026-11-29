@@ -188,6 +188,8 @@ def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
     errors = validate(verdict, schema)
     if errors:
         _fail(f"the {check} verdict fails perf/release.schema.json: {'; '.join(errors)}")
+    if verdict["check"] != check:
+        _fail(f"the verdict is for check {verdict['check']}, not {check}")
     if verdict["passed"] is not True:
         _fail(f"the {check} verdict did not pass: {summary}")
     if verdict["clean_host"] is not True:

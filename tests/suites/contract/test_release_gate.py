@@ -646,6 +646,23 @@ def _patch(*changes: tuple[list[str], object]) -> dict[str, str]:
 
 
 @_needs_make
+@pytest.mark.parametrize(("requested", "returned"), [("u7", "u8"), ("u8", "u7")])
+def test_the_release_target_rejects_a_verdict_for_the_other_check(
+    tmp_path: Path, requested: str, returned: str
+) -> None:
+    project, record = _release_project(tmp_path)
+    result = _make(
+        project, "test-release-gate", f"RELEASE_RECORD={record}", env=_patch((["check"], returned))
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output[-3000:]
+    failed = [line for line in result.stdout.splitlines() if line.startswith("FAILED ")]
+    expected = "test_u07_latency.py" if requested == "u7" else "test_u08_memory.py"
+    assert len(failed) == 1 and expected in failed[0], output[-3000:]
+    assert f"the verdict is for check {returned}, not {requested}" in output, output[-3000:]
+
+
+@_needs_make
 @pytest.mark.parametrize(
     ("record_text", "env", "reasons"),
     [
