@@ -66,7 +66,6 @@ def train_model(*, settings: AppConfig) -> None:
                 settings=active_settings,
                 logger=logger,
             ),
-            load_data=partial(_data_loader.load_data, settings=active_settings),
             load_checked_data=lambda utterances: _data_loader.load_checked_fast_data(
                 utterances=utterances,
                 settings=active_settings,
@@ -81,14 +80,7 @@ def train_model(*, settings: AppConfig) -> None:
             create_classifier=lambda: _training_support.create_classifier(active_settings),
             evaluate_training_predictions=_training_support.evaluate_training_predictions,
             build_provenance_metadata=_license_check.build_provenance_metadata,
-            build_model_artifact=_artifact_envelope.build_model_artifact,
-            extract_artifact_metadata=_training_support.extract_artifact_metadata,
-            persist_model_artifacts=partial(
-                _training_support.persist_model_artifacts,
-                settings=active_settings,
-                persist_pickle=_artifact_persistence.persist_pickle_artifact,
-                persist_secure=_artifact_persistence.persist_secure_artifact,
-            ),
+            persist_fast_model=_fast_training.persist_fast_model,
             build_training_report=partial(
                 _training_support.build_training_report,
                 settings=active_settings,

@@ -74,7 +74,7 @@ def _resolved_artifact_name(
     current: str,
 ) -> str:
     """Returns profile default unless explicitly overridden by environment."""
-    return current if os.getenv(env_var) is not None else profile_default
+    return current if (os.getenv(env_var) or "").strip() else profile_default
 
 
 def apply_cli_profile_override(
@@ -113,7 +113,7 @@ def apply_cli_profile_override(
         profile_use_vad,
     ) = resolve_profile_transcription_config(cli_profile)
     has_explicit_artifact_override = any(
-        os.getenv(env_var) is not None
+        (os.getenv(env_var) or "").strip()
         for env_var in (
             "SER_MODEL_FILE_NAME",
             "SER_SECURE_MODEL_FILE_NAME",

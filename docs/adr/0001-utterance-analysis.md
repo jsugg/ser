@@ -450,8 +450,8 @@ A backend's scores, for the utterance and for each frame, must meet all of these
 
 The frames must not leave a gap from 0 to the duration, and must not lie outside it.
 
-Anything else is `model_error`. Valid scores are divided by their sum before they are written, so every
-record satisfies the schema.
+Anything else is `model_error`. Valid scores are clamped into `[0, 1]` and divided by their sum before
+they are written, so every score in a record lies in `[0, 1]` and every record satisfies the schema.
 
 **Rule: frames**
 
@@ -476,7 +476,10 @@ scores are uncalibrated.
 
 Pooled frame scores and separately calibrated utterance scores must not compete as authorities. A plain
 duration-weighted mean would overweight audio that overlapping windows cover several times.
-Renormalising only within 1e-6 removes rounding noise without hiding a broken backend.
+Renormalising only within 1e-6 removes rounding noise without hiding a broken backend. The 1e-9 margin
+on each value is for rounding only: pooling a fully confident `fast` model over unevenly overlapping
+frames gives `1.0000000000000002` for a 5.9 s clip, and the coverage-weighted mean's rounding stays below
+1e-13 for any utterance up to the default 120 s limit.
 
 **Tests (`test_analyzer_record.py`, unless named)**
 
@@ -488,6 +491,7 @@ Renormalising only within 1e-6 removes rounding noise without hiding a broken ba
 | The backend is the authority | `test_backend_utterance_scores_are_the_authority_for_top_label` |
 | Invalid scores are `model_error`, including a value above 1 within the sum tolerance | `test_analyzer_statuses.py::test_invalid_backend_scores_are_a_model_error` |
 | Valid scores are renormalised | `test_valid_scores_are_renormalised_before_they_are_written` |
+| Rounding outside `[0, 1]` is clamped; a fully confident model scores 1 | `test_scores_outside_unit_interval_by_rounding_are_clamped`, `test_fully_confident_fast_model_scores_one` |
 
 ### D11. Statuses, exceptions and their order
 
@@ -530,7 +534,7 @@ Programming errors and unusable models raise. All exceptions derive from `Analys
 | `AnalysisClosedError`, a subclass of `AnalysisUsageError` | a call made, or still queued, when `close()` began (D3) |
 | `AnalysisModelUnavailableError` | no model is configured, or the file is missing. SER never downloads one |
 | `AnalysisModelLoadError` | the model cannot be read or started, or does not match its profile |
-| `AnalysisModelNotConformingError`, a subclass of `AnalysisModelLoadError` | the cases in D4 and D6 |
+| `AnalysisModelNotConformingError`, a subclass of `AnalysisModelLoadError` | the cases in D4 and D6, or a safe model that records no feature subset. The latter is refused even with the opt-in. |
 
 Errors are raised `from None`, and their messages contain no caller paths. A traceback therefore
 reveals nothing through `__cause__`.
@@ -610,7 +614,8 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files.
+  files. At load a worker may write the compile cache of its numerical dependencies in their own cache
+  locations; the analyser writes nothing else at load, and nothing at all during analysis.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.
@@ -620,7 +625,14 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
     caller-supplied paths or backend content (backend exception text, features, scores). This holds in
     the parent and in the worker.
   - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none. `ser analyze` prints the notice of its own model load as a stderr line instead; any other load, nested in, concurrent with or after that one, still warns.
-- **Determinism.** The same audio and the same model give the same record apart from `timing_ms`.
+- **Determinism.** For the same input, model, SER version and thread configuration, the record is
+  identical apart from `timing_ms`. In worker mode the thread configuration is the worker's
+  `max_threads`. Inline analysis uses the caller's native thread pools as configured by the caller
+  (D3). Across thread configurations, every corresponding utterance label score, confidence and
+  frame label score differs by at most 1e-6 in absolute value. All other fields except `timing_ms`
+  and `top_label` are identical. If the reference record's highest score exceeds its runner-up by
+  more than 2e-6, every configuration returns the reference record's top label. At or below that
+  margin, each configuration returns the label of its own highest score.
 
 **Reason**
 

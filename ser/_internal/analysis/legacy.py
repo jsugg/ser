@@ -9,10 +9,28 @@ from contextlib import contextmanager
 from threading import RLock
 from typing import TYPE_CHECKING
 
+from ser._internal.analysis.artifact import LEGACY_MODEL_NOTICE
+
 if TYPE_CHECKING:
     from ser._internal.models.artifact_envelope import LoadedModel
 
 _WARNING_LOCK = RLock()
+
+
+class LegacyModelOptInRequired(ValueError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Legacy fast pickle models load only with --allow-legacy-baseline or "
+            "SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe "
+            "model format."
+        )
+
+
+def warn_legacy_pickle(*, stacklevel: int | None = None) -> None:
+    if stacklevel is None:
+        warnings.warn_explicit(LEGACY_MODEL_NOTICE, FutureWarning, filename="SER", lineno=1)
+    else:
+        warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=stacklevel + 1)
 
 
 @contextmanager

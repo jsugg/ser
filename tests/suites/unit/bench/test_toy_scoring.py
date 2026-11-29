@@ -7,7 +7,6 @@ from fractions import Fraction
 
 import numpy as np
 from tests.suites.unit.bench import _toy as toy
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.baselines import chance_values, majority_label, majority_rows
 from ser._internal.bench.bootstrap import (
@@ -16,7 +15,7 @@ from ser._internal.bench.bootstrap import (
     interval,
     linear_percentile,
 )
-from ser._internal.bench.canonical_json import format_decimal, parse_probability
+from ser._internal.bench.canonical_json import format_decimal
 from ser._internal.bench.contracts import PredictionRow
 from ser._internal.bench.identity import (
     generated_split_counts,
@@ -63,12 +62,10 @@ def _tally_by_speaker() -> dict[str, Tally]:
     return {s: tally([r for spk, r in scores if spk == s], toy.LABELS) for s in toy.SPEAKERS}
 
 
-@PENDING
 def test_scored_labels_are_the_toy_label_set() -> None:
     assert scored_labels(toy.LABELS, toy.LABELS, [t for _, _, t, _ in toy.ROWS]) == toy.LABELS
 
 
-@PENDING
 def test_each_row_is_scored_as_in_12_1() -> None:
     for (sample_id, _, true, _), (_, score) in zip(toy.ROWS, _scores(), strict=True):
         assert score.true_label == true
@@ -81,14 +78,12 @@ def test_each_row_is_scored_as_in_12_1() -> None:
         assert score.out_of_set_mass == 0
 
 
-@PENDING
 def test_confidence_point_six_lands_in_bin_seven() -> None:
-    assert ece_bin(parse_probability("0.6")) == 7
+    assert ece_bin(Fraction("0.6")) == 7
     assert ece_bin(Fraction(1)) == 10
     assert ece_bin(Fraction(0)) == 1
 
 
-@PENDING
 def test_model_metrics_match_12_2_and_12_3() -> None:
     total = tally([s for _, s in _scores()], toy.LABELS)
     metrics = compute_metrics(total, toy.LABELS)
@@ -128,7 +123,6 @@ def test_model_metrics_match_12_2_and_12_3() -> None:
             )
 
 
-@PENDING
 def test_model_metrics_print_as_the_protocol_decimals() -> None:
     assert [
         format_decimal(v) for v in (toy.UAR, toy.MACRO_F1, toy.ACCURACY, toy.ECE, toy.COVERAGE)
@@ -140,9 +134,11 @@ def test_model_metrics_print_as_the_protocol_decimals() -> None:
         "0.950000",
     ]
     assert format_decimal(toy.F1["neutral"]) == "0.727273"
+    assert format_decimal(toy.CHANCE_MACRO_F1) == "0.331738"
+    assert format_decimal(toy.MAJORITY_MACRO_F1) == "0.190476"
+    assert format_decimal(toy.HAND_DRAW_UAR) == "0.748810"
 
 
-@PENDING
 def test_chance_baseline_matches_12_4() -> None:
     chance = chance_values(toy.SUPPORTS, toy.LABELS)
     assert (chance.uar, chance.accuracy, chance.macro_f1) == (
@@ -150,10 +146,8 @@ def test_chance_baseline_matches_12_4() -> None:
         toy.CHANCE_ACCURACY,
         toy.CHANCE_MACRO_F1,
     )
-    assert format_decimal(chance.macro_f1) == "0.331738"
 
 
-@PENDING
 def test_majority_baseline_matches_12_4() -> None:
     label = majority_label(toy.SUPPORTS, toy.LABELS)
     assert label == toy.MAJORITY_LABEL
@@ -168,10 +162,8 @@ def test_majority_baseline_matches_12_4() -> None:
         toy.MAJORITY_ECE,
         toy.MAJORITY_COVERAGE,
     )
-    assert format_decimal(metrics.macro_f1) == "0.190476"
 
 
-@PENDING
 def test_the_hand_drawn_resample_of_12_5() -> None:
     by_speaker = _tally_by_speaker()
     draw = by_speaker[toy.HAND_DRAW[0]]
@@ -181,10 +173,8 @@ def test_the_hand_drawn_resample_of_12_5() -> None:
     assert metrics is not None
     assert {c.label: c.recall for c in metrics.per_class} == toy.HAND_DRAW_RECALL
     assert metrics.uar == toy.HAND_DRAW_UAR
-    assert format_decimal(metrics.uar) == "0.748810"
 
 
-@PENDING
 def test_an_absent_true_label_leaves_uar_and_k() -> None:
     rows = [
         RowScore("angry", "angry", Fraction(9, 10), Fraction(0)),
@@ -196,13 +186,11 @@ def test_an_absent_true_label_leaves_uar_and_k() -> None:
     assert [c.label for c in metrics.per_class] == ["angry"]
 
 
-@PENDING
 def test_seed_and_interpolation_points_of_12_5() -> None:
     assert bootstrap_seed("toy") == toy.SEED
     indices = draw_indices("toy", 4)
-    expected = np.random.Generator(np.random.PCG64(toy.SEED)).integers(
-        0, 4, size=(10_000, 4), dtype=np.int64
-    )
+    rng = np.random.Generator(np.random.PCG64(toy.SEED))
+    expected = np.stack([rng.integers(0, 4, size=4, dtype=np.int64) for _ in range(10_000)])
     assert indices.dtype == np.int64
     assert np.array_equal(indices, expected)
     values = [Fraction(i) for i in range(10_000)]
@@ -211,7 +199,6 @@ def test_seed_and_interpolation_points_of_12_5() -> None:
     assert interval([*values[:-1], None]) is None
 
 
-@PENDING
 def test_ledger_digest_of_12_6() -> None:
     data = serialise_split_ledger(toy.ledger_entries())  # type: ignore[arg-type]
     assert data.startswith(toy.FIRST_LEDGER_LINE.encode())
@@ -219,7 +206,6 @@ def test_ledger_digest_of_12_6() -> None:
     assert hashlib.sha256(data).hexdigest() == toy.LEDGER_SHA256
 
 
-@PENDING
 def test_generated_split_of_12_6_and_5_3() -> None:
     assert generated_split_order("toy", ["S1", "S2", "S3", "S4"]) == toy.SPLIT_ORDER
     for group, digest in toy.SPLIT_HASHES.items():

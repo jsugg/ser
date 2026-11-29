@@ -60,6 +60,27 @@ after its first published distribution.
 
 ### Changed
 
+- Fast training writes `ser_model.ser` with verified provenance. Fast prediction
+  and the release quality gate score it with the canonical analysis backend.
+  A model named by `SER_MODEL_FILE_NAME` is used or refused with its file name,
+  never replaced by another file. Without a name, `ser_model.ser` is used; if it
+  is absent or cannot be scored, a single other `ser_model*.ser` is used with a
+  warning that names it and says why `ser_model.ser` was not used. Several
+  other candidates, or one that fails verification, including `ser_model.ser`,
+  are refused with their file names. An empty `SER_MODEL_FILE_NAME` is not a name.
+  With process isolation the worker loads exactly the file chosen before it
+  starts and refuses it if it changed.
+- The default fast model file (`ModelsConfig.model_file_name`,
+  `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
+  without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set
+  `SER_MODEL_FILE_NAME=ser_model.pkl` for an existing pickle.
+- A fast `training_report.json` now lists `model_artifacts` as `{"safe": ...}`
+  instead of `{"pickle": ...}`, and its `artifact_version` is the safe format's
+  version.
+- **Breaking:** Fast prediction loads a legacy fast pickle only with
+  `--allow-legacy-baseline`, `SER_ALLOW_LEGACY_BASELINE=true` or
+  `ModelsConfig.allow_legacy_baseline`. Medium and accurate pickles load as
+  before.
 - **Breaking:** Utterance records are now emitted as `ser.utterance/v2`,
   including `ok` and input-error records. A consumer that accepts only
   `ser.utterance/v1`, by validating against the v1 schema or by comparing
@@ -99,6 +120,9 @@ after its first published distribution.
   version warning; other unpickling warnings stay suppressed.
 
 ### Fixed
+
+- Size the fast training memory check from the audio windows and classifier so large clip
+  inventories can train on machines with enough available memory.
 
 - `UtteranceAnalyzer` no longer returns `model_error` for a fully confident
   model whose pooled score rounds just past 1: scores within 1e-9 of `[0, 1]`
