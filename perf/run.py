@@ -215,6 +215,8 @@ def run_cell_child(cfg: dict[str, Any]) -> int:
 def _pin_prefix(threads: int, pin: bool) -> tuple[list[str], str | None]:
     if not pin:
         return [], None
+    if sys.platform != "linux":
+        raise SystemExit("pinning needs Linux")
     allowed = sorted(os.sched_getaffinity(0))
     if len(allowed) < threads:
         raise SystemExit(f"cannot pin {threads} threads: only {len(allowed)} CPUs are allowed")
