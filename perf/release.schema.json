@@ -1,0 +1,636 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "ser.perf.release/v1"
+    },
+    "check": {
+      "enum": [
+        "u7",
+        "u8"
+      ]
+    },
+    "limit": {
+      "type": "number",
+      "minimum": 0
+    },
+    "unit": {
+      "enum": [
+        "bytes",
+        "real_time_factor"
+      ]
+    },
+    "measured": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "runs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "requested_runs": {
+      "type": "integer",
+      "minimum": 3
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "model_source": {
+      "enum": [
+        "stand_in",
+        "explicit"
+      ]
+    },
+    "requested_model_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "model": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model_id": {
+          "type": "string"
+        },
+        "model_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "label_set_id": {
+          "type": "string"
+        },
+        "artifact_format": {
+          "const": "safe"
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "confidence_floor": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "proven_language_set_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proven_languages": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "confidence_floor",
+            "proven_language_set_id",
+            "proven_languages"
+          ]
+        },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "payload_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "encoder": {
+              "type": [
+                "object",
+                "string"
+              ],
+              "if": {
+                "type": "object"
+              },
+              "then": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "licence": {
+                    "type": "string"
+                  },
+                  "licence_class": {
+                    "enum": [
+                      "open",
+                      "non-commercial",
+                      "research-only",
+                      "academic-only"
+                    ]
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "licence",
+                  "licence_class",
+                  "source"
+                ]
+              },
+              "else": {
+                "const": "none"
+              }
+            },
+            "datasets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "licence": {
+                    "type": "string"
+                  },
+                  "licence_class": {
+                    "enum": [
+                      "open",
+                      "non-commercial",
+                      "research-only",
+                      "academic-only"
+                    ]
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "licence",
+                  "licence_class",
+                  "source"
+                ]
+              },
+              "minItems": 1
+            }
+          },
+          "required": [
+            "payload_sha256",
+            "encoder",
+            "datasets"
+          ]
+        }
+      },
+      "required": [
+        "model_id",
+        "model_sha256",
+        "profile",
+        "label_set_id",
+        "artifact_format",
+        "policy",
+        "provenance"
+      ]
+    },
+    "error": {
+      "type": "string"
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "run": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "phase": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "run",
+          "phase",
+          "status"
+        ]
+      }
+    },
+    "ser": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "dirty": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "commit",
+        "dirty"
+      ]
+    },
+    "analyser": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "record_version": {
+          "const": "ser.utterance/v2"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "record_version",
+        "version"
+      ]
+    },
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_model": {
+          "type": "string"
+        },
+        "cores": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mem_total_gib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "kernel": {
+          "type": "string"
+        },
+        "python": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cpu_model",
+        "cores",
+        "mem_total_gib",
+        "kernel",
+        "python"
+      ]
+    },
+    "libraries": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "numpy": {
+          "type": "string"
+        },
+        "numba": {
+          "type": "string"
+        },
+        "llvmlite": {
+          "type": "string"
+        },
+        "scipy": {
+          "type": "string"
+        },
+        "scikit-learn": {
+          "type": "string"
+        },
+        "librosa": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "numpy",
+        "numba",
+        "llvmlite",
+        "scipy",
+        "scikit-learn",
+        "librosa"
+      ]
+    },
+    "started_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*Z$"
+    },
+    "ended_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*Z$"
+    },
+    "threads": {
+      "const": 2
+    },
+    "pinned_cpus": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "repeats": {
+      "type": "integer",
+      "minimum": 30
+    },
+    "warmup": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "worker_nice": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 19
+    },
+    "worker_start_timeout_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "max_load_before": {
+      "type": "number",
+      "minimum": 0
+    },
+    "max_other_busy_cores": {
+      "type": "number",
+      "minimum": 0
+    },
+    "clip_encoding": {
+      "const": "float32"
+    },
+    "clip_durations": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0
+      },
+      "minItems": 4
+    },
+    "noisy": {
+      "type": "boolean"
+    },
+    "clean_host": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "noisy_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "measurements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "run": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "first_result_s": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "first_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peak_rss_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pinned_cpus": {
+            "type": "string"
+          },
+          "cold_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cold_ready_s": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "load_before": {
+            "type": "number",
+            "minimum": 0
+          },
+          "load_after": {
+            "type": "number",
+            "minimum": 0
+          },
+          "other_busy_cores": {
+            "type": "number",
+            "minimum": 0
+          },
+          "cells": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "duration_s": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "calls": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "times_s": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "statuses": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "status": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "count"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "duration_s",
+                "calls",
+                "times_s",
+                "statuses"
+              ]
+            }
+          }
+        },
+        "required": [
+          "run",
+          "first_result_s",
+          "first_status",
+          "peak_rss_bytes",
+          "pinned_cpus",
+          "cold_status",
+          "cold_ready_s",
+          "load_before",
+          "load_after",
+          "other_busy_cores",
+          "cells"
+        ]
+      }
+    },
+    "first_result_s": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "first_result_limit_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "clips": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "duration_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "p95_s": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "duration_s",
+          "calls",
+          "p95_s"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "check",
+    "limit",
+    "unit",
+    "measured",
+    "runs",
+    "requested_runs",
+    "passed",
+    "model_source",
+    "requested_model_sha256",
+    "model",
+    "failures",
+    "ser",
+    "analyser",
+    "machine",
+    "libraries",
+    "started_utc",
+    "ended_utc",
+    "threads",
+    "pinned_cpus",
+    "repeats",
+    "warmup",
+    "worker_nice",
+    "worker_start_timeout_s",
+    "max_load_before",
+    "max_other_busy_cores",
+    "clip_encoding",
+    "clip_durations",
+    "noisy",
+    "clean_host",
+    "noisy_reasons",
+    "measurements"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "if": {
+    "properties": {
+      "passed": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "model": {
+        "type": "object"
+      },
+      "requested_model_sha256": {
+        "type": "string"
+      },
+      "measured": {
+        "type": "number"
+      },
+      "runs": {
+        "minimum": 3
+      },
+      "pinned_cpus": {
+        "type": "string"
+      },
+      "clean_host": {
+        "type": "boolean"
+      },
+      "measurements": {
+        "minItems": 3
+      }
+    }
+  }
+}
