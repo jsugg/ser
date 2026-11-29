@@ -771,7 +771,7 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
     failures = 0
     pinned: dict[str, str | None] = {}
     priorities = (
-        (0, 19) if args.contention and args.worker_nice is None else (cfg_base["worker_nice"],)
+        (0, 5, 19) if args.contention and args.worker_nice is None else (cfg_base["worker_nice"],)
     )
     conditions = [
         (threads, nice, load)

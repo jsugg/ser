@@ -38,7 +38,7 @@ legacy pickles and artifacts marked as a baseline or stand-in in their identity 
 A person who deliberately supplies a different artifact and its matching digest can still
 measure that artifact. Consumers should compare the verdict's model digest to the release record.
 
-`--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 19 and 60 s.
+`--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 5 and 60 s.
 U7 takes the maximum p95 real-time factor across the fixed 2, 5, 10 and 30 s clips, pooling
 repeats per length. It requires at most 0.5 and a slowest first result of at most 20 s.
 U8 compares the largest whole-run sampled tree RSS against 1,000,000,000 bytes.
@@ -52,7 +52,7 @@ thresholds. Other modes can override the thresholds. The harness measures the fa
 
 ### Contention
 
-`--contention` requires a caller at nice 0. It defaults to two CPUs and compares nice 0 and nice 19
+`--contention` requires a caller at nice 0. It defaults to two CPUs and compares nice 0, nice 5 (the analyser's default) and nice 19
 with 0, 1, 2, 4 and 16 normal-priority CPU loops on the same CPUs. Use `--threads 1` for a single
 shared core and `--worker-nice N` for a single priority. Each worker that starts receives at least
 30 timed calls per clip per run. The harness waits for the load processes to start and stops them on
@@ -77,7 +77,7 @@ of that CPU. The synthetic loops model CPU contention for any busy process.
 - Clips: generated, 16 kHz mono float32. Noise limited to 100-4000 Hz, with a syllable-rate and
   phrase-rate amplitude envelope, seed 0, -20 dBfs RMS. No real speech.
 - One fresh child process per thread count and run, pinned to the first N allowed CPUs with
-  `taskset`, with `AnalysisConfig(max_threads=N)` and the default worker isolation (nice 19).
+  `taskset`, with `AnalysisConfig(max_threads=N)` and the default worker isolation (nice 5).
 - **Cold start**: from spawning the child to its first returned record (interpreter start,
   imports, model load, one analysis).
 - **p50 / p95 / p99** wall time of `analyze` per clip, over the repeats, and **RTF** = time / audio
