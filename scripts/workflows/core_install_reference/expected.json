@@ -1,14 +1,12 @@
 {
-  "source": "uv.lock, Python 3.12.8, numpy 1.26.4",
-  "clip_sha256": "75f00efbd134089e6a47c1622e372260abb6a5b9d78648a60d78c0f306256fdc",
-  "model_sha256": "65720b976bc34bf01a3becfb7afc84862025b894ab023eff660a28057e2efbcb",
+  "source": "uv.lock, Python 3.12, numpy 1.26.4",
   "sample_rate_hz": 8000,
   "status": "ok",
   "top_label": "calm",
   "labels": {
-    "angry": 0.022866861988971653,
-    "calm": 0.5047654590691446,
-    "happy": 0.39912013020838816,
-    "sad": 0.07324754873349563
+    "angry": 0.02286686195186681,
+    "calm": 0.5047654591808616,
+    "happy": 0.39912013036148075,
+    "sad": 0.07324754850579081
   }
 }

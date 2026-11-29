@@ -239,6 +239,23 @@ def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Pat
     assert str(reference["run"]).strip() == (
         f"./scripts/workflows/check_core_install.sh --reference {python_path}"
     )
+    assert reference["id"] == "core-reference"
+    result_file = "${{ runner.temp }}/core-reference.txt"
+    reference_env = _as_mapping(reference["env"], context="reference env")
+    assert reference_env == {"CORE_INSTALL_REFERENCE_RESULT": result_file}
+
+    steps = _steps(core_install)
+    report = _step_by_name(core_install, "Report the score comparison")
+    assert steps.index(report) == steps.index(reference) + 1
+    assert report["if"] == "always()"
+    assert _as_mapping(report["env"], context="report env") == {
+        "OUTCOME": "${{ steps.core-reference.outcome }}",
+        "PYTHON_VERSION": "${{ matrix.python-version }}",
+        "RESULT_FILE": result_file,
+    }
+    report_run = str(report["run"])
+    assert '>> "$GITHUB_STEP_SUMMARY"' in report_run
+    assert "failure)" in report_run and "allowed until the fix" in report_run
 
 
 def test_only_the_reference_comparison_is_allowed_to_fail(repo_root: Path) -> None:

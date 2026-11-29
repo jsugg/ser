@@ -340,8 +340,26 @@ jobs:
       # version is fixed; the change that fixes it removes continue-on-error and
       # regenerates the expectation with generate_core_install_reference.py.
       - name: Compare scores with the locked environment (allowed to fail, NumPy 2 drift)
+        id: core-reference
         continue-on-error: true
+        env:
+          CORE_INSTALL_REFERENCE_RESULT: ${{ runner.temp }}/core-reference.txt
         run: ./scripts/workflows/check_core_install.sh --reference "${{ steps.core-python.outputs.python-path }}"
+
+      - name: Report the score comparison
+        if: always()
+        env:
+          OUTCOME: ${{ steps.core-reference.outcome }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          RESULT_FILE: ${{ runner.temp }}/core-reference.txt
+        run: |
+          result="$(cat "$RESULT_FILE" 2>/dev/null || echo "No result was written.")"
+          case "$OUTCOME" in
+            success) verdict="passed. $result" ;;
+            failure) verdict="**failed**. $result The failure is allowed until the fix for features that change with the NumPy version lands." ;;
+            *) verdict="did not run ($OUTCOME)." ;;
+          esac
+          echo "Score comparison with the locked environment on Python $PYTHON_VERSION: $verdict" >> "$GITHUB_STEP_SUMMARY"
 
   required-ci:
     runs-on: ubuntu-latest

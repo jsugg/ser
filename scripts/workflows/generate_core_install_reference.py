@@ -3,29 +3,54 @@
 Writes into `scripts/workflows/core_install_reference/`:
 - `clip.npy`: a 0.3 s, 8 kHz voiced tone with vibrato, int16;
 - `model.ser`: a stand-in StandardScaler and MLP model in the data-only format;
-- `expected.json`: the record the locked environment gives for that clip and model,
-  with the SHA-256 of both files.
+- `expected.json`: the record the locked environment gives for that clip and model;
+and the SHA-256 of all three into the `reference_sha256` block of
+`check_core_install.sh`, which refuses files that do not match it.
 
 Run it in the locked Python 3.12 environment, from the repository root:
 
     uv run --isolated --frozen --no-dev --python 3.12 python scripts/workflows/generate_core_install_reference.py
 
-It refuses any other environment. Rerun it, and commit all three files, when the
-feature code or `uv.lock` changes on purpose.
+It refuses any other environment. Rerun it, and commit the three files and the
+script, when the feature code or `uv.lock` changes on purpose. With `--verify` it
+writes nothing and exits non-zero unless it reproduces the stored files and digests
+byte for byte.
+
+Every native thread pool is limited to one thread: with more, the BLAS matrix
+products of the mel and MFCC features sum in another order and the training
+features, and so the model, change.
 """
 
-import hashlib
-import importlib.metadata as md
-import json
-import sys
-import tomllib
-from pathlib import Path
+import os
 
-from packaging.markers import Marker
-from packaging.utils import canonicalize_name
+for _variable in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+):
+    os.environ[_variable] = "1"
+
+import hashlib  # noqa: E402
+import importlib.metadata as md  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import tomllib  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from packaging.markers import Marker  # noqa: E402
+from packaging.utils import canonicalize_name  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "scripts" / "workflows" / "core_install_reference"
+SCRIPT = ROOT / "scripts" / "workflows" / "check_core_install.sh"
+FILES = ("clip.npy", "model.ser", "expected.json")
+DIGESTS = re.compile(r"(?ms)^reference_sha256=\(\n.*?^\)\n")
 
 
 def check_locked_environment() -> None:
@@ -51,9 +76,15 @@ def check_locked_environment() -> None:
         sys.exit("Not the locked environment:\n  " + "\n  ".join(sorted(differences)))
 
 
-def main() -> None:
-    check_locked_environment()
+def digest_block(directory: Path) -> str:
+    lines = "".join(
+        f"  {name}={hashlib.sha256((directory / name).read_bytes()).hexdigest()}\n"
+        for name in FILES
+    )
+    return f"reference_sha256=(\n{lines})\n"
 
+
+def build(out: Path) -> None:
     import warnings
     from dataclasses import fields
 
@@ -62,6 +93,7 @@ def main() -> None:
     from sklearn.neural_network import MLPClassifier
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
+    from threadpoolctl import threadpool_limits
 
     from ser._internal.config.schema import FeatureFlags
     from ser._internal.features.feature_extractor import extract_feature_from_signal
@@ -84,56 +116,81 @@ def main() -> None:
         signal = np.fft.irfft(spectrum, white.size)
         return 0.1 * signal / np.abs(signal).max()
 
-    labels = ("angry", "calm", "happy", "sad")
-    train = []
-    for index in range(64):
-        kind = index % 4
-        if kind == 0:
-            signal = np.clip(10 * voiced(16_000, 1.5, rng.uniform(150, 260)), -1, 1)
-        elif kind == 1:
-            signal = voiced(16_000, 1.5, rng.uniform(90, 140), vibrato=2.0)
-        elif kind == 2:
-            signal = voiced(16_000, 1.5, rng.uniform(250, 380), vibrato=7.0)
-        else:
-            signal = 0.3 * pink(16_000, 1.5) + 0.2 * voiced(16_000, 1.5, 100.0)
-        train.append(extract_feature_from_signal(signal.astype(np.float32), 16_000))
-    classifier = make_pipeline(
-        StandardScaler(),
-        MLPClassifier(hidden_layer_sizes=(4,), alpha=3.0, max_iter=400, random_state=0),
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ConvergenceWarning)
-        classifier.fit(np.stack(train), [labels[i % 4] for i in range(64)])
-    (OUT / "model.ser").write_bytes(
-        encode_model(
-            classifier,
-            model_id="core-install-reference",
-            enabled_features=tuple(field.name for field in fields(FeatureFlags)),
-            training_audio=TrainingAudioForm(16_000, 1, True),
-            datasets=(LicenceRecord("generated", "MIT", "open", "generated"),),
-            created_at="2026-11-28T00:00:00+00:00",
+    with threadpool_limits(limits=1):
+        labels = ("angry", "calm", "happy", "sad")
+        train = []
+        for index in range(64):
+            kind = index % 4
+            if kind == 0:
+                signal = np.clip(10 * voiced(16_000, 1.5, rng.uniform(150, 260)), -1, 1)
+            elif kind == 1:
+                signal = voiced(16_000, 1.5, rng.uniform(90, 140), vibrato=2.0)
+            elif kind == 2:
+                signal = voiced(16_000, 1.5, rng.uniform(250, 380), vibrato=7.0)
+            else:
+                signal = 0.3 * pink(16_000, 1.5) + 0.2 * voiced(16_000, 1.5, 100.0)
+            train.append(extract_feature_from_signal(signal.astype(np.float32), 16_000))
+        classifier = make_pipeline(
+            StandardScaler(),
+            MLPClassifier(hidden_layer_sizes=(4,), alpha=3.0, max_iter=400, random_state=0),
         )
-    )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            classifier.fit(np.stack(train), [labels[i % 4] for i in range(64)])
+        (out / "model.ser").write_bytes(
+            encode_model(
+                classifier,
+                model_id="core-install-reference",
+                enabled_features=tuple(field.name for field in fields(FeatureFlags)),
+                training_audio=TrainingAudioForm(16_000, 1, True),
+                datasets=(LicenceRecord("generated", "MIT", "open", "generated"),),
+                created_at="2026-11-28T00:00:00+00:00",
+            )
+        )
 
-    rate = 8_000
-    clip = np.round(voiced(rate, 0.3, 180.0) * 32767).astype(np.int16)
-    np.save(OUT / "clip.npy", clip, allow_pickle=False)
-    config = AnalysisConfig(isolation="inline", timeout_floor_s=120)
-    with UtteranceAnalyzer.load(
-        profile="fast", model_path=OUT / "model.ser", config=config
-    ) as analyzer:
-        record = analyzer.analyze(clip.astype(np.float32) / 32768, sample_rate_hz=rate)
+        rate = 8_000
+        clip = np.round(voiced(rate, 0.3, 180.0) * 32767).astype(np.int16)
+        np.save(out / "clip.npy", clip, allow_pickle=False)
+        config = AnalysisConfig(isolation="inline", timeout_floor_s=120)
+        with UtteranceAnalyzer.load(
+            profile="fast", model_path=out / "model.ser", config=config
+        ) as analyzer:
+            record = analyzer.analyze(clip.astype(np.float32) / 32768, sample_rate_hz=rate)
     expected = {
-        "source": f"uv.lock, Python {sys.version.split()[0]}, numpy {md.version('numpy')}",
-        "clip_sha256": hashlib.sha256((OUT / "clip.npy").read_bytes()).hexdigest(),
-        "model_sha256": hashlib.sha256((OUT / "model.ser").read_bytes()).hexdigest(),
+        "source": f"uv.lock, Python 3.12, numpy {md.version('numpy')}",
         "sample_rate_hz": rate,
         "status": record["status"],
         "top_label": record["top_label"],
         "labels": record["labels"],
     }
-    (OUT / "expected.json").write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(expected, indent=2))
+    (out / "expected.json").write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    check_locked_environment()
+    script = SCRIPT.read_text(encoding="utf-8")
+    block = DIGESTS.search(script)
+    if block is None or len(DIGESTS.findall(script)) != 1:
+        sys.exit(f"{SCRIPT.name} must hold exactly one reference_sha256 block.")
+    if sys.argv[1:] == ["--verify"]:
+        with tempfile.TemporaryDirectory() as scratch:
+            build(Path(scratch))
+            differs = [
+                name
+                for name in FILES
+                if (Path(scratch) / name).read_bytes() != (OUT / name).read_bytes()
+            ]
+            if block.group(0) != digest_block(Path(scratch)):
+                differs.append(f"the reference_sha256 block of {SCRIPT.name}")
+        if differs:
+            sys.exit("Not reproduced: " + ", ".join(differs))
+        print("Reproduced the stored reference byte for byte.")
+        return
+    if sys.argv[1:]:
+        sys.exit("Usage: generate_core_install_reference.py [--verify]")
+    build(OUT)
+    SCRIPT.write_text(DIGESTS.sub(digest_block(OUT), script), encoding="utf-8")
+    print((OUT / "expected.json").read_text(encoding="utf-8"), end="")
 
 
 if __name__ == "__main__":
