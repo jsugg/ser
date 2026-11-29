@@ -34,6 +34,10 @@ class AnalysisModelLoadError(AnalysisError):
     """
 
 
+class AnalysisFeatureVersionError(AnalysisModelLoadError):
+    """The model declares a feature version this reader cannot compute."""
+
+
 class AnalysisModelNotConformingError(AnalysisModelLoadError):
     """A model requires baseline opt-in or records no feature subset.
 

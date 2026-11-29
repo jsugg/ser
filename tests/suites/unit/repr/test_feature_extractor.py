@@ -88,7 +88,7 @@ def test_extended_extract_feature_uses_in_memory_frames(
     monkeypatch.setattr(
         dsp,
         "extract_feature_from_signal",
-        lambda audio, _sample_rate, *, feature_flags=None: np.asarray(
+        lambda audio, _sample_rate, *, feature_flags=None, feature_version=1: np.asarray(
             [float(audio.size)],
             dtype=np.float64,
         ),
@@ -138,7 +138,7 @@ def test_extract_feature_frames_exposes_frame_boundaries(
     monkeypatch.setattr(
         dsp,
         "extract_feature_from_signal",
-        lambda audio, _sample_rate, *, feature_flags=None: np.asarray(
+        lambda audio, _sample_rate, *, feature_flags=None, feature_version=1: np.asarray(
             [float(audio.size)],
             dtype=np.float64,
         ),

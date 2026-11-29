@@ -32,6 +32,7 @@ from ser._internal.features.feature_extractor import (
     _extract_feature_for_settings,
     fast_training_vectors,
 )
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, AudioReadConfig, FeatureFlags, reload_settings
 
@@ -523,6 +524,7 @@ def load_checked_fast_data(
             try:
                 features = fast_training_vectors(
                     utterance,
+                    feature_version=CURRENT_FEATURE_VERSION,
                     feature_flags=settings.feature_flags,
                     cache_dir=cache_dir,
                 )

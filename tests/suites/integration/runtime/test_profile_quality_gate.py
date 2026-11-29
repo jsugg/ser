@@ -326,7 +326,9 @@ def test_build_fast_predictor_checks_contract_and_loads_once(
     settings = replace(base, models=replace(base.models, folder=tmp_path))
     (tmp_path / "fast.pkl").write_bytes(b"legacy stand-in")
     metadata = (
-        {"model_revision": fast_feature_contract(settings.feature_flags)} if canonical else {}
+        {"model_revision": fast_feature_contract(settings.feature_flags, feature_version=1)}
+        if canonical
+        else {}
     )
     loaded_model = SimpleNamespace(artifact_metadata=metadata)
     loaded_calls: list[object] = []

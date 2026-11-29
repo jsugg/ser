@@ -20,15 +20,17 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
 from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
 from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models.artifact_envelope import build_model_artifact
-from ser._internal.models.artifact_safe import ReadingPolicy, encode_model
+from ser._internal.models.artifact_safe import ReadingPolicy, encode_model, verify_artifact
 from ser._internal.models.emotion_model import predict_emotions_detailed
 from ser._internal.models.fast_model import FastArtifactLoadError
 from ser._internal.repr import HandcraftedBackend
 from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
+from ser._internal.utils.dsp import extract_feature_from_signal
 from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
 from ser.config import reload_settings
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
@@ -160,11 +162,26 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
         "canonical_conversion": True,
     }
     assert set(manifest["features"]["enabled"]) == {"mfcc", "chroma", "mel", "contrast", "tonnetz"}
+    assert manifest["features"]["version"] == report["data_controls"]["feature_version"] == 2
     assert manifest["required"] == []
     with UtteranceAnalyzer.load(
         profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
     ) as analyzer:
-        assert analyzer.analyze(sample)["status"] == "ok"
+        record = analyzer.analyze(sample)
+
+    assert record["status"] == "ok"
+    assert record["frames"] is not None and len(record["frames"]) == 1
+    decoded = decode_file(sample, max_duration_s=3.0)
+    assert isinstance(decoded, DecodedAudio)
+    canonical = canonicalize(decoded)
+    features = extract_feature_from_signal(
+        canonical.samples, canonical.sample_rate, feature_version=2
+    )
+    verified = verify_artifact(path.read_bytes())
+    expected = verified.classifier.predict_proba(features[np.newaxis, :])[0]
+    assert record["frames"][0]["labels"] == pytest.approx(
+        dict(zip(verified.labels, expected, strict=True)), abs=1e-12, rel=0
+    )
 
     for worker in (False, True):
         predicted = _cli(
@@ -384,6 +401,7 @@ def one_hot_model(tmp_path: Path) -> tuple[Path, Path]:
     path.write_bytes(
         encode_model(
             model,
+            feature_version=1,
             model_id="one-hot",
             training_audio=TrainingAudioForm(16_000, 1, True),
             enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
@@ -489,6 +507,7 @@ def _one_hot_bytes(winner: int, audio: TrainingAudioForm) -> bytes:
     model.intercepts_[-1][:] = [1000.0 if index == winner else 0.0 for index in range(3)]
     return encode_model(
         model,
+        feature_version=1,
         model_id=f"one-hot-{winner}",
         training_audio=audio,
         enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
@@ -865,6 +884,7 @@ def test_a_model_declaring_reading_policy_is_selected_and_converted_unchanged(
     (folder / "ser_model_policy.ser").write_bytes(
         encode_model(
             pickle.loads(_one_hot_pickle_model()),
+            feature_version=1,
             model_id="one-hot-policy",
             training_audio=_CANONICAL,
             enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
