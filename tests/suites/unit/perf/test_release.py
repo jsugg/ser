@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,10 @@ from ser.api import (
     ModelManifest,
     TrainingAudioForm,
     UtteranceAnalyzer,
+)
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux", reason="the performance harness runs on Linux only"
 )
 
 

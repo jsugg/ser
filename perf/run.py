@@ -362,6 +362,8 @@ def _machine(cores: int) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if sys.platform != "linux":
+        parser.error("the performance harness runs on Linux only")
     if args.cell_child:
         cfg = json.loads(args.cell_child)
         parent_pid = cfg["parent_pid"]

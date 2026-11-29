@@ -19,6 +19,10 @@ from perf.measure import ThreadedPeakSampler, measure_cell
 from perf.stats import agreement, assess_noise, check_budget, percentile, summarise
 from tests.suites.unit.perf.test_release import release_args, safe_model
 
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux", reason="the performance harness runs on Linux only"
+)
+
 
 class FakeClock:
     def __init__(self, steps: list[float]) -> None:
