@@ -643,6 +643,23 @@ def test_set_policy_removes_a_stale_staging_file_of_exactly_its_name(tmp_path: P
     assert verify_artifact(out.read_bytes()).reading_policy == ReadingPolicy(0.5)
 
 
+@pytest.mark.parametrize("how", ["path", "hard-link"])
+def test_set_policy_refuses_an_input_that_is_its_own_staging_file(tmp_path: Path, how: str) -> None:
+    out = tmp_path / "out.ser"
+    staged = tmp_path / _STAGING.format("out.ser")
+    source = staged if how == "path" else tmp_path / "model.ser"
+    _trained_model(source)
+    if how == "hard-link":
+        os.link(source, staged)
+    before = source.read_bytes()
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    result = _models("set-policy", "--policy", str(policy), str(source), str(out))
+    assert result.returncode == 2, result.stderr
+    assert len(result.stderr.splitlines()) == 1 and "staging file" in result.stderr, result.stderr
+    assert staged.read_bytes() == before and source.read_bytes() == before
+    assert not out.exists()
+
+
 def test_set_policy_help_names_its_staging_file() -> None:
     text = " ".join(_models("set-policy", "--help").stdout.split())
     assert ".OUT.set-policy-partial" in text and "safe to delete" in text

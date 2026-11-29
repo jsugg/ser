@@ -198,6 +198,21 @@ def _check_output(directory: int, name: str, source: os.stat_result, *, overwrit
         raise ValueError("The output already exists. Pass --overwrite to replace it.")
 
 
+def _refuse_input_as_staging(directory: int, staging: str, source: os.stat_result) -> None:
+    """Refuses to run when the staging name is the input: stale-file removal would delete it."""
+    try:
+        entry = os.stat(staging, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as err:
+        raise ValueError(f"The output could not be inspected: {err.strerror}.") from None
+    if _is(source, entry):
+        raise ValueError(
+            f"The input is this command's staging file for that output ({staging}); copy it to"
+            " another name first."
+        )
+
+
 def _remove_staging(directory: int, staging: str) -> None:
     try:
         os.unlink(staging, dir_fd=directory)
@@ -273,6 +288,7 @@ def _set_policy(
         raise ValueError(f"The output directory could not be opened: {err.strerror}.") from None
     try:
         _check_output(directory, name, identity, overwrite=overwrite)
+        _refuse_input_as_staging(directory, _STAGING.format(name), identity)
         _publish(directory, name, declared, identity, overwrite=overwrite)
     finally:
         os.close(directory)
