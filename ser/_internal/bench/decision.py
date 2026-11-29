@@ -5,18 +5,32 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from math import comb
+from typing import Final
 
+from ser._internal.bench import canonical_json
 from ser._internal.bench.contracts import (
+    BENCHMARK_LANGUAGES,
+    REFERENCE_LABEL_SET_ID,
     AcceptanceLanguage,
     CallOptions,
     CodeVersion,
     CostCandidate,
     OwnRecordings,
+    PlanThresholds,
     ProvenanceLevel,
     ResultFlag,
     SelectionPlan,
 )
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.errors import PlanError
+
+_THRESHOLDS: Final[PlanThresholds] = {
+    "chance_multiple": "2",
+    "comparator_margin": "0.10",
+    "ece_max": "0.10",
+    "own_recordings_min_turns": 100,
+    "decimal_places": 6,
+}
 
 
 def familywise_levels(m: int) -> tuple[Fraction, Fraction]:
@@ -26,7 +40,10 @@ def familywise_levels(m: int) -> tuple[Fraction, Fraction]:
         ValueError: ``m < 1``. With ``M = 0`` there is no confirmatory interval and no
             tail level is computed.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if m < 1:
+        raise ValueError("a familywise interval requires at least one contrast")
+    lower = Fraction(1, 40 * m)
+    return lower, 1 - lower
 
 
 def bonferroni_m(candidates: int, required_contrasts: int) -> int:
@@ -36,7 +53,7 @@ def bonferroni_m(candidates: int, required_contrasts: int) -> int:
     ``artifact_sha256``), because the reverse contrast negates the same interval. No
     floor: ``bonferroni_m(1, 2) == 0`` and ``bonferroni_m(3, 2) == 6``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return comb(candidates, 2) * required_contrasts
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,13 +80,47 @@ def acceptance_language(values: LanguageValues, *, plan_present: bool) -> Accept
     passed ``check_plan_against_run`` freezes it: with ``plan_present`` false condition
     2 is false and ``comparator_uar`` is reported but not used.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+
+    def text(value: Fraction | None) -> str | None:
+        return canonical_json.format_decimal(value) if value is not None else None
+
+    rounded = canonical_json.round_half_even
+    uar = rounded(values.uar) if values.uar is not None else None
+    return AcceptanceLanguage(
+        language=values.language,
+        uar=text(values.uar),
+        chance=text(values.chance),
+        comparator_uar=text(values.comparator_uar),
+        comparator_datasets=[],
+        ece=text(values.ece),
+        n_failed=values.n_failed,
+        own_recordings_turns=values.own_recordings_turns,
+        model_flags_on_required=sorted(set(values.model_flags_on_required)),
+        conditions={
+            "uar_vs_chance": uar is not None
+            and values.chance is not None
+            and uar >= rounded(Fraction(_THRESHOLDS["chance_multiple"]) * values.chance),
+            "uar_vs_comparator": plan_present
+            and uar is not None
+            and values.comparator_uar is not None
+            and uar >= rounded(values.comparator_uar + Fraction(_THRESHOLDS["comparator_margin"])),
+            "ece": values.ece is not None
+            and rounded(values.ece) <= Fraction(_THRESHOLDS["ece_max"]),
+            "no_failed_rows": values.n_failed == 0,
+            "own_recordings": values.own_recordings_turns is not None
+            and values.own_recordings_turns >= _THRESHOLDS["own_recordings_min_turns"],
+        },
+    )
 
 
 def portuguese_status(own: OwnRecordings | None) -> tuple[str | None, int | None]:
     """``(status, turns)`` of ``pt``, or ``(None, None)`` without an own-recordings file
     or without a ``pt`` entry; reported as given, never compared with a threshold."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if own is not None:
+        for entry in own["languages"]:
+            if entry["language"] == "pt":
+                return entry["status"], entry["turns"]
+    return None, None
 
 
 def portuguese_recorded(own: OwnRecordings | None) -> bool:
@@ -79,17 +130,27 @@ def portuguese_recorded(own: OwnRecordings | None) -> bool:
     status and turn count (``not_recorded`` with zero or null turns included); false
     without an own-recordings file or without a ``pt`` entry.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return portuguese_status(own)[0] is not None
 
 
 def beats(contrasts: Sequence[tuple[Fraction, Fraction] | None]) -> bool:
     """Every interval non-null with upper ``≥ 0``, and at least one lower ``> 0``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    positive_lower = False
+    for bounds in contrasts:
+        if bounds is None or bounds[1] < 0:
+            return False
+        positive_lower |= bounds[0] > 0
+    return positive_lower
 
 
 def cost_order_key(candidate: CostCandidate) -> tuple[Fraction, int, int, str]:
     """p95 time per audio second, peak memory, file size, then ``artifact_sha256``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return (
+        Fraction(candidate["p95_seconds_per_audio_second"]),
+        candidate["peak_memory_bytes"],
+        candidate["model_file_bytes"],
+        candidate["artifact_sha256"],
+    )
 
 
 def check_plan(plan: SelectionPlan) -> None:
@@ -104,7 +165,22 @@ def check_plan(plan: SelectionPlan) -> None:
     Raises:
         PlanError: ``plan_invalid``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    candidates = plan["candidates"]
+    artifacts = [candidate["artifact_sha256"] for candidate in candidates]
+    familywise = plan["familywise"]
+    if (
+        familywise["candidate_pairs"] != comb(len(candidates), 2)
+        or familywise["m"] != bonferroni_m(len(candidates), familywise["required_contrasts"])
+        or plan["thresholds"] != _THRESHOLDS
+        or artifacts != sorted(set(artifacts))
+        or tuple(entry["language"] for entry in plan["languages"]) != BENCHMARK_LANGUAGES
+        or any(
+            candidate["label_set_id"] != REFERENCE_LABEL_SET_ID
+            or candidate["provenance"] == "unknown"
+            for candidate in candidates
+        )
+    ):
+        raise PlanError("plan_invalid") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +218,10 @@ def required_contrast_count(
     A language with an empty ``D_ℓ`` still contributes its one contrast: its value is
     null (8.5), so no candidate beats another (10.2).
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return sum(
+        (len(required_datasets.get(language, ())) or 1) if language in mixed_units else 1
+        for language in BENCHMARK_LANGUAGES
+    )
 
 
 def check_plan_against_run(plan: SelectionPlan, run: RunIdentity) -> None:
@@ -164,7 +243,48 @@ def check_plan_against_run(plan: SelectionPlan, run: RunIdentity) -> None:
     Raises:
         PlanError: ``plan_mismatch``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    bundle = plan["bundle"]
+    if (
+        plan["protocol"]["document_sha256"] != run.protocol_document_sha256
+        or bundle["id"] != run.bundle_id
+        or bundle["manifest_sha256"] != run.manifest_sha256
+        or bundle["split_ledger_sha256"] != run.split_ledger_sha256
+    ):
+        raise PlanError("plan_mismatch") from None
+
+    comparator = plan["comparator"]
+    if (
+        comparator["artifact_sha256"] != run.comparator_artifact_sha256
+        or comparator["card_sha256"] != run.comparator_card_sha256
+        or comparator["call"] != run.call
+        or run.call["language"] is not None
+        or comparator["timeout_seconds"] != run.timeout_seconds
+        or not run.code["clean_tree"]
+        or comparator["code_revision"] != run.code["commit"]
+    ):
+        raise PlanError("plan_mismatch") from None
+
+    for entry in plan["languages"]:
+        datasets = tuple(entry["required_datasets"])
+        labels = {dataset: tuple(values) for dataset, values in entry["scored_labels"].items()}
+        if datasets != run.required_datasets.get(entry["language"]) or labels != {
+            dataset: run.reference_labels.get(dataset) for dataset in datasets
+        }:
+            raise PlanError("plan_mismatch") from None
+
+    if not any(
+        candidate["artifact_sha256"] == run.model_artifact_sha256
+        and candidate["card_sha256"] == run.model_card_sha256
+        and candidate["label_set_id"] == run.model_label_set_id
+        and candidate["provenance"] == run.model_provenance
+        for candidate in plan["candidates"]
+    ):
+        raise PlanError("plan_mismatch") from None
+
+    if plan["familywise"]["required_contrasts"] != required_contrast_count(
+        run.required_datasets, run.mixed_units
+    ):
+        raise PlanError("plan_mismatch") from None
 
 
 __all__ = [

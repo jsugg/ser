@@ -614,7 +614,8 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files.
+  files. At load a worker may write the compile cache of its numerical dependencies in their own cache
+  locations; the analyser writes nothing else at load, and nothing at all during analysis.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.
@@ -624,7 +625,14 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
     caller-supplied paths or backend content (backend exception text, features, scores). This holds in
     the parent and in the worker.
   - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none. `ser analyze` prints the notice of its own model load as a stderr line instead; any other load, nested in, concurrent with or after that one, still warns.
-- **Determinism.** The same audio and the same model give the same record apart from `timing_ms`.
+- **Determinism.** For the same input, model, SER version and thread configuration, the record is
+  identical apart from `timing_ms`. In worker mode the thread configuration is the worker's
+  `max_threads`. Inline analysis uses the caller's native thread pools as configured by the caller
+  (D3). Across thread configurations, every corresponding utterance label score, confidence and
+  frame label score differs by at most 1e-6 in absolute value. All other fields except `timing_ms`
+  and `top_label` are identical. If the reference record's highest score exceeds its runner-up by
+  more than 2e-6, every configuration returns the reference record's top label. At or below that
+  margin, each configuration returns the label of its own highest score.
 
 **Reason**
 

@@ -119,6 +119,9 @@ after its first published distribution.
 
 ### Fixed
 
+- Size the fast training memory check from the audio windows and classifier so large clip
+  inventories can train on machines with enough available memory.
+
 - `UtteranceAnalyzer` no longer returns `model_error` for a fully confident
   model whose pooled score rounds just past 1: scores within 1e-9 of `[0, 1]`
   are clamped into it, and values further out are still rejected.
