@@ -148,6 +148,11 @@ after its first published distribution.
   model's version with `ser models show`. Between Linux x86_64 and Intel
   macOS the vectors are identical for 16 kHz audio; audio at other rates
   differs slightly through resampling (ADR 0007 gives the measured size).
+- The core-install score comparison is a required CI step. Its stored
+  reference is a feature version 2 model. Clean installs must reproduce the
+  locked environment's scores for a 16 kHz clip within 1e-9 on every
+  platform, and for an 8 kHz clip within 1e-9 on Linux x86_64 and within 0.1,
+  with the same top label, elsewhere, where the resampler rounds differently.
 - Size the fast training memory check from the audio windows and classifier so large clip
   inventories can train on machines with enough available memory.
 
