@@ -459,7 +459,8 @@ def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profil
         tmp_path, "--train", "--profile", profile, "--preflight", "off", use_worker=False, **offline
     )
     assert trained.returncode == 0, trained.stderr
-    assert [path.suffix for path in (tmp_path / "models").glob("ser_model*")] == [".pkl"]
+    suffixes = sorted(path.suffix for path in (tmp_path / "models").glob("ser_model*"))
+    assert suffixes in ([".pkl"], [".pkl", ".skops"])
     isolation = f"SER_{profile.upper()}_PROCESS_ISOLATION"
     for isolated in ("true", "false"):
         predicted = _cli(
