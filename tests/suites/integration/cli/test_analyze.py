@@ -542,6 +542,10 @@ def test_batch_sigkill_resume_keeps_every_row_once(tmp_path: Path, batch_model: 
         rows = _rows(out)
         assert len(rows) < total
         assert [row["id"] for row in rows] == ids[: len(rows)]
+        # The command prints its progress after publishing the chunk that progress completes,
+        # so a resume may redo at most the rows of one unpublished chunk.
+        assert len(rows) % _CHUNK_ROWS == 0
+        assert len(rows) >= cut // _CHUNK_ROWS * _CHUNK_ROWS
 
     final = subprocess.run(argv, capture_output=True, text=True, timeout=_STEP_LIMIT_S, check=False)
     assert final.returncode == 0, final.stderr
