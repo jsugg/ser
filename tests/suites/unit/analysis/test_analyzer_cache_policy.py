@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -555,16 +556,20 @@ def test_compiled_code_goes_only_to_the_new_namespace_whatever_the_locator_setti
 def test_a_cache_others_could_write_is_not_read_and_the_code_compiles_in_memory(
     tmp_path: Path, mode: str
 ) -> None:
-    # The first check's case: a 0777 cache directory holding 0666 entries.
+    # The first check's case: a 0777 cache directory holding 0666 entries, here both in
+    # the namespace and where numba itself would look, so reading either is a cache hit.
     case = _Compile(tmp_path)
+    del case.env["NUMBA_CACHE_LOCATOR_CLASSES"]
     case.prepare(mode)
     caller = case.dirs["caller"]
+    shutil.copytree(case.namespace, caller, dirs_exist_ok=True)
     for path in [caller, *(caller / name for name in tree(caller))]:
         path.chmod(0o777 if path.is_dir() else 0o666)
     case.dirs["xdg"].chmod(0o500)
     before = _snapshot(caller)
 
-    result = case.run(mode, allow=[], watch=[caller])
+    # Writes there are allowed, so only the trust decision keeps it from being used.
+    result = case.run(mode, allow=[caller], watch=[caller])
 
     assert (result["value"], result["cache"], result["hits"]) == (2, "NullCache", 0)
     assert case.reads() == []
