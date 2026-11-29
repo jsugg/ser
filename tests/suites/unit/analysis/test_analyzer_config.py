@@ -134,14 +134,14 @@ def test_performance_targets_are_not_enforced(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("scripted")
-@pytest.mark.parametrize(("nice", "threads"), [(19, 2), (5, 1)], ids=["default", "custom"])
+@pytest.mark.parametrize(("nice", "threads"), [(5, 2), (19, 1)], ids=["default", "custom"])
 def test_worker_runs_at_low_priority_with_capped_threads_and_no_gpu(
     tmp_path: Path, nice: int, threads: int
 ) -> None:
     expected_nice = max(nice, os.nice(0))
     probe = {"nice": expected_nice, "max_threads": threads, "gpu_hidden": True}
     path = write_artifact(tmp_path / "model.ser", script={"probe": probe})
-    config = None if (nice, threads) == (19, 2) else _with(worker_nice=nice, max_threads=threads)
+    config = None if (nice, threads) == (5, 2) else _with(worker_nice=nice, max_threads=threads)
 
     record = load_artifact(path, config).analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
 

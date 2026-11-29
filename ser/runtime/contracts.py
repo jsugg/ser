@@ -85,7 +85,7 @@ class AnalysisConfig:
     silence_rms_dbfs: float = -60.0
     isolation: AnalysisIsolation = "worker"
     max_threads: int = 2
-    worker_nice: int = 19
+    worker_nice: int = 5
     worker_start_timeout_s: float = 60.0
     targets: AnalysisTargets = field(default_factory=AnalysisTargets)
 
