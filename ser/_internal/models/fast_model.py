@@ -27,7 +27,10 @@ from ser._internal.analysis.pipeline import AnalysisJob, PipelineOutcome, run_pi
 from ser._internal.config.schema import DEFAULT_FAST_MODEL_FILE_NAME
 from ser._internal.models.artifact_cli import destination_taken
 from ser._internal.models.artifact_envelope import LoadedModel
-from ser._internal.models.artifact_loading import LegacyPickleUnpicklingError
+from ser._internal.models.artifact_loading import (
+    LegacyPickleUnpicklingError,
+    ModelFileChangedError,
+)
 from ser._internal.utils.feature_version import (
     UnsupportedFeatureVersionError,
     feature_version_from_revision,
@@ -45,6 +48,7 @@ _NOT_FAST_PICKLE = "The legacy pickle does not hold a fast model artifact."
 _NOT_LOADABLE_SKOPS = "The skops model could not be loaded."
 _NOT_FAST_MODEL = "The model file does not hold a fast-profile model."
 _MISSING = "The model file does not exist."
+_UNREADABLE = "The model file could not be read."
 _CHANGED = "The model file changed after it was selected."
 _CONTRACT = "This fast pickle records a feature contract."
 _CONVERT = "`ser models convert --trust-pickle --provenance FILE OLD.pkl {}`"
@@ -96,15 +100,15 @@ def _choice_refusal(failed: list[str], scorable: list[str]) -> str:
     return f"{refusal} Replace or remove them, or retrain with `ser --train`."
 
 
-def _named_model(settings: AppConfig) -> Path | None:
+def _named_model(settings: AppConfig, defaults: tuple[str, ...] = ()) -> Path | None:
     """The model file the user named, as opposed to the built-in default name.
 
-    The settings keep only the resolved file name, so a name equal to the default
-    counts as named only when `SER_MODEL_FILE_NAME` set it. An empty or blank value
-    is not a name.
+    The settings keep only the resolved file name, so a name equal to the default,
+    or to one of a profile's `defaults`, counts as named only when
+    `SER_MODEL_FILE_NAME` set it. An empty or blank value is not a name.
     """
     models = settings.models
-    if models.model_file_name.strip() in ("", DEFAULT_FAST_MODEL_FILE_NAME) and not (
+    if models.model_file_name.strip() in ("", DEFAULT_FAST_MODEL_FILE_NAME, *defaults) and not (
         os.environ.get("SER_MODEL_FILE_NAME", "").strip()
     ):
         return None
@@ -285,7 +289,7 @@ def ensure_legacy_fast_scoring(loaded_model: LoadedModel, settings: AppConfig) -
 def load_fast_model_for_prediction(
     settings: AppConfig,
     *,
-    load_legacy: Callable[[bool], LoadedModel],
+    load_legacy: Callable[[bool, str | None], LoadedModel],
     choice: FastModelChoice | None = None,
     announce: Callable[[str], object] | None = None,
 ) -> FastRuntimeModel:
@@ -293,7 +297,8 @@ def load_fast_model_for_prediction(
 
     Without `choice` the model is chosen here. A chosen file that is gone or whose
     bytes changed is refused with its name. `load_legacy` receives whether the model
-    file was named, so that the legacy loader tries only that file. `announce`
+    file was named, so that the legacy loader tries only that file, and the digest its
+    bytes must have before they are unpickled. `announce`
     receives the notice for a legacy model used in place of `ser_model.ser`.
     """
     if choice is None:
@@ -309,13 +314,21 @@ def load_fast_model_for_prediction(
 
 
 def _legacy_failure(err: BaseException, file: Path) -> str:
-    if file.suffix == ".skops":
-        return _NOT_LOADABLE_SKOPS
+    causes: list[BaseException] = []
     cause: BaseException | None = err
     while cause is not None:
-        if isinstance(cause, LegacyPickleUnpicklingError):
-            return _UNPICKLABLE
+        causes.append(cause)
         cause = cause.__cause__
+    if any(isinstance(cause, ModelFileChangedError) for cause in causes):
+        return _CHANGED
+    if any(isinstance(cause, FileNotFoundError) for cause in causes):
+        return _MISSING
+    if any(isinstance(cause, OSError) for cause in causes):
+        return _UNREADABLE
+    if file.suffix == ".skops":
+        return _NOT_LOADABLE_SKOPS
+    if any(isinstance(cause, LegacyPickleUnpicklingError) for cause in causes):
+        return _UNPICKLABLE
     return _NOT_FAST_PICKLE
 
 
@@ -332,19 +345,17 @@ def _read_chosen(file: Path, sha256: str | None) -> bytes:
 def _load_chosen(
     settings: AppConfig,
     choice: FastModelChoice,
-    load_legacy: Callable[[bool], LoadedModel],
+    load_legacy: Callable[[bool, str | None], LoadedModel],
     announce: Callable[[str], object],
 ) -> FastRuntimeModel:
-    if choice.file is not None:
-        data = _read_chosen(choice.file, choice.sha256)
-        if choice.safe:
-            opened = _open_scorable(data)
-            if opened is None:
-                raise FastArtifactLoadError(_UNSCORABLE)
-            return _canonical_model(settings, *opened)
+    if choice.file is not None and choice.safe:
+        opened = _open_scorable(_read_chosen(choice.file, choice.sha256))
+        if opened is None:
+            raise FastArtifactLoadError(_UNSCORABLE)
+        return _canonical_model(settings, *opened)
 
     try:
-        legacy = load_legacy(choice.named)
+        legacy = load_legacy(choice.named, choice.sha256 if choice.file is not None else None)
     except LegacyModelOptInRequired as err:
         raise FastArtifactLoadError(str(err)) from None
     except FileNotFoundError:

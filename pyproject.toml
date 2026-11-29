@@ -52,6 +52,7 @@ dev = [
   "pyright>=1.1.390,<2.0.0",
   "pyupgrade>=3.21.2,<4.0.0",
   "types-PyYAML>=6.0.12,<7.0.0",
+  "skops>=0.13.0,<1.0.0",
 ]
 transcript = [
   "faster-whisper>=1.1.1,<2.0.0",

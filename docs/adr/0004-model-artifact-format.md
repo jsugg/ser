@@ -110,13 +110,26 @@ verified manifest must declare canonical audio and enabled features. A
 configured or discovered safe model that fails verification is refused.
 Legacy skops support keeps its existing trust checks.
 
-A model is named when `SER_MODEL_FILE_NAME` is set; the built-in default
-`ser_model.ser` is not a name. Setting the variable to `ser_model.ser` makes
-the default a named model, which is then used or refused like any other. An
-empty or blank value counts as unset, not as a name. A named model is used or
-the command refuses
-with exit code 2; it never gives way to another file. The refusal gives the
-file name and the reason:
+## A named model
+
+This rule holds for every profile and for the release quality gate. A model is
+named when `SER_MODEL_FILE_NAME` is set, or when the configured file name
+differs from the defaults: the built-in `ser_model.ser` and the profile's own
+file name (for example `ser_model_medium_<model id>.pkl`). Setting the variable
+to a default name makes that file a named model, which is then used or refused
+like any other. An empty or blank value counts as unset, not as a name. A named
+model is used or the command refuses with exit code 2; it never gives way to
+another file, so a mistyped name cannot produce results from a different model.
+The refusal gives the file name and the reason, never a directory the user did
+not give or the file's content. The file is chosen once. With process
+isolation the caller never unpickles a model: it reads and hashes a named file
+and hands the worker its path and digest, and the worker loads exactly that
+file. A model file is read once: its digest is compared before anything is
+deserialized, and the object scored is made from those same bytes; the path is
+not opened again. If the file is gone or its bytes changed in between, the
+command refuses with its name. The reasons of the
+medium and accurate profiles are [listed with them](#medium-accurate-and-accurate-research);
+those of the fast profile are:
 
 > mine.ser: The model file does not exist.
 
@@ -163,10 +176,7 @@ pickle in the same way:
 
 > Using the discovered legacy model ser_model.pkl; set SER_MODEL_FILE_NAME to choose another. ser_model.ser was not used: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
 
-The file is chosen once. With process isolation the caller chooses it and
-hands the worker its path and digest; the worker loads exactly that file and
-never discovers. If the file is gone or its bytes changed in between, the
-command refuses with its name:
+A file that changed between its choice and the worker's load is refused:
 
 > ser_model.ser: The model file changed after it was selected.
 
@@ -227,16 +237,44 @@ absolute `SER_MODEL_FILE_NAME` selects a file outside the models directory:
 
 > This fast pickle records a feature contract. The models directory cannot be written: convert it with matching training provenance into a writable directory you choose, `ser models convert --trust-pickle --provenance FILE OLD.pkl DIR/converted.ser`, then set SER_MODEL_FILE_NAME to the full path of DIR/converted.ser.
 
-Medium, accurate and accurate-research have no safe format yet. Until they
-have one, their training writes pickles and the commands that own them load
-those files as before, with no opt-in and no new message. `medium` follows when
-its backend moves behind the analyser (A1-4) and its first head is trained
-(M5-3); `accurate` follows with its Whisper head (M5-4), and
-`accurate-research` after that.
+## Medium, accurate and accurate-research
 
-## Open points
+These profiles have no safe format yet. Until they have one, their training
+writes pickles and the commands that own them load those files with no opt-in.
+`medium` follows when its backend moves behind the analyser (A1-4) and its
+first head is trained (M5-3); `accurate` follows with its Whisper head (M5-4),
+and `accurate-research` after that.
 
-- `medium` and `accurate` can still replace a named model with a discovered one; the same rule for them is a separate change.
+A named model follows [the rule above](#a-named-model). Besides a missing,
+unreadable or changed file, it is refused when it is a safe model, when it
+does not unpickle, when the pickle is not a current model envelope (an older
+bare estimator, or an unsupported artifact version), when it was trained for
+another profile or encoder, and when its feature vector size differs from
+what the encoder gives:
+
+> mine.ser: The medium profile has no safe model format yet; name a pickle trained for it.
+
+> mine.pkl: The pickle could not be unpickled.
+
+> mine.pkl: The pickle does not hold a model artifact for the medium profile.
+
+> mine.pkl: No compatible model artifact is available for backend_id='hf_xlsr', profile='medium', backend_model_id='facebook/wav2vec2-xls-r-300m'. Train/select a matching artifact and retry.
+
+> mine.pkl: Feature vector size mismatch for medium-profile model. Expected 20, got 16.
+
+A named `.skops` file is opened as skops, with its trust checks, never as a
+pickle. With no name, discovery is unchanged: the profile's default skops
+file and pickle, then other `ser_model*.skops` and `ser_model*.pkl` files,
+the first that loads and matches the profile and encoder. Telling which
+pickle matches needs its metadata, so with process isolation this discovery
+runs in the worker, once: the worker sends the chosen file's name and digest
+with its setup message, before it scores, and scores with the model it found.
+A file other than the profile's default is named on stderr at WARNING level,
+inline and with process isolation:
+
+> Using the discovered medium model ser_model_backup.pkl; set SER_MODEL_FILE_NAME to choose another.
+
+The release quality gate's `--medium-model-file-name` always names its model.
 
 ## Alternatives
 

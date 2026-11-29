@@ -106,6 +106,7 @@ def _resolve_model_for_loading(
     *,
     require_legacy_opt_in: bool = False,
     named_model_file: bool = False,
+    expected_sha256: str | None = None,
 ) -> ResolveModelFn:
     """Builds the settings-aware model resolver for artifact loading."""
     return _model_loading_entrypoints.resolve_model_for_loading_from_public_boundary(
@@ -116,6 +117,7 @@ def _resolve_model_for_loading(
         logger=logger,
         require_legacy_opt_in=require_legacy_opt_in,
         named_model_file=named_model_file,
+        expected_sha256=expected_sha256,
     )
 
 
@@ -127,6 +129,7 @@ def load_model(
     expected_backend_model_id: str | None = None,
     require_legacy_opt_in: bool = False,
     named_model_file: bool = False,
+    expected_sha256: str | None = None,
 ) -> LoadedModel:
     """Loads the serialized SER model from disk.
 
@@ -137,6 +140,7 @@ def load_model(
         expected_backend_model_id: Optional backend-model-id compatibility filter.
         require_legacy_opt_in: Refuse pickles unless the settings opt in (fast).
         named_model_file: The user named the model file; load only that file.
+        expected_sha256: With ``named_model_file``, the digest its bytes must have.
 
     Returns:
         The loaded model plus expected feature-vector size.
@@ -154,6 +158,7 @@ def load_model(
                 _resolve_model_for_loading,
                 require_legacy_opt_in=require_legacy_opt_in,
                 named_model_file=True,
+                expected_sha256=expected_sha256,
             )
             if named_model_file
             else (
@@ -185,8 +190,11 @@ def predict_emotions_detailed(
         if loaded_model is not None
         else load_fast_model_for_prediction(
             active_settings,
-            load_legacy=lambda named: load_model(
-                settings=active_settings, require_legacy_opt_in=True, named_model_file=named
+            load_legacy=lambda named, sha256: load_model(
+                settings=active_settings,
+                require_legacy_opt_in=True,
+                named_model_file=named,
+                expected_sha256=sha256,
             ),
         )
     )
