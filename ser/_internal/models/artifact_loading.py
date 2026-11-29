@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import logging
 import pickle
 import warnings
@@ -54,11 +56,24 @@ _ARTIFACT_DISCOVERY_PATTERNS: tuple[tuple[str, ArtifactFormat], ...] = (
 
 
 class _SkopsGetUntrustedTypes(Protocol):
-    def __call__(self, *, file: str) -> object: ...
+    def __call__(self, *, data: bytes) -> object: ...
 
 
 class _SkopsLoad(Protocol):
-    def __call__(self, file: str, *, trusted: list[object]) -> object: ...
+    def __call__(self, file: io.BytesIO, *, trusted: list[object]) -> object: ...
+
+
+class ModelFileChangedError(ValueError):
+    """The model file's bytes differ from the digest it was chosen by."""
+
+
+def read_model_bytes(path: Path, expected_sha256: str | None = None) -> tuple[bytes, str]:
+    """The model file read once, and its digest; refused before use if it is not the expected one."""
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ModelFileChangedError("The model file changed after it was selected.")
+    return data, digest
 
 
 def build_model_artifact_envelope(
@@ -135,8 +150,12 @@ def load_secure_model_artifact(
     read_training_report_feature_size: Callable[[Path], int | None],
     loaded_model_factory: Callable[[object, int | None], SecureLoadedModelT],
     import_module_fn: Callable[[str], object] = import_module,
+    data: bytes | None = None,
 ) -> SecureLoadedModelT:
-    """Loads one secure model artifact with strict trust and payload checks."""
+    """Loads one secure model artifact with strict trust and payload checks.
+
+    The trust check and the load read the same bytes: `data`, or one read of the file.
+    """
     try:
         skops_module = import_module_fn("skops.io")
     except ModuleNotFoundError as err:
@@ -148,7 +167,9 @@ def load_secure_model_artifact(
         raise RuntimeError("Secure model artifact found but `skops` API is unavailable.")
     get_untrusted_types = cast(_SkopsGetUntrustedTypes, get_untrusted_types_raw)
     load_secure = cast(_SkopsLoad, load_raw)
-    untrusted_types_raw = get_untrusted_types(file=str(candidate_path))
+    if data is None:
+        data = candidate_path.read_bytes()
+    untrusted_types_raw = get_untrusted_types(data=data)
     if not isinstance(untrusted_types_raw, list | tuple | set | frozenset):
         raise ValueError("Secure model artifact trust metadata is invalid.")
     untrusted_types = set(untrusted_types_raw)
@@ -158,7 +179,7 @@ def load_secure_model_artifact(
             f"trust for {candidate_path}."
         )
 
-    payload = load_secure(str(candidate_path), trusted=[])
+    payload = load_secure(io.BytesIO(data), trusted=[])
     if not model_instance_check(payload):
         raise ValueError(
             "Unexpected secure model payload type: "
@@ -204,25 +225,32 @@ class LegacyPickleUnpicklingError(ValueError):
     """The bytes of a legacy pickle could not be unpickled."""
 
 
+class ModelFeatureMismatchError(ValueError):
+    """The model expects another feature vector size than its encoder gives."""
+
+
 def load_pickle_model_artifact(
     *,
     candidate_path: Path,
     deserialize_payload: Callable[[object], PickleLoadedModelT],
     logger: logging.Logger | None = None,
+    data: bytes | None = None,
 ) -> PickleLoadedModelT:
-    """Loads one compatibility pickle artifact, surfacing only version-skew warnings."""
+    """Loads one compatibility pickle artifact, surfacing only version-skew warnings.
+
+    With `data` the pickle is read from those bytes and the file is not opened.
+    """
+    if data is None:
+        data = candidate_path.read_bytes()
     # Recording keeps unpickling noise out of user output; version skew is reported explicitly.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with candidate_path.open("rb") as model_fh:
-            try:
-                payload = pickle.load(model_fh)
-            except MemoryError:
-                raise
-            except Exception as err:
-                raise LegacyPickleUnpicklingError(
-                    "The legacy pickle could not be unpickled."
-                ) from err
+        try:
+            payload = pickle.loads(data)
+        except MemoryError:
+            raise
+        except Exception as err:
+            raise LegacyPickleUnpicklingError("The legacy pickle could not be unpickled.") from err
     report_sklearn_version_mismatch(candidate_path, caught, logger=logger or _LOGGER)
     return deserialize_payload(payload)
 
