@@ -72,9 +72,12 @@ endif
 endif
 override RELEASE_GATE_ROOT := $(abspath .)
 override RELEASE_GATE_ARTEFACTS := $(RELEASE_GATE_ROOT)/reports/release-gate
+# The record's path reaches the recipe through the environment, untouched by make's word
+# functions. One modifier per line: make 3.81 does not accept "override export" together.
+override SER_RELEASE_RECORD := $(RELEASE_RECORD)
+export SER_RELEASE_RECORD
 test-release-gate: override SHELL := /bin/sh
 test-release-gate: override .SHELLFLAGS := -c
-test-release-gate: override export SER_RELEASE_RECORD = $(RELEASE_RECORD)
 test-release-gate:
 	@root='$(RELEASE_GATE_ROOT)'; suite="$$root/tests/suites/contract"; \
 	artefacts='$(RELEASE_GATE_ARTEFACTS)'; invocation_dir=$$(pwd); \
