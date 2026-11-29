@@ -77,16 +77,30 @@ model's held-out results. `ser models set-policy --policy FILE MODEL.ser OUT.ser
 declares them on a finished safe model. The policy file holds only the two keys
 above, at least one, with the same validation as conversion provenance. The
 command reads the input once, verifies it, and builds the output from those
-verified bytes: the weights payload and every manifest field other than the two
-keys and `required` are copied unchanged, and `required` lists the declared keys
-as conversion does. An input that fails verification, including one with an
-unknown `required` entry, is refused, and so is any input without the safe magic;
-nothing is unpickled. An input that already declares a policy is refused unless
-`--replace-policy` is given; the output then declares exactly the file's policy.
-The output is never the input file, an existing output is replaced only with
-`--overwrite`, and it is written through a staged file in its directory. The
-output has a new whole-file SHA-256, so a caller that pins a digest must take the
-new one. Refusals exit with code 2 and one line on stderr.
+verified bytes. The weights payload is copied byte for byte, and `required` lists
+the declared keys as conversion does. Every other manifest field is kept byte for
+byte when the input manifest is in this writer's canonical encoding, which is
+what training and conversion produce. Any other valid manifest is written in the
+canonical encoding with every retained field equal as a parsed value, and the
+command says on stderr that it re-encoded the manifest. An input that fails
+verification, including one with an unknown `required` entry, is refused, and so
+is any input without the safe magic; nothing is unpickled. An input that already
+declares a policy is refused unless `--replace-policy` is given; the output then
+declares exactly the file's policy.
+
+The output's directory is opened once, and the look-up of an existing output, the
+comparison of its device and inode with the input's, the staging file and the
+publication all go through that directory descriptor. The identities are compared
+again just before publication, so an output that is the input is refused however
+its path was redirected. The copy is staged as `.OUT.set-policy-partial` beside
+`OUT`, then linked into place, or renamed over an existing output only with
+`--overwrite`; an output that appears in between is kept and the command refuses.
+The staging file is removed on an error, SIGINT or SIGTERM. A kill can leave it;
+it is safe to delete, and the next run for the same output deletes a file of
+exactly that name. Both whole-file digests are printed; a changed policy changes
+the digest, so a caller that pins one must take the new one. Every refusal,
+including a path that cannot be resolved or inspected, exits with code 2 and one
+line on stderr.
 
 ## Dataset licence classes
 

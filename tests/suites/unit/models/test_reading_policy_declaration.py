@@ -122,6 +122,10 @@ def test_policy_file_is_read_with_the_provenance_rules(text: str, expected: Read
         ("{}", "confidence_floor, proven_language_set or both"),
         ('{"confidence_floor": 0.5, "datasets": []}', "no other key"),
         ("[]", "Invalid safe model reading policy."),
+        (
+            '{"confidence_floor": 0.5, "confidence_floor": 0.5}',
+            "Invalid safe model reading policy.",
+        ),
         ('{"confidence_floor": 1.5}', "Invalid safe model confidence floor."),
         ('{"confidence_floor": true}', "Invalid safe model confidence floor."),
         (

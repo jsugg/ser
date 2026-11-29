@@ -466,12 +466,16 @@ python policy.py declared.ser a.wav
 ```
 
 `ser models set-policy` prints the SHA-256 of the input and of the copy as `input_sha256` and
-`output_sha256`; then `policy.py` prints the same four lines as above. The copy has the same weights,
-labels, features and provenance as `model.ser`, and gives the same scores for the same audio; only its
-policy and its digest differ, so take the new digest wherever you pin one. The command never unpickles,
-never writes over its input, and replaces an existing output only with `--overwrite`. A model that
-already declares a policy is refused unless you pass `--replace-policy`; the copy then declares exactly
-the file's policy, and a key absent from the file is absent from the copy.
+`output_sha256`; then `policy.py` prints the same four lines as above. The copy has the same weights
+payload, byte for byte, and gives the same scores for the same audio. Its other manifest fields are kept
+byte for byte when the input was written by training or conversion; for any other valid manifest they
+keep their values and the command says on stderr that it re-encoded the manifest. A changed policy
+changes the digest, so take the new one wherever you pin one. The command never unpickles, never
+writes over its input, and replaces an existing output only with `--overwrite`. A model that already
+declares a policy is refused unless you pass `--replace-policy`; the copy then declares exactly the
+file's policy, and a key absent from the file is absent from the copy. If the command is killed, it can
+leave `.declared.ser.set-policy-partial` beside the output; that file is safe to delete, and the next
+run for the same output deletes it.
 
 ## The record and what to store
 

@@ -174,12 +174,53 @@ def _trained_model(path: Path, *, policy: ReadingPolicy = _NO_POLICY, seed: int 
     return data
 
 
-def _policy_file(path: Path, policy: dict[str, object]) -> Path:
-    path.write_text(json.dumps(policy), encoding="utf-8")
+def _policy_file(path: Path, policy: dict[str, object] | str) -> Path:
+    path.write_text(policy if isinstance(policy, str) else json.dumps(policy), encoding="utf-8")
     return path
 
 
 _POLICY = {"confidence_floor": 0.75, "proven_language_set": {"id": "set-en", "languages": ["en"]}}
+
+
+_STAGING = ".{}.set-policy-partial"
+
+
+def _hooked(tmp_path: Path, hook: str, *argv: str | Path) -> subprocess.CompletedProcess[str]:
+    """Run the command with an audit hook installed before it starts."""
+    directory = tmp_path / "hook"
+    directory.mkdir(exist_ok=True)
+    (directory / "sitecustomize.py").write_text(
+        "import builtins, os, signal, sys\n"
+        "from pathlib import Path\n"
+        "builtins_open = builtins.open\n" + hook + "\nsys.addaudithook(hook)\n",
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        [sys.executable, "-m", "ser", "models", *map(str, argv)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(directory),
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+        },
+    )
+
+
+def _fsync_hook(action: str) -> str:
+    """Run ``action`` when the command first syncs its staging file."""
+    return f"""
+original_fsync = os.fsync
+def fsync(fd):
+    os.fsync = original_fsync
+    {action}
+    return original_fsync(fd)
+os.fsync = fsync
+def hook(event, args):
+    pass
+"""
 
 
 def _refused(result: subprocess.CompletedProcess[str], text: str) -> None:
@@ -203,6 +244,7 @@ def test_set_policy_writes_a_copy_that_differs_only_by_its_policy(tmp_path: Path
     out = tmp_path / "declared.ser"
     result = _models("set-policy", "--policy", str(policy), str(tmp_path / "model.ser"), str(out))
     assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
     declared = out.read_bytes()
     assert json.loads(result.stdout) == {
         "input_sha256": hashlib.sha256(source).hexdigest(),
@@ -312,13 +354,17 @@ class _Witness:
         ),
         ({"confidence_floor": 2}, "Invalid policy file. Invalid safe model confidence floor."),
         (
+            '{"confidence_floor": 0.5, "confidence_floor": 0.6}',
+            "Invalid policy file. Invalid safe model reading policy.",
+        ),
+        (
             {"proven_language_set": {"id": "x", "languages": ["fr"]}},
             "Invalid policy file. Invalid safe model proven languages.",
         ),
     ],
 )
 def test_set_policy_refuses_an_invalid_policy_file(
-    tmp_path: Path, policy: dict[str, object], message: str
+    tmp_path: Path, policy: dict[str, object] | str, message: str
 ) -> None:
     model = tmp_path / "model.ser"
     _trained_model(model)
@@ -354,34 +400,27 @@ def test_set_policy_refuses_a_model_that_fails_verification(tmp_path: Path) -> N
     )
 
 
-def test_set_policy_builds_the_output_from_the_bytes_it_verified(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from ser._internal.models import artifact_cli
-
+def test_set_policy_builds_the_output_from_the_bytes_it_verified(tmp_path: Path) -> None:
     model, other = tmp_path / "model.ser", tmp_path / "other.ser"
     source = _trained_model(model, seed=5)
-    replacement = _trained_model(other, seed=6)
+    _trained_model(other, seed=6)
     policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
-    original = artifact_cli.read_model_file
-    reads: list[Path] = []
-
-    def swap_after_read(path: Path) -> bytes:
-        data = original(path)
-        reads.append(Path(path))
-        if Path(path) == model:
-            model.write_bytes(replacement)
-        return data
-
-    monkeypatch.setattr(artifact_cli, "read_model_file", swap_after_read)
     out = tmp_path / "out.ser"
-    assert (
-        artifact_cli.run_models_command(
-            ["set-policy", "--policy", str(policy), str(model), str(out)]
-        )
-        == 0
-    )
-    assert reads.count(model) == 1
+    opens = tmp_path / "opens.txt"
+    hook = f"""
+model, other, opens = {str(model)!r}, {str(other)!r}, {str(opens)!r}
+def hook(event, args):
+    if event != "open":
+        return
+    if str(args[0]) == model:
+        with builtins_open(opens, "a") as stream:
+            stream.write("open\\n")
+    if str(args[0]) == {_STAGING.format("out.ser")!r}:
+        os.replace(other, model)
+"""
+    result = _hooked(tmp_path, hook, "set-policy", "--policy", policy, model, out)
+    assert result.returncode == 0, result.stderr
+    assert opens.read_text().splitlines() == ["open"]
     assert verify_artifact(out.read_bytes()).payload == verify_artifact(source).payload
 
 
@@ -453,3 +492,212 @@ def test_set_policy_refuses_a_missing_model(tmp_path: Path) -> None:
         "No model file is available.",
     )
     assert out.read_bytes() == b"keep"
+
+
+def _staging_open_hook(name: str, action: str) -> str:
+    """Run ``action`` once, when the command creates its staging file for ``name``."""
+    return f"""
+done = []
+def hook(event, args):
+    if event == "open" and str(args[0]) == {_STAGING.format(name)!r} and not done:
+        done.append(True)
+        {action}
+"""
+
+
+def test_set_policy_publishes_in_the_directory_it_checked(tmp_path: Path) -> None:
+    source_dir, initial = tmp_path / "source", tmp_path / "initial"
+    source_dir.mkdir()
+    initial.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(initial, target_is_directory=True)
+    model = source_dir / "model.ser"
+    original = _trained_model(model)
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    redirect = (
+        f"os.unlink({str(alias)!r}); "
+        f"os.symlink({str(source_dir)!r}, {str(alias)!r}, target_is_directory=True)"
+    )
+    result = _hooked(
+        tmp_path,
+        _staging_open_hook("model.ser", redirect),
+        "set-policy",
+        "--overwrite",
+        "--policy",
+        policy,
+        model,
+        alias / "model.ser",
+    )
+    assert result.returncode == 0, result.stderr
+    assert alias.resolve() == source_dir
+    assert model.read_bytes() == original
+    assert sorted(path.name for path in source_dir.iterdir()) == ["model.ser"]
+    assert sorted(path.name for path in initial.iterdir()) == ["model.ser"]
+    assert verify_artifact((initial / "model.ser").read_bytes()).reading_policy == ReadingPolicy(
+        0.5
+    )
+
+
+def test_set_policy_compares_identities_again_at_publication(tmp_path: Path) -> None:
+    model, out = tmp_path / "model.ser", tmp_path / "out" / "out.ser"
+    original = _trained_model(model)
+    out.parent.mkdir()
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    alias = f"os.link({str(model)!r}, {str(out)!r})"
+    result = _hooked(
+        tmp_path,
+        _staging_open_hook("out.ser", alias),
+        "set-policy",
+        "--overwrite",
+        "--policy",
+        policy,
+        model,
+        out,
+    )
+    _refused(result, "The input and output must be different files.")
+    assert model.read_bytes() == original
+    assert sorted(path.name for path in out.parent.iterdir()) == ["out.ser"]
+
+
+def test_set_policy_keeps_an_output_that_appears_before_publication(tmp_path: Path) -> None:
+    model, out = tmp_path / "model.ser", tmp_path / "out" / "out.ser"
+    _trained_model(model)
+    out.parent.mkdir()
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    appear = f"builtins_open({str(out)!r}, 'wb').write(b'keep')"
+    result = _hooked(
+        tmp_path,
+        _staging_open_hook("out.ser", appear),
+        "set-policy",
+        "--policy",
+        policy,
+        model,
+        out,
+    )
+    _refused(result, "The output already exists. Pass --overwrite to replace it.")
+    assert out.read_bytes() == b"keep"
+    assert sorted(path.name for path in out.parent.iterdir()) == ["out.ser"]
+
+
+@pytest.mark.parametrize(
+    ("action", "returncode"),
+    [
+        ("os.kill(os.getpid(), signal.SIGTERM)", -15),
+        ("os.kill(os.getpid(), signal.SIGINT)", None),
+        ("raise OSError(28, 'No space left on device')", 2),
+    ],
+)
+def test_set_policy_removes_its_staging_file_on_a_handled_failure(
+    tmp_path: Path, action: str, returncode: int | None
+) -> None:
+    model, out = tmp_path / "model.ser", tmp_path / "out" / "out.ser"
+    _trained_model(model)
+    out.parent.mkdir()
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    result = _hooked(tmp_path, _fsync_hook(action), "set-policy", "--policy", policy, model, out)
+    assert result.returncode != 0
+    if returncode is not None:
+        assert result.returncode == returncode, result.stderr
+    if returncode == 2:
+        assert result.stderr.splitlines() == [
+            "ser models set-policy: The output could not be written: No space left on device."
+        ]
+    assert list(out.parent.iterdir()) == []
+
+
+def test_set_policy_removes_a_stale_staging_file_of_exactly_its_name(tmp_path: Path) -> None:
+    model, out = tmp_path / "model.ser", tmp_path / "out" / "out.ser"
+    _trained_model(model)
+    out.parent.mkdir()
+    stale = out.parent / _STAGING.format("out.ser")
+    stale.write_bytes(b"SER-MODEL\0fragment")
+    kept = [
+        out.parent / (_STAGING.format("out.ser") + ".keep"),
+        out.parent / ("x" + _STAGING.format("out.ser")),
+        out.parent / _STAGING.format("other.ser"),
+    ]
+    for path in kept:
+        path.write_bytes(b"keep")
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    result = _models("set-policy", "--policy", str(policy), str(model), str(out))
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+    assert all(path.read_bytes() == b"keep" for path in kept)
+    assert verify_artifact(out.read_bytes()).reading_policy == ReadingPolicy(0.5)
+
+
+def test_set_policy_help_names_its_staging_file() -> None:
+    text = " ".join(_models("set-policy", "--help").stdout.split())
+    assert ".OUT.set-policy-partial" in text and "safe to delete" in text
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("broken", ["input-loop", "output-loop", "input-not-dir", "output-not-dir"])
+def test_set_policy_refuses_a_path_it_cannot_inspect(
+    tmp_path: Path, broken: str, overwrite: bool
+) -> None:
+    model, out = tmp_path / "model.ser", tmp_path / "out.ser"
+    _trained_model(model)
+    plain = tmp_path / "plain"
+    plain.write_bytes(b"not a directory")
+    loop = tmp_path / "loop.ser"
+    loop.symlink_to(loop)
+    if broken == "input-loop":
+        model = loop
+    elif broken == "output-loop":
+        out = loop
+    elif broken == "input-not-dir":
+        model = plain / "model.ser"
+    else:
+        out = plain / "out.ser"
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    flags = ("--overwrite",) if overwrite else ()
+    result = _models("set-policy", *flags, "--policy", str(policy), str(model), str(out))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    lines = result.stderr.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("ser models set-policy: "), lines
+    assert loop.is_symlink() and plain.read_bytes() == b"not a directory"
+
+
+def _noncanonical(data: bytes) -> bytes:
+    size = int.from_bytes(data[14:18], "big")
+    manifest = json.loads(data[18 : 18 + size])
+    header = json.dumps(manifest, indent=1, ensure_ascii=False).encode()
+    body = data[:14] + len(header).to_bytes(4, "big") + header + data[18 + size : -32]
+    return body + hashlib.sha256(body).digest()
+
+
+def test_set_policy_reencodes_a_noncanonical_manifest_and_says_so(tmp_path: Path) -> None:
+    model = tmp_path / "model.ser"
+    x = np.random.default_rng(5).normal(size=(30, 12))
+    classifier = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(4,), random_state=5)
+    classifier.fit(x, ["calm", "happy", "sad"] * 10)
+    canonical = encode_model(
+        classifier,
+        feature_version=2,
+        model_id="modèle",
+        enabled_features=("chroma",),
+        training_audio=TrainingAudioForm(16000, 1, True),
+        datasets=(LicenceRecord("fixture", "MIT", "open", "generated"),),
+        ser_version="1.0.0",
+    )
+    source = _noncanonical(canonical)
+    assert source != canonical
+    model.write_bytes(source)
+    assert _models("show", str(model)).returncode == 0
+    policy = _policy_file(tmp_path / "policy.json", {"confidence_floor": 0.5})
+    out = tmp_path / "out.ser"
+    result = _models("set-policy", "--policy", str(policy), str(model), str(out))
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.splitlines() == [
+        "ser models set-policy: The input manifest is not in canonical encoding;"
+        " the copy's manifest was re-encoded, with every retained field equal in value."
+    ]
+    before, after = verify_artifact(source), verify_artifact(out.read_bytes())
+    assert after.payload == before.payload
+    retained = set(before.manifest) - {"required"}
+    assert retained <= set(after.manifest)
+    for key in retained:
+        assert after.manifest[key] == before.manifest[key], key
+    assert after.manifest["confidence_floor"] == 0.5

@@ -476,6 +476,12 @@ def _frame(manifest: dict[str, object], payload: bytes) -> bytes:
     return artifact
 
 
+def manifest_is_canonical(data: bytes, verified: VerifiedArtifact) -> bool:
+    """Whether ``data`` holds ``verified``'s manifest in this writer's encoding."""
+    _, _, size = _HEADER.unpack_from(data)
+    return data[_HEADER.size : _HEADER.size + size] == _encode_json(verified.manifest)
+
+
 def declare_reading_policy(verified: VerifiedArtifact, reading_policy: ReadingPolicy) -> bytes:
     """The verified model with only its reading policy replaced by ``reading_policy``."""
     extensions = _policy_extensions(reading_policy)
