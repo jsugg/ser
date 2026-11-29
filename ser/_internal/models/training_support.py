@@ -214,7 +214,7 @@ def load_secure_model(candidate: ModelCandidate, settings: AppConfig) -> LoadedM
     """Loads a secure artifact when `skops` is available and trusted."""
 
     assert candidate.artifact_format == "skops"
-    return load_secure_model_artifact(
+    loaded = load_secure_model_artifact(
         candidate_path=candidate.path,
         model_instance_check=lambda payload: isinstance(payload, MLPClassifier | Pipeline),
         training_report_file=settings.models.training_report_file,
@@ -224,16 +224,18 @@ def load_secure_model(candidate: ModelCandidate, settings: AppConfig) -> LoadedM
             expected_feature_size=expected_feature_size,
         ),
     )
+    return loaded._replace(source_name=candidate.path.name)
 
 
 def load_pickle_model(candidate: ModelCandidate) -> LoadedModel:
     """Loads and validates the compatibility pickle model artifact."""
 
     assert candidate.artifact_format == "pickle"
-    return load_pickle_model_artifact(
+    loaded = load_pickle_model_artifact(
         candidate_path=candidate.path,
         deserialize_payload=_deserialize_model_artifact,
     )
+    return loaded._replace(source_name=candidate.path.name)
 
 
 def split_utterances(

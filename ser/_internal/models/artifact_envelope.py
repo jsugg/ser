@@ -37,6 +37,7 @@ class LoadedModel(NamedTuple):
     model: EmotionClassifier
     expected_feature_size: int | None
     artifact_metadata: dict[str, object] | None = None
+    source_name: str | None = None
 
 
 def normalize_model_artifact_metadata(

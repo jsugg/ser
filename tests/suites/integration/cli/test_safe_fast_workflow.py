@@ -932,6 +932,115 @@ def _one_hot_pickle_model() -> bytes:
     return pickle.dumps(model)
 
 
+_HANDOFF_HOOK = """
+from pathlib import Path
+from ser._internal.runtime import fast_public_boundary as boundary
+
+name = "choose_fast_model" if hasattr(boundary, "choose_fast_model") else "pin_discovered_fast_model"
+original = getattr(boundary, name)
+
+
+def choose_then_change(settings):
+    chosen = original(settings)
+    target = Path({target!r})
+    replacement = Path({replacement!r})
+    if replacement.is_file():
+        target.write_bytes(replacement.read_bytes())
+    else:
+        target.unlink()
+    return chosen
+
+
+setattr(boundary, name, choose_then_change)
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [("removed", None), ("replaced", None), ("replaced", "mine.ser")],
+    ids=["default-removed", "default-replaced", "named-replaced"],
+)
+def test_the_worker_loads_exactly_the_file_chosen_before_it_starts(
+    tmp_path: Path, change: str, named: str | None
+) -> None:
+    folder, sample = _discovery(
+        tmp_path,
+        **{"ser_model.ser": (2, _CANONICAL), "ser_model_good.ser": (1, _CANONICAL)},
+    )
+    chosen = folder / (named or "ser_model.ser")
+    if named:
+        chosen.write_bytes(_one_hot_bytes(2, _CANONICAL))
+    replacement = tmp_path / "replacement.ser"
+    if change == "replaced":
+        replacement.write_bytes(_one_hot_bytes(0, _CANONICAL))
+    (tmp_path / "sitecustomize.py").write_text(
+        _HANDOFF_HOOK.format(target=str(chosen), replacement=str(replacement))
+    )
+    options = {"SER_MODEL_FILE_NAME": named} if named else {}
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    refused = _cli(tmp_path, *args, use_worker=True, **options)
+    reason = {
+        "removed": "The model file does not exist.",
+        "replaced": "The model file changed after it was selected.",
+    }[change]
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+    assert f"{chosen.name}: {reason}" in refused.stderr
+    assert str(folder) not in refused.stderr
+    assert "ser_model_good.ser" not in refused.stderr
+
+
+@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace"])
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+def test_an_empty_model_file_name_is_not_a_name(tmp_path: Path, value: str, worker: bool) -> None:
+    folder, sample = _discovery(tmp_path, **{"ser_model_good.ser": (1, _CANONICAL)})
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    used = _cli(tmp_path, *args, use_worker=worker, SER_MODEL_FILE_NAME=value)
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+    assert used.stderr.count(_discovered("ser_model_good.ser")) == 1
+    assert str(folder) not in used.stderr
+
+
+def test_a_named_skops_model_is_loaded_as_skops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skops_io = pytest.importorskip("skops.io")
+    monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
+    folder, sample = _discovery(tmp_path)
+    model = pickle.loads(_legacy_one_hot_bytes(1))["model"]
+    del model._optimizer
+    skops_io.dump(model, folder / "ser_model.skops")
+    assert skops_io.get_untrusted_types(file=folder / "ser_model.skops") == []
+    (folder / "ser_model.pkl").write_bytes(_legacy_one_hot_bytes(2))
+    assert _predict(folder, sample, "ser_model.skops") == {"happy"}
+
+
+def _legacy_passed_over(name: str) -> str:
+    return (
+        f"Using the discovered legacy model {name}; set SER_MODEL_FILE_NAME to choose another. "
+        f"ser_model.ser was not used: {_UNSCORABLE}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("worker", "flags"),
+    [(False, ()), (True, ()), (False, ("--log-level", "WARNING"))],
+    ids=["inline", "worker", "warning-level"],
+)
+def test_a_default_passed_over_for_a_pickle_is_named_with_its_reason(
+    tmp_path: Path, worker: bool, flags: tuple[str, ...]
+) -> None:
+    folder, sample = _discovery(tmp_path, **{"ser_model.ser": (2, _NATIVE)})
+    (folder / "ser_model.pkl").write_bytes(_legacy_one_hot_bytes(1))
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off", *flags)
+    used = _cli(tmp_path, *args, "--allow-legacy-baseline", use_worker=worker)
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+    assert used.stderr.count(_legacy_passed_over("ser_model.pkl")) == 1
+    assert str(folder) not in used.stderr
+
+
 def _convert(
     root: Path,
     legacy: Path,

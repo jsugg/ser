@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from ser._internal.analysis.artifact import (
@@ -37,6 +38,10 @@ _UNSCORABLE = (
 )
 _UNPICKLABLE = "The legacy pickle could not be unpickled."
 _NOT_FAST_PICKLE = "The legacy pickle does not hold a fast model artifact."
+_NOT_LOADABLE_SKOPS = "The skops model could not be loaded."
+_NOT_FAST_MODEL = "The model file does not hold a fast-profile model."
+_MISSING = "The model file does not exist."
+_CHANGED = "The model file changed after it was selected."
 _CONTRACT = "This fast pickle records a feature contract."
 _CONVERT = "`ser models convert --trust-pickle --provenance FILE OLD.pkl {}`"
 
@@ -91,44 +96,86 @@ def _named_model(settings: AppConfig) -> Path | None:
     """The model file the user named, as opposed to the built-in default name.
 
     The settings keep only the resolved file name, so a name equal to the default
-    counts as named only when `SER_MODEL_FILE_NAME` set it.
+    counts as named only when `SER_MODEL_FILE_NAME` set it. An empty or blank value
+    is not a name.
     """
     models = settings.models
-    if models.model_file_name != DEFAULT_FAST_MODEL_FILE_NAME or os.environ.get(
-        "SER_MODEL_FILE_NAME"
+    if models.model_file_name.strip() in ("", DEFAULT_FAST_MODEL_FILE_NAME) and not (
+        os.environ.get("SER_MODEL_FILE_NAME", "").strip()
     ):
-        return models.model_file
-    return None
+        return None
+    return models.model_file
 
 
-def _read_named_model(settings: AppConfig, path: Path) -> CanonicalFastModel | None:
-    """The named model, or None for a legacy file; every other outcome is a refusal."""
+@dataclass(frozen=True)
+class FastModelChoice:
+    """The model chosen once, before anything is loaded.
+
+    `file` is the exact file to load and `sha256` the digest of the bytes that were
+    chosen; `safe` says whether it is a safe model. Without `file` the legacy loader
+    resolves an unnamed model. `passed_over` says why `ser_model.ser` was not used.
+    """
+
+    named: bool
+    file: Path | None = None
+    sha256: str | None = None
+    safe: bool = False
+    skipped_safe: bool = False
+    passed_over: str | None = None
+
+
+def _refusal(file: Path | None, reason: object) -> FastArtifactLoadError:
+    return FastArtifactLoadError(f"{file.name}: {reason}" if file is not None else str(reason))
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _notice(used: str, passed_over: str | None) -> str:
+    reason = f" {DEFAULT_FAST_MODEL_FILE_NAME} was not used: {passed_over}" if passed_over else ""
+    return f"{used}; set SER_MODEL_FILE_NAME to choose another.{reason}"
+
+
+def choose_fast_model(settings: AppConfig) -> FastModelChoice:
+    """The model to score, chosen once; the notice for a discovered model is logged here.
+
+    A named model is used or refused with its file name. Without a name the default
+    comes first by its exact name, then a single scorable other `ser_model*.ser`;
+    otherwise the legacy loader resolves the model.
+    """
+    named = _named_model(settings)
+    if named is None:
+        return _discover(settings)
+    try:
+        return _choose_named(named)
+    except (FastArtifactLoadError, AnalysisModelLoadError, AnalysisModelUnavailableError) as err:
+        raise _refusal(named, err) from None
+
+
+def _choose_named(path: Path) -> FastModelChoice:
     try:
         data = read_model_file(path)
     except AnalysisModelUnavailableError:
-        raise FastArtifactLoadError("The model file does not exist.") from None
+        raise FastArtifactLoadError(_MISSING) from None
     if not SafeModelFormat().claims(data):
         if path.suffix != ".ser":
-            return None
+            return FastModelChoice(named=True, file=path, sha256=_digest(data))
         raise FastArtifactLoadError("The configured model does not use the safe model format.")
-    opened = _open_scorable(data)
-    if opened is None:
+    if _open_scorable(data) is None:
         raise FastArtifactLoadError(_UNSCORABLE)
-    return _canonical_model(settings, *opened)
+    return FastModelChoice(named=True, file=path, sha256=_digest(data), safe=True)
 
 
-def _discover(
-    settings: AppConfig,
-) -> tuple[tuple[Path, ModelManifest, OpenedArtifact] | None, bool, str | None]:
-    """The model to score when none is named, whether a safe model was skipped, and
-    why the default was passed over for it.
+def _discover(settings: AppConfig) -> FastModelChoice:
+    """The model to score when none is named.
 
     The default file comes first by its exact name and is refused, with its name,
     when it fails verification. A verified safe model this command cannot score
-    (non-canonical or unknown training audio) gives way. Among
-    other `ser_model*.ser` files a single scorable one is used; several, or any
-    that fails verification, are refused with their file names, never chosen by
-    name order or age.
+    (non-canonical or unknown training audio) gives way. Among other
+    `ser_model*.ser` files a single scorable one is used; several, or any that
+    fails verification, are refused with their file names, never chosen by name
+    order or age.
     """
     folder = settings.models.folder
     default = folder / DEFAULT_FAST_MODEL_FILE_NAME
@@ -146,14 +193,14 @@ def _discover(
             AnalysisModelLoadError,
             AnalysisModelUnavailableError,
         ) as err:
-            raise FastArtifactLoadError(f"{default.name}: {err}") from None
+            raise _refusal(default, err) from None
         if opened is not None:
-            return (default, *opened), False, None
+            return FastModelChoice(named=False, file=default, sha256=_digest(data), safe=True)
         passed_over = _UNSCORABLE
 
     others = sorted(p for p in folder.glob("ser_model*.ser") if p.is_file() and p != default)
     failed: list[str] = []
-    scorable: list[tuple[Path, ModelManifest, OpenedArtifact]] = []
+    scorable: list[tuple[Path, str]] = []
     for path in others:
         try:
             data = read_model_file(path)
@@ -165,54 +212,16 @@ def _discover(
             failed.append(f"{path.name} ({err})")
             continue
         if opened is not None:
-            scorable.append((path, *opened))
+            scorable.append((path, _digest(data)))
     if failed or len(scorable) > 1:
-        raise FastArtifactLoadError(_choice_refusal(failed, [path.name for path, *_ in scorable]))
+        raise FastArtifactLoadError(_choice_refusal(failed, [path.name for path, _ in scorable]))
     if scorable:
-        return scorable[0], False, passed_over
-    return None, default.is_file() or bool(others), None
-
-
-def _announce(path: Path, passed_over: str | None) -> None:
-    reason = f" {DEFAULT_FAST_MODEL_FILE_NAME} was not used: {passed_over}" if passed_over else ""
-    _LOGGER.warning(
-        "Using the discovered safe fast model %s; set SER_MODEL_FILE_NAME to choose another.%s",
-        path.name,
-        reason,
+        path, digest = scorable[0]
+        _LOGGER.warning(_notice(f"Using the discovered safe fast model {path.name}", passed_over))
+        return FastModelChoice(named=False, file=path, sha256=digest, safe=True)
+    return FastModelChoice(
+        named=False, skipped_safe=default.is_file() or bool(others), passed_over=passed_over
     )
-
-
-def pin_discovered_fast_model(settings: AppConfig) -> AppConfig:
-    """Settings naming the model discovery picks, announced here.
-
-    An isolated worker then loads exactly that file, and the notice reaches the
-    caller's log instead of being lost in the worker. Refusals are left to the
-    worker, which reports them as it would inline.
-    """
-    if _named_model(settings) is not None:
-        return settings
-    try:
-        found, _, passed_over = _discover(settings)
-    except (FastArtifactLoadError, AnalysisModelLoadError, AnalysisModelUnavailableError):
-        return settings
-    if found is None or found[0].name == DEFAULT_FAST_MODEL_FILE_NAME:
-        return settings
-    _announce(found[0], passed_over)
-    return replace(settings, models=replace(settings.models, model_file_name=found[0].name))
-
-
-def _read_canonical_fast_model(settings: AppConfig) -> tuple[CanonicalFastModel | None, bool]:
-    """The model to score, and whether a safe model was skipped as unscorable."""
-    named = _named_model(settings)
-    if named is not None:
-        return _read_named_model(settings, named), False
-    found, skipped_safe, passed_over = _discover(settings)
-    if found is None:
-        return None, skipped_safe
-    path, manifest, opened = found
-    if path.name != DEFAULT_FAST_MODEL_FILE_NAME:
-        _announce(path, passed_over)
-    return _canonical_model(settings, manifest, opened), False
 
 
 def _canonical_model(
@@ -264,23 +273,34 @@ def ensure_legacy_fast_scoring(loaded_model: LoadedModel, settings: AppConfig) -
 
 
 def load_fast_model_for_prediction(
-    settings: AppConfig, *, load_legacy: Callable[[bool], LoadedModel]
+    settings: AppConfig,
+    *,
+    load_legacy: Callable[[bool], LoadedModel],
+    choice: FastModelChoice | None = None,
+    announce: Callable[[str], object] | None = None,
 ) -> FastRuntimeModel:
-    """The model to score; a named model is used or refused with its file name.
+    """The model to score, loaded exactly as chosen.
 
-    `load_legacy` receives whether the model file was named, so that the legacy
-    loader tries only that file.
+    Without `choice` the model is chosen here. A chosen file that is gone or whose
+    bytes changed is refused with its name. `load_legacy` receives whether the model
+    file was named, so that the legacy loader tries only that file. `announce`
+    receives the notice for a legacy model used in place of `ser_model.ser`.
     """
-    named = _named_model(settings)
+    if choice is None:
+        choice = choose_fast_model(settings)
     try:
-        return _load_fast_model(settings, load_legacy, named)
+        return _load_chosen(settings, choice, load_legacy, announce or _LOGGER.warning)
+    except (AnalysisModelLoadError, AnalysisModelUnavailableError) as err:
+        raise _refusal(choice.file, err) from None
     except FastArtifactLoadError as err:
-        if named is None:
+        if choice.file is None:
             raise
-        raise FastArtifactLoadError(f"{named.name}: {err}") from None
+        raise _refusal(choice.file, err) from None
 
 
-def _legacy_failure(err: BaseException) -> str:
+def _legacy_failure(err: BaseException, file: Path) -> str:
+    if file.suffix == ".skops":
+        return _NOT_LOADABLE_SKOPS
     cause: BaseException | None = err
     while cause is not None:
         if isinstance(cause, LegacyPickleUnpicklingError):
@@ -289,26 +309,40 @@ def _legacy_failure(err: BaseException) -> str:
     return _NOT_FAST_PICKLE
 
 
-def _load_fast_model(
-    settings: AppConfig, load_legacy: Callable[[bool], LoadedModel], named: Path | None
-) -> FastRuntimeModel:
+def _read_chosen(file: Path, sha256: str | None) -> bytes:
     try:
-        canonical, skipped_safe = _read_canonical_fast_model(settings)
-    except (AnalysisModelLoadError, AnalysisModelUnavailableError) as err:
-        raise FastArtifactLoadError(str(err)) from None
-    if canonical is not None:
-        return canonical
+        data = read_model_file(file)
+    except AnalysisModelUnavailableError:
+        raise FastArtifactLoadError(_MISSING) from None
+    if _digest(data) != sha256:
+        raise FastArtifactLoadError(_CHANGED)
+    return data
+
+
+def _load_chosen(
+    settings: AppConfig,
+    choice: FastModelChoice,
+    load_legacy: Callable[[bool], LoadedModel],
+    announce: Callable[[str], object],
+) -> FastRuntimeModel:
+    if choice.file is not None:
+        data = _read_chosen(choice.file, choice.sha256)
+        if choice.safe:
+            opened = _open_scorable(data)
+            if opened is None:
+                raise FastArtifactLoadError(_UNSCORABLE)
+            return _canonical_model(settings, *opened)
 
     try:
-        legacy = load_legacy(named is not None)
+        legacy = load_legacy(choice.named)
     except LegacyModelOptInRequired as err:
         raise FastArtifactLoadError(str(err)) from None
     except FileNotFoundError:
-        if named is not None:
-            if not named.exists():
-                raise FastArtifactLoadError("The model file does not exist.") from None
-            raise FastArtifactLoadError(_NOT_FAST_PICKLE) from None
-        if skipped_safe:
+        if choice.file is not None:
+            if not choice.file.exists():
+                raise FastArtifactLoadError(_MISSING) from None
+            raise FastArtifactLoadError(_NOT_FAST_MODEL) from None
+        if choice.skipped_safe:
             raise FastArtifactLoadError(_UNSCORABLE) from None
         raise
     except ValueError as err:
@@ -319,10 +353,14 @@ def _load_fast_model(
             ):
                 raise FastArtifactLoadError(_contract_refusal(settings)) from None
             cause = cause.__cause__
-        if named is not None:
-            raise FastArtifactLoadError(_legacy_failure(err)) from None
-        if skipped_safe:
+        if choice.file is not None:
+            raise FastArtifactLoadError(_legacy_failure(err, choice.file)) from None
+        if choice.skipped_safe:
             raise FastArtifactLoadError(_UNSCORABLE) from None
         raise
     ensure_legacy_fast_scoring(legacy, settings)
+    if choice.passed_over and not choice.named and legacy.source_name:
+        announce(
+            _notice(f"Using the discovered legacy model {legacy.source_name}", choice.passed_over)
+        )
     return legacy

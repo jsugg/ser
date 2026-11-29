@@ -67,7 +67,9 @@ after its first published distribution.
   is absent or cannot be scored, a single other `ser_model*.ser` is used with a
   warning that names it and says why `ser_model.ser` was not used. Several
   other candidates, or one that fails verification, including `ser_model.ser`,
-  are refused with their file names.
+  are refused with their file names. An empty `SER_MODEL_FILE_NAME` is not a name.
+  With process isolation the worker loads exactly the file chosen before it
+  starts and refuses it if it changed.
 - The default fast model file (`ModelsConfig.model_file_name`,
   `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
   without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set

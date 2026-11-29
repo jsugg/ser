@@ -258,7 +258,9 @@ def model_load_candidates(
     A model file the user named is the only candidate, so it never gives way.
     """
     if named_model_file:
-        return (candidate_factory(model_file, "pickle"),)
+        return (
+            candidate_factory(model_file, "skops" if model_file.suffix == ".skops" else "pickle"),
+        )
     discovered_primary = discover_model_candidates(
         folder,
         candidate_factory=candidate_factory,

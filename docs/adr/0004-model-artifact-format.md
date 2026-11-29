@@ -91,8 +91,9 @@ Legacy skops support keeps its existing trust checks.
 
 A model is named when `SER_MODEL_FILE_NAME` is set; the built-in default
 `ser_model.ser` is not a name. Setting the variable to `ser_model.ser` makes
-the default a named model, which is then used or refused like any other. A
-named model is used or the command refuses
+the default a named model, which is then used or refused like any other. An
+empty or blank value counts as unset, not as a name. A named model is used or
+the command refuses
 with exit code 2; it never gives way to another file. The refusal gives the
 file name and the reason:
 
@@ -111,8 +112,9 @@ That one stands for any verification failure, each with its own reason.
 > mine.pkl: Legacy fast pickle models load only with --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format.
 
 A named file that is not in the safe format and is not a `.ser` goes to the
-legacy path, which then loads only that file. A `.ser` file is never
-unpickled. Under the opt-in, a named pickle that cannot be loaded is refused
+legacy path, which then loads only that file, as skops when it is a `.skops`
+file (with skops's trust checks) and as a pickle otherwise. A `.ser` file is
+never unpickled. Under the opt-in, a named pickle that cannot be loaded is refused
 the same way:
 
 > mine.pkl: The legacy pickle could not be unpickled.
@@ -134,6 +136,18 @@ isolation, and at `--log-level WARNING`:
 When `ser_model.ser` gave way, the warning also says why:
 
 > Using the discovered safe fast model ser_model_new.ser; set SER_MODEL_FILE_NAME to choose another. ser_model.ser was not used: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+When it gives way to a legacy pickle under the opt-in, the warning names the
+pickle in the same way:
+
+> Using the discovered legacy model ser_model.pkl; set SER_MODEL_FILE_NAME to choose another. ser_model.ser was not used: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+The file is chosen once. With process isolation the caller chooses it and
+hands the worker its path and digest; the worker loads exactly that file and
+never discovers. If the file is gone or its bytes changed in between, the
+command refuses with its name:
+
+> ser_model.ser: The model file changed after it was selected.
 
 The other candidates are never ranked by name or age, so a backup, a partial
 file or a file from another run is never chosen over another. With several
@@ -198,6 +212,10 @@ those files as before, with no opt-in and no new message. `medium` follows when
 its backend moves behind the analyser (A1-4) and its first head is trained
 (M5-3); `accurate` follows with its Whisper head (M5-4), and
 `accurate-research` after that.
+
+## Open points
+
+- `medium` and `accurate` can still replace a named model with a discovered one; the same rule for them is a separate change.
 
 ## Alternatives
 

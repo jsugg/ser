@@ -355,7 +355,7 @@ def resolve_settings_inputs(deps: SettingsInputDeps) -> ResolvedSettingsInputs:
         accurate_model_id=accurate_model_id,
         accurate_research_model_id=accurate_research_model_id,
     )
-    model_file_name = deps.getenv("SER_MODEL_FILE_NAME", default_model_file_name) or (
+    model_file_name = (deps.getenv("SER_MODEL_FILE_NAME", "") or "").strip() or (
         default_model_file_name
     )
     secure_model_file_name = (
