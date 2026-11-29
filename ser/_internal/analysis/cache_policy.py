@@ -133,11 +133,13 @@ def _make_private(path: str, uid: int) -> None:
     """Checks the chain to ``path``; a missing ``path`` is created 0700, an existing one must be."""
     _check_chain(path, uid)
     try:
-        os.mkdir(path, 0o700)
-        os.chmod(path, 0o700)
-    except FileExistsError:
-        pass
-    reason = _private_directory(os.lstat(path), uid)
+        info = os.lstat(path)
+    except FileNotFoundError:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+        info = os.lstat(path)
+    reason = _private_directory(info, uid)
     if reason is not None:
         raise _NotPrivate(reason, path)
 
