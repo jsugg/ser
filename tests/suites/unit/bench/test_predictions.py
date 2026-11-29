@@ -26,7 +26,7 @@ SAMPLE = "synth-alpha:s01/take-1.wav"
 
 def _record(status: str, labels: dict[str, float] | None) -> UtteranceRecord:
     return {
-        "schema_version": "ser.utterance/v1",
+        "schema_version": "ser.utterance/v2",
         "ser_version": "0.0.0",
         "model_id": "synth-candidate",
         "model_sha256": "0" * 64,
@@ -39,6 +39,8 @@ def _record(status: str, labels: dict[str, float] | None) -> UtteranceRecord:
         "audio": {"duration_s": 0.5, "input_sample_rate_hz": 16000},
         "status": status,  # type: ignore[typeddict-item]
         "timing_ms": {"features": 3, "predict": 4},
+        "confidence_floor": None,
+        "proven_language_set_id": None,
     }
 
 
