@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import pickle
 import warnings
@@ -107,12 +108,12 @@ def test_load_secure_model_artifact_rejects_untrusted_types(tmp_path: Path) -> N
 
     class _FakeSkopsModule:
         @staticmethod
-        def get_untrusted_types(*, file: str) -> object:
-            del file
+        def get_untrusted_types(*, data: bytes) -> object:
+            del data
             return ["dangerous"]
 
         @staticmethod
-        def load(_file: str, *, trusted: list[object]) -> object:
+        def load(_file: io.BytesIO, *, trusted: list[object]) -> object:
             del trusted
             return object()
 
@@ -127,6 +128,7 @@ def test_load_secure_model_artifact_rejects_untrusted_types(tmp_path: Path) -> N
                 expected_feature_size,
             ),
             import_module_fn=lambda _name: _FakeSkopsModule(),
+            data=b"skops bytes",
         )
 
 
@@ -134,16 +136,18 @@ def test_load_secure_model_artifact_returns_loaded_model(tmp_path: Path) -> None
     """Secure loader helper should return factory output for trusted payloads."""
     sentinel_payload = object()
     captured_report_path: Path | None = None
+    checked: list[bytes] = []
 
     class _FakeSkopsModule:
         @staticmethod
-        def get_untrusted_types(*, file: str) -> object:
-            del file
+        def get_untrusted_types(*, data: bytes) -> object:
+            checked.append(data)
             return []
 
         @staticmethod
-        def load(_file: str, *, trusted: list[object]) -> object:
+        def load(file: io.BytesIO, *, trusted: list[object]) -> object:
             del trusted
+            checked.append(file.read())
             return sentinel_payload
 
     def _read_feature_size(path: Path) -> int | None:
@@ -161,9 +165,11 @@ def test_load_secure_model_artifact_returns_loaded_model(tmp_path: Path) -> None
             expected_feature_size,
         ),
         import_module_fn=lambda _name: _FakeSkopsModule(),
+        data=b"skops bytes",
     )
 
     assert loaded == (sentinel_payload, 11)
+    assert checked == [b"skops bytes", b"skops bytes"]
     assert captured_report_path == tmp_path / "training_report.json"
 
 

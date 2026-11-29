@@ -233,9 +233,8 @@ def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Pat
     python_path = '"${{ steps.core-python.outputs.python-path }}"'
     check = _step_by_name(core_install, "Check the core install from the built wheel")
     assert str(check["run"]).strip() == f"./scripts/workflows/check_core_install.sh {python_path}"
-    reference = _step_by_name(
-        core_install, "Compare scores with the locked environment (allowed to fail, NumPy 2 drift)"
-    )
+    reference = _step_by_name(core_install, "Compare scores with the locked environment")
+    assert "continue-on-error" not in reference
     assert str(reference["run"]).strip() == (
         f"./scripts/workflows/check_core_install.sh --reference {python_path}"
     )
@@ -255,11 +254,11 @@ def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Pat
     }
     report_run = str(report["run"])
     assert '>> "$GITHUB_STEP_SUMMARY"' in report_run
-    assert "failure)" in report_run and "allowed until the fix" in report_run
+    assert "failure)" in report_run and "allowed" not in report_run
 
 
-def test_only_the_reference_comparison_is_allowed_to_fail(repo_root: Path) -> None:
-    """The NumPy 2 drift allowance must not spread to the job or to other steps."""
+def test_no_ci_job_or_step_is_allowed_to_fail(repo_root: Path) -> None:
+    """Every job and step of ci.yml fails the run when it fails."""
     allowed = []
     for job_id, job in _jobs(_workflow(repo_root, "ci.yml")).items():
         job_mapping = _as_mapping(job, context=f"job {job_id}")
@@ -268,10 +267,7 @@ def test_only_the_reference_comparison_is_allowed_to_fail(repo_root: Path) -> No
         for step in _steps(job_mapping) if "steps" in job_mapping else []:
             if "continue-on-error" in step:
                 allowed.append(f"{job_id}:{step.get('name')}:{step['continue-on-error']}")
-    assert allowed == [
-        "core-install:Compare scores with the locked environment"
-        " (allowed to fail, NumPy 2 drift):true"
-    ]
+    assert allowed == []
 
 
 def test_ci_visibility_and_lock_controls_are_wired(repo_root: Path) -> None:
