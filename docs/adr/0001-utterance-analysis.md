@@ -196,8 +196,8 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
 
 **Tests (`test_analyzer_deadline.py` unless named)**
 
-Real-clock tests allow 50 ms (`_SCHEDULING_SLACK_S`) for thread scheduling only. The rule allows no
-overrun. Event-driven tests with an injected clock are acceptance items (below).
+The supervisor deadline tests use an injected clock and controllable gates. The real-process test
+holds worker eviction until both the hung call and a waiting call have returned.
 
 | Pins | Test |
 |---|---|
@@ -719,8 +719,9 @@ checks each one.
    - Assert each D3 transition, including the result-versus-deadline tie, idle death, a failed restart
      with nobody waiting, and arrival order.
    - Assert that the caller's return never waits on kill, reap or restart.
-2. **One real-process smoke test (D3).** A hung child returns `timeout` within the deadline plus
-   scheduling slack, and the next call succeeds.
+2. **One real-process smoke test (D3).** A hung child produces a `timeout` record before eviction
+   completes. A call waiting for that eviction also returns `timeout`, and a later call succeeds
+   after restart.
 3. **Load count over 100 calls (D14).** The child's own model-load count, counted inside the worker, is
    1 over 100 healthy calls. A wrapper count does not satisfy this.
 4. **Child isolation (D14).**
