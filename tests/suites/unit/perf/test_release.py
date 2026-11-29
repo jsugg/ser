@@ -27,9 +27,8 @@ from ser.api import (
     UtteranceAnalyzer,
 )
 
-pytestmark = pytest.mark.skipif(
-    sys.platform != "linux", reason="the performance harness runs on Linux only"
-)
+if sys.platform != "linux":
+    pytest.skip("the performance harness runs on Linux only", allow_module_level=True)
 
 
 def safe_model(path: Path, *, source: str = "https://example.org") -> Path:
