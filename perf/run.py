@@ -50,11 +50,17 @@ if TYPE_CHECKING:
 
 
 RELEASE_SCHEMA = "ser.perf.release/v1"
+# A withheld verdict still ran the whole computation and produced scores.
+RELEASE_COMPLETED = frozenset({"ok", "low_confidence"})
 RELEASE_LIBRARIES = ("numpy", "numba", "llvmlite", "scipy", "scikit-learn", "librosa")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MARKER = "PERF-JSON "
 THREAD_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS")
+# A release run waits, up to this long, for the load of whatever ran before it (its own
+# previous run included) to decay below the noise threshold before it reads the load.
+SETTLE_LIMIT_S = 600.0
+SETTLE_POLL_S = 5.0
 CONTENTION_DURATIONS_S = (2.0, 10.0, 30.0, 60.0, 120.0)
 CONTENTION_PROCESSES = (0, 1, 2, 4, 16)
 NICE_WEIGHTS = (
@@ -172,7 +178,9 @@ def run_cell_child(cfg: dict[str, Any]) -> int:
         first_clip = make_clip(cfg["durations_s"][0], pcm16=pcm16)
         analyzer = _load_attempt(cfg, "cold", timeout_s)
         if analyzer is not None:
-            first = analyzer.analyze(first_clip, sample_rate_hz=SAMPLE_RATE_HZ)
+            first = analyzer.analyze(
+                first_clip, sample_rate_hz=SAMPLE_RATE_HZ, language=cfg.get("language")
+            )
             _emit({"event": "first_result", "status": first["status"]})
         if contention:
             phase = "cold_retry" if analyzer is None else "warm"
@@ -191,6 +199,7 @@ def run_cell_child(cfg: dict[str, Any]) -> int:
                 clock=time.monotonic,
                 sampler=sampler,
                 pcm16=pcm16,
+                language=cfg.get("language"),
             )
     finally:
         sampler.stop()
@@ -226,8 +235,16 @@ def _pin_prefix(threads: int, pin: bool) -> tuple[list[str], str | None]:
     return ["taskset", "-c", cpus], cpus
 
 
+def _settle(max_load: float, limit_s: float) -> None:
+    deadline = time.monotonic() + limit_s
+    while system.load_average() > max_load and time.monotonic() < deadline:
+        time.sleep(SETTLE_POLL_S)
+
+
 def run_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
     """Runs one child and returns its result with parent-side cold start and CPU use."""
+    if cfg.get("settle_load") is not None:
+        _settle(cfg["settle_load"], SETTLE_LIMIT_S)
     prefix, cpus = _pin_prefix(cfg["threads"], pin)
     child_cfg = {**cfg, "parent_pid": os.getpid()}
     command = [*prefix, sys.executable, "-m", "perf.run", "--cell-child", json.dumps(child_cfg)]
@@ -620,7 +637,12 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
     if _stand_in_manifest(manifest):
         result.update(error="stand_in_model")
         return _print_release(result)
-    cfg.update(model_sha256=manifest.identity.model_sha256, allow_legacy=False)
+    cfg.update(
+        model_sha256=manifest.identity.model_sha256,
+        allow_legacy=False,
+        language=manifest.proven_languages[0] if manifest.proven_languages else None,
+        settle_load=args.max_load_before,
+    )
     runs: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     try:
@@ -646,7 +668,7 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
     for number, run in enumerate(runs, start=1):
         failures.extend(
             {"run": number, **failure}
-            for failure in _analysis_failures(run, DURATIONS_S, args.repeats)
+            for failure in _analysis_failures(run, DURATIONS_S, args.repeats, RELEASE_COMPLETED)
         )
     valid = len(runs) == args.runs and not failures
     if not valid:
@@ -691,9 +713,12 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
 
 
 def _analysis_failures(
-    run: dict[str, Any], durations: tuple[float, ...], repeats: int
+    run: dict[str, Any],
+    durations: tuple[float, ...],
+    repeats: int,
+    completed: frozenset[str] = frozenset({"ok"}),
 ) -> Iterator[dict[str, Any]]:
-    if run["first_status"] != "ok":
+    if run["first_status"] not in completed:
         status = run["first_status"] or run.get("starts", {}).get("cold", {}).get("status")
         yield {
             "phase": "first_result",
@@ -712,7 +737,7 @@ def _analysis_failures(
             yield {"phase": "timed", "duration_s": duration, "status": "incomplete"}
         if cell is not None:
             for status, count in cell["statuses"].items():
-                if status != "ok":
+                if status not in completed:
                     yield {
                         "phase": "timed",
                         "duration_s": duration,

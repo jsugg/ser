@@ -45,11 +45,18 @@ class FakeAnalyzer:
     def __init__(self, status: str = "ok") -> None:
         self.calls = 0
         self.status = status
+        self.languages: list[str | None] = []
 
-    def analyze(self, audio: Any, *, sample_rate_hz: int) -> dict[str, str]:
+    def analyze(
+        self, audio: Any, *, sample_rate_hz: int, language: str | None = None
+    ) -> dict[str, str]:
         assert audio.dtype == np.float32 and sample_rate_hz == SAMPLE_RATE_HZ
         self.calls += 1
+        self.languages.append(language)
         return {"status": self.status}
+
+    def close(self) -> None:
+        pass
 
 
 def test_percentile_interpolates_and_rejects_bad_input() -> None:
@@ -120,6 +127,35 @@ def test_measure_cell_times_with_the_injected_clock() -> None:
     assert cell["p50_s"] == 2.0 and cell["rtf_p50"] == 1.0
     assert cell["peak_rss_mib"] == 2.0
     assert cell["statuses"] == {"ok": 2}
+    assert analyzer.languages == [None] * 3
+
+
+def test_measure_cell_passes_the_language_hint_to_every_call() -> None:
+    analyzer = FakeAnalyzer()
+    measure_cell(
+        analyzer,
+        duration_s=2.0,
+        repeats=2,
+        warmup=1,
+        clock=FakeClock([0.0, 1.0, 0.0, 3.0]),
+        sampler=FakeSampler(),
+        language="en",
+    )
+    assert analyzer.languages == ["en"] * 3
+
+
+def test_cell_child_passes_the_language_hint_to_the_first_and_timed_calls(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    analyzer = FakeAnalyzer()
+    monkeypatch.setattr(run, "_load_attempt", lambda cfg, phase, timeout_s: analyzer)
+    monkeypatch.setattr(system, "tree_rss_kib", lambda pid: 0)
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+    run.run_cell_child(
+        {"threads": 2, "durations_s": [2.0], "repeats": 2, "warmup": 1, "language": "en"}
+    )
+    capsys.readouterr()
+    assert analyzer.languages == ["en"] * 4
 
 
 def _run(p50s: list[float]) -> list[dict[str, Any]]:
@@ -332,7 +368,7 @@ def test_release_rejects_non_ok_first_result(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], candidate_args: list[str]
 ) -> None:
     monkeypatch.setattr(
-        run, "run_cell", lambda cfg, pin: _release_run(cfg) | {"first_status": "low_confidence"}
+        run, "run_cell", lambda cfg, pin: _release_run(cfg) | {"first_status": "language_unproven"}
     )
     assert run.main(["--release-check", "u8", *candidate_args]) == 1
     result = json.loads(capsys.readouterr().out)
@@ -340,11 +376,11 @@ def test_release_rejects_non_ok_first_result(
         "run": 1,
         "duration_s": 2.0,
         "phase": "first_result",
-        "status": "low_confidence",
+        "status": "language_unproven",
     }
 
 
-@pytest.mark.parametrize("status", ["language_unproven", "low_confidence"])
+@pytest.mark.parametrize("status", ["language_unproven", "timeout", "error"])
 def test_release_identifies_non_ok_timed_call(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -504,3 +540,59 @@ def test_contention_report_explains_core_share() -> None:
     assert run._core_share(2, 0, 16) == pytest.approx(1 / 9)
     assert "Sharing a CPU with a busy process can delay" in markdown
     assert "Estimated core share |" in markdown and "1.44% |" in markdown
+
+
+def test_settle_waits_for_the_load_average_to_fall_to_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loads = iter([2.3, 1.6, 1.0, 0.4])
+    slept: list[float] = []
+    monkeypatch.setattr(system, "load_average", lambda: next(loads))
+    monkeypatch.setattr(run.time, "sleep", slept.append)
+    monkeypatch.setattr(run.time, "monotonic", FakeClock([0.0, 5.0, 10.0, 15.0]))
+    run._settle(1.0, 600.0)
+    assert slept == [run.SETTLE_POLL_S] * 2
+
+
+def test_settle_gives_up_at_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(system, "load_average", lambda: 3.0)
+    monkeypatch.setattr(run.time, "sleep", slept.append)
+    monkeypatch.setattr(run.time, "monotonic", FakeClock([0.0, 5.0, 4.0, 5.0]))
+    run._settle(1.0, 10.0)
+    assert len(slept) == 2
+
+
+def test_a_release_run_settles_before_it_reads_the_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Settled(Exception):
+        pass
+
+    def settle(limit: float, timeout_s: float) -> None:
+        assert (limit, timeout_s) == (1.0, run.SETTLE_LIMIT_S)
+        raise Settled
+
+    monkeypatch.setattr(run, "_settle", settle)
+    monkeypatch.setattr(system, "load_snapshot", lambda: pytest.fail("read the load first"))
+    with pytest.raises(Settled):
+        run.run_cell({"threads": 2, "settle_load": 1.0}, pin=False)
+
+
+def test_release_runs_ask_to_settle_and_other_runs_do_not(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    candidate_args: list[str],
+) -> None:
+    seen: list[object] = []
+
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        seen.append(cfg.get("settle_load"))
+        return _release_run(cfg)
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    run.main(["--release-check", "u8", *candidate_args])
+    assert seen == [1.0] * 3
+    seen.clear()
+    run.main(["--stand-in", "--threads", "1", "--runs", "1", "--out-dir", str(tmp_path)])
+    assert seen == [None]
+    capsys.readouterr()

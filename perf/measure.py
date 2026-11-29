@@ -11,7 +11,7 @@ from perf.stats import summarise
 
 
 class Analyzer(Protocol):
-    def analyze(self, audio: Any, *, sample_rate_hz: int) -> Any: ...
+    def analyze(self, audio: Any, *, sample_rate_hz: int, language: Any = None) -> Any: ...
 
 
 class PeakSampler(Protocol):
@@ -71,6 +71,7 @@ def measure_cell(
     sampler: PeakSampler,
     seed: int = 0,
     pcm16: bool = False,
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Times ``repeats`` analyses of one generated clip after ``warmup`` untimed ones."""
     if repeats < 1:
@@ -78,12 +79,12 @@ def measure_cell(
     clip = make_clip(duration_s, seed=seed, pcm16=pcm16)
     statuses: dict[str, int] = {}
     for _ in range(warmup):
-        analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ)
+        analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ, language=language)
     sampler.reset()
     times: list[float] = []
     for _ in range(repeats):
         start = clock()
-        record = analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ)
+        record = analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ, language=language)
         times.append(clock() - start)
         status = str(record["status"])
         statuses[status] = statuses.get(status, 0) + 1
