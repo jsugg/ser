@@ -77,7 +77,11 @@ test-release-gate: override .SHELLFLAGS := -c
 test-release-gate:
 	@root='$(RELEASE_GATE_ROOT)'; suite="$$root/tests/suites/contract"; \
 	artefacts='$(RELEASE_GATE_ARTEFACTS)'; record='$(if $(RELEASE_RECORD),$(abspath $(RELEASE_RECORD)))'; \
-	clean=$$(env | sed -n 's/^\(PYTEST_[A-Za-z0-9_]*\|PYTHON[A-Za-z0-9_]*\|COVERAGE_[A-Za-z0-9_]*\)=.*/-u \1/p'); \
+	clean=$$(env | sed -n \
+		-e 's/^\(PYTEST_[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(COVERAGE_[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(GIT_[A-Za-z0-9_]*\)=.*/-u \1/p'); \
 	dir=$$(mktemp -d) || exit 1; result="$$dir/result.json"; rm -f "$$result"; \
 	rm -rf "$$artefacts" && mkdir -p "$$artefacts" || exit 1; \
 	nonce=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); \

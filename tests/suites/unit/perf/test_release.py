@@ -335,6 +335,36 @@ def test_release_reports_untracked_files_as_dirty(
     assert json.loads(capsys.readouterr().out)["ser"]["dirty"] is True
 
 
+def test_git_commit_checks_its_own_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout, clean = tmp_path / "checkout", tmp_path / "clean"
+    for repo in (checkout, clean):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                f"test: start {repo.name}",
+            ],
+            check=True,
+        )
+    expected = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+    ).strip()
+    (checkout / "notes.txt").touch()
+    monkeypatch.setenv("GIT_WORK_TREE", str(clean))
+    monkeypatch.setenv("GIT_DIR", str(clean / ".git"))
+
+    assert run.system.git_commit(checkout, include_untracked=True) == (expected, True)
+
+
 @pytest.mark.parametrize("flag", ["--max-load-before", "--max-other-busy-cores"])
 def test_release_rejects_noise_threshold_override(
     tmp_path: Path,

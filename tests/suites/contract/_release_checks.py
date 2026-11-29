@@ -126,7 +126,11 @@ def check_core_install(config: pytest.Config) -> None:
 
 def _git(*args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True
+        ["git", "-C", str(ROOT), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
     ).stdout.strip()
 
 
@@ -194,7 +198,7 @@ def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
     head = _git("rev-parse", "HEAD")
     if verdict["ser"]["commit"] != head:
         _fail(f"the {check} verdict is for commit {verdict['ser']['commit']}, not HEAD {head}")
-    uncommitted = _git("status", "--porcelain", "--untracked-files=normal")
+    uncommitted = _git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
     if verdict["ser"]["dirty"] is not False or uncommitted:
         _fail(f"the {check} verdict comes from a checkout with uncommitted changes")
     return verdict

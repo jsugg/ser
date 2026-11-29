@@ -625,6 +625,22 @@ def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
     ]
 
 
+@_needs_make
+@pytest.mark.parametrize("variable", ["GIT_WORK_TREE", "GIT_DIR"])
+def test_the_release_target_checks_its_own_tree(tmp_path: Path, variable: str) -> None:
+    project, record = _release_project(tmp_path)
+    clean = tmp_path / "clean"
+    shutil.copytree(project, clean)
+    (project / "notes.txt").touch()
+    redirected = clean if variable == "GIT_WORK_TREE" else clean / ".git"
+    result = _make(
+        project, "test-release-gate", f"RELEASE_RECORD={record}", env={variable: str(redirected)}
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output[-3000:]
+    assert "uncommitted changes" in output, output[-3000:]
+
+
 def _patch(*changes: tuple[list[str], object]) -> dict[str, str]:
     return {"STAND_IN_PATCH": json.dumps([list(change) for change in changes])}
 
