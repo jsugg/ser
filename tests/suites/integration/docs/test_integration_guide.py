@@ -2,8 +2,8 @@
 
 Every fenced block in the guide carries a mark. An ``example`` block is either a file the guide tells
 the reader to save, which a later shell example must use, or a shell example, which this module runs
-with bash and which must exit 0. The shell examples of one reader run in one shell session: what a
-block exports is seen by the blocks after it. A ``not-run`` block must be one of the skips listed
+with bash and which must exit 0. Each shell example runs in a new bash process that starts with the
+variables the earlier examples of the same reader exported. A ``not-run`` block must be one of the skips listed
 here, with the same reason. Any other block, a missing example or an extra one fails the module.
 
 The publisher reader starts with only ``model.ser`` and replaces the digest placeholder with its
@@ -206,7 +206,7 @@ def _publish_model(directory: Path, provenance: str) -> Path:
 
 
 def _follow(reader: str, root: Path) -> _Guide:
-    """Every example of one reader, in order, in one shell session from an empty directory."""
+    """Every example of one reader, in order, from an empty directory, keeping exported variables."""
     examples = [block for block in _manifest() if _ONLY.get(block.name, reader) == reader]
     bin_dir = Path(sys.executable).parent
     assert (bin_dir / "ser").is_file() and (bin_dir / "python").is_file()

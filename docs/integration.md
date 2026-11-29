@@ -2,8 +2,9 @@
 
 This guide is for an engineer who runs the analyser in its own process beside an application, at low
 priority, and stores every reading. Each section starts with what to do. The reason comes after it.
-`tests/suites/integration/docs/test_integration_guide.py` follows the guide in one shell as each of the
-two readers in [Get a model](#get-a-model), from an empty directory with a stand-in model. It runs
+`tests/suites/integration/docs/test_integration_guide.py` follows the guide as each of the two readers
+in [Get a model](#get-a-model), from an empty directory with a stand-in model, with exported shell
+variables preserved between examples. It runs
 every block marked `example` for that reader, in the order the guide gives them, and fails if any of
 them exits with an error or is not run. It also fails on any block that is neither run nor the one
 block it skips, which says why in the text. Behaviour is specified in the decision records under
@@ -296,8 +297,8 @@ noncanonical baseline was not necessarily trained on that representation (D7, D8
 - `analyze(path)` takes the rate from the file. Passing a rate with a path is a usage error.
 - `analyze(samples, sample_rate_hz=16_000)` takes the samples and their rate.
 - `language` is `None`, `"en"`, `"es"` or `"pt"`: the language you know the speaker used. SER does
-  not detect language. A model that declares a proven-language set gives a reading only when the hint
-  is in that set; without a hint, or with another language, the result is `language_unproven` (see
+  not detect language. After valid scores arrive within the deadline, a proven-language set withholds
+  the reading as `language_unproven` if the hint is missing or outside the set (see
   [A model's reading policy](#a-models-reading-policy)). A model without such a set does not use the
   hint to decide whether to give a reading.
 
@@ -337,8 +338,8 @@ it as `neutral`, and never as a score of zero. Every status other than `ok` carr
 | `unreadable` | the file cannot be decoded, or conversion rejects a non-finite value; source duration and rate are retained when known | no reading; check your capture or storage |
 | `timeout` | the call's deadline expired before an outcome was available; active worker work may be evicted | no reading; you may retry once later |
 | `model_error` | the backend raised, the worker died, or the scores were invalid | no reading; count it |
-| `language_unproven` | the model declares a proven-language set, and the hint is missing or not in it | no reading; pass the real hint if you know it, or use a model proven for that language |
-| `low_confidence` | the model declares a confidence floor, and the top score is strictly below it | no reading; do not retry the same audio with the same model |
+| `language_unproven` | after valid scores arrive within the deadline: the model declares a proven-language set, and the hint is missing or not in it | no reading; pass the real hint if you know it, or use a model proven for that language |
+| `low_confidence` | after valid scores arrive within the deadline: the model declares a confidence floor, and the top score is strictly below it | no reading; re-scoring the same audio with the same model and settings gives the same decision |
 
 The checks run in this order: validation, duration, conversion, silence, scoring, then the model's
 two reading rules, language before confidence. The first one that decides the outcome ends the call
@@ -349,10 +350,11 @@ rate, so its `audio` fields are `null`. The example above stores `has_reading` b
 that a query cannot mistake no reading for a neutral one.
 
 Treat `model_error` as no reading; count it, and investigate a rising rate. The status does not
-identify its cause. Since the change merged in pull request #144 (commit `53aefc0`), a score that
-rounding takes up to 1e-9 outside `[0, 1]` is clamped into it, so a fully confident model returns `ok`;
-a score further out, or a non-finite one, is still `model_error` (D10). Records written by an earlier
-revision can hold `model_error` for such utterances.
+identify its cause. Since the change merged in pull request #144 (commit `53aefc0`), SER clamps
+rounding excursions of at most 1e-9 into [0, 1] before applying the model's reading rules. A fully
+confident score can still be withheld by the language rule. A score further out, or a non-finite one,
+is still `model_error` (D10). Records written by an earlier revision can hold `model_error` for such
+utterances.
 
 ## A model's reading policy
 
@@ -360,12 +362,14 @@ A model can declare a confidence floor and a proven-language set, the languages 
 work for. `inspect_model` returns them as `confidence_floor`, `proven_language_set_id` and
 `proven_languages` on the manifest, and every record carries `confidence_floor` and
 `proven_language_set_id`, `null` when the model declares none. Legacy pickles declare neither. After
-valid scoring, SER applies the two rules in this order (D11):
+valid scores arrive within the deadline, SER applies the two rules in this order (D11). An earlier
+stage that decides the call, such as `too_short`, `silent`, `unreadable`, `timeout` or `model_error`,
+replaces them:
 
 1. **Language.** If the model declares a proven-language set and the hint is missing or not in it, the
    status is `language_unproven`. There is no language detection or fallback.
-2. **Confidence.** If the model declares a floor and the top score is strictly below it, the status is
-   `low_confidence`. At equality the result is `ok`. There is no tolerance band, so a result near the
+2. **Confidence.** If the model declares a floor, a confidence equal to the floor is `ok`; only a
+   confidence strictly below it is `low_confidence`. There is no tolerance band, so a result near the
    floor can fall on different sides under different thread settings.
 
 If neither rule withholds the reading, the status is `ok`. A withheld record has no label: `labels`,
@@ -375,8 +379,8 @@ That is not a verdict. Store the record as no reading, as the service above does
 count the withheld scores as an emotion. They are kept so that, with the policy fields, you can
 re-evaluate the record against the identified language set without running inference again. For
 `language_unproven`, pass the speaker's real language if you know it; otherwise the model cannot give
-a reading for that audio. Retrying `low_confidence` audio with the same model and settings gives the
-same result (D14).
+a reading for that audio. Re-scoring the same audio with the same model, runtime and thread settings
+gives the same policy decision if valid scores arrive before the deadline (D14).
 
 If you converted your own model, you can see both statuses with the stand-in. This provenance file is
 the one above with a floor and a proven-language set added; the converter adds their `required`
@@ -435,8 +439,10 @@ It prints:
 - `es: ser.utterance/v2 language_unproven, top_label None, withheld ['confidence', 'language', 'scores']`
 - `en: ser.utterance/v2 low_confidence, top_label None, withheld ['confidence', 'language', 'scores']`
 
-The stand-in's top score for `a.wav` is below the floor, yet without a hint or with `es` the status is
-`language_unproven`, because language is checked first. Only with `en` does the confidence rule decide.
+That is the output with the stand-in model of this guide. Its top score for `a.wav` is below the
+floor, yet without a hint or with `es` the status is `language_unproven`, because language is checked
+first. Only with `en` does the confidence rule decide. With your own model, `en` returns
+`low_confidence` only if its top score falls below 0.9.
 
 ## The record and what to store
 
@@ -650,7 +656,10 @@ head -n 32 recordings.jsonl > first-32.jsonl
 ser analyze --model model.ser --manifest first-32.jsonl --out results/readings.jsonl --summary
 ```
 
-It exits 0 and prints on stderr `{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`.
+With the policy-free stand-in model of this guide, this exits 0 and prints on stderr
+`{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`. A publisher model can give
+different statuses. If it declares a proven-language set, the command counts successfully scored rows
+as `language_unproven`.
 Then run the same command over the full list:
 
 <!-- example: batch-resume -->
@@ -659,8 +668,9 @@ ser analyze --model model.ser --manifest recordings.jsonl --out results/readings
 ```
 
 The 32 rows already written are a complete prefix of the full list, so this run keeps them, analyses
-the other 30, exits 0 and prints on stderr
-`{"analyzed": 30, "read": 62, "skipped": 32, "statuses": {"ok": 60, "silent": 1, "unreadable": 1}}`.
+the other 30 and exits 0. With the stand-in model of this guide it prints on stderr
+`{"analyzed": 30, "read": 62, "skipped": 32, "statuses": {"ok": 60, "silent": 1, "unreadable": 1}}`;
+with another model the `ok` count can be split among other statuses.
 A run interrupted at any moment leaves the rows of the chunks it had published, possibly none: a prefix
 of whole rows whose length depends on when it stopped. Running it again resumes from there in the same
 way.
@@ -694,7 +704,7 @@ only its lock file, `results/.legacy.jsonl.lock`. Diagnostics name no paths or I
 The command passes no language hint and ignores a `language` key in a manifest row (see
 [Known limits](#the-batch-command-passes-no-language-hint)). If you built `policy.ser` in
 [A model's reading policy](#a-models-reading-policy), a manifest that gives every row `"language":
-"en"` still gets no reading:
+"en"` still gets no reading for rows whose valid scores arrive within the deadline:
 
 <!-- example: batch-no-hint -->
 ```bash
@@ -702,8 +712,9 @@ printf '{"id": "en-%s", "path": "a.wav", "language": "en"}\n' 1 2 > hinted.jsonl
 ser analyze --model policy.ser --manifest hinted.jsonl --out results/hinted.jsonl --summary
 ```
 
-It prints `{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"language_unproven": 2}}`, and each
-record's `unaccepted_model_output.language` is `null`.
+With the stand-in model of this guide it prints
+`{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"language_unproven": 2}}`, and each record's
+`unaccepted_model_output.language` is `null`.
 
 What you must know before you run it on your own backlog:
 
@@ -718,8 +729,9 @@ What you must know before you run it on your own backlog:
   lock file, `results/.readings.jsonl.lock`, which stays after the run. It creates staging files named
   `.readings.jsonl.ser-batch-` followed by eight ASCII lowercase letters, digits or underscores. An
   `--out` with either form of name, in any letter case, exits 2.
-- **A rerun keeps every row already written.** Resume accepts a newline-terminated prefix of valid
-  records in input-ID order. It validates and counts existing statuses but does not retry them or
+- **A rerun keeps every row already written.** Resume accepts a newline-terminated prefix in input-ID
+  order. It checks record keys and version, status, withheld-output presence and a consistent model
+  digest. It counts existing statuses but does not retry them or
   re-read their audio. A finished checkpoint is read and checked without loading the model. To retry a
   status, or after audio files change, write to a fresh output. A checkpoint must hold records of the
   current version; an output written with `ser.utterance/v1` records needs a fresh output. While work
@@ -759,10 +771,11 @@ These are limits of this revision.
 ### The batch command passes no language hint
 
 `ser analyze` gives the analyser no language hint, and it ignores a `language` key in a manifest row.
-With a model that declares a proven-language set, every row whose audio is scored is therefore
-`language_unproven`, as the [batch section](#stored-recordings-the-batch-command) shows. For such a
-model, analyse stored recordings through the Python API with the real hint, as the service example
-does.
+With a model that declares a proven-language set, every row whose valid scores arrive within the
+deadline is therefore `language_unproven`; rows that end earlier, for example as `silent` or
+`unreadable`, keep that status, as the [batch section](#stored-recordings-the-batch-command) shows.
+For such a model, analyse stored recordings through the Python API with the real hint, as the service
+example does.
 
 ### Start-up needs a writable cache location
 
@@ -783,9 +796,9 @@ with `timeout`, because inline mode cannot preempt a running stage.
 
 Use the default worker mode. If you must run in-process, analyse a warm-up clip right after
 `load`, check its status, and measure before you accept traffic. Save this as `inline.py`, then run
-`python inline.py model.ser a.wav` using a model you have already verified. The warm-up accepts any
-status that means scoring ran, because a model with a reading policy withholds the reading of a tone
-given without a language hint.
+`python inline.py model.ser a.wav` using a model you have already verified. Treat `ok`,
+`language_unproven` and `low_confidence` as successful scoring for warm-up. The proven-language set and
+confidence floor determine which status you get.
 
 <!-- example: inline.py -->
 ```python
