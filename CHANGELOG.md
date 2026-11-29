@@ -60,6 +60,10 @@ after its first published distribution.
 
 ### Changed
 
+- Safe model provenance records CREMA-D (`odbl-1.0`) as `share-alike` in new
+  training artifacts. Conversion accepts the same class. Each dataset keeps
+  its own class. Historical CREMA-D records marked `open` still load and
+  display as written. Older readers refuse files containing `share-alike`.
 - Fast training writes `ser_model.ser` with verified provenance. Fast prediction
   and the release quality gate score it with the canonical analysis backend.
   A model named by `SER_MODEL_FILE_NAME` is used or refused with its file name,

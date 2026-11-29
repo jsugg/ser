@@ -78,6 +78,10 @@ describes synthetic test weights only; do not use it for another model.
 }
 ```
 
+For CREMA-D, the corresponding entry in `datasets` is
+`{"name": "crema-d", "licence": "odbl-1.0", "licence_class": "share-alike", "source": "https://github.com/CheyneyComputerScience/CREMA-D"}`.
+[ODbL 1.0 licence text](https://opendatacommons.org/licenses/odbl/1-0/).
+
 <!-- example: convert -->
 ```bash
 ser models convert --trust-pickle --provenance provenance.json trusted.pkl model.ser
@@ -106,8 +110,8 @@ produces.
 `UtteranceAnalyzer.inspect_model(profile=..., model_path=...)` returns a typed analysis manifest without
 starting a worker; it is not the full CLI JSON. `manifest.provenance.datasets` is a tuple of
 `LicenceRecord(name, licence, licence_class, source)` values, where `licence_class` is one of `open`,
-`non-commercial`, `research-only` and `academic-only`. Check it against your allow-list before `load`, as
-`open_analyzer` does below.
+`non-commercial`, `research-only`, `academic-only` or `share-alike`. Check every dataset record
+against your allow-list before `load`, as `open_analyzer` does below.
 
 A `.ser` file contains no executable code, is at most 8 MiB, and states the extensions a reader must
 understand in a `required` list. A reader refuses a file that lists an extension it does not know

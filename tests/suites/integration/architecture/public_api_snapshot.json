@@ -1094,7 +1094,7 @@
           "contract": {
             "annotation": null,
             "kind": "type alias",
-            "value": "Literal['open', 'non-commercial', 'research-only', 'academic-only']"
+            "value": "Literal['open', 'non-commercial', 'research-only', 'academic-only', 'share-alike']"
           },
           "kind": "alias"
         },

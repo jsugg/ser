@@ -296,7 +296,7 @@ def test_fast_training_calls_the_analysis_window_extractor(
 # The licence class each dataset policy publishes as (ADR 0004 provenance).
 _POLICY_CLASSES: dict[str, LicenceClass] = {
     "open": "open",
-    "share_alike": "open",
+    "share_alike": "share-alike",
     "noncommercial": "non-commercial",
     "research_only": "research-only",
     "academic_only": "academic-only",
@@ -418,6 +418,7 @@ def test_persisted_manifest_records_the_enabled_features_and_canonical_audio(
             source_url="https://example.org/generated",
         )
     ]
+    fit.append(_licensed("crema-d"))
     path = tmp_path / "ser_model.ser"
     manifest = fast_training.persist_fast_model(
         model,
@@ -447,11 +448,17 @@ def test_persisted_manifest_records_the_enabled_features_and_canonical_audio(
     assert provenance["split_ledger_digest"] == "d" * 64
     assert provenance["datasets"] == [
         {
+            "name": "crema-d",
+            "licence": "odbl-1.0",
+            "licence_class": "share-alike",
+            "source": SUPPORTED_DATASETS["crema-d"].source_url,
+        },
+        {
             "name": "generated",
             "licence": "CC-BY-NC-4.0",
             "licence_class": "non-commercial",
             "source": "https://example.org/generated",
-        }
+        },
     ]
     with UtteranceAnalyzer.load(
         profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
