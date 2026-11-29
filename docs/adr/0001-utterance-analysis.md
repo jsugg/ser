@@ -227,6 +227,16 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   caller's own numba functions keep the caller's settings, except that one compiled by another
   thread while an inline `load` runs follows the analyser's policy. Code already compiled in the
   caller's process before `load` is the caller's.
+- **Open: code outside the analyser.** Training and feature extraction outside `load` and
+  `analyze` (for instance `ser._internal.features.feature_extractor`, which calls the fast
+  backend's window extraction) still use numba's own cache settings. With no `NUMBA_CACHE_DIR`,
+  numba keeps that cache in the `__pycache__` directory beside each cached function's source, inside
+  the installed librosa package, when it can write there, and otherwise in its user-wide directory
+  (`~/.cache/numba` on Linux). Whoever can write the installed packages can therefore write that
+  cache: in a virtual environment its owner and, with the usual umask 002, the owner's group, since
+  numba creates those directories 0775; in a system install, root, and each user's
+  `~/.cache/numba` is created the same way. Bringing that code under the trust decision is separate
+  work.
 - **No audio-derived data on disk.** librosa can cache function results, resampled audio
   included, in `LIBROSA_CACHE_DIR`. The worker removes that variable from its environment before
   librosa's cache module loads, so analysis in the worker never caches results. In-process, librosa
