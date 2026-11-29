@@ -28,6 +28,7 @@ from tests.suites.unit.analysis._stand_ins import (
     write_wav,
 )
 
+from ser._internal.analysis.batch import _CHUNK_ROWS
 from ser._internal.features.feature_extractor import extract_feature_from_signal
 from ser._internal.models.artifact_cli import run_models_command
 from ser.api import AnalysisConfig, UtteranceAnalyzer, utterance_record_json_schema
@@ -458,7 +459,9 @@ def test_batch_refuses_concurrent_writer(tmp_path: Path, batch_model: Path) -> N
 
 
 @contextmanager
-def _process_at_event(argv: list[str], target: bytes) -> Iterator[subprocess.Popen[bytes]]:
+def _process_at_event(
+    argv: list[str], target: bytes, *, limit_s: float = 90
+) -> Iterator[subprocess.Popen[bytes]]:
     with subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -467,7 +470,7 @@ def _process_at_event(argv: list[str], target: bytes) -> Iterator[subprocess.Pop
         start_new_session=True,
     ) as process:
         assert process.stderr is not None
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + limit_s
         pending = b""
         try:
             with selectors.DefaultSelector() as selector:
@@ -487,17 +490,26 @@ def _process_at_event(argv: list[str], target: bytes) -> Iterator[subprocess.Pop
                 process.wait(timeout=10)
 
 
-def _kill_after_event(argv: list[str], target: bytes) -> None:
-    with _process_at_event(argv, target) as process:
+def _kill_after_event(argv: list[str], target: bytes, *, limit_s: float = 90) -> None:
+    with _process_at_event(argv, target, limit_s=limit_s) as process:
         process.kill()
         stdout, _ = process.communicate(timeout=10)
         assert process.returncode == -signal.SIGKILL
         assert stdout == b""
 
 
+# A failure bound for one start-to-kill step of the resume test; at rest a step takes
+# well under a minute.
+_STEP_LIMIT_S = 300
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
-def test_batch_sigkill_resume_on_1000_recordings(tmp_path: Path, batch_model: Path) -> None:
-    total = 1000
+def test_batch_sigkill_resume_keeps_every_row_once(tmp_path: Path, batch_model: Path) -> None:
+    # Each kill lands at a random offset inside a chunk-wide window, two chunks after the
+    # previous window, so every resume skips published rows and redoes a partial chunk.
+    # More recordings would only lengthen each step.
+    windows = [(40 + 3 * _CHUNK_ROWS * k, 40 + (3 * k + 1) * _CHUNK_ROWS) for k in range(3)]
+    total = windows[-1][1] + 2 * _CHUNK_ROWS
     audio = tmp_path / "audio"
     ids = [f"{i:04d}.wav" for i in range(total)]
     for i, name in enumerate(ids):
@@ -517,11 +529,15 @@ def test_batch_sigkill_resume_on_1000_recordings(tmp_path: Path, batch_model: Pa
         "--progress",
         "--summary",
     )
-    rng = random.Random(913)
+    # The kill points differ per run; SER_TEST_RESUME_SEED replays the seed a failure printed.
+    seed = int(os.environ.get("SER_TEST_RESUME_SEED", random.SystemRandom().randrange(2**32)))
+    print(f"resume seed {seed}")
+    rng = random.Random(seed)
     saved = b""
-    for start in (100, 350, 600):
-        cut = rng.randrange(start, start + 75)
-        _kill_after_event(argv, f"Analyzed {cut}/{total}".encode("ascii"))
+    rows: list[dict[str, Any]] = []
+    for start, stop in windows:
+        cut = rng.randrange(start, stop)
+        _kill_after_event(argv, f"Analyzed {cut}/{total}".encode("ascii"), limit_s=_STEP_LIMIT_S)
         snapshot = out.read_bytes()
         assert len(snapshot) > len(saved)
         assert snapshot.startswith(saved)
@@ -529,8 +545,12 @@ def test_batch_sigkill_resume_on_1000_recordings(tmp_path: Path, batch_model: Pa
         rows = _rows(out)
         assert len(rows) < total
         assert [row["id"] for row in rows] == ids[: len(rows)]
+        # The command prints its progress after publishing the chunk that progress completes,
+        # so a resume may redo at most the rows of one unpublished chunk.
+        assert len(rows) % _CHUNK_ROWS == 0
+        assert len(rows) >= cut // _CHUNK_ROWS * _CHUNK_ROWS
 
-    final = subprocess.run(argv, capture_output=True, text=True, timeout=90, check=False)
+    final = subprocess.run(argv, capture_output=True, text=True, timeout=_STEP_LIMIT_S, check=False)
     assert final.returncode == 0, final.stderr
     assert final.stdout == ""
     assert out.read_bytes().startswith(saved)

@@ -98,7 +98,7 @@ def test_show_prints_the_verified_licence_record(tmp_path: Path) -> None:
 
 
 def test_converted_feature_subset_scores_in_worker(tmp_path: Path) -> None:
-    from ser.api import UtteranceAnalyzer
+    from ser.api import AnalysisConfig, UtteranceAnalyzer
 
     legacy, safe = tmp_path / "legacy.pkl", tmp_path / "model.ser"
     x = np.random.default_rng(20).normal(size=(24, 12))
@@ -136,7 +136,9 @@ def test_converted_feature_subset_scores_in_worker(tmp_path: Path) -> None:
         features["frame_stride_seconds"],
         features["pooling_strategy"],
     ) == (3, 1, "mean")
-    with UtteranceAnalyzer.load(profile="fast", model_path=safe) as analyzer:
+    # Neither time nor priority is under test (see UNHURRIED in the analysis tests).
+    unhurried = AnalysisConfig(timeout_floor_s=30.0, worker_nice=0)
+    with UtteranceAnalyzer.load(profile="fast", model_path=safe, config=unhurried) as analyzer:
         assert (
             analyzer.analyze(
                 np.random.default_rng(1).uniform(-0.5, 0.5, 16000).astype(np.float32),
