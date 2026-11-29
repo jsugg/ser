@@ -153,7 +153,20 @@ def models(tmp_path_factory: pytest.TempPathFactory) -> Models:
 
 
 @pytest.fixture(scope="package")
-def served(models: Models, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
+def prepared_compile_cache(models: Models) -> None:
+    """Fills the session's private compile cache with one worker load, as a deployment
+    prepares it (ADR 0001, D3), so that U7 times a start and not the compile."""
+    config = AnalysisConfig(worker_start_timeout_s=600.0)
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=models.default_features.path, config=config
+    ):
+        pass
+
+
+@pytest.fixture(scope="package")
+def served(
+    models: Models, tmp_path_factory: pytest.TempPathFactory, prepared_compile_cache: None
+) -> Iterator[Served]:
     base = tmp_path_factory.mktemp("served")
     cache_home = base / "cache"
     cache_home.mkdir()

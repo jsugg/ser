@@ -152,7 +152,10 @@ worker's setup, is a different error.
   same load reads that much through descriptors of the model file and maps it never.
 - U7: the ratio is measured on every whole second from 2 to 30 s and on odd and non-integral
   lengths between them (2.25 s to 29.9 s, 14.96 s and 15.04 s around 15 s), after the loads of
-  the other started analysers have settled.
+  the other started analysers have settled. Each test session has its own private, initially
+  empty compile cache (`tests/fixtures/settings.py`); before the shared analyser starts, one worker
+  load of the every-feature model fills it, as a deployment prepares its cache (ADR 0001, D3), so
+  the first call is timed on a prepared cache, not on the compile.
 - U8: besides each worker's peak, a fresh process measures its whole tree from before the public
   `load`: its own peak above its memory before `load` and every worker's lifetime peak.
 - U9 and T8-3: each deadline overrun has its own analyser, because a timeout evicts the worker and
