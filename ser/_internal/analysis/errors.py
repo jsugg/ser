@@ -34,6 +34,10 @@ class AnalysisModelLoadError(AnalysisError):
     """
 
 
+class AnalysisFeatureVersionError(AnalysisModelLoadError):
+    """The model declares a feature version this reader cannot compute."""
+
+
 class AnalysisModelNotConformingError(AnalysisModelLoadError):
     """The model is a baseline and the caller did not pass ``allow_legacy_baseline``.
 

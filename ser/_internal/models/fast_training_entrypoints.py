@@ -13,6 +13,7 @@ from ser._internal.models.fast_training import (
     validate_fast_feature_contract,
 )
 from ser._internal.runtime.environment_plan import ProcessEnvDelta
+from ser._internal.utils.feature_version import feature_version_from_revision
 from ser.config import AppConfig
 
 
@@ -30,7 +31,9 @@ def load_fast_model_for_evaluation(settings: AppConfig) -> LoadedModel:
     loaded = load_model(
         settings=settings, expected_profile="fast", expected_backend_id="handcrafted"
     )
-    validate_fast_feature_contract(loaded.artifact_metadata, settings.feature_flags)
+    metadata = loaded.artifact_metadata or {}
+    version = feature_version_from_revision(metadata.get("model_revision"))
+    validate_fast_feature_contract(metadata, settings.feature_flags, feature_version=version)
     return loaded
 
 

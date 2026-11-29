@@ -785,6 +785,9 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
         controls = report["data_controls"]
         assert isinstance(controls, dict)
         assert artifact["model_revision"] == fast_feature_contract(settings.feature_flags)
+        assert controls["feature_contract"] == artifact["model_revision"]
+        assert controls["feature_version"] == 2
+        assert str(artifact["model_revision"]).startswith("handcrafted-v2-")
         assert artifact["split_ledger_digest"] == controls["split_digest"] == digest
         assert report["dataset_corpus_samples"] == len(utterances)
         assert report["dataset_effective_samples"] == len(utterances)

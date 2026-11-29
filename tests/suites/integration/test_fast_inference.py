@@ -106,7 +106,7 @@ def test_fast_inference_checks_model_feature_contract(
     metadata = _fast_metadata()
     if canonical:
         metadata["model_revision"] = fast_feature_contract(
-            replace(settings.feature_flags, mel=False)
+            replace(settings.feature_flags, mel=False), feature_version=1
         )
     _patch_fast_prerequisites(monkeypatch, metadata=metadata)
     expected = InferenceResult(schema_version=OUTPUT_SCHEMA_VERSION, segments=[], frames=[])
@@ -137,7 +137,9 @@ def test_isolated_worker_checks_contract_during_setup(
     settings = config.reload_settings()
     metadata = _fast_metadata()
     if canonical:
-        metadata["model_revision"] = fast_feature_contract(settings.feature_flags)
+        metadata["model_revision"] = fast_feature_contract(
+            settings.feature_flags, feature_version=1
+        )
     _patch_fast_prerequisites(monkeypatch, metadata=metadata)
     payload = fast_boundary.FastProcessPayload(
         InferenceRequest(file_path="sample.wav", language="en", save_transcript=False), settings
@@ -168,7 +170,7 @@ def test_isolated_model_refusal_reaches_cli(monkeypatch: pytest.MonkeyPatch) -> 
     assert disposition.message == _CONTRACT_REFUSAL
 
 
-@pytest.mark.parametrize("revision", ["handcrafted-v2-16000hz-mfcc", "", 123])
+@pytest.mark.parametrize("revision", ["handcrafted-v3-16000hz-mfcc", "", 123])
 @pytest.mark.parametrize("path", ["inference", "worker", "gate"])
 def test_legacy_paths_refuse_unsupported_artifact_revision(
     tmp_path: Path, revision: object, path: str
@@ -197,7 +199,10 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
                 training_report_file_name=settings.models.training_report_file_name,
                 settings=settings,
             )
-    assert str(refused.value) == _CONTRACT_REFUSAL
+    if revision == "handcrafted-v3-16000hz-mfcc":
+        assert "feature version 3" in str(refused.value)
+    else:
+        assert str(refused.value) == _CONTRACT_REFUSAL
 
 
 def test_fast_timeout_retries_up_to_configured_budget(

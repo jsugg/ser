@@ -11,6 +11,10 @@ import ser._internal.models.profile_runtime as _profile_runtime
 import ser._internal.models.training_entrypoints as _training_entrypoints
 import ser._internal.models.training_support as _training_support
 from ser._internal.features import extract_feature_frames
+from ser._internal.features.feature_extractor import (
+    canonical_fast_feature_frames,
+    fast_feature_flags_for_revision,
+)
 from ser._internal.models.artifact_envelope import LoadedModel
 from ser._internal.models.artifact_loading import (
     load_model_with_resolution,
@@ -23,6 +27,10 @@ from ser._internal.models.model_loading import ResolveModelFn
 from ser._internal.models.model_loading import load_model as _load_model_entrypoint
 from ser._internal.runtime.environment_plan import build_runtime_environment_plan
 from ser._internal.runtime.process_env import temporary_process_env
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    feature_version_from_revision,
+)
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, reload_settings
 from ser.domain import EmotionSegment
@@ -148,6 +156,14 @@ def predict_emotions_detailed(
     active_loaded_model = (
         loaded_model if loaded_model is not None else load_model(settings=active_settings)
     )
+    revision = (active_loaded_model.artifact_metadata or {}).get("model_revision")
+    version = feature_version_from_revision(revision)
+    extract_frames = partial(extract_feature_frames, settings=active_settings)
+    if version != LEGACY_FEATURE_VERSION:
+        flags = fast_feature_flags_for_revision(revision, feature_version=version)
+        extract_frames = partial(
+            canonical_fast_feature_frames, feature_flags=flags, feature_version=version
+        )
     runtime_environment = build_runtime_environment_plan(active_settings)
     with temporary_process_env(runtime_environment.torch_runtime):
         return _fast_predict_emotions_detailed_with_model(
@@ -155,10 +171,7 @@ def predict_emotions_detailed(
             model=active_loaded_model.model,
             expected_feature_size=active_loaded_model.expected_feature_size,
             output_schema_version=OUTPUT_SCHEMA_VERSION,
-            extract_feature_frames_fn=partial(
-                extract_feature_frames,
-                settings=active_settings,
-            ),
+            extract_feature_frames_fn=extract_frames,
             logger=logger,
         )
 

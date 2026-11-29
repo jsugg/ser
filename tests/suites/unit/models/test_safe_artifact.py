@@ -565,3 +565,67 @@ def test_read_is_bounded_when_size_is_underreported(
         with pytest.raises(AnalysisModelLoadError, match="size"):
             read_model_file(path)
         assert reader.tell() == artifact_safe.MAX_FILE_SIZE + 1
+
+
+def test_unknown_feature_version_is_named(safe_bytes: bytes, tmp_path: Path) -> None:
+    size = int.from_bytes(safe_bytes[14:18], "big")
+    manifest = json.loads(safe_bytes[18 : 18 + size])
+    manifest["features"]["version"] = 3
+    header = json.dumps(manifest).encode()
+    body = safe_bytes[:14] + len(header).to_bytes(4, "big") + header + safe_bytes[18 + size : -32]
+    changed = body + hashlib.sha256(body).digest()
+    with pytest.raises(AnalysisModelLoadError, match="feature version 3"):
+        open_model(
+            changed,
+            profile="fast",
+            expected_sha256=None,
+            allow_legacy_baseline=False,
+        )
+
+    path = tmp_path / "future.ser"
+    path.write_bytes(changed)
+    manifest_path = tmp_path / "input.jsonl"
+    manifest_path.write_text('{"id":"generated","path":"audio/generated.wav"}\n')
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ser",
+            "analyze",
+            "--model",
+            str(path),
+            "--manifest",
+            str(manifest_path),
+            "--out",
+            str(tmp_path / "output.jsonl"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert "feature version 3" in result.stderr
+
+
+def test_conversion_preserves_trained_feature_version(tmp_path: Path) -> None:
+    from ser._internal.models.artifact_cli import run_models_command
+
+    path = tmp_path / "trained.pkl"
+    path.write_bytes(
+        pickle.dumps(
+            build_model_artifact(
+                model=_fit(7),
+                feature_vector_size=7,
+                labels=["calm", "happy", "sad"],
+                training_samples=48,
+                model_revision="handcrafted-v2-16000hz-contrast",
+            )
+        )
+    )
+    converted = tmp_path / "trained.ser"
+    assert run_models_command(["convert", "--trust-pickle", str(path), str(converted)]) == 0
+    verified = artifact_safe.verify_artifact(converted.read_bytes())
+    features = verified.manifest["features"]
+    assert isinstance(features, dict)
+    assert features["version"] == 2

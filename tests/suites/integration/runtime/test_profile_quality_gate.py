@@ -324,7 +324,9 @@ def test_build_fast_predictor_checks_contract_and_loads_once(
     """Fast gate predictor should preload model once and reuse it for all clips."""
     settings = reload_settings()
     metadata = (
-        {"model_revision": fast_feature_contract(settings.feature_flags)} if canonical else {}
+        {"model_revision": fast_feature_contract(settings.feature_flags, feature_version=1)}
+        if canonical
+        else {}
     )
     loaded_model = SimpleNamespace(artifact_metadata=metadata)
     loaded_calls: list[object] = []

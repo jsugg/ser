@@ -16,9 +16,11 @@ from ser._internal.analysis.backend import (
     coverage_weighted_mean,
     frame_layout,
 )
+from ser._internal.features.feature_extractor import fast_feature_flags_for_revision
 from ser._internal.models.artifact_safe import SafeClassifier, load_classifier_payload
 from ser._internal.repr.handcrafted import HandcraftedBackend
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalAudio
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.config import FeatureFlags
 from ser.runtime.contracts import LanguageHint
 
@@ -112,7 +114,7 @@ def load_fast(request: BackendLoadRequest) -> FastBackend:
         flags = FeatureFlags(
             **{field.name: field.name in enabled for field in fields(FeatureFlags)}
         )
-        extractor = HandcraftedBackend(feature_flags=flags)
+        extractor = HandcraftedBackend(feature_flags=flags, feature_version=request.feature_version)
         labels = request.manifest.identity.labels
         classifier = load_classifier_payload(
             request.payload, labels=labels, dimension=extractor.feature_dim
@@ -125,11 +127,16 @@ def load_fast(request: BackendLoadRequest) -> FastBackend:
 
     loaded, _ = load_legacy(request.payload)
     metadata = loaded.artifact_metadata
-    extractor = HandcraftedBackend(feature_flags=request.feature_flags)
+    if metadata is None or metadata["backend_id"] != DEFAULT_BACKEND_ID:
+        raise ValueError("The model is incompatible with fast analysis features.")
+    flags = request.feature_flags
+    if request.feature_version != LEGACY_FEATURE_VERSION:
+        flags = fast_feature_flags_for_revision(
+            metadata.get("model_revision"), feature_version=request.feature_version
+        )
+    extractor = HandcraftedBackend(feature_flags=flags, feature_version=request.feature_version)
     if (
-        metadata is None
-        or metadata["backend_id"] != DEFAULT_BACKEND_ID
-        or extractor.feature_dim != loaded.expected_feature_size
+        extractor.feature_dim != loaded.expected_feature_size
         or getattr(loaded.model, "n_features_in_", None) != extractor.feature_dim
     ):
         raise ValueError("The model is incompatible with fast analysis features.")

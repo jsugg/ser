@@ -11,6 +11,7 @@ import librosa
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
 from ser._internal.utils.logger import get_logger
 from ser.config import FeatureFlags
 
@@ -18,6 +19,9 @@ logger: logging.Logger = get_logger(__name__)
 
 type FeatureVector = NDArray[np.float64]
 type _WarningFilterDefinition = tuple[str, type[Warning], str]
+
+# Shorter signals give harmonic median filtering at most two STFT frames.
+_MIN_TONNETZ_SAMPLES = 1024
 
 _SHORT_SIGNAL_WARNING_MESSAGE_REGEX = r"n_fft=\d+ is too large for input signal of length=.*"
 _EMPTY_TUNING_WARNING_MESSAGE_REGEX = r"Trying to estimate tuning from empty frequency set\."
@@ -69,6 +73,7 @@ def extract_feature_from_signal(
     sample_rate: int,
     *,
     feature_flags: FeatureFlags | None = None,
+    feature_version: int = LEGACY_FEATURE_VERSION,
 ) -> FeatureVector:
     """Extracts configured features from an in-memory mono signal.
 
@@ -89,7 +94,11 @@ def extract_feature_from_signal(
     if audio.size == 0:
         raise ValueError("Audio contains no samples.")
 
+    version = require_feature_version(feature_version)
+    legacy = version == LEGACY_FEATURE_VERSION
     active_feature_flags = feature_flags if feature_flags is not None else FeatureFlags()
+    if not legacy and active_feature_flags.tonnetz and audio.size < _MIN_TONNETZ_SAMPLES:
+        raise ValueError(f"Audio is too short for tonnetz. Need {_MIN_TONNETZ_SAMPLES} samples.")
     prepared_audio: NDArray[np.float32] = _pad_audio_for_fft(np.asarray(audio, dtype=np.float32))
     if not bool(np.all(np.isfinite(prepared_audio))):
         raise ValueError("Audio buffer is not finite everywhere.")
@@ -98,10 +107,9 @@ def extract_feature_from_signal(
     try:
         with _scoped_feature_extraction_warning_filters():
             stft_magnitude: NDArray[np.float32] = np.abs(librosa.stft(prepared_audio, n_fft=n_fft))
-            stft_power_db: NDArray[np.float32] = librosa.power_to_db(
-                np.square(stft_magnitude),
-                ref=np.max,
-            )
+            contrast_input = stft_magnitude
+            if legacy:
+                contrast_input = librosa.power_to_db(np.square(stft_magnitude), ref=np.max)
 
             if active_feature_flags.mfcc:
                 mfccs: NDArray[np.float64] = np.mean(
@@ -127,7 +135,7 @@ def extract_feature_from_signal(
             if active_feature_flags.contrast:
                 spectral_contrast: NDArray[np.float64] = np.mean(
                     librosa.feature.spectral_contrast(
-                        S=stft_power_db,
+                        S=contrast_input,
                         sr=sample_rate,
                         n_fft=n_fft,
                     ),
@@ -137,8 +145,10 @@ def extract_feature_from_signal(
 
             if active_feature_flags.tonnetz:
                 harmonic: NDArray[np.float32] = librosa.effects.harmonic(prepared_audio)
+                # The CQT rescales audio and filters by float64 scalars.
+                tonnetz_audio = harmonic if legacy else harmonic.astype(np.float64)
                 tonnetz: NDArray[np.float64] = np.mean(
-                    librosa.feature.tonnetz(y=harmonic, sr=sample_rate),
+                    librosa.feature.tonnetz(y=tonnetz_audio, sr=sample_rate),
                     axis=1,
                 )
                 feature_parts.append(np.asarray(tonnetz, dtype=np.float64))
@@ -148,4 +158,7 @@ def extract_feature_from_signal(
 
     if not feature_parts:
         return np.empty(0, dtype=np.float64)
-    return np.concatenate(feature_parts).astype(np.float64, copy=False)
+    vector = np.concatenate(feature_parts).astype(np.float64, copy=False)
+    if not legacy and not bool(np.all(np.isfinite(vector))):
+        raise ValueError("Handcrafted features are not finite everywhere.")
+    return vector

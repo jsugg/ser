@@ -29,6 +29,7 @@ from ser._internal.models.training_orchestration import (
     validate_operation_plan,
 )
 from ser._internal.models.training_readiness import TrainingMode
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
 from ser.config import AppConfig, FeatureFlags
 
 type EmotionClassifier = MLPClassifier | Pipeline
@@ -36,9 +37,12 @@ type DatasetSplit = tuple[np.ndarray, np.ndarray, list[str], list[str]]
 
 
 def validate_fast_feature_contract(
-    metadata: Mapping[str, object] | None, flags: FeatureFlags
+    metadata: Mapping[str, object] | None,
+    flags: FeatureFlags,
+    *,
+    feature_version: int = CURRENT_FEATURE_VERSION,
 ) -> None:
-    expected = fast_feature_contract(flags)
+    expected = fast_feature_contract(flags, feature_version=feature_version)
     if metadata is None or metadata.get("model_revision") != expected:
         raise ValueError(
             f"Incompatible fast feature contract: expected {expected!r}; retrain or prepare again."
@@ -272,6 +276,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         provenance=report_provenance,
         data_controls={
             "feature_contract": revision,
+            "feature_version": CURRENT_FEATURE_VERSION,
             "split_digest": split_digest,
             "speaker_overlap_count": 0,
             "clip_counts": {name: len(clips) for name, clips in partitions.items()},

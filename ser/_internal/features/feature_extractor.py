@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,8 +18,9 @@ from threadpoolctl import threadpool_info
 import ser
 from ser._internal.repr import HandcraftedBackend
 from ser._internal.repr.backend import EncodedSequence
-from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, read_audio_file
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalAudio, read_audio_file
 from ser._internal.utils.dsp import extract_feature_from_signal as _extract_feature_from_signal
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, require_feature_version
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, AudioReadConfig, FeatureFlags, reload_settings
 
@@ -28,21 +29,34 @@ if TYPE_CHECKING:
 
 type FeatureVector = NDArray[np.float64]
 logger = get_logger(__name__)
-CANONICAL_FAST_FEATURE_CONTRACT_PREFIX = f"handcrafted-v1-{CANONICAL_SAMPLE_RATE}hz-"
 
 
-def fast_feature_contract(feature_flags: FeatureFlags) -> str:
+def fast_feature_contract(
+    feature_flags: FeatureFlags, *, feature_version: int = CURRENT_FEATURE_VERSION
+) -> str:
     """Revision persisted on fast models and in content-addressed feature keys."""
     names = "+".join(name for name, enabled in asdict(feature_flags).items() if enabled)
-    return CANONICAL_FAST_FEATURE_CONTRACT_PREFIX + names
+    version = require_feature_version(feature_version)
+    return f"handcrafted-v{version}-{CANONICAL_SAMPLE_RATE}hz-{names}"
+
+
+def fast_feature_flags_for_revision(revision: object, *, feature_version: int) -> FeatureFlags:
+    names = revision.rsplit("-", 1)[-1].split("+") if isinstance(revision, str) else []
+    flags = FeatureFlags(**{field.name: field.name in names for field in fields(FeatureFlags)})
+    if revision != fast_feature_contract(flags, feature_version=feature_version):
+        raise ValueError("The model has an invalid fast feature contract.")
+    return flags
 
 
 def fast_training_vectors(
-    sample: Utterance, *, feature_flags: FeatureFlags, cache_dir: Path | None = None
+    sample: Utterance,
+    *,
+    feature_flags: FeatureFlags,
+    cache_dir: Path | None = None,
+    feature_version: int = CURRENT_FEATURE_VERSION,
 ) -> NDArray[np.float64]:
     """Return one exact inference vector per analysis window, without peak normalization."""
     from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
-    from ser._internal.analysis.backend import frame_layout
     from ser._internal.models.artifact_envelope import (
         DEFAULT_FRAME_SIZE_SECONDS,
         DEFAULT_FRAME_STRIDE_SECONDS,
@@ -52,7 +66,7 @@ def fast_training_vectors(
         training_operation_active,
     )
 
-    backend = HandcraftedBackend(feature_flags=feature_flags)
+    backend = HandcraftedBackend(feature_flags=feature_flags, feature_version=feature_version)
     cached = None
     recomputed = False
     if cache_dir is not None:
@@ -64,7 +78,7 @@ def fast_training_vectors(
             ser_version = ser.__version__
         key = json.dumps(
             [
-                fast_feature_contract(feature_flags),
+                fast_feature_contract(feature_flags, feature_version=feature_version),
                 sorted(
                     (
                         pool["prefix"],
@@ -113,23 +127,7 @@ def fast_training_vectors(
         None if sample.duration_seconds is None else first + round(sample.duration_seconds * rate)
     )
     audio = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
-    rows = np.stack(
-        [
-            backend.extract_vector(
-                audio.samples[
-                    round(start * audio.sample_rate) : (
-                        None if end == audio.duration_seconds else round(end * audio.sample_rate)
-                    )
-                ],
-                audio.sample_rate,
-            )
-            for start, end in frame_layout(
-                audio.duration_seconds,
-                frame_size_s=DEFAULT_FRAME_SIZE_SECONDS,
-                stride_s=DEFAULT_FRAME_STRIDE_SECONDS,
-            )
-        ]
-    )
+    rows = np.stack([frame.features for frame in _canonical_fast_frames(audio, backend)])
     if cached is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as handle:
@@ -157,6 +155,48 @@ class FeatureFrame:
     start_seconds: float
     end_seconds: float
     features: FeatureVector
+
+
+def canonical_fast_feature_frames(
+    file: str, *, feature_flags: FeatureFlags, feature_version: int
+) -> list[FeatureFrame]:
+    from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
+
+    decoded = decode_file(Path(file), max_duration_s=float("inf"))
+    if not isinstance(decoded, DecodedAudio):
+        raise ValueError("Cannot decode fast inference audio.")
+    backend = HandcraftedBackend(feature_flags=feature_flags, feature_version=feature_version)
+    return _canonical_fast_frames(canonicalize(decoded), backend)
+
+
+def _canonical_fast_frames(
+    audio: CanonicalAudio, backend: HandcraftedBackend
+) -> list[FeatureFrame]:
+    from ser._internal.analysis.backend import frame_layout
+    from ser._internal.models.artifact_envelope import (
+        DEFAULT_FRAME_SIZE_SECONDS,
+        DEFAULT_FRAME_STRIDE_SECONDS,
+    )
+
+    return [
+        FeatureFrame(
+            start,
+            end,
+            backend.extract_vector(
+                audio.samples[
+                    round(start * audio.sample_rate) : (
+                        None if end == audio.duration_seconds else round(end * audio.sample_rate)
+                    )
+                ],
+                audio.sample_rate,
+            ),
+        )
+        for start, end in frame_layout(
+            audio.duration_seconds,
+            frame_size_s=DEFAULT_FRAME_SIZE_SECONDS,
+            stride_s=DEFAULT_FRAME_STRIDE_SECONDS,
+        )
+    ]
 
 
 def _extract_feature_from_signal_for_flags(

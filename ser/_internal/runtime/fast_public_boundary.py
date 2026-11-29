@@ -51,6 +51,11 @@ from ser._internal.runtime.worker_lifecycle import run_with_timeout as _run_with
 from ser._internal.runtime.worker_lifecycle import (
     terminate_worker_process as _terminate_worker_process_impl,
 )
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    UnsupportedFeatureVersionError,
+    feature_version_from_revision,
+)
 from ser.config import AppConfig
 from ser.runtime.contracts import InferenceRequest
 from ser.runtime.schema import InferenceResult
@@ -111,9 +116,15 @@ def ensure_legacy_fast_scoring(
     loaded_model: LoadedModel,
     error_factory: Callable[[str], Exception] = FastModelLoadError,
 ) -> None:
-    """Native-rate fast models have no recorded feature contract."""
-    metadata = loaded_model.artifact_metadata or {}
-    if metadata.get("model_revision") is not None:
+    """Checks that this path understands the recorded audio and feature contract."""
+    revision = (loaded_model.artifact_metadata or {}).get("model_revision")
+    if revision is None:
+        return
+    try:
+        version = feature_version_from_revision(revision)
+    except UnsupportedFeatureVersionError as err:
+        raise error_factory(str(err)) from err
+    if version == LEGACY_FEATURE_VERSION:
         raise error_factory(_CONTRACT_REFUSAL)
 
 

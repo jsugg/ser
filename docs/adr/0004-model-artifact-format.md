@@ -66,7 +66,10 @@ with `sample_rate_hz`, `channels` and `canonical_conversion`). It may also inclu
 the two policy keys above; the converter adds their `required` entries. Conversion
 without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
-the ADR 0001 three-second frames and one-second stride.
+the ADR 0001 three-second frames and one-second stride. The manifest's
+`features.version` selects the computation described in ADR 0007. The reader
+accepts feature versions 1 and 2 and rejects unknown feature versions. The
+file format version is independent of the feature version.
 
 ## Alternatives
 

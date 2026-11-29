@@ -34,7 +34,9 @@ def test_training_rows_equal_analysis_windows(tmp_path: Path) -> None:
     decoded = decode_file(path, max_duration_s=10)
     assert isinstance(decoded, DecodedAudio)
     backend = FastBackend(
-        MLPClassifier(), (), HandcraftedBackend(feature_flags=settings.feature_flags)
+        MLPClassifier(),
+        (),
+        HandcraftedBackend(feature_flags=settings.feature_flags, feature_version=2),
     )
     expected = backend.extract(canonicalize(decoded), deadline_monotonic_s=float("inf"))
     checked = load_checked_fast_data(
@@ -213,7 +215,9 @@ def test_fast_cache_misses_when_contract_or_version_changes(
     if changed_input == "contract":
         old_contract = feature_extractor.fast_feature_contract(flags)
         monkeypatch.setattr(
-            feature_extractor, "fast_feature_contract", lambda _flags: old_contract + "-revised"
+            feature_extractor,
+            "fast_feature_contract",
+            lambda _flags, **_kwargs: old_contract + "-revised",
         )
     else:
         installed_version = metadata.version
@@ -249,3 +253,44 @@ def test_fast_cache_separates_blas_thread_counts(tmp_path: Path) -> None:
             )
             np.testing.assert_array_equal(cached, fresh)
     assert len(list(cache.glob("*.npy"))) == 2
+
+
+def test_current_training_contract_uses_version_two() -> None:
+    settings = AppConfig(emotions={})
+    assert feature_extractor.fast_feature_contract(settings.feature_flags).startswith(
+        "handcrafted-v2-"
+    )
+
+
+def test_fast_cache_separates_feature_versions(tmp_path: Path) -> None:
+    path = tmp_path / "tone.wav"
+    sf.write(path, np.sin(np.arange(16_000) * 0.1), 16_000)
+    sample = Utterance(1, "clip", "fixture", path, "calm", speaker_id="actor")
+    flags = replace(AppConfig(emotions={}).feature_flags, tonnetz=False)
+    cache = tmp_path / "features"
+    one = feature_extractor.fast_training_vectors(
+        sample, feature_flags=flags, feature_version=1, cache_dir=cache
+    )
+    two = feature_extractor.fast_training_vectors(
+        sample, feature_flags=flags, feature_version=2, cache_dir=cache
+    )
+    assert one.shape == two.shape
+    assert not np.array_equal(one, two)
+    assert len(list(cache.glob("*.npy"))) == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_evaluation_load_accepts_both_canonical_feature_versions(
+    tmp_path: Path, version: int
+) -> None:
+    settings = AppConfig(emotions={})
+    settings = replace(settings, models=replace(settings.models, folder=tmp_path))
+    artifact = build_model_artifact(
+        model=MLPClassifier(),
+        feature_vector_size=193,
+        labels=["happy", "sad"],
+        training_samples=2,
+        model_revision=f"handcrafted-v{version}-16000hz-mfcc+chroma+mel+contrast+tonnetz",
+    )
+    persist_pickle_artifact(settings.models.model_file, artifact)
+    assert fast_training_entrypoints.load_fast_model_for_evaluation(settings).artifact_metadata

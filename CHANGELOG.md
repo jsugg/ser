@@ -100,6 +100,10 @@ after its first published distribution.
 
 ### Fixed
 
+- New fast models use handcrafted feature version 2, with magnitude-based
+  spectral contrast and NumPy-independent extraction. Existing models retain
+  version 1. Inspect a safe model with `ser models show` to see its version.
+
 - `UtteranceAnalyzer` no longer returns `model_error` for a fully confident
   model whose pooled score rounds just past 1: scores within 1e-9 of `[0, 1]`
   are clamped into it, and values further out are still rejected.

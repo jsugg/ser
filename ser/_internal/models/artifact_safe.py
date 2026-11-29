@@ -14,6 +14,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
 from ser.runtime.contracts import LanguageHint, LicenceClass, LicenceRecord, TrainingAudioForm
 
 MAGIC = b"SER-MODEL\0"
@@ -254,6 +255,7 @@ class VerifiedArtifact:
     training_audio: TrainingAudioForm | None
     datasets: tuple[LicenceRecord, ...]
     enabled_features: tuple[str, ...] | None
+    feature_version: int
     reading_policy: ReadingPolicy
     _weights: _Weights
 
@@ -379,12 +381,9 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     if manifest.get("profile") != "fast":
         raise _invalid("profile")
     features = _obj(manifest.get("features"), "feature contract")
-    if (
-        features.get("set") != "handcrafted"
-        or type(features.get("version")) is not int
-        or features["version"] != 1
-    ):
-        raise _invalid("feature set or version")
+    if features.get("set") != "handcrafted":
+        raise _invalid("feature set")
+    feature_version = require_feature_version(features.get("version"))
     dimension = _positive(features.get("dimension"), "feature dimension")
     flags = features.get("enabled")
     if flags is not None:
@@ -430,6 +429,7 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         training_audio,
         datasets,
         tuple(cast(list[str], flags)) if flags is not None else None,
+        feature_version,
         reading_policy,
         weights,
     )
@@ -450,6 +450,7 @@ def encode_model(
     model_id: str,
     training_audio: TrainingAudioForm | None = None,
     enabled_features: tuple[str, ...] | None = None,
+    feature_version: int = LEGACY_FEATURE_VERSION,
     frame_size_seconds: float = 3.0,
     frame_stride_seconds: float = 1.0,
     pooling_strategy: str = "mean",
@@ -517,7 +518,7 @@ def encode_model(
             "labels": labels,
             "features": {
                 "set": "handcrafted",
-                "version": 1,
+                "version": feature_version,
                 "dimension": int(model.coefs_[0].shape[0]),
                 "enabled": enabled_features,
                 "frame_size_seconds": frame_size_seconds,

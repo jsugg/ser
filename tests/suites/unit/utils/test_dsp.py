@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 import ser._internal.utils.dsp as dsp
 from ser.config import FeatureFlags
@@ -150,3 +153,38 @@ def test_extract_feature_from_signal_preserves_unexpected_warnings(
 
     assert feature_vector.shape == (12,)
     assert [str(item.message) for item in captured] == ["unexpected feature warning"]
+
+
+def _versioned_test_signal(seed: int) -> NDArray[np.float32]:
+    time = np.arange(8000, dtype=np.float64) / 16000
+    noise = np.random.default_rng(seed).normal(0, 0.01, time.size)
+    return np.asarray(0.3 * np.sin(2 * np.pi * (180 + seed * 30) * time) + noise, dtype=np.float32)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_versioned_feature_vectors(seed: int) -> None:
+
+    reference = Path(__file__).with_name("handcrafted_vectors.json")
+
+    audio = _versioned_test_signal(seed)
+    for version in (1, 2):
+        if version == 1 and np.__version__ != "1.26.4":
+            continue
+        actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=version)
+        expected = json.loads(reference.read_text(encoding="utf-8"))
+        np.testing.assert_allclose(actual, expected[str(version)][seed], atol=1e-9, rtol=0)
+
+
+def test_v2_contrast_uses_magnitude() -> None:
+    audio = _versioned_test_signal(0)
+    magnitude = np.abs(dsp.librosa.stft(audio, n_fft=2048))
+    expected = dsp.librosa.feature.spectral_contrast(S=magnitude, sr=16000, n_fft=2048)
+    actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
+    np.testing.assert_allclose(actual[180:187], expected.mean(axis=1), atol=1e-9, rtol=0)
+
+
+def test_v2_refuses_short_tonnetz_inputs() -> None:
+    audio = _versioned_test_signal(0)[:320]
+    for _ in range(3):
+        with pytest.raises(ValueError, match="too short for tonnetz"):
+            dsp.extract_feature_from_signal(audio, 16000, feature_version=2)

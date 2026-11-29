@@ -22,6 +22,7 @@ from ser._internal.models.artifact_safe import (
     read_conversion_provenance,
     verify_artifact,
 )
+from ser._internal.utils.feature_version import feature_version_from_revision
 
 _TRUST_WARNING = "Conversion unpickles and can execute code. Only convert files you trust."
 
@@ -95,6 +96,7 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
         loaded.model,
         model_id=model_id,
         enabled_features=_enabled_features(loaded.expected_feature_size),
+        feature_version=feature_version_from_revision(revision),
         frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
         frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
         pooling_strategy=cast(str, metadata["pooling_strategy"]),
