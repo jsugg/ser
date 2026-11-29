@@ -1,14 +1,14 @@
 """Where start-up may write, decided without a real start (ADR 0001, D3, D14).
 
-The placement and privacy cases run in this process on temporary directories. The
-locator cases compile one tiny function in a fresh interpreter under the disk probe,
-which is where numba is first imported. The order, deadline and refusal cases use
-fake loaders. None of them compiles the analyser's feature code.
+The placement and per-file cases run in this process on temporary directories. The
+trust cases compile one tiny function in a fresh interpreter under the disk probe,
+through the inline session and through the worker's placement, which is where numba is
+first imported. The order, deadline and refusal cases use fake loaders. None of them
+compiles the analyser's feature code.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import stat
@@ -57,89 +57,97 @@ def _choose(
     tmp_path: Path, caller: Path | None, *, uid: int | None = None
 ) -> cache_policy.Placement:
     environ = {} if caller is None else {"NUMBA_CACHE_DIR": str(caller)}
-    default = tmp_path / "user-cache" / "ser" / "numba"
     return cache_policy.choose_compile_cache(
-        environ, str(default), uid=os.getuid() if uid is None else uid
+        environ, str(tmp_path / "user-cache"), uid=os.getuid() if uid is None else uid
     )
 
 
-# Placement and privacy ------------------------------------------------------------
+def _default(tmp_path: Path) -> str:
+    return str(tmp_path / "user-cache" / cache_policy.NAMESPACE)
+
+
+def _snapshot(root: Path) -> list[tuple[str, int, int, int]]:
+    return [
+        (name, (info := (root / name).lstat()).st_mode, info.st_size, info.st_mtime_ns)
+        for name in tree(root)
+    ]
+
+
+# Placement ------------------------------------------------------------------------
 
 
 @_POSIX
-def test_a_private_caller_location_is_used_below_a_worker_only_directory(tmp_path: Path) -> None:
-    caller = _private(tmp_path / "caller")
+def test_a_private_caller_location_gets_a_new_private_namespace(tmp_path: Path) -> None:
+    caller = _private(tmp_path / "caller", 0o755)
 
     placement = _choose(tmp_path, caller)
 
-    assert placement.root == str(caller / cache_policy.WORKER_SUBDIRECTORY)
-    assert _mode(caller / cache_policy.WORKER_SUBDIRECTORY) == 0o700
+    assert placement.root == str(caller / cache_policy.NAMESPACE)
+    assert _mode(caller / cache_policy.NAMESPACE) == 0o700
     assert placement.warnings == ()
 
 
 @_POSIX
 @pytest.mark.parametrize(
-    ("make", "reason"),
+    "make",
     [
-        (lambda p: _private(p, 0o755), "accessible to the group or to other users"),
-        (lambda p: _private(p, 0o770), "accessible to the group or to other users"),
-        (lambda p: _private(_private(p.parent, 0o775) / p.name), "a parent directory"),
-        (lambda p: _private(_private(p.parent, 0o757) / p.name), "a parent directory"),
+        lambda p: _private(p, 0o770),
+        lambda p: _private(p, 0o777),
+        lambda p: _private(_private(p.parent, 0o775) / p.name),
+        lambda p: _private(_private(p.parent, 0o757) / p.name),
     ],
-    ids=["world-readable", "group-writable", "group-writable-parent", "world-writable-parent"],
+    ids=["group-writable", "world-writable", "group-writable-parent", "world-writable-parent"],
 )
-def test_a_caller_location_others_can_read_or_replace_is_not_used(
-    tmp_path: Path, make: Any, reason: str
+def test_a_caller_location_others_can_change_is_refused_and_left_alone(
+    tmp_path: Path, make: Any
 ) -> None:
     caller = _private(tmp_path / "shared") / "caller"
     make(caller)
 
     placement = _choose(tmp_path, caller)
 
-    assert placement.root == str(tmp_path / "user-cache" / "ser" / "numba")
+    assert placement.root == _default(tmp_path)
     assert len(placement.warnings) == 1
-    assert placement.warnings[0].startswith("NUMBA_CACHE_DIR is not used")
-    assert reason in placement.warnings[0]
-    assert str(tmp_path) not in placement.warnings[0]
+    assert "can be changed by another user" in placement.warnings[0]
+    assert str(caller / cache_policy.NAMESPACE) in placement.warnings[0]
     assert tree(caller) == []
 
 
 @_POSIX
-def test_a_caller_location_reached_through_a_link_is_not_used(tmp_path: Path) -> None:
+def test_a_caller_location_reached_through_a_link_is_refused(tmp_path: Path) -> None:
     target = _private(tmp_path / "target")
     link = tmp_path / "link"
     link.symlink_to(target)
 
     placement = _choose(tmp_path, link)
 
-    assert placement.root == str(tmp_path / "user-cache" / "ser" / "numba")
+    assert placement.root == _default(tmp_path)
     assert "symbolic link" in placement.warnings[0]
     assert tree(target) == []
 
 
 @_POSIX
-def test_locations_owned_by_another_user_are_not_used(tmp_path: Path) -> None:
+def test_locations_owned_by_another_user_are_refused(tmp_path: Path) -> None:
     caller = _private(tmp_path / "caller")
 
     placement = _choose(tmp_path, caller, uid=os.getuid() + 1)
 
     assert placement.root is None
-    assert [warning.split(":")[0] for warning in placement.warnings] == [
-        "NUMBA_CACHE_DIR is not used for compiled code",
-        "The analyser's own compile cache location is not used",
-    ]
+    assert len(placement.warnings) == 2
+    assert all("can be changed by another user" in warning for warning in placement.warnings)
     assert tree(caller) == []
 
 
 @_POSIX
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes anywhere")
 @pytest.mark.skipif(not Path("/usr").is_dir(), reason="needs a directory owned by root")
-def test_a_caller_location_owned_by_someone_else_is_not_used(tmp_path: Path) -> None:
-    placement = cache_policy.choose_compile_cache(
-        {"NUMBA_CACHE_DIR": "/usr"}, str(tmp_path / "default"), uid=os.getuid() or 1
-    )
+def test_a_root_owned_location_that_cannot_hold_the_namespace_falls_back_silently(
+    tmp_path: Path,
+) -> None:
+    placement = _choose(tmp_path, Path("/usr"))
 
-    assert placement.root == str(tmp_path / "default")
-    assert "not owned by the current user" in placement.warnings[0]
+    assert placement.root == _default(tmp_path)
+    assert placement.warnings == ()
 
 
 @_POSIX
@@ -147,8 +155,8 @@ def test_missing_locations_are_created_private_under_a_permissive_umask(tmp_path
     with _umask(0o002):
         placement = _choose(tmp_path, None)
 
-    assert placement.root == str(tmp_path / "user-cache" / "ser" / "numba")
-    for created in ("user-cache", "user-cache/ser", "user-cache/ser/numba"):
+    assert placement.root == _default(tmp_path)
+    for created in ("user-cache", f"user-cache/{cache_policy.NAMESPACE}"):
         assert _mode(tmp_path / created) == 0o700
     assert placement.warnings == ()
 
@@ -160,7 +168,7 @@ def test_an_unwritable_caller_location_falls_back_without_a_warning(tmp_path: Pa
 
     placement = _choose(tmp_path, caller)
 
-    assert placement.root == str(tmp_path / "user-cache" / "ser" / "numba")
+    assert placement.root == _default(tmp_path)
     assert placement.warnings == ()
 
 
@@ -171,7 +179,7 @@ def test_no_cache_when_no_private_location_is_writable(tmp_path: Path) -> None:
 
     placement = _choose(tmp_path, None)
 
-    assert placement.root is None
+    assert placement == cache_policy.Placement(None, ())
 
 
 def test_no_cache_where_ownership_cannot_be_checked(tmp_path: Path) -> None:
@@ -184,14 +192,60 @@ def test_no_cache_where_ownership_cannot_be_checked(tmp_path: Path) -> None:
 
 
 @_POSIX
-def test_the_default_location_is_not_used_below_a_shared_parent(tmp_path: Path) -> None:
-    _private(tmp_path / "user-cache" / "ser", 0o775)
+def test_the_default_location_is_refused_below_a_shared_parent(tmp_path: Path) -> None:
+    _private(tmp_path / "user-cache", 0o775)
 
     placement = _choose(tmp_path, None)
 
     assert placement.root is None
-    assert placement.warnings[0].startswith("The analyser's own compile cache location is not used")
-    assert "a parent directory" in placement.warnings[0]
+    assert "can be changed by another user" in placement.warnings[0]
+    assert tree(tmp_path / "user-cache") == []
+
+
+@_POSIX
+@pytest.mark.parametrize("mode", [0o750, 0o755, 0o770, 0o777])
+def test_a_namespace_found_with_wider_permissions_is_refused_and_never_modified(
+    tmp_path: Path, mode: int
+) -> None:
+    namespace = _private(_private(tmp_path / "user-cache") / cache_policy.NAMESPACE, mode)
+    (namespace / "entry.nbi").write_bytes(b"x")
+    before = _snapshot(namespace)
+
+    placement = _choose(tmp_path, None)
+
+    assert placement.root is None
+    assert len(placement.warnings) == 1
+    assert str(namespace) in placement.warnings[0]
+    assert "Delete it; a new private one is created on the next run." in placement.warnings[0]
+    assert _mode(namespace) == mode
+    assert _snapshot(namespace) == before
+
+
+@_POSIX
+@pytest.mark.parametrize(
+    ("caller", "legacy"),
+    [(False, ("ser", "numba")), (True, (cache_policy.LEGACY_CALLER_SUBDIRECTORY,))],
+    ids=["user-cache", "caller"],
+)
+def test_an_earlier_versions_directory_is_named_once_and_never_used_or_modified(
+    tmp_path: Path, caller: bool, legacy: tuple[str, ...]
+) -> None:
+    base = _private(tmp_path / ("caller" if caller else "user-cache"))
+    old = _private(base.joinpath(*legacy), 0o775)
+    (old / "entry.nbi").write_bytes(b"x")
+    (old / "entry.nbi").chmod(0o666)
+    before = _snapshot(base / legacy[0])
+
+    first = _choose(tmp_path, base if caller else None)
+    second = _choose(tmp_path, base if caller else None)
+
+    assert first.root == second.root == str(base / cache_policy.NAMESPACE)
+    assert len(first.warnings) == 1
+    assert str(old) in first.warnings[0]
+    assert "delete it" in first.warnings[0]
+    assert second.warnings == ()
+    assert _snapshot(base / legacy[0]) == before
+    assert tree(base / cache_policy.NAMESPACE) == []
 
 
 @_POSIX
@@ -209,35 +263,175 @@ def test_the_worker_installs_the_location_it_chose(
     else:
         monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
     installed: list[str | None] = []
-    monkeypatch.setattr(cache_policy, "install_compile_cache", installed.append)
+    monkeypatch.setattr(cache_policy, "install", lambda cache, **_: installed.append(cache.root))
 
     worker_module._place_compile_cache()
 
     expected = {
-        "caller": str(caller / cache_policy.WORKER_SUBDIRECTORY),
-        "user-cache": str(xdg / "ser" / "numba"),
+        "caller": str(caller / cache_policy.NAMESPACE),
+        "user-cache": str(xdg / cache_policy.NAMESPACE),
         "nowhere": None,
     }[case]
     assert installed == [expected]
 
 
-# The locator, in a fresh interpreter -----------------------------------------------
+# Each file, checked on the open file before it is read ------------------------------
+
+
+def _fifo(path: Path) -> bool:
+    os.mkfifo(path, 0o600)
+    return True
+
+
+def _trusted_tree(tmp_path: Path) -> tuple[cache_policy.CompileCache, Path]:
+    root = _private(tmp_path / "root")
+    sub = _private(root / "sub")
+    entry = sub / "entry.nbc"
+    entry.write_bytes(b"payload")
+    entry.chmod(0o600)
+    return cache_policy.CompileCache(str(root), os.getuid(), ()), entry
+
+
+@_POSIX
+def test_a_private_regular_file_is_read(tmp_path: Path) -> None:
+    cache, entry = _trusted_tree(tmp_path)
+
+    assert cache.read(str(entry)) == b"payload"
+    assert cache.notices() == ()
+
+
+@_POSIX
+@pytest.mark.parametrize(
+    ("spoil", "reason"),
+    [
+        (lambda e: e.chmod(0o620), "can be changed by the group or other users"),
+        (lambda e: e.chmod(0o666), "can be changed by the group or other users"),
+        (lambda e: os.link(e, e.with_name("other")), "has more than one name"),
+        (
+            lambda e: (e.rename(e.with_name("real")), e.symlink_to(e.with_name("real"))),
+            "symbolic link",
+        ),
+        (lambda e: (e.unlink(), _fifo(e)), "not a regular file"),
+        (
+            lambda e: (
+                e.parent.rename(e.parent.with_name("moved")),
+                e.parent.symlink_to(e.parent.with_name("moved")),
+            ),
+            "symbolic link",
+        ),
+        (lambda e: e.parent.chmod(0o770), "accessible to the group or to other users"),
+    ],
+    ids=[
+        "group-writable",
+        "world-writable",
+        "hard-link",
+        "link",
+        "fifo",
+        "linked-directory",
+        "shared-directory",
+    ],
+)
+def test_a_file_that_fails_the_check_is_not_read_and_said_once(
+    tmp_path: Path, spoil: Any, reason: str
+) -> None:
+    cache, entry = _trusted_tree(tmp_path)
+    spoil(entry)
+
+    for _ in range(2):
+        with pytest.raises(OSError) as raised:
+            cache.read(str(entry))
+        assert not isinstance(raised.value, FileNotFoundError)
+
+    assert len(cache.notices()) == 1
+    assert reason in cache.notices()[0]
+    assert str(tmp_path / "root") in cache.notices()[0]
+
+
+@_POSIX
+def test_a_file_owned_by_another_user_fails_the_check(tmp_path: Path) -> None:
+    _, entry = _trusted_tree(tmp_path)
+
+    assert cache_policy.untrusted_file(entry.lstat(), os.getuid()) is None
+    reason = cache_policy.untrusted_file(entry.lstat(), os.getuid() + 1)
+
+    assert reason is not None and "not owned by the current user" in reason
+
+
+@_POSIX
+def test_a_missing_file_is_an_ordinary_miss(tmp_path: Path) -> None:
+    cache, entry = _trusted_tree(tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        cache.read(str(entry.with_name("absent")))
+    assert cache.notices() == ()
+
+
+@_POSIX
+def test_a_path_outside_the_namespace_is_not_read(tmp_path: Path) -> None:
+    cache, _ = _trusted_tree(tmp_path)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"x")
+    outside.chmod(0o600)
+
+    with pytest.raises(OSError):
+        cache.read(str(outside))
+
+
+# The trust decision in a fresh interpreter, inline and in the worker ----------------
 
 _COMPILE = r"""
-import json, os, sys
+import json, logging, os, sys
+from types import SimpleNamespace
 
-from ser._internal.analysis import cache_policy
+mode, root_hint, source = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, source)
+notices = []
 
-root = sys.argv[1] or None
-sys.path.insert(0, sys.argv[2])
+
+class _Keep(logging.Handler):
+    def emit(self, record):
+        notices.append(record.getMessage())
+
+
+logging.getLogger("ser").addHandler(_Keep())
 if os.environ.get("SER_TEST_DECORATE_FIRST"):
     import tiny
-cache_policy.install_compile_cache(root)
-import tiny
 
-result = {"value": tiny.plus_one(1), "cache": type(tiny.plus_one._cache).__name__}
-result["hits"] = sum(tiny.plus_one.stats.cache_hits.values())
-print(json.dumps(result))
+if mode == "worker":
+    from ser._internal.analysis import worker
+
+    placed = worker._place_compile_cache()
+    import tiny
+
+    value = tiny.plus_one(1)
+    notices.extend(placed.notices())
+else:
+    from ser._internal.analysis import analyzer
+
+    class Backend:
+        def warm_up(self, *, deadline_monotonic_s):
+            self.value = tiny.plus_one(1)
+
+        def close(self):
+            pass
+
+    def loader(request):
+        global tiny
+        import tiny
+
+        return Backend()
+
+    request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
+    session = analyzer._InlineSession(request, loader, 600.0)
+    value = session._backend.value
+
+function = tiny.plus_one
+print(json.dumps({
+    "value": value,
+    "cache": type(function._cache).__name__,
+    "hits": sum(function.stats.cache_hits.values()),
+    "notices": notices,
+}))
 """
 
 _TINY = "from numba import njit\n\n\n@njit(cache=True)\ndef plus_one(x):\n    return x + 1\n"
@@ -247,7 +441,7 @@ class _Compile:
     def __init__(self, tmp_path: Path) -> None:
         self.dirs = {
             name: _private(tmp_path / name)
-            for name in ("home", "cwd", "tmpdir", "xdg", "src", "probe", "caller", "librosa")
+            for name in ("home", "cwd", "tmpdir", "xdg", "src", "probe", "caller")
         }
         (self.dirs["src"] / "tiny.py").write_text(_TINY)
         (self.dirs["probe"] / "sitecustomize.py").write_text(PROBE)
@@ -270,11 +464,20 @@ class _Compile:
             "NUMBA_CACHE_DIR": str(self.dirs["caller"]),
         }
 
-    def run(self, root: Path | None, *, allow: list[Path]) -> dict[str, Any]:
-        env = self.env | {"SER_PROBE_ALLOW": os.pathsep.join(str(path) for path in allow)}
+    @property
+    def namespace(self) -> Path:
+        return self.dirs["caller"] / cache_policy.NAMESPACE
+
+    def run(
+        self, mode: str = "worker", *, allow: list[Path], watch: list[Path] = ()  # type: ignore[assignment]
+    ) -> dict[str, Any]:
+        self.log.unlink(missing_ok=True)
+        env = self.env | {
+            "SER_PROBE_ALLOW": os.pathsep.join(str(path) for path in allow),
+            "SER_PROBE_READS": os.pathsep.join(str(path) for path in watch),
+        }
         completed = subprocess.run(
-            [sys.executable, str(self.driver), "" if root is None else str(root)]
-            + [str(self.dirs["src"])],
+            [sys.executable, str(self.driver), mode, "", str(self.dirs["src"])],
             cwd=self.dirs["cwd"],
             env=env,
             capture_output=True,
@@ -302,103 +505,224 @@ class _Compile:
             for path in entry["paths"]  # type: ignore[attr-defined]
         ]
 
+    def reads(self) -> list[str]:
+        return [str(entry["read"]) for entry in read_log(self.log) if "read" in entry]
+
     def untouched(self, *names: str) -> None:
         for name in names:
             assert tree(self.dirs[name]) == (["tiny.py"] if name == "src" else []), name
 
+    def prepare(self, mode: str) -> None:
+        first = self.run(mode, allow=[self.dirs["caller"]])
+        second = self.run(mode, allow=[self.dirs["caller"]])
+        assert (first["hits"], second["hits"]) == (0, 1)
+        assert first["notices"] == second["notices"] == []
 
-@_POSIX
-@pytest.mark.skipif(sys.platform != "linux", reason="the probe's O_TMPFILE refusal is Linux")
-def test_compiled_code_goes_only_to_the_chosen_location_whatever_the_locator_setting(
-    tmp_path: Path,
+
+_MODES = pytest.mark.parametrize("mode", ["inline", "worker"])
+_FRESH = [
+    _POSIX,
+    pytest.mark.skipif(sys.platform != "linux", reason="the probe's O_TMPFILE refusal is Linux"),
+]
+
+
+@pytest.mark.parametrize("mode", ["inline", "worker"])
+@_FRESH[0]
+@_FRESH[1]
+def test_compiled_code_goes_only_to_the_new_namespace_whatever_the_locator_setting(
+    tmp_path: Path, mode: str
 ) -> None:
     case = _Compile(tmp_path)
-    root = _private(tmp_path / "root")
 
     with _umask(0o002):
-        first = case.run(root, allow=[root])
-        second = case.run(root, allow=[root])
+        first = case.run(mode, allow=[case.namespace])
+        second = case.run(mode, allow=[case.namespace])
 
-    assert (first["value"], first["cache"], first["hits"]) == (2, "FunctionCache", 0)
-    assert (second["cache"], second["hits"]) == ("FunctionCache", 1)
+    assert (first["value"], first["cache"], first["hits"]) == (2, "_TrustedCache", 0)
+    assert (second["cache"], second["hits"], second["notices"]) == ("_TrustedCache", 1, [])
     assert case.refused() == []
-    assert case.accepted()
-    assert [path for path in case.accepted() if not under(path, root)] == []
-    written = [root / name for name in tree(root)]
+    assert [path for path in case.accepted() if not under(path, case.namespace)] == []
+    written = [case.namespace / name for name in tree(case.namespace)]
     assert any(path.suffix == ".nbi" for path in written)
     for path in written:
         assert _mode(path) == (0o700 if path.is_dir() else 0o600), path
-    case.untouched("src", "home", "cwd", "tmpdir", "xdg", "caller")
+    case.untouched("src", "home", "cwd", "tmpdir", "xdg")
 
 
-@_POSIX
-@pytest.mark.skipif(sys.platform != "linux", reason="the probe's O_TMPFILE refusal is Linux")
+@_MODES
+@_FRESH[0]
+@_FRESH[1]
+def test_a_cache_others_could_write_is_not_read_and_the_code_compiles_in_memory(
+    tmp_path: Path, mode: str
+) -> None:
+    # The first check's case: a 0777 cache directory holding 0666 entries.
+    case = _Compile(tmp_path)
+    case.prepare(mode)
+    caller = case.dirs["caller"]
+    for path in [caller, *(caller / name for name in tree(caller))]:
+        path.chmod(0o777 if path.is_dir() else 0o666)
+    case.dirs["xdg"].chmod(0o500)
+    before = _snapshot(caller)
+
+    result = case.run(mode, allow=[], watch=[caller])
+
+    assert (result["value"], result["cache"], result["hits"]) == (2, "NullCache", 0)
+    assert case.reads() == []
+    assert len(result["notices"]) == 1
+    assert str(case.namespace) in result["notices"][0]
+    assert [path for path in case.accepted() + case.refused() if under(path, caller)] == []
+    assert case.accepted() == []
+    assert _snapshot(caller) == before
+
+
+@_MODES
+@_FRESH[0]
+@_FRESH[1]
+@pytest.mark.parametrize("spoil", ["shared-files", "linked-file", "hard-linked-file"])
+def test_entries_that_fail_the_file_check_are_ignored_and_compiled_again(
+    tmp_path: Path, mode: str, spoil: str
+) -> None:
+    case = _Compile(tmp_path)
+    case.prepare(mode)
+    entries = [case.namespace / name for name in tree(case.namespace)]
+    files = [path for path in entries if path.is_file()]
+    if spoil == "shared-files":
+        for path in files:
+            path.chmod(0o666)
+    else:
+        keep = _private(tmp_path / "keep")
+        for path in files:
+            copy = keep / path.name
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+            path.unlink()
+            if spoil == "linked-file":
+                path.symlink_to(copy)
+            else:
+                os.link(copy, path)
+
+    spoiled = case.run(mode, allow=[case.namespace])
+    again = case.run(mode, allow=[case.namespace])
+
+    assert (spoiled["value"], spoiled["hits"]) == (2, 0)
+    assert len(spoiled["notices"]) == 1
+    assert str(case.namespace) in spoiled["notices"][0]
+    assert (again["hits"], again["notices"]) == (1, [])
+
+
+@_MODES
+@_FRESH[0]
+@_FRESH[1]
+def test_an_earlier_versions_cache_is_named_once_then_not_looked_at(
+    tmp_path: Path, mode: str
+) -> None:
+    case = _Compile(tmp_path)
+    case.prepare(mode)
+    legacy = case.dirs["caller"] / cache_policy.LEGACY_CALLER_SUBDIRECTORY
+    case.namespace.rename(legacy)
+    before = _snapshot(legacy)
+
+    first = case.run(mode, allow=[case.namespace], watch=[legacy])
+    second = case.run(mode, allow=[case.namespace], watch=[legacy])
+
+    assert (first["value"], first["hits"]) == (2, 0)
+    assert len(first["notices"]) == 1
+    assert str(legacy) in first["notices"][0]
+    assert (second["hits"], second["notices"]) == (1, [])
+    assert case.reads() == []
+    assert _snapshot(legacy) == before
+
+
+@_MODES
+@_FRESH[0]
+@_FRESH[1]
+def test_a_fresh_process_compiles_again_after_the_source_changed(tmp_path: Path, mode: str) -> None:
+    case = _Compile(tmp_path)
+    case.prepare(mode)
+    source = case.dirs["src"] / "tiny.py"
+    before = source.stat()
+    source.write_text(_TINY.replace("x + 1", "x + 2"))
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+    assert source.stat().st_size == before.st_size
+
+    result = case.run(mode, allow=[case.namespace])
+
+    assert (result["value"], result["hits"]) == (3, 0)
+
+
+@_FRESH[0]
+@_FRESH[1]
 @pytest.mark.parametrize("blocker", ["file", "shared-directory", "unwritable-directory"])
 def test_an_unusable_subdirectory_turns_caching_off_and_nothing_is_written_elsewhere(
     tmp_path: Path, blocker: str
 ) -> None:
     case = _Compile(tmp_path)
-    root = _private(tmp_path / "root")
-    subpath = f"src_{hashlib.sha1(str(case.dirs['src']).encode()).hexdigest()}"
+    case.run(allow=[case.namespace])
+    subdirectory = case.namespace / next(iter(tree(case.namespace))).split(os.sep)[0]
+    for name in reversed(tree(subdirectory)):
+        (subdirectory / name).unlink()
+    subdirectory.rmdir()
     if blocker == "file":
-        (root / subpath).write_text("")
+        subdirectory.write_text("")
     else:
-        _private(root / subpath, 0o775 if blocker == "shared-directory" else 0o500)
-    before = tree(root)
+        _private(subdirectory, 0o775 if blocker == "shared-directory" else 0o500)
+    before = tree(case.namespace)
 
-    result = case.run(root, allow=[])
+    result = case.run(allow=[])
 
     assert (result["value"], result["cache"]) == (2, "NullCache")
     assert case.accepted() == []
-    assert tree(root) == before
-    case.untouched("src", "home", "cwd", "tmpdir", "xdg", "caller")
+    assert tree(case.namespace) == before
+    case.untouched("src", "home", "cwd", "tmpdir", "xdg")
 
 
-@_POSIX
-@pytest.mark.skipif(sys.platform != "linux", reason="the probe's O_TMPFILE refusal is Linux")
+@_FRESH[0]
+@_FRESH[1]
 def test_no_location_turns_caching_off_whatever_the_environment_says(tmp_path: Path) -> None:
     case = _Compile(tmp_path)
+    case.dirs["caller"].chmod(0o500)
+    case.dirs["xdg"].chmod(0o500)
 
-    result = case.run(None, allow=[])
+    result = case.run(allow=[])
 
     assert (result["value"], result["cache"]) == (2, "NullCache")
     assert case.accepted() == []
-    assert case.refused() == []
     case.untouched("src", "home", "cwd", "tmpdir", "xdg", "caller")
 
 
-@_POSIX
-@pytest.mark.skipif(sys.platform != "linux", reason="the probe's O_TMPFILE refusal is Linux")
+@_FRESH[0]
+@_FRESH[1]
 def test_functions_decorated_before_the_policy_is_installed_follow_it(tmp_path: Path) -> None:
     # A spawned worker re-imports the caller's main module first, which may import numba.
     case = _Compile(tmp_path)
     case.env.pop("NUMBA_CACHE_LOCATOR_CLASSES")
     case.env["SER_TEST_DECORATE_FIRST"] = "1"
-    root = _private(tmp_path / "root")
     caller = case.dirs["caller"]
 
-    first = case.run(root, allow=[root, caller])
-    second = case.run(root, allow=[root, caller])
+    first = case.run(allow=[caller])
+    second = case.run(allow=[caller])
 
-    assert (first["cache"], first["hits"]) == ("FunctionCache", 0)
+    assert (first["cache"], first["hits"]) == ("_TrustedCache", 0)
     assert second["hits"] == 1
-    assert any(name.endswith(".nbi") for name in tree(root))
-    assert [name for name in tree(caller) if name.endswith((".nbi", ".nbc"))] == []
+    assert any(name.endswith(".nbi") for name in tree(case.namespace))
+    outside = [name for name in tree(caller) if not under(str(caller / name), case.namespace)]
+    assert [name for name in outside if name.endswith((".nbi", ".nbc"))] == []
     case.untouched("src", "home", "cwd", "tmpdir", "xdg")
 
 
-@_POSIX
-@pytest.mark.skipif(sys.platform != "linux", reason="the probe's O_TMPFILE refusal is Linux")
+@_FRESH[0]
+@_FRESH[1]
 def test_no_location_switches_off_caching_of_functions_already_decorated(tmp_path: Path) -> None:
     case = _Compile(tmp_path)
     case.env.pop("NUMBA_CACHE_LOCATOR_CLASSES")
     case.env["SER_TEST_DECORATE_FIRST"] = "1"
-    caller = case.dirs["caller"]
+    case.dirs["caller"].chmod(0o770)
+    case.dirs["xdg"].chmod(0o500)
 
-    result = case.run(None, allow=[caller])
+    result = case.run(allow=[case.dirs["caller"]])
 
     assert (result["value"], result["cache"]) == (2, "NullCache")
-    assert [name for name in tree(caller) if name.endswith((".nbi", ".nbc"))] == []
+    assert [name for name in tree(case.dirs["caller"]) if name.endswith((".nbi", ".nbc"))] == []
 
 
 # The audio data cache -------------------------------------------------------------
@@ -490,9 +814,9 @@ def test_the_worker_places_the_caches_after_priority_and_limits_and_before_the_l
         calls.append(f"limits({limits})")
         yield
 
-    def place() -> tuple[str, ...]:
+    def place() -> SimpleNamespace:
         calls.append("compile-cache")
-        return ("a notice",)
+        return SimpleNamespace(notices=lambda: ("a notice",))
 
     class Backend:
         def warm_up(self, *, deadline_monotonic_s: float) -> None:

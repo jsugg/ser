@@ -4,6 +4,7 @@
 ``SER_PROBE_LOG``: in that interpreter and in every worker it spawns, an audit hook logs
 each file write made through Python with a system-wide monotonic time, and refuses with
 ``EACCES``, as a read-only file system would, each one outside ``SER_PROBE_ALLOW``.
+Opens for reading below ``SER_PROBE_READS`` are logged too.
 It does not see native writes (``/dev/shm``, mapped pages); the tests list their own
 directories as well, which catches a write there by any means.
 """
@@ -19,6 +20,7 @@ import errno, json, os, sys, time
 
 _LOG = os.environ.get("SER_PROBE_LOG")
 _ALLOW = tuple(p for p in os.environ.get("SER_PROBE_ALLOW", "").split(os.pathsep) if p)
+_READS = tuple(p for p in os.environ.get("SER_PROBE_READS", "").split(os.pathsep) if p)
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _EVENTS = {"os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.link", "os.symlink",
            "os.truncate"}
@@ -34,8 +36,12 @@ def mark(name):
     _record({"mark": name})
 
 
+def _under(path, roots):
+    return any(path == root or path.startswith(root + os.sep) for root in roots)
+
+
 def _allowed(path):
-    return any(path == root or path.startswith(root + os.sep) for root in _ALLOW)
+    return _under(path, _ALLOW)
 
 
 def _hook(event, args):
@@ -44,7 +50,12 @@ def _hook(event, args):
         writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
             isinstance(flags, int) and flags & _WRITE_FLAGS
         )
-        if not writing or isinstance(path, int):
+        if isinstance(path, int):
+            return
+        if not writing:
+            absolute = os.path.abspath(os.fsdecode(path))
+            if _under(absolute, _READS):
+                _record({"read": absolute})
             return
         paths = [path]
     elif event in _EVENTS:

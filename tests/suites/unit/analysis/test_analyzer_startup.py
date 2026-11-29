@@ -182,7 +182,7 @@ def test_a_worker_writes_compiled_code_only_to_its_private_cache_and_no_audio_da
     assert [e for e in run.writes() if e["refused"]] == []
     written = run.accepted_paths("load", "ready")
     assert written
-    assert [p for p in written if not under(p, caller_cache / "ser-analysis-worker")] == []
+    assert [p for p in written if not under(p, caller_cache / "ser-compiled")] == []
     assert run.accepted_paths("ready", "closed") == []
     cached = [caller_cache / name for name in tree(caller_cache)]
     assert any(path.suffix == ".nbi" for path in cached)
@@ -195,7 +195,7 @@ def test_inline_warms_up_at_load_so_the_first_analysis_compiles_and_writes_nothi
     tmp_path: Path, fast_model_path: Path
 ) -> None:
     caller_cache = tmp_path / "caller-cache"
-    caller_cache.mkdir()
+    caller_cache.mkdir(mode=0o700)
     run = _Run(tmp_path, fast_model_path, allow=[caller_cache])
     run.env["NUMBA_CACHE_DIR"] = str(caller_cache)
     del run.env["NUMBA_CACHE_LOCATOR_CLASSES"], run.env["LIBROSA_CACHE_DIR"]
@@ -211,7 +211,11 @@ def test_inline_warms_up_at_load_so_the_first_analysis_compiles_and_writes_nothi
     assert (tenth["compiles"], tenth["imports"]) == (0, [])
     assert float(str(first["cpu_s"])) <= _FIRST_CALL_CPU_FACTOR * float(str(tenth["cpu_s"]))
     assert run.accepted_paths("ready", "closed") == []
-    assert [p for p in run.accepted_paths("load", "ready") if not under(p, caller_cache)] == []
+    written = run.accepted_paths("load", "ready")
+    assert written
+    assert [p for p in written if not under(p, caller_cache / "ser-compiled")] == []
+    for path in [caller_cache / name for name in tree(caller_cache)]:
+        assert path.stat().st_mode & 0o077 == 0, path
     run.untouched()
 
 
