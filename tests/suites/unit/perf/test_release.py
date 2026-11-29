@@ -18,7 +18,7 @@ from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 from tests.suites.unit.analysis._stand_ins import write_model
 
-from ser._internal.models.artifact_safe import encode_model  # noqa: TID251
+from ser._internal.models.artifact_safe import ReadingPolicy, encode_model  # noqa: TID251
 from ser.api import (
     AnalysisModelLoadError,
     LicenceRecord,
@@ -31,7 +31,12 @@ if sys.platform != "linux":
     pytest.skip("the performance harness runs on Linux only", allow_module_level=True)
 
 
-def safe_model(path: Path, *, source: str = "https://example.org") -> Path:
+def safe_model(
+    path: Path,
+    *,
+    source: str = "https://example.org",
+    reading_policy: ReadingPolicy | None = None,
+) -> Path:
     classifier = MLPClassifier(hidden_layer_sizes=(4,), solver="lbfgs", random_state=1)
     samples = np.random.default_rng(1).normal(size=(18, 7))
     classifier.fit(samples, ["happy", "sad"] * 9)
@@ -43,6 +48,7 @@ def safe_model(path: Path, *, source: str = "https://example.org") -> Path:
             enabled_features=("contrast",),
             training_audio=TrainingAudioForm(16_000, 1, True),
             datasets=(LicenceRecord("example-corpus", "MIT", "open", source),),
+            reading_policy=reading_policy or ReadingPolicy(),
         )
     )
     return path
@@ -125,8 +131,14 @@ def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
             "after": {"load_1m": 1.0},
         },
         "other_busy_cores": 0.0,
+        "settle": {"load_before_wait": 3.5, "settle_wait_s": 40.0},
         "cells": [
-            {"duration_s": d, "times_s": [0.1] * cfg["repeats"], "statuses": {"ok": cfg["repeats"]}}
+            {
+                "duration_s": d,
+                "times_s": [0.1] * cfg["repeats"],
+                "statuses": {"ok": cfg["repeats"]},
+                "warmup_status_counts": {"ok": cfg["warmup"]},
+            }
             for d in cfg["durations_s"]
         ],
     }
@@ -157,6 +169,9 @@ def test_release_safe_identity_and_schema(
     assert result["clean_host"] is False and result["passed"] is True
     assert result["measurements"][0]["cells"][0]["calls"] == 30
     assert result["measurements"][0]["peak_rss_bytes"] == 100
+    assert result["measurements"][0]["load_before_wait"] == 3.5
+    assert result["measurements"][0]["settle_wait_s"] == 40.0
+    assert result["measurements"][0]["load_before"] == 2.0
     assert "private-process" not in json.dumps(result)
     schema = json.loads(Path(run.__file__).with_name("release.schema.json").read_text())
     assert not unsupported_keywords(schema)
@@ -325,6 +340,36 @@ def test_release_reports_untracked_files_as_dirty(
     assert json.loads(capsys.readouterr().out)["ser"]["dirty"] is True
 
 
+def test_git_commit_checks_its_own_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout, clean = tmp_path / "checkout", tmp_path / "clean"
+    for repo in (checkout, clean):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                f"test: start {repo.name}",
+            ],
+            check=True,
+        )
+    expected = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+    ).strip()
+    (checkout / "notes.txt").touch()
+    monkeypatch.setenv("GIT_WORK_TREE", str(clean))
+    monkeypatch.setenv("GIT_DIR", str(clean / ".git"))
+
+    assert run.system.git_commit(checkout, include_untracked=True) == (expected, True)
+
+
 @pytest.mark.parametrize("flag", ["--max-load-before", "--max-other-busy-cores"])
 def test_release_rejects_noise_threshold_override(
     tmp_path: Path,
@@ -382,3 +427,47 @@ def test_full_run_unsupported_profile_has_usage_error(capsys: pytest.CaptureFixt
         run.main(["--model-path", "candidate.ser", "--profile", "accurate"])
     assert exc.value.code == 2
     assert "only the fast profile" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("check", ["u7", "u8"])
+def test_release_hints_a_proven_language_and_counts_low_confidence_as_completed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    check: str,
+) -> None:
+    policy = ReadingPolicy(0.9, "en-only", ("en",))
+    opts = release_args(safe_model(tmp_path / "candidate.ser", reading_policy=policy))
+
+    def measured(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert cfg["language"] == "en"
+        result = measure(cfg, pin)
+        result["first_status"] = "low_confidence"
+        result["cells"][1]["statuses"] = {"ok": 20, "low_confidence": 10}
+        return result
+
+    monkeypatch.setattr(run, "run_cell", measured)
+    assert run.main(["--release-check", check, *opts]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["passed"] is True and result["failures"] == []
+    assert result["model"]["policy"]["proven_languages"] == ["en"]
+    assert result["measurements"][0]["cells"][1]["statuses"] == [
+        {"status": "ok", "count": 20},
+        {"status": "low_confidence", "count": 10},
+    ]
+
+
+def test_release_gives_no_language_hint_to_a_model_without_a_proven_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    opts = release_args(safe_model(tmp_path / "candidate.ser"))
+
+    def measured(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert cfg["language"] is None
+        return measure(cfg, pin)
+
+    monkeypatch.setattr(run, "run_cell", measured)
+    assert run.main(["--release-check", "u8", *opts]) == 0
+    capsys.readouterr()

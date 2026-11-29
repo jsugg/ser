@@ -11,7 +11,7 @@ from perf.stats import summarise
 
 
 class Analyzer(Protocol):
-    def analyze(self, audio: Any, *, sample_rate_hz: int) -> Any: ...
+    def analyze(self, audio: Any, *, sample_rate_hz: int, language: Any = None) -> Any: ...
 
 
 class PeakSampler(Protocol):
@@ -71,19 +71,23 @@ def measure_cell(
     sampler: PeakSampler,
     seed: int = 0,
     pcm16: bool = False,
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Times ``repeats`` analyses of one generated clip after ``warmup`` untimed ones."""
     if repeats < 1:
         raise ValueError("repeats must be at least 1")
     clip = make_clip(duration_s, seed=seed, pcm16=pcm16)
-    statuses: dict[str, int] = {}
+    warmup_status_counts: dict[str, int] = {}
     for _ in range(warmup):
-        analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ)
+        record = analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ, language=language)
+        status = str(record["status"])
+        warmup_status_counts[status] = warmup_status_counts.get(status, 0) + 1
     sampler.reset()
+    statuses: dict[str, int] = {}
     times: list[float] = []
     for _ in range(repeats):
         start = clock()
-        record = analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ)
+        record = analyzer.analyze(clip, sample_rate_hz=SAMPLE_RATE_HZ, language=language)
         times.append(clock() - start)
         status = str(record["status"])
         statuses[status] = statuses.get(status, 0) + 1
@@ -92,6 +96,7 @@ def measure_cell(
         **summarise(times, duration_s),
         "peak_rss_mib": round(sampler.peak_kib() / 1024, 1),
         "statuses": statuses,
+        "warmup_status_counts": warmup_status_counts,
         "times_s": times,
     }
 

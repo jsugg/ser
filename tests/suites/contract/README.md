@@ -3,14 +3,14 @@
 These tests check that a build honours the contract a consumer of `ser.api.UtteranceAnalyzer`
 relies on: checklist U1 to U14 of the SER plan, without U11 (the benchmark), plus the privacy
 checks of brief T8-3. Audio is generated (tones, noise, silence, a voiced mix) and the models are
-tiny stand-ins fitted on random vectors. No test uses real speech, a dataset or the network.
+tiny stand-ins fitted on random vectors. No test uses real speech or a dataset.
 
 Run it with `make test-contract`. It prints the measured numbers and the slowest tests. No test
 in it asserts a wall-clock figure that depends on how busy the machine is: the suite's own run time
-and the 20 s first call are measured, not enforced, in shared runs. Both belong to the release run
-on reserved cores: the 20 s check is a release check, run only by the release target, and the
-whole-suite time budget is to be enforced there, not here; the release target does not enforce it
-yet. The measured time is at the end.
+and the 20 s first call are measured, not enforced, in shared runs. Both belong to the release run,
+made on reserved cores of the machine class the project designates for release: the 20 s check is
+a release check, run only by the release target, and the whole-suite time budget is to be enforced
+there, not here; the release target does not enforce it yet. The measured time is at the end.
 
 ## Release gate
 
@@ -34,11 +34,9 @@ check and every test function found by parsing the suite's files has a passing r
 run that never reached the end of a session (`--help`, a crash, the plugin switched off) leaves no
 file and fails.
 
-So the gate fails today: `make test-release-gate` exits 2 while the three release checks below
-that wait for another brief (U1 clean install, U7 p95, U8 release default model) are pending; the
-target names each of the three. The two U5 defects under "Product defects" no longer block it.
-The release checks are skipped outside the target or
-until the change each one names lands. `test_release_gate.py` runs the
+The release checks are skipped outside the target. Inside it, U1 clean install, U7 p95 and U8
+release default model run through command lines only (`_release_checks.py`). The two U5 defects
+under "Product defects" are fixed and no longer block it. `test_release_gate.py` runs the
 plugin on suites of its own with each evasion, runs the real target from this repository's
 Makefile on a stand-in project for every route the review of round 3 found (`--help`, the plugin
 switched off, a narrowed selection, `python_functions` overridden, `--runxfail`, a plugin or an
@@ -46,12 +44,62 @@ ini file from outside, the root or shell overridden, `make -n`, `-t`, `-i`, a te
 collection) and requires each to exit non-zero while the unmodified project exits 0, and pins
 these release checks:
 
-| Test | Waits for |
+| Test | In the release target |
 |---|---|
-| `test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser` | the clean-install job of brief T8-2 |
-| `test_u07_latency.py::test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_cores` | nothing: it runs, and only, in the release target, which runs on reserved cores |
-| `test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length` | the p95 measurement of the performance harness, brief C7-1 |
-| `test_u08_memory.py::test_the_release_default_model_peaks_within_one_gigabyte` | the release default model's peak memory, brief C7-1 |
+| `test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser` | `scripts/workflows/check_core_install.sh 3.12` and `--reference 3.12` both exit 0 |
+| `test_u07_latency.py::test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_cores` | the suite's first call returns within 20 s |
+| `test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length` | `perf.run --release-check u7` on the release model gives an accepted verdict |
+| `test_u08_memory.py::test_the_release_default_model_peaks_within_one_gigabyte` | `perf.run --release-check u8` on the release model gives an accepted verdict |
+
+### Release record
+
+The release model is private and never in the repository. The gate learns about it from one JSON
+file outside the repository. Give its path in the make variable `RELEASE_RECORD`.
+
+#### Before you run it
+
+1. Use Linux with GNU make, Bash, Git, `uv`, a system installation of Python 3.12, `taskset`,
+   and `strace`. Without `strace`, the system-call checks skip, and the gate rejects any skip.
+2. Start with a clean checkout at the commit you intend to release.
+3. Reserve two CPUs free of other work on the machine class the project designates for release.
+4. Run `sha256sum /absolute/path/to/model.ser`. Write the record using the model's absolute path
+   and the 64 lowercase hex digits from that command. Replace both placeholders in this example
+   of `release_record.schema.json`.
+
+   ```json
+   {
+     "schema": "ser.release.record/v1",
+     "model_path": "/absolute/path/to/model.ser",
+     "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+   }
+   ```
+
+5. Only the clean-install check needs network access to resolve the wheel's dependencies from
+   the package index.
+
+```sh
+make test-release-gate RELEASE_RECORD=/srv/ser/release/record.json
+```
+
+U7 p95 and U8 fail, with one line saying why, when no record is given, when it cannot be read, when
+it fails its schema, or when the model file's SHA-256 differs from the record's. U1 does not read
+the record: it passes or fails on the clean-install script alone.
+
+The release run is made on the machine class the project designates for release. The target
+passes or fails wherever it runs, but a result from another machine is not release evidence.
+
+A harness verdict is accepted only if `perf.run` exited 0, its JSON validates against
+`perf/release.schema.json`, `passed` and `clean_host` are both true, its model digest is the
+record's, and its commit is this checkout's HEAD with a clean tree (`ser.dirty` false and nothing
+uncommitted or untracked now). Each check runs the harness once: three pinned runs on two CPUs.
+
+The target empties `reports/release-gate/` at the start of every run and leaves there what the
+checks wrote, for a release to attach: `u7.json` and `u8.json` (the verdicts), `u7.log` and
+`u8.log` (the harness's standard error), and `u1-core-install-check.log` and
+`u1-core-install-reference.log`. `test_release_gate.py` runs these checks on a stand-in project
+whose harness and install script obey the test, for a valid record and for each failure above,
+and for a verdict that did not pass, fails the schema, has an unclean host, another digest,
+another commit or a dirty tree, and a checkout with an untracked file.
 
 The target cannot defend against what runs before it reads its own recipe: another `uv` or
 `python` earlier on `PATH`, a `sitecustomize` in the environment, `make -f` of another Makefile,
@@ -169,14 +217,14 @@ worker's setup, is a different error.
 
 | Line | Meaning | Tests | State |
 |---|---|---|---|
-| U1 | SER installs without a GPU into a clean Python 3.12 environment, and `import ser` takes under 2 s. | `test_u01_import.py` | Import: proven, wall time in a fresh interpreter with GPUs hidden, no GPU stack loaded. Clean install: release check, waits for brief T8-2. |
+| U1 | SER installs without a GPU into a clean Python 3.12 environment, and `import ser` takes under 2 s. | `test_u01_import.py` | Import: proven, wall time in a fresh interpreter with GPUs hidden, no GPU stack loaded. Clean install: release check, the core-install script in both modes. |
 | U2 | A WAV path and an in-memory array are both accepted, and 8, 16, 44.1 and 48 kHz versions of a clip give the same top label and probabilities within 0.05. | `test_u02_inputs_and_rates.py` | Proven for `fast` only. At every rate the record gives the source duration and rate, frames covering it, and the reference's top label. Also covers `str` paths, 16-bit PCM, stereo and the language hints `en`, `es`, `pt` and none. |
 | U3 | Every record validates against `ser.utterance/v2`, probabilities sum to 1 ± 1e-6, and every identity field and both policy fields (`confidence_floor`, `proven_language_set_id`) are present. | `test_u03_record_schema.py`, `test_u03_reading_policy.py` | Proven for `fast` only, on `ok`, `silent`, `too_short` and `unreadable` records. Schemas are requested by their literal ids; scored records carry the documented 3 s windows, 1 s apart, over the whole duration. The v1 schema is still served, closed, and refuses every v2 record. Policy, with stand-ins declaring a floor, a proven-language set or both: `low_confidence` and `language_unproven` records with no verdict and the withheld scores summing to 1; language decides when both rules apply; a proven hint above the floor is `ok`; a confidence equal to the floor, bit for bit (the floor taken from the model's own output), is `ok` and one float below it is `low_confidence`; a hint differing from a member by case or space is a usage error and such a code in a manifest set is refused; a failed input keeps its status; a data-only or legacy model that declares neither is `ok` under every hint with both fields `null`. |
 | U4 | The same audio twice gives the same record, timing excluded (ADR 0001, D14: across thread configurations, scores within 1e-6 and the winner rule). | `test_u04_determinism.py` | Proven for `fast` only: the same file twice, file against array, two workers with one configuration, and workers at 1, 2 and 4 threads, every pair compared, on a clear winner and on a near tie. |
 | U5 | Analysis writes nothing to stdout or stderr, creates no file, opens no network connection, and logs no content. | `test_u05_quiet_offline.py`, `test_u05_privacy.py` | Proven for `fast` only, in the caller and in the worker, in worker and inline isolation, on deadline overruns, and at worker start (compile cache only). |
 | U6 | 100 analyses with one analyser load the model once, and memory grows by less than 5%. | `test_u06_load_once.py` | Proven for `fast` only, for data-only models and legacy pickles: one deserialisation in the caller from before `load`, one in the worker at readiness, none during the calls; a fresh load reads the file once and never maps it. |
-| U7 | p95 processing time is at most 0.5 × audio length on 2 threads, and the first call returns within 20 s. | `test_u07_latency.py` | First call (status and record) and the ratio on 2 to 30 s clips: proven for `fast` on this machine. The 20 s first call: release check, run by the release target on reserved cores. p95 on the reference machine: release check, waits for brief C7-1. |
-| U8 | Peak memory of the default model is at most 1.0 GB. | `test_u08_memory.py` | Proven for `fast` workers of every feature group on this machine, and for the whole process tree from before `load`. The release default model: release check, waits for brief C7-1. |
+| U7 | p95 processing time is at most 0.5 × audio length on 2 threads, and the first call returns within 20 s. | `test_u07_latency.py` | First call (status and record) and the ratio on 2 to 30 s clips: proven for `fast` on this machine. The 20 s first call: release check, run by the release target on reserved cores of the designated release machine class. p95 on that machine class: release check, the harness's `u7` verdict on the release model. |
+| U8 | Peak memory of the default model is at most 1.0 GB. | `test_u08_memory.py` | Proven for `fast` workers of every feature group on this machine, and for the whole process tree from before `load`. The release default model: release check, the harness's `u8` verdict on the release model. |
 | U9 | Too short, silent, corrupt and missing inputs give their documented status or exception, and nothing hangs past the deadline. | `test_u09_bad_inputs.py` | Proven for `fast` only. 16 bad inputs with their `audio` fields, both duration limits, the misuse and missing-model exceptions, a read that blocks forever (floor deadline) and scoring that blocks (duration deadline), each shown to reach its stage and to return neither early nor late. |
 | U10 | A batch over 1,000 files, killed with SIGKILL, resumes with no duplicate and no missing row. | `test_u10_batch_resume.py` | Proven for `fast` only, through `ser analyze --manifest --out` (ADR 0002). Every row is validated against v2 under the `record` key; the resumed run reads no committed input; a run on a completed output changes nothing and reads no input. An output of v1 records, complete or a prefix, is refused with exit 2 and left unchanged, while the same prefix in v2 resumes. |
 | U12 | Records of the same turn from two models coexist in one store, and both parse. | `test_u12_two_models.py` | Proven for `fast` only, with two data-only and two legacy stand-ins whose scores differ, and stand-ins with a fixed, distinct score per label that every record and frame must report under that label. The two models' public `model_id` values differ, each equal to its own file's. |

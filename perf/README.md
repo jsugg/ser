@@ -42,8 +42,24 @@ measure that artifact. Consumers should compare the verdict's model digest to th
 U7 takes the maximum p95 real-time factor across the fixed 2, 5, 10 and 30 s clips, pooling
 repeats per length. It requires at most 0.5 and a slowest first result of at most 20 s.
 U8 compares the largest whole-run sampled tree RSS against 1,000,000,000 bytes.
-A missing result or a status other than `ok` invalidates either check. The JSON names the run,
-clip and status, including `language_unproven` and `low_confidence`.
+When the model declares a proven-language set, every call passes its first member as the
+language hint; otherwise calls pass none. A call returning `ok` or `low_confidence` counts as a
+completed analysis: the whole computation ran and produced scores, and only the verdict was
+withheld. A missing result or any other status, `language_unproven` included, invalidates either
+check, and `failures` names its run, clip and status. Each run's `cells` give the count of every
+status per clip, and `first_status` the status of its first result.
+Warm-up calls follow the same status rule, and each cell reports their counts separately in
+`warmup_status_counts`.
+
+Before each run a release check waits, for up to 600 s, until the one-minute load average is at
+most 1.0: each run keeps two cores busy for minutes, so without the wait the next run would start
+above the threshold because of the run before it. A host that does not settle in that time still
+gets the run, marked noisy. Each measurement records `load_before_wait` (the one-minute load when
+the run was due), `settle_wait_s` (how long it waited) and `load_before` (the load when it
+started), so a quiet host (no wait) can be told from one that was waited out.
+
+Release evidence comes only from the machine class the project designates for release; a verdict
+from any other machine is not release evidence.
 
 For release evidence require both `passed: true` and `clean_host: true`. The first field is the
 budget verdict. The second reports whether the host stayed within the fixed release noise

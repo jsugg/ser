@@ -92,8 +92,13 @@ def tree_rss_kib(pid: int, proc: Path = Path("/proc")) -> int:
 
 def git_commit(repo: Path, *, include_untracked: bool = False) -> tuple[str, bool]:
     """HEAD commit and whether the work tree has uncommitted changes."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
     ).stdout.strip()
     dirty = subprocess.run(
         [
@@ -102,10 +107,12 @@ def git_commit(repo: Path, *, include_untracked: bool = False) -> tuple[str, boo
             str(repo),
             "status",
             "--porcelain",
-            "--untracked-files=normal" if include_untracked else "--untracked-files=no",
+            "--untracked-files=all" if include_untracked else "--untracked-files=no",
+            "--ignore-submodules=none",
         ],
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     ).stdout.strip()
     return head, bool(dirty)

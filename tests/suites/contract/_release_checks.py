@@ -1,0 +1,208 @@
+"""The release checks that run outside the suite's own analysers, through command lines.
+
+U1 runs ``scripts/workflows/check_core_install.sh`` for Python 3.12, plain and with
+``--reference``. U7 p95 and U8 run ``perf.run --release-check u7`` and ``u8`` on the
+model the release record names, and accept the verdict only if it validates against
+``perf/release.schema.json``, passed on a clean host, measured the record's digest and
+came from this checkout's HEAD with a clean tree.
+
+The release record is a JSON file outside the repository, conforming to
+``release_record.schema.json``; the release target passes its path in
+``SER_RELEASE_RECORD`` and the directory for the verdicts and logs in
+``SER_RELEASE_ARTEFACTS``. Outside the release target every check skips. Inside it a
+missing, unreadable or invalid record, or a model file with another digest, fails U7 p95
+and U8 with one line; U1 does not read the record.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+import pytest
+from tests.suites.contract._release_gate import in_release_gate
+from tests.suites.unit.analysis._json_schema_subset import validate
+
+RECORD_ENV = "SER_RELEASE_RECORD"
+RECORD_DIR_ENV = "SER_RELEASE_RECORD_DIR"
+ARTEFACTS_ENV = "SER_RELEASE_ARTEFACTS"
+RECORD_SCHEMA = Path(__file__).with_name("release_record.schema.json")
+ROOT = Path(__file__).resolve().parents[3]
+CORE_INSTALL_PYTHON = "3.12"
+CORE_INSTALL_TIMEOUT_S = 1800
+HARNESS_TIMEOUT_S = 3600
+
+
+@dataclass(frozen=True)
+class ReleaseRecord:
+    model_path: Path
+    model_sha256: str
+
+
+def _fail(message: str) -> NoReturn:
+    raise pytest.fail.Exception(message, pytrace=False)
+
+
+def _skip_outside_the_release_target(config: pytest.Config, needs: str) -> None:
+    if not in_release_gate(config):
+        pytest.skip(f"a release check; runs only in make test-release-gate ({needs})")
+
+
+def release_record() -> ReleaseRecord:
+    """The record the release target names, with its model file's digest checked."""
+    given = os.environ.get(RECORD_ENV, "")
+    if not given:
+        _fail("no release record: run make test-release-gate RELEASE_RECORD=<record.json>")
+    path = Path(os.environ.get(RECORD_DIR_ENV, "")) / given
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        _fail(f"the release record {given} cannot be read: {error}")
+    errors = validate(record, json.loads(RECORD_SCHEMA.read_text(encoding="utf-8")))
+    if errors:
+        _fail(f"the release record {given} fails {RECORD_SCHEMA.name}: {'; '.join(errors)}")
+    model = Path(record["model_path"])
+    try:
+        digest = hashlib.sha256(model.read_bytes()).hexdigest()
+    except OSError as error:
+        _fail(f"the release record's model file cannot be read: {error}")
+    if digest != record["model_sha256"]:
+        _fail(f"the model file's SHA-256 is {digest}, the record says {record['model_sha256']}")
+    return ReleaseRecord(model, digest)
+
+
+def _artefacts() -> Path:
+    given = os.environ.get(ARTEFACTS_ENV, "")
+    if not given:
+        _fail(f"the release target names no artefact directory in {ARTEFACTS_ENV}")
+    directory = Path(given)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _environment() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if not key.startswith("SER_CONTRACT_")}
+
+
+def _last_line(text: str) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else "no output"
+
+
+def check_core_install(config: pytest.Config) -> None:
+    """U1: the built wheel, installed with its core dependencies, analyses and scores as
+    the locked environment does."""
+    _skip_outside_the_release_target(config, "the clean-install check of the built wheel")
+    artefacts = _artefacts()
+    script = ROOT / "scripts" / "workflows" / "check_core_install.sh"
+    for mode, options in (("check", ()), ("reference", ("--reference",))):
+        started = time.monotonic()
+        result = subprocess.run(
+            [str(script), *options, CORE_INSTALL_PYTHON],
+            cwd=ROOT,
+            env=_environment(),
+            capture_output=True,
+            text=True,
+            timeout=CORE_INSTALL_TIMEOUT_S,
+        )
+        (artefacts / f"u1-core-install-{mode}.log").write_text(
+            result.stdout + result.stderr, encoding="utf-8"
+        )
+        print(
+            f"U1 check_core_install.sh {' '.join(options)} exited {result.returncode} "
+            f"in {time.monotonic() - started:.0f} s"
+        )
+        if result.returncode != 0:
+            _fail(
+                f"check_core_install.sh {' '.join((*options, CORE_INSTALL_PYTHON))} exited "
+                f"{result.returncode}: {_last_line(result.stderr or result.stdout)}"
+            )
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(ROOT), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    ).stdout.strip()
+
+
+def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
+    """U7 p95 or U8: the harness's own release check on the record's model."""
+    _skip_outside_the_release_target(
+        config, f"perf.run --release-check {check} on the release model"
+    )
+    record = release_record()
+    artefacts = _artefacts()
+    started = time.monotonic()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "perf.run",
+            "--release-check",
+            check,
+            "--model-path",
+            str(record.model_path),
+            "--model-sha256",
+            record.model_sha256,
+        ],
+        cwd=ROOT,
+        env=_environment(),
+        capture_output=True,
+        text=True,
+        timeout=HARNESS_TIMEOUT_S,
+    )
+    (artefacts / f"{check}.json").write_text(result.stdout, encoding="utf-8")
+    (artefacts / f"{check}.log").write_text(result.stderr, encoding="utf-8")
+    print(
+        f"{check.upper()} perf.run --release-check exited {result.returncode} "
+        f"in {time.monotonic() - started:.0f} s"
+    )
+    try:
+        verdict = json.loads(result.stdout)
+    except ValueError:
+        verdict = None
+    summary = (
+        ", ".join(
+            f"{key} {verdict[key]}"
+            for key in ("passed", "error", "measured", "limit", "first_result_s")
+            if key in verdict
+        )
+        if isinstance(verdict, dict)
+        else _last_line(result.stderr)
+    )
+    if result.returncode != 0:
+        _fail(f"perf.run --release-check {check} exited {result.returncode}: {summary}")
+    if not isinstance(verdict, dict):
+        _fail(f"perf.run --release-check {check} printed no JSON verdict")
+    schema = json.loads((ROOT / "perf" / "release.schema.json").read_text(encoding="utf-8"))
+    errors = validate(verdict, schema)
+    if errors:
+        _fail(f"the {check} verdict fails perf/release.schema.json: {'; '.join(errors)}")
+    if verdict["check"] != check:
+        _fail(f"the verdict is for check {verdict['check']}, not {check}")
+    if verdict["passed"] is not True:
+        _fail(f"the {check} verdict did not pass: {summary}")
+    if verdict["clean_host"] is not True:
+        _fail(f"the {check} verdict's host was not clean: {'; '.join(verdict['noisy_reasons'])}")
+    measured = verdict["model"]["model_sha256"]
+    if measured != record.model_sha256:
+        _fail(f"the {check} verdict measured model {measured}, the record names another")
+    head = _git("rev-parse", "HEAD")
+    if verdict["ser"]["commit"] != head:
+        _fail(f"the {check} verdict is for commit {verdict['ser']['commit']}, not HEAD {head}")
+    uncommitted = _git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+    if verdict["ser"]["dirty"] is not False or uncommitted:
+        _fail(f"the {check} verdict comes from a checkout with uncommitted changes")
+    return verdict

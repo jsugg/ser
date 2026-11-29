@@ -4,8 +4,9 @@ call after start returns within 20 s.
 The limits are the plan's (section 2.3), not the implementation's targets. Both
 absolute limits are release checks (``release_pending``), because on a shared machine
 they measure the machine: the 20 s first call runs only in ``make test-release-gate``,
-which is run on reserved cores, and the p95 over 2-30 s clips on the reference
-machine waits for the performance harness of brief C7-1. The ordinary suite checks
+which is run on reserved cores of the machine class the project designates for
+release, and the p95 over 2-30 s clips there is the harness's own
+``perf.run --release-check u7`` on the model the release record names. The ordinary suite checks
 that the first call returns ``ok``, and that every sampled clip length of that
 range, analysed by the two-thread worker of this machine, stays within the same
 ratio: every whole second from 2 s to 30 s and a set of lengths between them.
@@ -17,6 +18,7 @@ import time
 
 import pytest
 from tests.suites.contract._audio import noise
+from tests.suites.contract._release_checks import check_release_verdict
 from tests.suites.contract._release_gate import in_release_gate
 from tests.suites.contract.conftest import Served
 
@@ -68,8 +70,15 @@ def test_clips_of_two_to_thirty_seconds_take_at_most_half_their_length(served: S
 
 
 @pytest.mark.release_pending
-def test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length() -> None:
-    pytest.skip(
-        "needs the p95 real-time factor over 2-30 s clips on 2 threads, measured on the "
-        "reference machine by the performance harness of brief C7-1"
+def test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length(
+    request: pytest.FixtureRequest,
+) -> None:
+    verdict = check_release_verdict(request.config, "u7")
+    print(
+        "U7 release p95 / audio length",
+        {
+            clip["duration_s"]: round(clip["p95_s"] / clip["duration_s"], 4)
+            for clip in verdict["clips"]
+        },
+        f"slowest first result {verdict['first_result_s']:.2f} s",
     )

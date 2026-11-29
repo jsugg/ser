@@ -9,8 +9,9 @@ That leaves out what the caller holds from ``load`` on, so a fresh process also
 measures the whole tree from before the public ``load``: its own peak above its
 resident memory just before ``load``, plus the lifetime peak of every descendant
 alive after the six-second call (each started after that point). The release default
-model on the reference machine is a release check (``release_pending``) until the
-measurements of brief C7-1 produce it.
+model on the machine class the project designates for release is a release check
+(``release_pending``): the harness's own ``perf.run --release-check u8`` on the model the
+release record names.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.suites.contract._release_checks import check_release_verdict
 from tests.suites.contract._support import (
     clean_environment,
     peak_and_current_rss_bytes,
@@ -96,8 +98,8 @@ def test_the_process_tree_from_before_load_peaks_within_the_limit(models: Models
 
 
 @pytest.mark.release_pending
-def test_the_release_default_model_peaks_within_one_gigabyte() -> None:
-    pytest.skip(
-        "needs the peak memory of the release default model, measured by the "
-        "performance harness of brief C7-1"
-    )
+def test_the_release_default_model_peaks_within_one_gigabyte(
+    request: pytest.FixtureRequest,
+) -> None:
+    verdict = check_release_verdict(request.config, "u8")
+    print(f"U8 release model peak {verdict['measured']} bytes (limit {verdict['limit']})")
