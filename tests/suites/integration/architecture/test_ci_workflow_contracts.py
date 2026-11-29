@@ -186,6 +186,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "coverage",
         "contract-gates",
         "build",
+        "core-install",
         "required-ci",
     }.issubset(set(jobs))
 
@@ -198,6 +199,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "coverage",
         "contract-gates",
         "build",
+        "core-install",
     }
     assert "always()" in str(required_ci["if"])
 
@@ -209,10 +211,67 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "COVERAGE_RESULT",
         "CONTRACT_GATES_RESULT",
         "BUILD_RESULT",
+        "CORE_INSTALL_RESULT",
     ):
         assert result_name in gate_script
     assert "docs_only_pull_request" in gate_script
     assert "GITHUB_STEP_SUMMARY" in gate_script
+
+
+def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Path) -> None:
+    """The core-install job must run the check script with its matrix interpreter."""
+    core_install = _job(_workflow(repo_root, "ci.yml"), "core-install")
+    strategy = _as_mapping(core_install["strategy"], context="core-install strategy")
+    matrix = _as_mapping(strategy["matrix"], context="core-install matrix")
+    assert matrix == {"python-version": ["3.12", "3.13"]}
+
+    setup_python = _step_by_name(core_install, "Set up Python")
+    assert setup_python["id"] == "core-python"
+    assert _as_mapping(setup_python["with"], context="Set up Python with") == {
+        "python-version": "${{ matrix.python-version }}"
+    }
+    python_path = '"${{ steps.core-python.outputs.python-path }}"'
+    check = _step_by_name(core_install, "Check the core install from the built wheel")
+    assert str(check["run"]).strip() == f"./scripts/workflows/check_core_install.sh {python_path}"
+    reference = _step_by_name(
+        core_install, "Compare scores with the locked environment (allowed to fail, NumPy 2 drift)"
+    )
+    assert str(reference["run"]).strip() == (
+        f"./scripts/workflows/check_core_install.sh --reference {python_path}"
+    )
+    assert reference["id"] == "core-reference"
+    result_file = "${{ runner.temp }}/core-reference.txt"
+    reference_env = _as_mapping(reference["env"], context="reference env")
+    assert reference_env == {"CORE_INSTALL_REFERENCE_RESULT": result_file}
+
+    steps = _steps(core_install)
+    report = _step_by_name(core_install, "Report the score comparison")
+    assert steps.index(report) == steps.index(reference) + 1
+    assert report["if"] == "always()"
+    assert _as_mapping(report["env"], context="report env") == {
+        "OUTCOME": "${{ steps.core-reference.outcome }}",
+        "PYTHON_VERSION": "${{ matrix.python-version }}",
+        "RESULT_FILE": result_file,
+    }
+    report_run = str(report["run"])
+    assert '>> "$GITHUB_STEP_SUMMARY"' in report_run
+    assert "failure)" in report_run and "allowed until the fix" in report_run
+
+
+def test_only_the_reference_comparison_is_allowed_to_fail(repo_root: Path) -> None:
+    """The NumPy 2 drift allowance must not spread to the job or to other steps."""
+    allowed = []
+    for job_id, job in _jobs(_workflow(repo_root, "ci.yml")).items():
+        job_mapping = _as_mapping(job, context=f"job {job_id}")
+        if "continue-on-error" in job_mapping:
+            allowed.append(job_id)
+        for step in _steps(job_mapping) if "steps" in job_mapping else []:
+            if "continue-on-error" in step:
+                allowed.append(f"{job_id}:{step.get('name')}:{step['continue-on-error']}")
+    assert allowed == [
+        "core-install:Compare scores with the locked environment"
+        " (allowed to fail, NumPy 2 drift):true"
+    ]
 
 
 def test_ci_visibility_and_lock_controls_are_wired(repo_root: Path) -> None:
