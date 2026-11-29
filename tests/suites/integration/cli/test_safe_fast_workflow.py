@@ -450,17 +450,23 @@ _patch("ser._internal.repr.hf_whisper", "WhisperBackend")
 """
 
 
+@pytest.mark.parametrize("secure", ["installed", "absent"])
 @pytest.mark.parametrize("profile", ["medium", "accurate"])
-def test_pickle_profiles_train_and_predict_without_opt_in(tmp_path: Path, profile: str) -> None:
+def test_pickle_profiles_train_and_predict_without_opt_in(
+    tmp_path: Path, profile: str, secure: str
+) -> None:
+    if secure == "installed":
+        pytest.importorskip("skops.io")
     sample = _generated_corpus(tmp_path)
-    (tmp_path / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
+    hide = "import sys\nsys.modules['skops'] = None\n" if secure == "absent" else ""
+    (tmp_path / "sitecustomize.py").write_text(hide + _ENCODER_STAND_INS)
     offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
     trained = _cli(
         tmp_path, "--train", "--profile", profile, "--preflight", "off", use_worker=False, **offline
     )
     assert trained.returncode == 0, trained.stderr
     suffixes = sorted(path.suffix for path in (tmp_path / "models").glob("ser_model*"))
-    assert suffixes in ([".pkl"], [".pkl", ".skops"])
+    assert suffixes == ([".pkl", ".skops"] if secure == "installed" else [".pkl"])
     isolation = f"SER_{profile.upper()}_PROCESS_ISOLATION"
     for isolated in ("true", "false"):
         predicted = _cli(
