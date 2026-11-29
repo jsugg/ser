@@ -71,7 +71,7 @@ with separate outputs.
 One public `UtteranceAnalyzer` handles pending files sequentially. `--model`
 overrides the configured model for the `fast` profile; `--allow-legacy-baseline`
 is required for trusted legacy pickles. `--threads` sets the worker's native
-thread cap (default 2). The worker keeps its idle priority (nice 19) and its
+thread cap (default 2). The worker keeps its lowered priority (nice 5) and its
 analysis deadline (`max(10 s, 2 × audio duration)`); the caller is not reniced.
 
 Exit 0 means every input has a committed row, regardless of row status. Exit 2
