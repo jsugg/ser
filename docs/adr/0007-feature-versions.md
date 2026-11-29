@@ -22,7 +22,10 @@ On a given platform, version 2 vectors agree within 1e-9 across the tested
 NumPy versions and BLAS thread counts, with the other audio dependencies
 held fixed. The version 2 reference test uses the same tolerance on all
 platforms. Version 1 retains platform-specific rounding and its reference
-vectors apply to the platforms that generated them.
+vectors apply to the platforms that generated them. Its MFCC, chroma and mel
+groups also pass through single-precision BLAS kernels chosen per CPU, so the
+version 1 reference test compares those groups at single-precision rounding
+(1e-6 relative, 1e-5 absolute), tonnetz at 1e-6 and contrast at 1e-9.
 
 Both versions have the same feature groups, order and dimensions. Version 2
 requires 1,536 samples because harmonic filtering is unreliable
