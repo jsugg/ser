@@ -145,7 +145,9 @@ after its first published distribution.
 - New fast models use handcrafted feature version 2, with magnitude-based
   contrast and vectors that agree within 1e-9 across tested NumPy versions
   and BLAS thread counts. Existing models retain version 1. Inspect a safe
-  model's version with `ser models show`.
+  model's version with `ser models show`. Between Linux x86_64 and Intel
+  macOS the vectors are identical for 16 kHz audio; audio at other rates
+  differs slightly through resampling (ADR 0007 gives the measured size).
 - The core-install score comparison is a required CI step. Its stored
   reference is a feature version 2 model. Clean installs must reproduce the
   locked environment's scores for a 16 kHz clip within 1e-9 on every

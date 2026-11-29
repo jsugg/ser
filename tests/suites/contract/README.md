@@ -215,6 +215,25 @@ expected failure.
 | U14 | Re-analysing an archive of N recordings gives N rows or explicit per-file errors. | `test_u14_archive_reanalysis.py` | Proven for `fast` only, through the same command. Each failure is a v2 record with its status; each success carries its own turn's duration and the scores, top label and frames of a direct analysis of that turn's file. Known limit, pinned as it is: `ser analyze` passes no language hint, so with a model that declares a proven-language set every turn that scores is `language_unproven`; the test fails once the command has a language option or reads one from the manifest. |
 | T8-3 | Paths, file names and file contents never reach a record, a log line at any level, an exception, a warning or the output, including on failure and on a deadline overrun. | `test_u05_privacy.py`, `test_u09_bad_inputs.py::test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing` | Proven for `fast` only, in worker and inline isolation; deadline overruns in worker isolation. |
 
+## Cold compile cache
+
+The first analysis in a process whose numerical dependency has no compiled functions cached
+compiles them: about 15 s on 4 shared cores, past the 10 s default deadline of an inline call. A
+worker pays it at start, within its 60 s start limit. Every file must pass when run alone on a
+cold cache, so a module whose first analysis may be inline compiles the feature path in a module
+fixture with a 600 s deadline (`warm_feature_path` in U3 and U13). `NUMBA_CACHE_DIR` takes
+precedence over every other cache location and the workers inherit it, so this runs each file
+alone on an empty cache (about 5 minutes on 4 shared cores):
+
+```sh
+for f in tests/suites/contract/test_*.py; do
+  d=$(mktemp -d)
+  NUMBA_CACHE_DIR="$d" uv run --frozen --extra dev pytest -q -p no:cacheprovider "$f" ||
+    echo "fails cold: $f"
+  rm -rf "$d"
+done
+```
+
 ## Measured runs
 
 No test asserts the suite's own wall-clock time, and the 20 s first-call threshold runs only in

@@ -31,6 +31,21 @@ rounding residue that differs between CPUs of one platform (zero on one,
 a separate test pins that version 1 computes contrast from the decibel
 spectrogram, on every platform.
 
+Across platforms, version 2 gives the same vectors for audio that is already
+at the canonical 16 kHz: at most 3.6e-15 between Linux x86_64 and Intel macOS
+in the reference signals. Audio at any other rate is first resampled to
+16 kHz by a single-precision kernel whose rounding differs between those
+platforms, by up to 8.9e-8 per sample in the measurement. MFCC and mel then
+move by about 1e-5, and spectral contrast by 0.08 to 0.6 in its 6400-8000 Hz
+band (for 8 kHz sources also in 3200-6400 Hz), because that band holds the
+resampler's roll-off and its valley is rounding residue. With a fast model
+trained on version 2, 60 held-out speech clips recorded at 48 kHz gave the
+same status and the same top label on both platforms; per-label scores
+differed by 5.9e-5 at the median and 2.9e-3 at most. Two Linux x86_64
+machines with different CPU families agreed exactly on a resampled clip.
+This limit is accepted for version 2. Removing it needs a later feature
+version that resamples in double precision and bounds the top contrast band.
+
 Both versions have the same feature groups, order and dimensions. Version 2
 requires 1,536 samples because harmonic filtering is unreliable
 with fewer than four STFT frames. At the canonical rate that is 96 ms. The
