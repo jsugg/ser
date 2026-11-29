@@ -36,6 +36,7 @@ from ser._internal.models.training_orchestration import (
 )
 from ser._internal.models.training_readiness import TrainingMode
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
 from ser.config import AppConfig, FeatureFlags
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
@@ -43,9 +44,12 @@ type EmotionClassifier = MLPClassifier | Pipeline
 
 
 def validate_fast_feature_contract(
-    metadata: Mapping[str, object] | None, flags: FeatureFlags
+    metadata: Mapping[str, object] | None,
+    flags: FeatureFlags,
+    *,
+    feature_version: int = CURRENT_FEATURE_VERSION,
 ) -> None:
-    expected = fast_feature_contract(flags)
+    expected = fast_feature_contract(flags, feature_version=feature_version)
     if metadata is None or metadata.get("model_revision") != expected:
         raise ValueError(
             f"Incompatible fast feature contract: expected {expected!r}; retrain or prepare again."
@@ -91,6 +95,21 @@ class PersistTrainingReportFn(Protocol):
     def __call__(self, report: dict[str, object], path: Path) -> None: ...
 
 
+class PersistFastModelFn(Protocol):
+    def __call__(
+        self,
+        model: EmotionClassifier,
+        /,
+        *,
+        path: Path,
+        model_revision: str,
+        feature_version: int,
+        feature_flags: FeatureFlags,
+        fit_utterances: Sequence[Utterance],
+        split_ledger_digest: str,
+    ) -> dict[str, object]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class FastTrainingHooks:
     """Dependency hooks required by the extracted fast training workflow."""
@@ -102,7 +121,7 @@ class FastTrainingHooks:
     create_classifier: Callable[[], EmotionClassifier]
     evaluate_training_predictions: EvaluateTrainingPredictionsFn
     build_provenance_metadata: Callable[..., dict[str, object]]
-    persist_fast_model: Callable[..., dict[str, object]]
+    persist_fast_model: PersistFastModelFn
     build_training_report: Callable[..., dict[str, object]]
     persist_training_report: PersistTrainingReportFn
     default_backend_id: str
@@ -152,6 +171,7 @@ def persist_fast_model(
     *,
     path: Path,
     model_revision: str,
+    feature_version: int,
     feature_flags: FeatureFlags,
     fit_utterances: Sequence[Utterance],
     split_ledger_digest: str,
@@ -160,6 +180,7 @@ def persist_fast_model(
     data = encode_model(
         model,
         model_id=model_revision,
+        feature_version=feature_version,
         training_audio=TrainingAudioForm(CANONICAL_SAMPLE_RATE, 1, True),
         enabled_features=tuple(name for name, enabled in asdict(feature_flags).items() if enabled),
         datasets=_training_licences(fit_utterances),
@@ -180,7 +201,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "Dataset not loaded: fast training requires labeled utterances with speaker identity."
         )
     hooks.ensure_dataset_consents_for_training(utterances=list(utterances_for_consent))
-    revision = fast_feature_contract(settings.feature_flags)
+    revision = fast_feature_contract(
+        settings.feature_flags, feature_version=CURRENT_FEATURE_VERSION
+    )
 
     state = current_training_state()
     plan = None
@@ -291,6 +314,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         model,
         path=model_path,
         model_revision=revision,
+        feature_version=CURRENT_FEATURE_VERSION,
         feature_flags=settings.feature_flags,
         fit_utterances=[item for item in partitions["train"] if item.sample_id in fitted_ids],
         split_ledger_digest=split_digest,
@@ -314,6 +338,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         provenance=report_provenance,
         data_controls={
             "feature_contract": revision,
+            "feature_version": CURRENT_FEATURE_VERSION,
             "split_digest": split_digest,
             "speaker_overlap_count": 0,
             "clip_counts": {name: len(clips) for name, clips in partitions.items()},

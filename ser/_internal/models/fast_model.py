@@ -28,6 +28,10 @@ from ser._internal.config.schema import DEFAULT_FAST_MODEL_FILE_NAME
 from ser._internal.models.artifact_cli import destination_taken
 from ser._internal.models.artifact_envelope import LoadedModel
 from ser._internal.models.artifact_loading import LegacyPickleUnpicklingError
+from ser._internal.utils.feature_version import (
+    UnsupportedFeatureVersionError,
+    feature_version_from_revision,
+)
 from ser.config import AppConfig
 from ser.runtime.contracts import AnalysisConfig, ModelManifest
 
@@ -235,6 +239,7 @@ def _canonical_model(
             None,
             feature_flags=settings.feature_flags,
             enabled_features=opened.metadata.enabled_features,
+            feature_version=opened.metadata.feature_version,
         )
     )
     return CanonicalFastModel(backend, manifest.identity.labels)
@@ -268,7 +273,12 @@ def _contract_refusal(settings: AppConfig) -> str:
 
 def ensure_legacy_fast_scoring(loaded_model: LoadedModel, settings: AppConfig) -> None:
     metadata = loaded_model.artifact_metadata or {}
-    if metadata.get("model_revision") is not None:
+    revision = metadata.get("model_revision")
+    if revision is not None:
+        try:
+            feature_version_from_revision(revision)
+        except UnsupportedFeatureVersionError as err:
+            raise FastArtifactLoadError(str(err)) from None
         raise FastArtifactLoadError(_contract_refusal(settings))
 
 

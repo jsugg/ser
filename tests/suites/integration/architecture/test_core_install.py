@@ -93,6 +93,7 @@ def test_core_analysis_and_doctor(repo_root: Path, tmp_path: Path) -> None:
     (models / "ser_model.ser").write_bytes(
         encode_model(
             model,
+            feature_version=1,
             model_id="core",
             training_audio=TrainingAudioForm(16_000, 1, True),
             enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),

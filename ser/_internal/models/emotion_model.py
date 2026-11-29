@@ -209,10 +209,7 @@ def predict_emotions_detailed(
             model=active_loaded_model.model,
             expected_feature_size=active_loaded_model.expected_feature_size,
             output_schema_version=OUTPUT_SCHEMA_VERSION,
-            extract_feature_frames_fn=partial(
-                extract_feature_frames,
-                settings=active_settings,
-            ),
+            extract_feature_frames_fn=partial(extract_feature_frames, settings=active_settings),
             logger=logger,
         )
 

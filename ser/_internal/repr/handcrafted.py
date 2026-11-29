@@ -16,6 +16,7 @@ from ser._internal.repr.backend import (
     PoolingWindow,
     overlap_frame_mask,
 )
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
 from ser.config import FeatureFlags
 
 
@@ -28,6 +29,7 @@ class HandcraftedBackend(FeatureBackend):
         frame_size_seconds: int = 3,
         frame_stride_seconds: int = 1,
         feature_flags: FeatureFlags | None = None,
+        feature_version: int = LEGACY_FEATURE_VERSION,
     ) -> None:
         if frame_size_seconds <= 0:
             raise ValueError("frame_size_seconds must be greater than zero.")
@@ -35,6 +37,7 @@ class HandcraftedBackend(FeatureBackend):
             raise ValueError("frame_stride_seconds must be greater than zero.")
         self._frame_size_seconds = frame_size_seconds
         self._frame_stride_seconds = frame_stride_seconds
+        self._feature_version = require_feature_version(feature_version)
         self._feature_flags = feature_flags if feature_flags is not None else FeatureFlags()
 
     @property
@@ -91,6 +94,7 @@ class HandcraftedBackend(FeatureBackend):
                 frame_audio,
                 sample_rate,
                 feature_flags=self._feature_flags,
+                feature_version=self._feature_version,
             )
             frame_embeddings.append(np.asarray(frame_features, dtype=np.float32))
             starts.append(float(start_index) / float(sample_rate))
@@ -132,6 +136,7 @@ class HandcraftedBackend(FeatureBackend):
                 audio,
                 sample_rate,
                 feature_flags=self._feature_flags,
+                feature_version=self._feature_version,
             ),
             dtype=np.float64,
         )

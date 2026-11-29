@@ -141,6 +141,7 @@ def build(out: Path) -> None:
             encode_model(
                 classifier,
                 model_id="core-install-reference",
+                feature_version=1,
                 enabled_features=tuple(field.name for field in fields(FeatureFlags)),
                 training_audio=TrainingAudioForm(16_000, 1, True),
                 datasets=(LicenceRecord("generated", "MIT", "open", "generated"),),

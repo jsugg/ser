@@ -7,8 +7,9 @@ Use a single binary file with a fixed `SER-MODEL` magic, a big-endian
 JSON weights payload, and a 32-byte SHA-256 trailer. The trailer covers
 every preceding byte, including the header and manifest. The manifest also
 binds the weights payload by SHA-256. These hashes detect corruption, not
-tampering by someone who can recompute them. Compare the entire file's
-SHA-256 against a digest received through a trusted channel for that case.
+tampering by someone who can recompute them. This includes edits to the
+declared feature version. Compare the entire file's SHA-256 against a digest
+received through a trusted channel to verify the selected bytes.
 
 The analyser reads this format by default. Only regular files up to 8 MiB are accepted.
 
@@ -66,7 +67,10 @@ with `sample_rate_hz`, `channels` and `canonical_conversion`). It may also inclu
 the two policy keys above; the converter adds their `required` entries. Conversion
 without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
-the ADR 0001 three-second frames and one-second stride.
+the ADR 0001 three-second frames and one-second stride. The manifest's
+`features.version` selects the computation described in ADR 0007. The reader
+accepts feature versions 1 and 2 and rejects unknown feature versions. The
+file format version is independent of the feature version.
 
 ## Dataset licence classes
 
