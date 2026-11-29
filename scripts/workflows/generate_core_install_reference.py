@@ -44,7 +44,9 @@ def check_locked_environment() -> None:
         if name not in locked:
             differences.append(f"{name} {dist.version} is not in uv.lock")
         elif dist.version not in locked[name]:
-            differences.append(f"{name} is {dist.version}, uv.lock has {', '.join(sorted(locked[name]))}")
+            differences.append(
+                f"{name} is {dist.version}, uv.lock has {', '.join(sorted(locked[name]))}"
+            )
     if differences:
         sys.exit("Not the locked environment:\n  " + "\n  ".join(sorted(differences)))
 
