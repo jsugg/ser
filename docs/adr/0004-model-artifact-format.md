@@ -72,6 +72,22 @@ the ADR 0001 three-second frames and one-second stride. The manifest's
 accepts feature versions 1 and 2 and rejects unknown feature versions. The
 file format version is independent of the feature version.
 
+Training writes no reading policy; its values are chosen afterwards from the
+model's held-out results. `ser models set-policy --policy FILE MODEL.ser OUT.ser`
+declares them on a finished safe model. The policy file holds only the two keys
+above, at least one, with the same validation as conversion provenance. The
+command reads the input once, verifies it, and builds the output from those
+verified bytes: the weights payload and every manifest field other than the two
+keys and `required` are copied unchanged, and `required` lists the declared keys
+as conversion does. An input that fails verification, including one with an
+unknown `required` entry, is refused, and so is any input without the safe magic;
+nothing is unpickled. An input that already declares a policy is refused unless
+`--replace-policy` is given; the output then declares exactly the file's policy.
+The output is never the input file, an existing output is replaced only with
+`--overwrite`, and it is written through a staged file in its directory. The
+output has a new whole-file SHA-256, so a caller that pins a digest must take the
+new one. Refusals exit with code 2 and one line on stderr.
+
 ## Dataset licence classes
 
 Each dataset record has one class: `open`, `non-commercial`, `research-only`,

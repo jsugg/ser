@@ -57,6 +57,12 @@ after its first published distribution.
 - Safe model files may declare `confidence_floor` and `proven_language_set` as
   required manifest extensions. A reader that does not know an extension
   refuses the file instead of ignoring the model's policy.
+- `ser models set-policy --policy FILE MODEL.ser OUT.ser` declares a reading
+  policy on a copy of a verified safe model, such as one written by training,
+  without retraining. The copy keeps the weights, labels, features and
+  provenance and has a new SHA-256. A model that already declares a policy is
+  replaced only with `--replace-policy`, and an existing output only with
+  `--overwrite`.
 
 ### Changed
 

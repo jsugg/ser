@@ -1,4 +1,4 @@
-"""Model inspection and explicit trusted migration from legacy pickle."""
+"""Model inspection, reading policy declaration and explicit trusted migration from legacy pickle."""
 
 from __future__ import annotations
 
@@ -17,14 +17,26 @@ from typing import cast
 from ser._internal.analysis.artifact import read_model_file
 from ser._internal.analysis.errors import AnalysisError
 from ser._internal.models.artifact_safe import (
+    MAGIC,
     ConversionProvenance,
+    ReadingPolicy,
+    declare_reading_policy,
     encode_model,
     read_conversion_provenance,
+    read_reading_policy,
     verify_artifact,
 )
 from ser._internal.utils.feature_version import feature_version_from_revision
 
 _TRUST_WARNING = "Conversion unpickles and can execute code. Only convert files you trust."
+_SET_POLICY = (
+    "Write a copy of a verified safe model that declares the reading policy in a JSON file:"
+    " confidence_floor, proven_language_set or both. The weights, labels, features and"
+    " provenance are copied unchanged, and the copy has a new SHA-256. A model that already"
+    " declares a policy is refused unless --replace-policy is given; the copy then declares"
+    " exactly the file's policy, so a key absent from the file is absent from the copy."
+    " Nothing is unpickled: convert a legacy pickle with `ser models convert` first."
+)
 
 
 def _enabled_features(dimension: int | None) -> tuple[str, ...] | None:
@@ -113,8 +125,61 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     )
 
 
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _set_policy(
+    source: Path, destination: Path, policy_path: Path, *, replace: bool, overwrite: bool
+) -> dict[str, str]:
+    if source.resolve() == destination.resolve() or _same_file(source, destination):
+        raise ValueError("The input and output must be different files.")
+    if destination_taken(destination) and not overwrite:
+        raise ValueError("The output already exists. Pass --overwrite to replace it.")
+    policy = _read_policy(policy_path)
+    data = read_model_file(source)
+    if not data.startswith(MAGIC):
+        raise ValueError(
+            "The input is not a safe model file. Convert a trusted legacy pickle with"
+            " `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser` first."
+        )
+    verified = verify_artifact(data)
+    if verified.reading_policy != ReadingPolicy() and not replace:
+        raise ValueError(
+            "The model already declares a reading policy. Pass --replace-policy to replace it."
+        )
+    declared = declare_reading_policy(verified, policy)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "model"
+        with staged.open("xb") as stream:
+            stream.write(declared)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if overwrite:
+            os.replace(staged, destination)
+        else:
+            os.link(staged, destination)
+    return {
+        "input_sha256": hashlib.sha256(data).hexdigest(),
+        "output_sha256": hashlib.sha256(declared).hexdigest(),
+    }
+
+
+def _read_policy(path: Path) -> ReadingPolicy:
+    try:
+        return read_reading_policy(read_model_file(path))
+    except AnalysisError:
+        raise ValueError("The policy file could not be read.") from None
+    except ValueError as err:
+        raise ValueError(f"Invalid policy file. {err}") from None
+
+
 def run_models_command(argv: Sequence[str]) -> int:
-    """Runs the model inspection or conversion subcommand."""
+    """Runs the model inspection, policy declaration or conversion subcommand."""
     parser = argparse.ArgumentParser(prog="ser models", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     show = commands.add_parser("show", help="Verify and print a safe model manifest.")
@@ -128,9 +193,41 @@ def run_models_command(argv: Sequence[str]) -> int:
     )
     convert.add_argument("pickle", type=Path)
     convert.add_argument("out", type=Path)
+    declare = commands.add_parser(
+        "set-policy",
+        help="Declare a reading policy on a copy of a safe model.",
+        description=_SET_POLICY,
+    )
+    declare.add_argument(
+        "--policy", type=Path, required=True, help="JSON file with the reading policy."
+    )
+    declare.add_argument(
+        "--replace-policy",
+        action="store_true",
+        help="Replace a policy the model already declares with exactly the file's.",
+    )
+    declare.add_argument(
+        "--overwrite", action="store_true", help="Replace an existing output file."
+    )
+    declare.add_argument("model", type=Path)
+    declare.add_argument("out", type=Path)
     args = parser.parse_args(argv)
     if args.command == "convert" and not args.trust_pickle:
         convert.error(f"{_TRUST_WARNING} Pass --trust-pickle to proceed.")
+    if args.command == "set-policy":
+        try:
+            digests = _set_policy(
+                args.model,
+                args.out,
+                args.policy,
+                replace=args.replace_policy,
+                overwrite=args.overwrite,
+            )
+        except (AnalysisError, OSError, ValueError) as err:
+            print(f"ser models set-policy: {err}", file=sys.stderr)
+            return 2
+        print(json.dumps(digests, indent=2, sort_keys=True))
+        return 0
     try:
         if args.command == "show":
             data = read_model_file(args.file)
