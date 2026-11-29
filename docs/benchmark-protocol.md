@@ -109,7 +109,7 @@ scored); **excluded** (not in the bundle).
 | Dataset id | Language | Kind | Speaker identity | Licence id (catalogue policy) | Role in `bench-v1` |
 |---|---|---|---|---|---|
 | `ravdess` | `en` | acted, 24 actors | yes (actor in filename) | `cc-by-nc-sa-4.0` (`noncommercial`) | train/dev/test |
-| `crema-d` | `en` | acted, 91 actors | yes (actor in filename) | `odbl-1.0` (`share_alike`) | train/dev/test |
+| `crema-d` | `en` | acted, 91 actors | yes (actor in filename) | [`odbl-1.0`](https://opendatacommons.org/licenses/odbl/1-0/) (policy `share_alike`, model class `share-alike`) | train/dev/test |
 | `mesd` | `es` (Mexican) | acted | none known; verified by brief D4-2 | `cc-by-4.0` (`open`) | test-only candidate (admission rule below) |
 
 **Source policy.** The datasets of `bench-v1`, their roles and their label maps are fixed by its

@@ -280,7 +280,7 @@
               "worker_nice": {
                 "annotation": "int",
                 "kind": "attribute",
-                "value": "19"
+                "value": "5"
               },
               "worker_start_timeout_s": {
                 "annotation": "float",
@@ -1094,7 +1094,7 @@
           "contract": {
             "annotation": null,
             "kind": "type alias",
-            "value": "Literal['open', 'non-commercial', 'research-only', 'academic-only']"
+            "value": "Literal['open', 'non-commercial', 'research-only', 'academic-only', 'share-alike']"
           },
           "kind": "alias"
         },

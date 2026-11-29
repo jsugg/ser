@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import signal
 import threading
 from collections import Counter
 from collections.abc import Mapping
@@ -158,7 +159,12 @@ class ScriptedBackend:
             gate(awaited).entered.wait(timeout=30.0)
         hang_from = script.get("hang_if_duration_at_least_s")
         if isinstance(hang_from, int | float) and duration_s >= hang_from:
-            threading.Event().wait(timeout=15.0)
+            if script.get("outlast_job_alarm"):
+                # The test's clock decides the deadline; only an eviction ends this call.
+                signal.alarm(0)
+                threading.Event().wait(timeout=60.0)
+            else:
+                threading.Event().wait(timeout=15.0)
         self._elapse("score_elapsed_s")
         if language is not None and language == script.get("raise_language"):
             raise RuntimeError(f"scripted failure {SECRET}")
