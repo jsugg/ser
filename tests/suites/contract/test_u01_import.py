@@ -2,8 +2,9 @@
 
 A fresh interpreter with every GPU hidden imports ``ser`` and ``ser.api`` within
 the limit and loads no GPU stack. The clean install with the core dependencies only,
-ending in a usable analyser, is a release check (``release_pending``) until the
-clean-install job of brief T8-2 produces it.
+ending in a usable analyser, is a release check (``release_pending``): in the release
+target it runs ``scripts/workflows/check_core_install.sh`` for Python 3.12, plain and
+with ``--reference``, and needs the network to resolve the wheel's dependencies.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import subprocess
 import sys
 
 import pytest
+from tests.suites.contract._release_checks import check_core_install
 from tests.suites.contract._support import clean_environment
 
 IMPORT_LIMIT_S = 2.0
@@ -53,9 +55,7 @@ def test_import_ser_is_quick_and_loads_no_gpu_stack() -> None:
 
 
 @pytest.mark.release_pending
-def test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser() -> None:
-    pytest.skip(
-        "needs the clean-install job of brief T8-2: the built wheel installed with its core "
-        "dependencies into a fresh Python 3.12 environment without a GPU, then a model "
-        "loaded and an utterance analysed there"
-    )
+def test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser(
+    request: pytest.FixtureRequest,
+) -> None:
+    check_core_install(request.config)

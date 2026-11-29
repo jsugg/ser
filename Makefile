@@ -14,7 +14,7 @@ help:
 	@echo "  type-completeness - enforce pyright verifytypes public API completeness"
 	@echo "  test     - run tests"
 	@echo "  test-contract - run the utterance analysis contract suite with its timing"
-	@echo "  test-release-gate - run the whole contract suite and every release check; anything short of all passing fails it"
+	@echo "  test-release-gate - run the whole contract suite and every release check; anything short of all passing fails it (set RELEASE_RECORD=path/to/record.json)"
 	@echo "  test-cov - run tests with branch coverage gating"
 	@echo "  check    - lint + type + test"
 	@echo "  prepush  - run local pre-push quality gates (autofix + verify)"
@@ -71,22 +71,27 @@ $(error test-release-gate does not run under make -n, -t, -q or -i)
 endif
 endif
 override RELEASE_GATE_ROOT := $(abspath .)
+override RELEASE_GATE_ARTEFACTS := $(RELEASE_GATE_ROOT)/reports/release-gate
 test-release-gate: override SHELL := /bin/sh
 test-release-gate: override .SHELLFLAGS := -c
 test-release-gate:
 	@root='$(RELEASE_GATE_ROOT)'; suite="$$root/tests/suites/contract"; \
+	artefacts='$(RELEASE_GATE_ARTEFACTS)'; record='$(if $(RELEASE_RECORD),$(abspath $(RELEASE_RECORD)))'; \
 	clean=$$(env | sed -n 's/^\(PYTEST_[A-Za-z0-9_]*\|PYTHON[A-Za-z0-9_]*\|COVERAGE_[A-Za-z0-9_]*\)=.*/-u \1/p'); \
 	dir=$$(mktemp -d) || exit 1; result="$$dir/result.json"; rm -f "$$result"; \
+	rm -rf "$$artefacts" && mkdir -p "$$artefacts" || exit 1; \
 	nonce=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); \
 	cd "$$root" || exit 1; \
 	env $$clean SER_RELEASE_GATE_RESULT="$$result" SER_RELEASE_GATE_NONCE="$$nonce" \
+		SER_RELEASE_RECORD="$$record" SER_RELEASE_ARTEFACTS="$$artefacts" \
 		uv run --frozen --extra dev python -m pytest -c "$$root/pyproject.toml" \
 		--rootdir="$$root" -p no:cacheprovider -p tests.suites.contract._release_gate \
 		-q -s "$$suite"; \
 	status=$$?; \
 	env $$clean uv run --frozen --extra dev python "$$suite/_release_gate.py" \
 		"$$result" "$$nonce" "$$status" "$$suite"; \
-	verdict=$$?; rm -rf "$$dir"; exit $$verdict
+	verdict=$$?; rm -rf "$$dir"; echo "release gate: verdicts and logs in $$artefacts"; \
+	exit $$verdict
 
 # Measured workers may change to a read-only working directory.
 test-cov: export COVERAGE_FILE := $(CURDIR)/.coverage
