@@ -191,8 +191,12 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   2. under the user cache directory (`$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches`
      on macOS).
 
-  Every directory above it, checked without following links, must be owned by the current user
-  or root and not writable by group or others unless sticky; missing ones are created 0700. The
+  Every directory above it, from `/` down and checked without following links, must be owned by
+  the current user or root and not writable by group or others unless sticky; missing ones are
+  created 0700. Root is accepted because root can change any file anyway; any other owner is
+  refused, a package manager's or service account included, and so is the overflow user (65534)
+  through which a user namespace shows the real root's files: each of those could replace what
+  lies below, and the process cannot tell them apart from another user. The
   namespace itself must be owned by the current user with no group or other access. A location
   that fails is not used and not modified, and the next one is tried; a location that is private
   but cannot hold the namespace (read-only, for instance) is skipped silently. Where ownership
@@ -209,15 +213,28 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   each directory is checked on its open descriptor (owned by the user, no group or other access).
   The file is opened without following a link, without blocking, and checked on that descriptor:
   a regular file, owned by the user, not writable by group or others, link count 1. The same
-  descriptor is then read. A file that fails is ignored and compiled again, with one WARNING per
-  start; the recompiled entry replaces it. Files are written 0600 to a new name and renamed into
-  place, directories are created 0700.
+  descriptor is then read. A file that fails is not read and is renamed, unchanged, to
+  `<name>.rejected.<random>` in its directory, a name numba never reads; the code compiles and its
+  own name gets a new 0600 entry, with one WARNING per start naming both. Moving it aside rather
+  than leaving it means that making the old file private later, by `chmod` for instance, cannot
+  make bytes another user may have written trusted; it is never rewritten or deleted, so it stays
+  for whoever investigates. A file already at a name about to be written is checked the same way
+  first, and if it cannot be moved aside nothing is written over it. A per-source directory that
+  fails the check is neither read nor written: that code compiles in memory, with one WARNING.
+  Files are written 0600 to a new name and renamed into place, directories are created 0700.
 - **Only there.** The analyser's cache class picks its location itself: `NUMBA_CACHE_LOCATOR_CLASSES`,
   `.numba_config.yaml` and numba's own fallbacks (the package `__pycache__`, numba's user-wide
   directory) are ignored, and the environment is not changed. Compiled code goes to the namespace
   or nowhere; it never goes beside the installed packages. When no location qualifies, or the
   per-source subdirectory below the namespace is not private or not writable, that code gets
   numba's `NullCache`, which neither reads nor writes, and is compiled on each start.
+- **Imports.** Importing librosa can compile, and so read the cache, at once (with
+  `EAGER_IMPORT` set it compiles its vectorised functions while `import ser.api` runs). SER
+  therefore imports librosa and numba only through `ser._internal.utils.numerical.import_numerical`
+  (a test checks every module): unless the policy below is in force, every cache numba makes during
+  that import compiles in memory and reads and writes nothing, and the next load rebinds those
+  caches to its policy. This holds for `import ser.api`, inline and worker loads, deployment
+  preparation and `ser analyze`. A library the caller imported before SER is the caller's.
 - **How it is installed.** The worker installs the policy for its whole process before the loader
   runs, and rebinds cached functions that already exist (a spawned worker first re-imports the
   caller's main module, which may import numba). Inline, the policy is installed only while
@@ -237,6 +254,12 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   numba creates those directories 0775; in a system install, root, and each user's
   `~/.cache/numba` is created the same way. Bringing that code under the trust decision is separate
   work.
+- **Open: the directories above the namespace** are checked by name when the location is chosen,
+  not again on each read; between the two only the user or root could change them. Pinning them by
+  descriptor from `/` is separate work. Compiled code an earlier version's inline analyser wrote
+  directly in numba's layout under the caller's `NUMBA_CACHE_DIR` is not named in the upgrade
+  WARNING, because it cannot be told apart from the caller's own numba caches there; it is never
+  read.
 - **No audio-derived data on disk.** librosa can cache function results, resampled audio
   included, in `LIBROSA_CACHE_DIR`. The worker removes that variable from its environment before
   librosa's cache module loads, so analysis in the worker never caches results. In-process, librosa
