@@ -120,8 +120,10 @@ The refusal gives the file name and the reason, never a directory the user did
 not give or the file's content. The file is chosen once. With process
 isolation the caller never unpickles a model: it reads and hashes a named file
 and hands the worker its path and digest, and the worker loads exactly that
-file. If the file is gone or its bytes changed in between, the command refuses
-with its name. The reasons of the
+file. A model file is read once: its digest is compared before anything is
+deserialized, and the object scored is made from those same bytes; the path is
+not opened again. If the file is gone or its bytes changed in between, the
+command refuses with its name. The reasons of the
 medium and accurate profiles are [listed with them](#medium-accurate-and-accurate-research);
 those of the fast profile are:
 

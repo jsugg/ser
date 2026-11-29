@@ -87,6 +87,10 @@ after its first published distribution.
   exit code 2 and its file name instead of failing with exit code 1. With
   process isolation the caller never unpickles the model; without a name the
   worker discovers it once and reports it before it scores.
+- A model file is read once and deserialized from the bytes whose digest was
+  checked. Before, an isolated worker reopened a named model's path after the
+  check, so a file replaced in between was scored; this affected the `fast`
+  profile's named legacy pickles as well as `medium` and `accurate`.
 - The default fast model file (`ModelsConfig.model_file_name`,
   `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
   without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set
