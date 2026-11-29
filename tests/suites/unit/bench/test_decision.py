@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from tests.suites.unit.bench import _runs
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.contracts import SelectionPlan
 from ser._internal.bench.decision import (
@@ -47,7 +46,6 @@ def _values(**changes: object) -> LanguageValues:
     return LanguageValues(**base)  # type: ignore[arg-type]
 
 
-@PENDING
 def test_boundaries_compare_rounded_sides_exactly() -> None:
     result = acceptance_language(
         _values(uar=Fraction(6666665, 10**7) + Fraction(1, 10**9)), plan_present=True
@@ -62,14 +60,28 @@ def test_boundaries_compare_rounded_sides_exactly() -> None:
     }
 
 
-@PENDING
+def test_acceptance_rounds_the_computed_threshold_not_its_inputs() -> None:
+    result = acceptance_language(
+        _values(
+            uar=Fraction("0.6666675"),
+            chance=Fraction("0.3333344"),
+            comparator_uar=Fraction("0.5666685"),
+            ece=Fraction("0.1000005"),
+        ),
+        plan_present=True,
+    )
+    assert result["uar"] == "0.666668"
+    assert result["conditions"]["uar_vs_chance"] is False
+    assert result["conditions"]["uar_vs_comparator"] is True
+    assert result["conditions"]["ece"] is True
+
+
 def test_without_a_plan_the_comparator_condition_fails() -> None:
     result = acceptance_language(_values(), plan_present=False)
     assert result["conditions"]["uar_vs_comparator"] is False
     assert result["comparator_uar"] == "0.500000"
 
 
-@PENDING
 def test_null_sides_fail() -> None:
     result = acceptance_language(
         _values(uar=None, ece=None, n_failed=None, own_recordings_turns=None), plan_present=True
@@ -83,7 +95,6 @@ def test_null_sides_fail() -> None:
     }
 
 
-@PENDING
 def test_familywise_levels_and_m_are_the_literal_product() -> None:
     assert familywise_levels(2) == (Fraction(1, 80), Fraction(79, 80))
     assert familywise_levels(3) == (Fraction(1, 120), Fraction(119, 120))
@@ -92,13 +103,11 @@ def test_familywise_levels_and_m_are_the_literal_product() -> None:
     assert bonferroni_m(1, 2) == 0
 
 
-@PENDING
 def test_no_tail_level_exists_without_a_pair() -> None:
     with pytest.raises(ValueError):
         familywise_levels(0)
 
 
-@PENDING
 def test_a_mixed_unit_language_contributes_one_contrast_per_dataset() -> None:
     cohort = {"en": ("synth-alpha",), "es": ("synth-beta", "synth-gamma")}
     assert required_contrast_count(cohort, frozenset({"es"})) == 3
@@ -106,15 +115,15 @@ def test_a_mixed_unit_language_contributes_one_contrast_per_dataset() -> None:
     assert required_contrast_count({"en": (), "es": ("synth-beta",)}, frozenset()) == 2
 
 
-@PENDING
 def test_beats_needs_every_interval_and_one_strict_win() -> None:
     assert beats([(Fraction(1, 100), Fraction(1, 10)), (Fraction(-1, 100), Fraction(1, 10))])
     assert not beats([(Fraction(-1, 100), Fraction(1, 10)), (Fraction(-1, 100), Fraction(1, 10))])
     assert not beats([(Fraction(1, 100), Fraction(1, 10)), None])
     assert not beats([(Fraction(1, 100), Fraction(1, 10)), (Fraction(-2, 10), Fraction(-1, 10))])
+    assert beats([(Fraction(1, 100), Fraction(1, 10)), (Fraction(-1, 100), Fraction(0))])
+    assert not beats([(Fraction(0), Fraction(1, 10))])
 
 
-@PENDING
 def test_cost_order_and_portuguese_status() -> None:
     key = cost_order_key(
         {
@@ -144,7 +153,6 @@ def _own(*entries: tuple[str, str, int | None]) -> Any:
     }
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("own", "recorded"),
     [
@@ -194,7 +202,6 @@ def _identity(plan: SelectionPlan) -> RunIdentity:
     )
 
 
-@PENDING
 def test_the_example_plan_is_consistent_and_matches_its_run() -> None:
     plan = _plan()
     check_plan(plan)
@@ -207,7 +214,6 @@ def _mismatch(plan: SelectionPlan, run: RunIdentity) -> None:
     assert caught.value.code == "plan_mismatch"
 
 
-@PENDING
 @pytest.mark.parametrize(
     "change",
     [
@@ -215,9 +221,12 @@ def _mismatch(plan: SelectionPlan, run: RunIdentity) -> None:
         {"comparator_card_sha256": "0" * 64},
         {"timeout_seconds": 60},
         {"model_artifact_sha256": "0" * 64},
+        {"model_card_sha256": "0" * 64},
+        {"model_label_set_id": "synth-4-v1"},
         {"model_provenance": "unknown"},
         {"manifest_sha256": "0" * 64},
         {"required_datasets": {"en": ("synth-alpha",), "es": ()}},
+        {"call": {**_plan()["comparator"]["call"], "language": "en"}},
     ],
     ids=lambda change: next(iter(change)),
 )
@@ -226,7 +235,6 @@ def test_a_run_that_differs_from_its_plan_is_refused(change: dict[str, Any]) -> 
     _mismatch(plan, replace(_identity(plan), **change))
 
 
-@PENDING
 def test_a_comparator_from_a_dirty_tree_or_another_commit_is_refused() -> None:
     plan = _plan()
     run = _identity(plan)
@@ -234,7 +242,6 @@ def test_a_comparator_from_a_dirty_tree_or_another_commit_is_refused() -> None:
     _mismatch(plan, replace(run, code={**run.code, "commit": "f" * 40}))
 
 
-@PENDING
 def test_a_scored_label_set_other_than_the_bundles_is_refused() -> None:
     plan = _plan()
     run = _identity(plan)
@@ -243,19 +250,19 @@ def test_a_scored_label_set_other_than_the_bundles_is_refused() -> None:
     _mismatch(plan, replace(run, reference_labels=labels))
 
 
-@PENDING
 @pytest.mark.parametrize(
     "change",
     [
         lambda p: p["familywise"].update(m=3),
         lambda p: p["familywise"].update(candidate_pairs=2),
         lambda p: p["candidates"].reverse(),
+        lambda p: p["candidates"].__setitem__(1, p["candidates"][0]),
         lambda p: p["candidates"][0].update(provenance="unknown"),
         lambda p: p["candidates"][0].update(label_set_id="synth-4-v1"),
         lambda p: p["languages"].reverse(),
         lambda p: p["thresholds"].update(ece_max="0.20"),
     ],
-    ids=["m", "pairs", "order", "provenance", "label-set", "languages", "threshold"],
+    ids=["m", "pairs", "order", "duplicate", "provenance", "label-set", "languages", "threshold"],
 )
 def test_an_inconsistent_plan_is_invalid(change: Any) -> None:
     plan = _plan()
@@ -265,7 +272,6 @@ def test_an_inconsistent_plan_is_invalid(change: Any) -> None:
     assert caught.value.code == "plan_invalid"
 
 
-@PENDING
 def test_a_comparator_within_the_margin_fails_condition_2() -> None:
     frozen = acceptance_language(_values(comparator_uar=Fraction(57, 100)), plan_present=True)
     assert frozen["comparator_uar"] == "0.570000"
