@@ -23,6 +23,8 @@ from tests.suites.integration.cli.test_safe_fast_workflow import (
 )
 
 from ser._internal.config.schema import ArtifactProfileName, profile_artifact_file_names
+from ser._internal.features.feature_extractor import fast_feature_contract
+from ser.config import reload_settings
 
 _OFFLINE: dict[str, str] = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 _PROFILES = ("medium", "accurate")
@@ -462,3 +464,32 @@ def test_the_release_gate_refuses_its_named_medium_model_with_exit_2(
     assert refused.stdout == ""
     assert refused.stderr.strip() == "mine.pkl: The pickle could not be unpickled."
     assert not (tmp_path / "report.json").exists()
+
+
+def test_a_swapped_pickle_of_another_feature_version_does_not_change_extraction(
+    tmp_path: Path,
+) -> None:
+    folder, sample = _discovery(tmp_path)
+    named = folder / "mine.pkl"
+    named.write_bytes(_legacy_one_hot_bytes(1))
+    envelope = pickle.loads(_legacy_one_hot_bytes(2))
+    envelope["metadata"]["model_revision"] = fast_feature_contract(
+        reload_settings().feature_flags, feature_version=2
+    )
+    replacement = tmp_path / "replacement.pkl"
+    replacement.write_bytes(pickle.dumps(envelope))
+    (tmp_path / "sitecustomize.py").write_text(
+        _SWAP_AFTER_FIRST_READ.format(target=str(named), replacement=str(replacement))
+    )
+    args = ("--file", str(sample), "--no-transcript", "--preflight", "off")
+    used = _cli(
+        tmp_path,
+        *args,
+        "--allow-legacy-baseline",
+        use_worker=True,
+        SER_MODEL_FILE_NAME="mine.pkl",
+    )
+    assert named.read_bytes() == replacement.read_bytes()
+    assert used.returncode == 0, used.stderr
+    assert used.stdout.split()[2:] == ["0.00s", "Happy", "3.00s", "Happy"]
+    assert "feature contract" not in used.stderr
