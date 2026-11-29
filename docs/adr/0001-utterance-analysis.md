@@ -169,6 +169,149 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
   owns its process. `BackendLoadRequest.max_threads` is `None` inline, and a loader then leaves thread
   settings alone.
 
+**Rule: start-up and the compile cache**
+
+- **Warm-up.** Both modes warm the backend up at `load`, before it returns. The first `analyze`
+  then compiles nothing and imports nothing. In both modes `worker_start_timeout_s` bounds the
+  load plus the warm-up. Inline, the budget is checked after the loader and after the warm-up:
+  past it, the backend is closed and `load` raises `AnalysisModelLoadError`. In-process start
+  cannot interrupt a stage that is already running, so inline `load` can return its error late
+  by up to the length of that stage.
+- **One trust decision.** The fast backend's feature code is compiled by numba on first use,
+  and numba executes the compiled code it reads from its cache: whoever can write that cache can
+  run code as the analyser's user. Inline `load` and the worker's start therefore go through one
+  decision, `cache_policy.compile_cache`, and read compiled code only from a place that, as far as
+  the process can tell at the moment of reading, only its own user could ever have written. Where
+  that cannot be established the code is compiled in memory, the analyser works, and one WARNING
+  says why the cache was not used and what to do. Preparing a cache at deployment is one `load`
+  in either mode, so it goes through the same decision.
+- **A new private namespace.** Compiled code lives in a directory named `ser-compiled` that this
+  version creates itself, mode 0700 whatever the umask. It is looked for, in order:
+  1. under the caller's `NUMBA_CACHE_DIR`;
+  2. under the user cache directory (`$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches`
+     on macOS).
+
+  Every directory above it, from `/` down and checked without following links, must be owned by
+  the current user or root and not writable by group or others unless sticky; missing ones are
+  created 0700. Root is accepted because root can change any file anyway; any other owner is
+  refused, a package manager's or service account included, and so is the overflow user (65534)
+  through which a user namespace shows the real root's files: each of those could replace what
+  lies below, and the process cannot tell them apart from another user. The
+  namespace itself must be owned by the current user with no group or other access. A location
+  that fails is not used and not modified, and the next one is tried; a location that is private
+  but cannot hold the namespace (read-only, for instance) is skipped silently. Where ownership
+  cannot be checked (Windows), there is no cache.
+- **Earlier caches are never used or modified.** A namespace found with wider permissions or
+  another owner is refused with one WARNING that names it and says to delete it; a new private one
+  is created on the next run. The directories earlier versions used (`ser-analysis-worker` under
+  `NUMBA_CACHE_DIR`, `ser/numba` under the user cache) are never read: on the run that creates the
+  new namespace, one WARNING names the old directory and says to delete it. From the next run on
+  the namespace exists and the old directory is not looked at, so the WARNING does not repeat.
+- **Each file, on the open file.** numba reads its cache through two methods of its cache file
+  class; the analyser's cache class replaces both. Each file is opened below the namespace one
+  directory at a time, relative to the directory already opened and without following links, and
+  each directory is checked on its open descriptor (owned by the user, no group or other access).
+  The file is opened without following a link, without blocking, and checked on that descriptor:
+  a regular file, owned by the user, not writable by group or others, link count 1. The same
+  descriptor is then read. A file or anything else at an entry name that fails is not read, and is never renamed,
+  rewritten, deleted or replaced: that function compiles in memory for the rest of the process
+  and nothing is written for it, and one WARNING per start names the entry and says its owner must
+  remove it. Trust comes from the namespace having been private since this version created it,
+  not from a file's current mode, so the WARNING says remove, not repair: making such a file
+  private later does not make its bytes trustworthy. Before an entry is written, an existing one at
+  that name is checked the same way and, if it fails, nothing is written for that function. A
+  per-source directory that fails the check is neither read nor written, with one WARNING. The
+  descriptor of every opened entry is closed on every path.
+  Files are written 0600 to a new name and renamed into place, directories are created 0700.
+- **Only there.** The analyser's cache class picks its location itself: `NUMBA_CACHE_LOCATOR_CLASSES`,
+  `.numba_config.yaml` and numba's own fallbacks (the package `__pycache__`, numba's user-wide
+  directory) are ignored, and the environment is not changed. Compiled code goes to the namespace
+  or nowhere; it never goes beside the installed packages. When no location qualifies, or the
+  per-source subdirectory below the namespace is not private or not writable, that code gets
+  numba's `NullCache`, which neither reads nor writes, and is compiled on each start.
+- **Whose functions.** The policy governs only functions defined in `librosa`, the numerical
+  package SER imports (`ser._internal.utils.numerical.PACKAGES`). numba's cache constructor is
+  replaced once, process-wide, by one that, for those functions, returns the trusted cache while a
+  policy is in force and otherwise a deferred cache that compiles in memory and reads and writes
+  nothing, and that the next load gives the policy. For every other function, in every thread,
+  inside a load or not, it returns exactly what numba would: the same class, location and hits.
+  The host's own `@njit(cache=True)` functions are therefore never redirected.
+- **Imports.** SER imports librosa and numba only through `numerical.import_numerical` (a test
+  checks every module), which always goes through Python's import machinery, so a module another
+  thread is still importing is waited for. With `EAGER_IMPORT` set, librosa compiles while it is
+  imported: numba is then imported and checked first, and the constructor replaced, before
+  librosa. Otherwise nothing compiles at that import; if numba is imported meanwhile after all,
+  the constructor is replaced as soon as numba's caching module has run. This covers
+  `import ser.api`, inline and worker loads, deployment preparation and `ser analyze`.
+- **How it is installed.** A load first checks the names below, then makes the trust decision. The
+  worker puts its policy in force for its whole process before the loader runs; inline, the policy
+  is in force only while `load` runs the loader and the warm-up, under a lock. Either way, librosa
+  functions that already exist are given the policy, and functions created meanwhile keep it. If
+  installation fails midway, what it did is undone; numba's constructor cannot be given back an
+  inherited `__new__` once one was assigned (deleting it breaks construction in CPython), so the
+  undo leaves a pass-through that behaves as numba's own. A library the caller imported before
+  SER, and code the caller compiled before `load`, are the caller's.
+- **The compiler's interface.** The policy relies on these numba names
+  (`numerical.INTERFACE`): in `numba.core.caching`, `Cache` (`load_overload`, `save_overload`),
+  `NullCache`, `FunctionCache._impl_class`, `CacheImpl.get_filename_base`, `IndexDataCacheFile`
+  (`_load_index`, `_load_data`, `_save_index`, `_save_data`, `_data_name`, `_data_path`,
+  `_open_for_write`), `UserProvidedCacheLocator` (`from_function`, `get_cache_path`,
+  `get_source_stamp`, `get_suitable_cache_subpath`) and `_cache_log`; in `numba.core.dispatcher`,
+  `Dispatcher.enable_caching`; in `numba.np.ufunc.ufuncbuilder`, `UFuncDispatcher.enable_caching`.
+  They are checked before any process state changes. If one is
+  missing nothing is changed, and the load raises `AnalysisModelLoadError` naming the installed
+  numba version and saying this SER version cannot guarantee its compiled-code rule with it; an
+  import that would compile at once (`EAGER_IMPORT`) raises `ImportError` with the same text, since
+  it cannot otherwise avoid numba's own cache. Tested at run time with numba 0.63.1 (the locked
+  version on Linux and Apple silicon); the names were also found, by reading the source, in 0.62.1
+  (locked on Intel macOS) and 0.66.0. `pyproject.toml` allows numba `>=0.62,<0.67` (`>=0.63` on
+  Python 3.13, 0.62 on Intel macOS); a clean install resolved numba 0.66.0 in November 2026, outside
+  the version tested at run time.
+- **Open: code outside the analyser.** Training and feature extraction outside `load` and
+  `analyze` (for instance `ser._internal.features.feature_extractor`, which calls the fast
+  backend's window extraction) still use numba's own cache settings. With no `NUMBA_CACHE_DIR`,
+  numba keeps that cache in the `__pycache__` directory beside each cached function's source, inside
+  the installed librosa package, when it can write there, and otherwise in its user-wide directory
+  (`~/.cache/numba` on Linux). Whoever can write the installed packages can therefore write that
+  cache: in a virtual environment its owner and, with the usual umask 002, the owner's group, since
+  numba creates those directories 0775; in a system install, root, and each user's
+  `~/.cache/numba` is created the same way. Bringing that code under the trust decision is separate
+  work.
+- **Open: the directories above the namespace** are checked by name when the location is chosen,
+  not again on each read; between the two only the user or root could change them. Pinning them by
+  descriptor from `/` is separate work. Compiled code an earlier version's inline analyser wrote
+  directly in numba's layout under the caller's `NUMBA_CACHE_DIR` is not named in the upgrade
+  WARNING, because it cannot be told apart from the caller's own numba caches there; it is never
+  read.
+- **No audio-derived data on disk.** librosa can cache function results, resampled audio
+  included, in `LIBROSA_CACHE_DIR`. The worker removes that variable from its environment before
+  librosa's cache module loads, so analysis in the worker never caches results. In-process, librosa
+  decides at import which functions cache and nested calls go through those module bindings, so
+  no uncached form can be called per call; inline `load` therefore raises `AnalysisUsageError`
+  naming `LIBROSA_CACHE_DIR` while librosa's data cache is on, and changes nothing in the caller's
+  process.
+- **What a first start costs.** A first start compiles for roughly 30 CPU-seconds. A prepared
+  private cache removes most of it: prepare it once at deployment with one worker load into a
+  private, persistent `NUMBA_CACHE_DIR`; inline and worker share the namespace. A read-only
+  deployment with no writable private cache pays the compile at every start. At
+  low priority on a busy machine a cold start can exceed the default `worker_start_timeout_s` of
+  60 s; the error raised then says to prepare the cache or raise that setting. No measurement on
+  an idle machine exists yet.
+- **Measured on a busy machine** (fast backend, 1 s clip, three fresh interpreters each, worker
+  mode, a 16-core Linux machine shared with other work; measured once, not a test):
+
+  | Cache | Worker priority | Load (s), three starts | Worker CPU (s) | 1-min load before |
+  |---|---|---|---|---|
+  | cold (empty private cache) | nice 19 | 34.7, 42.8, 48.5 | 38.5, 45.9, 50.4 | 12.5, 15.2, 17.9 |
+  | cold | caller's (nice 5) | 43.0, 48.5, 48.5 | 45.2, 50.3, 51.1 | 11.7, 15.9, 20.5 |
+  | prepared | nice 19 | 7.0, 7.7, 7.6 | 10.0, 10.9, 10.6 | 17.1, 16.9, 20.3 |
+  | prepared | caller's (nice 5) | 6.9, 7.5, 7.3 | 10.0, 10.1, 10.2 | 16.7, 17.1, 20.6 |
+  | none writable | nice 19 | 41.7, 44.7, 48.0 | 45.2, 47.5, 50.7 | 16.3, 18.4, 20.2 |
+  | none writable | caller's (nice 5) | 40.8, 44.4, 37.6 | 44.1, 47.1, 41.1 | 14.8, 17.9, 16.8 |
+
+  Worker CPU includes the worker's imports and model load, about 10 s with a prepared cache. The
+  first and the tenth analysis took 0.17 to 0.35 s in every row.
+
 **Reason**
 
 - Section 2.2 makes the deadline part of the contract, and U9 says nothing hangs past it.
@@ -617,15 +760,21 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files. At load a worker may write the compile cache of its numerical dependencies in their own cache
-  locations; the analyser writes nothing else at load, and nothing at all during analysis.
+  files, with two exceptions at `load`: numba's compile cache, in the private namespace D3 states,
+  and in worker mode the named semaphore that multiprocessing creates and removes again in shared
+  memory while the worker starts (`/dev/shm/sem.*`, mode 0600, on Linux). `analyze` writes nothing.
+  The tests observe writes made through Python (an audit hook in the caller and in the worker) and
+  list their own directories afterwards. They cannot see a native write outside those
+  directories, the shared-memory semaphore, or pages a library maps.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.
-  - A record at WARNING is written only for a worker eviction, death or failed restart. Every other
-    record is DEBUG; a healthy call writes nothing at WARNING or above.
+  - A record at WARNING is written only for a worker eviction, death or failed restart, and at worker
+    start for each compile-cache location or file not used (D3). Every other record is DEBUG; a
+    healthy call writes nothing at WARNING or above.
   - No record at any level, no exception message and no metric carries audio, file contents,
-    caller-supplied paths or backend content (backend exception text, features, scores). This holds in
+    caller-supplied paths (except the compile-cache directory a D3 WARNING tells the user to
+    delete or repair) or backend content (backend exception text, features, scores). This holds in
     the parent and in the worker.
   - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none. `ser analyze` prints the notice of its own model load as a stderr line instead; any other load, nested in, concurrent with or after that one, still warns.
 - **Determinism.** For the same input, model, SER version and thread configuration, the record is
@@ -653,7 +802,37 @@ restart is the one event an operator needs to see.
 - `test_logging_and_warnings_are_left_alone`
 - `test_results_are_deterministic`
 
+**Tests (`test_analyzer_startup.py`)**
+
+One real start per mode. Each case runs a fresh interpreter with its own home, working, temporary
+and cache directories, so nothing is compiled beforehand, and sets its own start budget. An audit
+hook in that interpreter (and in the worker it spawns) records every write, and refuses those
+outside the case's allowed directories.
+
+- `test_a_worker_writes_compiled_code_only_to_its_private_cache_and_no_audio_data`: with
+  `NUMBA_CACHE_LOCATOR_CLASSES=InTreeCacheLocator` and librosa's data cache on, at 16 and 22.05 kHz
+- `test_inline_warms_up_at_load_so_the_first_analysis_compiles_and_writes_nothing`: no compile
+  event and no new import in the 1st or 10th call; no write after `load`
+- `test_inline_refuses_to_load_while_the_audio_cache_is_on`
+
+**Tests (`test_analyzer_cache_policy.py`)**
+
+No real start. Placement, earlier caches and the per-file check on temporary directories. The
+trust decision in a fresh interpreter compiling one small function under the same audit hook,
+through the inline session and through the worker's placement: cache hits are counted, so a test
+fails if anything is read from a location others could write, from a file that fails the check,
+from an earlier version's directory, or after the source changed. The worker's start order, the
+timeout message and the inline budget with fake loaders and a fake clock.
+
+`test_compile_cache_fixture.py` runs two test sessions with `NUMBA_CACHE_DIR` exported: each
+compiles into its own private cache under its own temporary base, and the exported directory is
+unchanged.
+
 **Gaps**
+
+The audit hook sees writes made through Python only. Each startup case also lists its own
+directories at the end, which catches a write there by any means, but not one elsewhere. The
+semaphore that multiprocessing creates in `/dev/shm` is not covered (D14, Output).
 
 Memory growth of under 5% across many calls is measured by the C7 harness, not here. The audit hook sees
 only the parent. The worker's load count, I/O, network and logs are acceptance items (below).
