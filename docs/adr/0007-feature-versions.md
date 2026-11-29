@@ -25,7 +25,11 @@ platforms. Version 1 retains platform-specific rounding and its reference
 vectors apply to the platforms that generated them. Its MFCC, chroma and mel
 groups also pass through single-precision BLAS kernels chosen per CPU, so the
 version 1 reference test compares those groups at single-precision rounding
-(1e-6 relative, 1e-5 absolute), tonnetz at 1e-6 and contrast at 1e-9.
+(1e-6 relative, 1e-5 absolute) and tonnetz at 1e-6. Version 1 contrast is
+rounding residue that differs between CPUs of one platform (zero on one,
+2.86 on another for the same signal), so no reference is compared for it;
+a separate test pins that version 1 computes contrast from the decibel
+spectrogram, on every platform.
 
 Both versions have the same feature groups, order and dimensions. Version 2
 requires 1,536 samples because harmonic filtering is unreliable
