@@ -60,6 +60,10 @@ after its first published distribution.
 
 ### Changed
 
+- The analysis worker now runs at nice 5 by default (`AnalysisConfig.worker_nice`), not 19.
+  At the lowest priority a worker sharing one core with a single busy process could not start
+  within the 60 s limit; at 5 it starts and answers, and the other process keeps most of the
+  core. Pass `worker_nice=19` to keep the old behaviour. The start limit stays 60 s.
 - Safe model provenance records CREMA-D (`odbl-1.0`) as `share-alike` in new
   training artifacts. Conversion accepts the same class. Each dataset keeps
   its own class. Historical CREMA-D records marked `open` still load and

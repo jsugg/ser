@@ -156,7 +156,10 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
 
 **Rule: process settings (D-d)**
 
-- **The worker.** It runs at `worker_nice` (default 19, the lowest priority). Its native thread pools
+- **The worker.** It runs at `worker_nice` (default 5: below the caller, but able to work beside a
+  busy process on the same core; at 19, the lowest priority, a worker that shares one core with a
+  single busy process gets about 1.4% of it and was measured failing to start within the 60 s
+  limit). Its native thread pools
   are capped at `max_threads` (default 2), and every GPU is hidden from it. A nice value can only be
   raised relative to the caller's, so the worker runs at `max(worker_nice, caller nice)`.
 - **Inline mode.** `isolation="inline"` is an explicit opt-in for callers that isolate SER themselves.
@@ -577,7 +580,7 @@ below the configured threshold. Exact equality is an acceptance item (below).
 - `silence_rms_dbfs=-60.0`;
 - `isolation="worker"`;
 - `max_threads=2`;
-- `worker_nice=19`;
+- `worker_nice=5`;
 - `worker_start_timeout_s=60.0`.
 
 **Rule: targets**
