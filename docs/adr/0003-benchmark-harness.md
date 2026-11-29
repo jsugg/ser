@@ -91,14 +91,17 @@ Each line of `manifest-rows.jsonl` (`BundleRow`) is
   protocol 4.1 says so), `null` when it cannot be read and for every row of a training-only dataset.
 
 Rows are in code-point order of `(dataset, sample_id)`; `sample_id` has the form of protocol 2.1, with `<path>` NFC,
-relative, `/`-separated, and without an empty, `.` or `..` component, `#`, `\` or control character
-(`identity.parse_sample_id`). A path that cannot be written that way gets the source-row id.
+relative, `/`-separated, and without a drive prefix (`C:`), an empty, `.` or `..` component, `#`, `\` or control
+character (`identity.parse_sample_id`). A path that cannot be written that way gets the source-row id.
+`identity.parse_sample_id`, `identity.listing_sample_id` and `files.read_regular_file` share `files.path_ok`; the
+sample-id and listing forms additionally forbid `#`.
 
 `listings/<dataset>.txt` is not JSON (`identity.parse_listing`). It holds one record per source row of the dataset
 at its pinned revision, so a file with several segment rows has several records: `<path>` TAB `<bounds>` LF, where
 `<path>` is the lowercase hexadecimal of the file's path bytes relative to the dataset root and `<bounds>` is `-`
 for a whole-file row, else the lowercase hexadecimal of the bytes of the source's bound record for that segment
-(`8000-16000` for frames 8000 to 16000). Lines are in ascending order of their bytes; equal lines are distinct source
+(`8000-16000` for frames 8000 to 16000); an empty bound record is an empty `<bounds>` field, whose row is
+`<dataset>!<n>`. Lines are in ascending order of their bytes; equal lines are distinct source
 rows. `<n>` of `<dataset>!<n>` is the zero-based line index, stable whatever paths repeat. Hex makes any path and
 any bound record writable, including one that holds LF or is not UTF-8. A record has the id
 `identity.listing_sample_id` gives it (`<dataset>:<path>[#<start>-<end>]`) when its path passes the path rules above
@@ -117,23 +120,23 @@ The split ledger is exactly the file of protocol 5.5, so its SHA-256 is the prot
 `alias` (two `nodes`, the dataset `card` that states they are the same) and `pair` (`datasets`, `shares`,
 `status`). Nodes are `<dataset>:speaker:<id>`, `<dataset>:session:<id>` or `source:<collection>/<recording>`, the
 collection one of the row's dataset card. Lines are canonical (D5) and sorted by their own bytes; `nodes` and
-`datasets` in code-point order.
+`datasets` and a pair's `shares` in code-point order.
 
 What `bundle.load_bundle` verifies, in this order; the first failure refuses the bundle with
 `BundleError(code, check)`:
 
 | check | rule | refusal |
 |---|---|---|
-| files | each fixed file and listing exists and is a regular file inside the bundle; each JSON file is UTF-8 strict JSON (`canonical_json.loads_strict`); listings are read at L3 | `bundle_unreadable` |
-| L1 | `protocol` equals `PROTOCOL_ID`, `PROTOCOL_VERSION`, `PROTOCOL_DOCUMENT_SHA256` | `protocol_mismatch` |
-| L2 | every fixed file and card validates against its schema; then the call rules. First the public analyser's own bounds on every setting the call carries (`AnalysisConfig`, ADR 0001 decision 13; `contracts.ANALYSIS_CONFIG_*`), so that `load` with the pinned call cannot refuse it (protocol 2.2, lines 78 to 80): `min_duration_s`, `max_duration_s`, `timeout_floor_s`, `timeout_per_audio_second` and `worker_start_timeout_s` above 0; `silence_rms_dbfs` at most 0; `max_threads` and `worker_nice` integers in the JSON (a number written with a fraction part or an exponent, `1.0` included, is refused, since the public call takes no float there and the harness converts nothing), `max_threads ≥ 1`, `0 ≤ worker_nice ≤ 19`. Then, compared as exact rationals of the JSON numbers: `timeout_floor_s == timeout_seconds`, `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` (so the analyser's own deadline never exceeds the pinned timeout, protocol 2.2) and `min_duration_s ≤ NATIVE_PROBE_SECONDS ≤ max_duration_s` (so a probe is never too short or too long, D4) | `bundle_invalid` |
+| files | each fixed file and listing exists and is a regular file inside the bundle; each JSON file is UTF-8 strict JSON (`canonical_json.loads_strict`, which refuses a lone surrogate, written as an escape or not); listings are read at L3. A file is read once from one descriptor (`files.read_regular_file`): each directory below the bundle root opened without following a link; the leaf opened without following a link and with `O_NONBLOCK`, its type checked on the descriptor, so the file checked is the file read; a failed open, stat or read is this refusal. The reader refuses a file over `files.MAX_FILE_BYTES` (512 MiB) and more than `bundle.MAX_BUNDLE_BYTES` (1 GiB) for all the files of this check together, counted while reading; it may read one byte beyond the remaining budget before refusing. The bundle loader supports POSIX platforms whose `os.open` and `os.stat` take `dir_fd` and that define `O_DIRECTORY`, `O_NOFOLLOW` and `O_NONBLOCK` (Linux, macOS); on any other platform it refuses every bundle at this check | `bundle_unreadable` |
+| L1 | the protocol id and digest match the pins, and its version is a JSON number exactly equal to the pinned version, never a boolean: `1`, `1.0` and `1e0` are version 1, `1.00000000000000001` is not (`schemas.json_equal` on the loaded values, and no number of `protocol` may be a `canonical_json.InexactFloat`) | `protocol_mismatch` |
+| L2 | no number in a fixed file or card only rounds to the value it loads as: a token with a fraction part or an exponent whose decimal value is not that of the float's shortest round-trip representation (`canonical_json.InexactFloat`, decided on the significant digits and decimal exponent of the token and of that representation, so no value is built from the token's exponent; an integer token of more than 4300 digits is refused at the files check) is refused wherever it is, so a count, rate, seed, segment bound or setting compared with a pinned or expected value is compared at its exact value. An exact float spelling where the schema has an integer (`8000.0`, `1.6e4`) is accepted, as JSON Schema's own integer rule has it; only `max_threads` and `worker_nice` require an integer token (below); every fixed file and card validates against its schema; then the call rules. First the public analyser's own bounds on every setting the call carries (`AnalysisConfig`, ADR 0001 decision 13; `contracts.ANALYSIS_CONFIG_*`), so that `load` with the pinned call cannot refuse it (protocol 2.2, lines 78 to 80): `min_duration_s`, `max_duration_s`, `timeout_floor_s`, `timeout_per_audio_second` and `worker_start_timeout_s` above 0; `silence_rms_dbfs` at most 0; `max_threads` and `worker_nice` integers in the JSON (a number written with a fraction part or an exponent, `1.0` included, is refused, since the public call takes no float there and the harness converts nothing), `max_threads ≥ 1`, `0 ≤ worker_nice ≤ 19`. Then, compared as exact rationals of the JSON numbers: `timeout_floor_s == timeout_seconds`, `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` (so the analyser's own deadline never exceeds the pinned timeout, protocol 2.2) and `min_duration_s ≤ NATIVE_PROBE_SECONDS ≤ max_duration_s` (so a probe is never too short or too long, D4). Each float setting and `timeout_seconds` is the JSON number exactly: for a token with a fraction part or an exponent, its decimal value equals the decimal value of the parsed float's shortest round-trip representation (the rule above); an integer token for a float setting is exactly representable in binary64; so no rounding, underflow or overflow changes what the analyser receives. The timeout pin is exactly 120 (`contracts.PROTOCOL_TIMEOUT_SECONDS`, protocol 2.2) | `bundle_invalid` |
 | L3 | rows hash to `rows_sha256`; sorted, `sample_id` unique and prefixed by its dataset; the rules of the rows above (path, segment, audio fields); each listing hashes to its `source_listing_sha256` and parses; listing records and rows of the dataset correspond one to one: a record with an id is the one row with that `sample_id` (so that id occurs on one record only), a record without one is the row `<dataset>!<n>` of its index, and no row is left over | `bundle_invalid` |
 | L4 | each card hashes to its `card_sha256`; one card per dataset; `dataset`, `speaker_identity` equal the manifest's; `row_count` and `native_sample_rates_hz` equal the rows'; lists sorted and unique; `may_share` symmetric (both cards, same `shares`); `category_map` values in the dataset's label set | `bundle_invalid` |
-| L5 | dataset rules: `train_dev_test` has speaker identity; `training_only` has none and `label_set_id: null`; a scored role has a benchmark language (`en`, `es`); `label_sets["ser-8-v1"]` is `REFERENCE_LABELS`; `bundle.protocol_dataset_rule(id)` allows the role, the qualification record (non-null exactly when required) and the card's `category_map` | `bundle_invalid` |
+| L5 | dataset rules: `train_dev_test` has speaker identity; `training_only` has none and `label_set_id: null`; a scored role has a benchmark language (`en`, `es`); `label_sets["ser-8-v1"]` is `REFERENCE_LABELS`; every label set in code-point order without duplicates; `bundle.protocol_dataset_rule(id)` allows the role, the qualification record (non-null exactly when required) and the card's `category_map` | `bundle_invalid` |
 | L6 | both ledgers re-serialise to their own bytes (canonical lines, sorted) | `bundle_invalid` |
 | L7 | identity ledger structure, then groups (`identity.check_identity_ledger`): one `row` entry per manifest row; the node vocabulary above; each `alias` stated by its card's `same_identity` and each statement aliased once; exactly one `pair` per `may_share` pair; every `speaker_group` the smallest node of its row's component (excluded rows included); no speaker node in a dataset without speaker identity | `bundle_invalid` |
-| L8 | for each ledger row the manifest also lists, joined with its manifest row and dataset: `language` equals the dataset's; `audio_sha256`, the manifest row's audio fields and reason `decode_invalid` agree (all null exactly for `decode_invalid`, protocol 2.1, 2.3); `label` equals `category_map[raw_category]` when `raw_category` is a key, else `null`, and is always `null` for a training-only dataset; in a scored role a row whose `raw_category` is not a key (`null` included) is `excluded` with reason `label_not_scored`, or `decode_invalid`, which precedes it (protocol 4.1, 5.5), and a row whose `raw_category` is a key never has `label_not_scored`, so every kept row of a scored role has a mapped gold label and every excluded row keeps a known one (O10); every `(split, reason)` allowed for the dataset's role (table below) | `bundle_invalid` |
-| L9 | before observing (`verify_scored_audio`): each scored row's file resolves inside `audio/<dataset>/` without a symbolic link, exists and hashes to `source_sha256` | `bundle_invalid`, `bundle_audio_missing`, `bundle_audio_changed` |
+| L8 | for each ledger row the manifest also lists, joined with its manifest row and dataset: `language` equals the dataset's; `audio_sha256`, the manifest row's audio fields and reason `decode_invalid` agree (all null exactly for `decode_invalid`, protocol 2.1, 2.3); `label` equals `category_map[raw_category]` when `raw_category` is a key, else `null`, and is always `null` for a training-only dataset; in a scored role a row whose `raw_category` is not a key (`null` included) is `excluded` with reason `label_not_scored`, or `decode_invalid`, which precedes it (protocol 4.1, 5.5), and a row whose `raw_category` is a key never has `label_not_scored`, so every kept row of a scored role has a mapped gold label and every excluded row keeps a known one (O10); every `(split, reason)` allowed for the dataset's role (table below); a `train_dev_test` row in `train`, `dev` or `test` has a `speaker_group` | `bundle_invalid` |
+| L9 | before observing (`verify_scored_audio`): each scored row's file resolves inside `audio/<dataset>/` without a symbolic link, exists and hashes to `source_sha256`. L9 preflight calls `bundle.audio_bytes`; each invocation reads fresh bytes and returns them only after their SHA-256 matches the row's `source_sha256` | `bundle_invalid`, `bundle_audio_missing`, `bundle_audio_changed` |
 
 The `(split, reason)` pairs of L8 (`bundle.DISPOSITIONS`), from protocol 2.1, 3, 4.1, 5.1, 5.3 and 5.4:
 
@@ -184,8 +187,11 @@ only; a component shared with a train/dev/test dataset is assigned with it, and 
 train or dev is `speaker_in_training_partition`. Every other exclusion keeps its reason (`synth-gamma` with an
 unmapped raw category: `label_not_scored`, `label: null`).
 
+When forming resampling units, a `test` row with `label: null` is refused as `bundle_invalid` (L8), with diagnostic
+`test_label_null`. This is not a split-ledger reason; `label_not_scored` still marks an excluded unmapped category.
+
 The bootstrap unit follows the manifest's `speaker_identity`, never the graph: `resampling_unit: "row"`, units are
-its `test` rows in `sample_id` order whatever their labels, `n_units` their count, `n_speakers: null`, dataset flag
+its `test` rows in `sample_id` order, `n_units` their count, `n_speakers: null`, dataset flag
 `ci_utterance_unit` (protocol 8.3) and `underpowered` with fewer than 5 units (8.2), with the dataset's own seed. A
 language whose required datasets mix row and speaker units has null intervals flagged `ci_mixed_units` (8.4) and
 per-dataset confirmatory contrasts (10.2). A7 sets `source_in_training` when the dataset shares a source collection
@@ -216,9 +222,11 @@ inventory line is `{stage, sample_id, audio_sha256}`: a bundle row, or an extern
 for a `labels:` id. `id` always has the form `<name>-<count>-v<version>` of protocol 4.1, which the model-card,
 predictions and report schemas require: a bundle label set id, or, for labels no bundle label set has, the alias
 `labels-<h>-<k>-v1` (`LEGACY_LABEL_SET_ALIAS_PREFIX`) with `labels:<h>` the public id of those labels and `k` their
-count, which `load_model_card` recomputes too. A baseline's `model_id` is the loader's `baseline:<name>@<sha256>`. The card, the archive
-header (`model.public_label_set_id`) and the report (`model.public_label_set_id`, `comparator.public_label_set_id`)
-carry both ids.
+count, which `load_model_card` recomputes too. Against the bundle (`check_against_bundle`), an `id` that is a
+bundle label set must carry exactly its labels, and any other `id` must be the alias of labels no bundle label set
+has. Any other ID is `model_card_invalid`. A baseline's `model_id` is the loader's `baseline:<name>@<sha256>`.
+The card, the archive header (`model.public_label_set_id`) and the report (`model.public_label_set_id`,
+`comparator.public_label_set_id`) carry both ids.
 
 Refusals (`ModelCardError`): not such a document, `model_card_required`; a schema violation, a rule of
 `load_model_card`, or a missing or changed inventory, `model_card_invalid`. `load_model_card` does not read the
@@ -236,18 +244,28 @@ A6 (`provenance.assess_provenance`) runs whatever the level, on every known row 
 run:
 
 - `test_overlap` on dataset `d`: a known `sample_id` in `d`'s test partition, a known row in a test row's speaker
-  group, a known `audio_sha256` equal to a test row's, or a `named` string equal to `d`, one of its card's source
-  collections or an identity node of one of its test rows (exact strings);
+  group, a known `audio_sha256` equal to a test row's, a `named` string equal to `d`, one of its card's source
+  collections or an identity node of one of its test rows, or a stage's source collection equal to `d` or one of
+  its card's source collections (exact strings; protocol 6.1 makes any training stage's source enough);
 - `separation_unverified` on a test-only dataset without speaker identity, unless the card has an inventory with no
-  unresolved entry, every stage has `all_rows_known` true, at least one inventory entry and at least one source
+  unresolved entry, it lists at least one stage, every stage has `all_rows_known` true, at least one inventory entry and at least one source
   collection, no stage lists one of the dataset's source collections and `named` names neither it nor them.
   `all_rows_known` alone is a claim and proves nothing. A known row is what protocol 6.1 calls one: a bundle row, by
   a `sample_id` present in the identity ledger, or an external file by `audio_sha256`. An entry whose `sample_id` is
   not a bundle row is unresolved: it is not a known row, so the stage it belongs to has a training row that is not
   known and the flag stays; it is neither refused nor run-stopping, and every other check runs on the entries that
-  resolve;
+  resolve. A known row that the split ledger lacks (A2, which loads) counts as unresolved too, since its audio
+  digest is unknown; its dataset and its identity-ledger speaker group still count;
 - `overlap_unverified` on test dataset `d` when `named`, a stage's collections or inventory rows reach a dataset
-  that protocol section 3 makes training-only and that dataset has no card or its card lists `d` in `may_share`;
+  that protocol section 3 makes training-only and sharing with `d` is not ruled out for every revision of it the
+  model trained on. A reached training-only dataset without evidence identifying every training revision sets
+  `overlap_unverified` on every test dataset. A matching sample ID or audio digest establishes row identity, not
+  revision identity, and a complete inventory does not identify a revision either. The evidence is
+  `assess_provenance`'s `trained_revisions`: for a dataset, every revision the model trained on, as a dataset card's
+  `revision`. The bundle's card is used only for an explicitly identified revision equal to its own, and clears the
+  flag only for the datasets its `may_share` omits; a revision the bundle does not hold has no card here, since
+  supplied cards (protocol 3) are not read yet, so every test dataset is flagged. The model-card schema has no field
+  for these revisions, so a run passes none and the flag stays on every test dataset;
 - the level flag `provenance_declared` or `provenance_unknown`.
 
 **The legacy comparator.** Without `--comparator`, the run derives the comparator's card
@@ -386,7 +404,10 @@ command; the registration lands with the code it calls.
 
 Sixteen JSON Schemas (draft 2020-12, restricted to `$schema`, `$id`, `title`, `type`, `const`, `enum`, `required`,
 `properties`, `additionalProperties`, `minProperties`, `propertyNames`, `minLength`, `maxLength`, `pattern`,
-`minimum`, `maximum`, `minItems`, single-schema `items`, and `if`/`then`/`else`; no `$ref`) live in
+`minimum`, `maximum`, `minItems`, single-schema `items`, and `if`/`then`/`else`; no `$ref`; a schema with another
+keyword is refused when loaded. The loader checks the supported keywords and their implemented shapes recursively.
+Child schemas are objects, except that `additionalProperties` also accepts a boolean. It does not do full Draft
+2020-12 metaschema validation) live in
 `ser/_internal/bench/schemas/<name>.schema.json` and ship as package data. Each `$id` is
 `schemas.schema_uri(<wire id>)`, `https://github.com/jsugg/ser/schemas/` followed by the short id. `schemas.validate`
 runs them on every input; patterns are anchored and `$` matches only at the end of the string. The
@@ -765,11 +786,17 @@ scores. In order:
   `json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF, as protocol 5.5
   defines its ledger lines. Unlike a ledger, the lines are in the order they were appended. The file is empty or a
   sequence of such lines; a line that does not re-serialise to its own bytes, or that has the `attempt` of another
-  line, is `run_log_invalid`.
+  line, is `run_log_invalid`. So is a line that cannot be re-serialised at all (a string no UTF-8 encodes, such as
+  an unpaired surrogate escape), and a nonempty log at any commit of the history, not only at `H`, whose last byte
+  is not LF: an unterminated line read as a prefix would let a line appended later hide it.
 - *Append-only, as a reviewer checks it.* For every commit `C` that `H` reaches and every parent `C′` of `C`, the
-  log at `C′` is a byte prefix of the log at `C`; a commit whose tree has no file at the path holds the empty log.
+  log at `C′` is a byte prefix of the log at `C`; a commit whose tree has no entry at the path holds the empty log.
+  Only a genuinely absent tree entry holds an empty log. An entry that is not a Git blob, or a required tree or
+  blob that cannot be read, is `run_log_invalid`, since a log that cannot be read is not known to be a prefix.
   So no line is removed or changed between any commit and its descendants. A reviewer checks the same with
-  `git rev-list --parents H` and `git cat-file blob <C>:bench/run-log.jsonl`.
+  `git rev-list --parents H`, then for each commit `git --literal-pathspecs ls-tree -z <C> -- bench/run-log.jsonl`
+  (no output is the absent entry; a failure is an unreadable tree) and `git cat-file blob` of the id it lists;
+  `cat-file` alone does not tell an absent entry from an unreadable one.
 - *The commit that added a line.* For line `i` (zero-based), every commit `H` reaches whose log has more than `i`
   lines while each of its parents' logs has at most `i` (`runlog.adding_commits`).
 - *A line of the cohort.* Its bundle manifest SHA-256 is the plan's, and its model artifact is a candidate or the
@@ -780,9 +807,9 @@ scores. In order:
   cannot remove an earlier cohort line from the checked history.
 
 The harness reads the plan and log from Git objects identified by full commit ID and path, through
-`designation.GitRepository` (`git cat-file` and `git -c core.commitGraph=false rev-list --parents`), never
-the working tree, the index, refs or dates. A clone must supply complete parent history through the roots reachable
-from `H`. A shallow boundary, a graft file or a missing parent is refused (`history_incomplete`) by every query that
+`designation.GitRepository` (`git cat-file`, `git ls-tree` and `git -c core.commitGraph=false rev-list --parents`),
+never the working tree, the index, refs or dates. A clone must supply complete parent history through the roots
+reachable from `H`. A shallow boundary, a graft file or a missing parent is refused (`history_incomplete`) by every query that
 reads parents: Git answers ancestry from the parents a clone holds and shows a shallow boundary as a root
 (`GitRepository.require_complete_history`). Ancestry is answered only from `GitRepository.history`, a traversal
 that reads every commit object of the descendant's history with the commit-graph file disabled and fails on one
@@ -912,10 +939,9 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
   (`pipeline.py`: any canonicalisation `ValueError`, any backend error).
 - **O15** (10.4, line 556; brief E3-4). The own-recordings file `ser.bench.own-recordings/v1` is this harness's
   contract and stays as it is; `turns: null` is a distinct "no count reported" state for `not_recorded` only, and a
-  present `pt` entry decides presence whatever its values (O9). The kit does not emit it: the third review ran the
-  kit at its head `5a16eb5` and found text only, with integer `total`, `scored`, `unsure` and `no_reading` counts
-  per language, no status value, no null count and no JSON export. **What the kit's own change must deliver** (the
-  kit is not changed here), a separate status export beside its text report:
+  present `pt` entry decides presence whatever its values (O9). The kit emits the status file with `--status-output`
+  and counts only scored turns. When no turns were scored, it reports zero for a language with sheet rows and null for
+  an absent language. Its fields:
 
   | field | type | rule |
   |---|---|---|
@@ -1000,3 +1026,10 @@ writes the test named, which decides it.
   `test_provenance.py::test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule`: a card whose stage
   name and inventory `stage` carry the same trailing LF is refused on both sides, and a name valid on one side is
   valid on the other.
+
+**Owed to the later wave** (first implementation wave). Not fixed by this record.
+
+- **Training revisions on the model card** (D3, `provenance.assess_provenance`): the model-card schema has no field
+  naming the revisions a model trained on, and `run.py` passes no `trained_revisions`, so a real run flags every
+  test dataset `overlap_unverified` once a training-only dataset is reached. Making the flag selective needs that
+  field, or supplied-card loading (protocol 3).
