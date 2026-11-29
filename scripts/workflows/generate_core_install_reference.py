@@ -1,25 +1,31 @@
 """Regenerate the reference that `check_core_install.sh --reference` compares against.
 
 Writes into `scripts/workflows/core_install_reference/`:
-- `clip.npy`: a 0.3 s, 8 kHz voiced tone with vibrato, int16;
+- `clip_8k.npy` and `clip_16k.npy`: a 0.3 s voiced tone with vibrato at 8 kHz, which
+  analysis resamples, and at the canonical 16 kHz, which it does not, int16;
 - `model.ser`: a stand-in StandardScaler and MLP model in the data-only format, fitted on
   the handcrafted feature version that training writes, extracted per analysis window as
   training extracts it;
-- `expected.json`: the record the locked environment gives for that clip and model;
-and the SHA-256 of all three into the `reference_sha256` block of
+- `expected.json`: the record the locked environment gives for each clip and that model;
+and the SHA-256 of all four into the `reference_sha256` block of
 `check_core_install.sh`, which refuses files that do not match it.
 
 Run it in the locked Python 3.12 environment, from the repository root:
 
     uv run --isolated --frozen --no-dev --python 3.12 python scripts/workflows/generate_core_install_reference.py
 
-It refuses any other environment. Rerun it, and commit the three files and the
+It refuses any other environment or platform. Rerun it, and commit the four files and the
 script, when the feature code or `uv.lock` changes on purpose. With `--verify` it
 writes nothing and exits non-zero unless it reproduces the stored files and digests
 byte for byte. Expect that in the locked environment on the machine that generated
 them. On another CPU the BLAS kernels chosen for it can change the last bits of the
 features and of the fitted weights, so `--verify` can fail there while
-`check_core_install.sh --reference`, which compares scores within 1e-9, passes.
+`check_core_install.sh --reference` passes.
+
+The stored scores are those of Linux x86_64, and the script refuses other platforms.
+An Intel Mac gave the 16 kHz clip's scores to 1e-16. The 8 kHz clip goes through the
+single-precision resampler, whose rounding differs by platform, so elsewhere the check
+only bounds its scores.
 
 Version 2 features do not depend on the BLAS thread count: with four and with eight
 threads per native pool this script wrote the same bytes as with one. Every pool is
@@ -43,6 +49,7 @@ for _variable in (
 import hashlib  # noqa: E402
 import importlib.metadata as md  # noqa: E402
 import json  # noqa: E402
+import platform  # noqa: E402
 import re  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -55,13 +62,16 @@ from packaging.utils import canonicalize_name  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "scripts" / "workflows" / "core_install_reference"
 SCRIPT = ROOT / "scripts" / "workflows" / "check_core_install.sh"
-FILES = ("clip.npy", "model.ser", "expected.json")
+CLIP_RATES = {"clip_8k.npy": 8_000, "clip_16k.npy": 16_000}
+FILES = (*CLIP_RATES, "model.ser", "expected.json")
 DIGESTS = re.compile(r"(?ms)^reference_sha256=\(\n.*?^\)\n")
 
 
 def check_locked_environment() -> None:
     if sys.version_info[:2] != (3, 12):
         sys.exit(f"Run this with Python 3.12, not {sys.version.split()[0]}.")
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        sys.exit(f"Run this on Linux x86_64, not {platform.system()} {platform.machine()}.")
     locked: dict[str, set[str]] = {}
     for package in tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]:
         markers = package.get("resolution-markers")
@@ -164,21 +174,22 @@ def build(out: Path) -> None:
             )
         )
 
-        rate = 8_000
-        clip = np.round(voiced(rate, 0.3, 180.0) * 32767).astype(np.int16)
-        np.save(out / "clip.npy", clip, allow_pickle=False)
+        records = {}
         config = AnalysisConfig(isolation="inline", timeout_floor_s=120)
         with UtteranceAnalyzer.load(
             profile="fast", model_path=out / "model.ser", config=config
         ) as analyzer:
-            record = analyzer.analyze(clip.astype(np.float32) / 32768, sample_rate_hz=rate)
-    expected = {
-        "source": f"uv.lock, Python 3.12, numpy {md.version('numpy')}",
-        "sample_rate_hz": rate,
-        "status": record["status"],
-        "top_label": record["top_label"],
-        "labels": record["labels"],
-    }
+            for name, rate in CLIP_RATES.items():
+                clip = np.round(voiced(rate, 0.3, 180.0) * 32767).astype(np.int16)
+                np.save(out / name, clip, allow_pickle=False)
+                record = analyzer.analyze(clip.astype(np.float32) / 32768, sample_rate_hz=rate)
+                records[name] = {
+                    "sample_rate_hz": rate,
+                    "status": record["status"],
+                    "top_label": record["top_label"],
+                    "labels": record["labels"],
+                }
+    expected = {"source": f"uv.lock, Python 3.12, numpy {md.version('numpy')}", "clips": records}
     (out / "expected.json").write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
 
 

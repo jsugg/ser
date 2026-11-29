@@ -42,19 +42,36 @@ It prints the resolved NumPy, Numba, SciPy and scikit-learn versions. The
 `core-install` job runs it on Python 3.12 and 3.13, with the interpreter that
 setup-python installed, as part of `required-ci`.
 
-With `--reference`, the script instead analyses the stored clip in
-`scripts/workflows/core_install_reference/` with the stored model and requires the
-status, top label and label scores that the locked Python 3.12 environment gives,
-within 1e-9. The model is a handcrafted feature version 2 model
-([ADR 0007](0007-feature-versions.md)), and the check refuses any other version. On
-the generating machine the clean installs on Python 3.12 and 3.13, which resolve
+With `--reference`, the script instead analyses two stored clips in
+`scripts/workflows/core_install_reference/` with the stored model and compares the
+status, top label and label scores with those the locked Python 3.12 environment on
+Linux x86_64 gives. The model is a handcrafted feature version 2 model
+([ADR 0007](0007-feature-versions.md)), and the check refuses any other version.
+
+- The 16 kHz clip needs no resampling and must match within 1e-9 on every platform.
+  At 16 kHz, version 2 features agree within 3.6e-15 across the measured NumPy
+  versions, BLAS thread counts, Linux x86_64 and Intel macOS, and an Intel Mac gave
+  the same audio, features and scores to 1e-16.
+- The 8 kHz clip goes through the single-precision resampler, whose rounding differs
+  by platform: on an Intel Mac the resampled audio differed by up to 8.9e-8, MFCC and
+  mel by about 1e-5, and spectral contrast by 0.08 to 0.6, almost all in the bands
+  above the source's content that hold only the resampler's roll-off. It must match
+  within 1e-9 on Linux x86_64. Elsewhere its status and top label must match and its
+  largest per-label difference must stay under 0.1. The Intel Mac gave 9.4e-3, and
+  random audio changes of up to 8.9e-8 moved its scores by up to 3.3e-2. The bound
+  holds for this stand-in model and clip only and is not a product guarantee. It
+  still catches losing the MFCC or contrast group (0.32 and 0.85), but not the chroma,
+  mel or tonnetz group (0.02 to 0.035), which the 16 kHz clip catches.
+
+On the generating machine the clean installs on Python 3.12 and 3.13, which resolve
 NumPy 2, gave the locked scores exactly. Scores move about as much as the features:
-version 2 features agree within 3.6e-15 across the measured NumPy versions, thread
-counts and platforms, while the version 1 MFCC drift of 1.9e-6 between CI runners
-moves these scores by 6.5e-7, which 1e-9 rejects. The comparison is a required step of
-the `core-install` job. The clip is stored rather than generated because generated
+the version 1 MFCC drift of 1.9e-6 between CI runners moves these scores by 6.5e-7,
+which 1e-9 rejects. A failure within the exact comparisons asks for the reference to
+be regenerated if the change is intended; a failure of the 8 kHz clip off Linux
+x86_64 says the reference is still valid. The comparison is a required step of the
+`core-install` job. The clips are stored rather than generated because generated
 audio is not guaranteed to be bit-identical across NumPy versions and CPUs.
-`scripts/workflows/generate_core_install_reference.py` regenerates the clip, the model
+`scripts/workflows/generate_core_install_reference.py` regenerates the clips, the model
 and the expected scores in the locked environment and writes their digests into the
 check, which refuses any file that does not match; rerun it when the feature code or
 `uv.lock` changes on purpose. Its `--verify` mode reproduces the files byte for byte
