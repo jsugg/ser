@@ -272,6 +272,41 @@ def test_fast_cache_separates_feature_versions(tmp_path: Path) -> None:
     assert not np.array_equal(one, two)
     assert len(list(cache.glob("*.npy"))) == 2
 
+    from ser._internal.analysis.audio_input import DecodedAudio, decode_file
+    from ser._internal.analysis.fast import extract_fast_windows
+    from ser._internal.repr import HandcraftedBackend
+    from ser._internal.utils.audio_utils import to_canonical_audio
+
+    source = tmp_path / "segment.wav"
+    sf.write(source, np.sin(np.arange(8_000) * 0.1), 8_000)
+    segment = replace(
+        sample, audio_path=source, start_seconds=501 / 8000, duration_seconds=3601 / 8000
+    )
+    segmented_cache = tmp_path / "segmented"
+    cold = {}
+    for version in (1, 2, 3):
+        cold[version] = feature_extractor.fast_training_vectors(
+            segment, feature_flags=flags, feature_version=version, cache_dir=segmented_cache
+        )
+    assert len(list(segmented_cache.glob("*.npy"))) == 3
+    for version, expected in cold.items():
+        warm = feature_extractor.fast_training_vectors(
+            segment, feature_flags=flags, feature_version=version, cache_dir=segmented_cache
+        )
+        np.testing.assert_array_equal(warm, expected)
+
+    decoded = decode_file(source, max_duration_s=1, feature_version=3)
+    assert isinstance(decoded, DecodedAudio)
+    canonical = to_canonical_audio(decoded.samples[501:4102], 8000, feature_version=3)
+    assert canonical.samples.size == 7202
+    assert canonical.duration_seconds == 3601 / 8000
+    inference = extract_fast_windows(
+        canonical,
+        HandcraftedBackend(feature_version=3, feature_flags=flags),
+        deadline_monotonic_s=float("inf"),
+    )
+    np.testing.assert_array_equal(cold[3], inference.vectors)
+
 
 # The licence class each dataset policy publishes as (ADR 0004 provenance).
 _POLICY_CLASSES: dict[str, LicenceClass] = {

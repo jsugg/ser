@@ -1296,3 +1296,71 @@ def test_v3_single_file_and_quality_gate_use_the_analyzers_scores(
     )
     assert [segment.emotion for segment in predict(str(audio))] == [record["top_label"]]
     assert record["labels"] == pytest.approx(expected, abs=1e-12, rel=0)
+
+
+@pytest.mark.parametrize("version", [2, 3], ids=["default", "opt-in"])
+def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
+    tmp_path: Path,
+    version: int,
+) -> None:
+    from ser._internal.models.training_orchestration import training_operation_scope
+    from ser._internal.models.training_readiness import TrainingOperation
+
+    sample = _generated_corpus(tmp_path)
+    (tmp_path / "sitecustomize.py").write_text(
+        "import numpy as np\n"
+        "from sklearn.pipeline import Pipeline\n"
+        "fit = Pipeline.fit\n"
+        "predict = Pipeline.predict\n"
+        "def observe_fit(self, rows, labels, **kwargs):\n"
+        "    np.save('train-rows.npy', rows, allow_pickle=False)\n"
+        "    return fit(self, rows, labels, **kwargs)\n"
+        "def observe_predict(self, rows, **kwargs):\n"
+        "    np.save('test-rows.npy', rows, allow_pickle=False)\n"
+        "    return predict(self, rows, **kwargs)\n"
+        "Pipeline.fit = observe_fit\n"
+        "Pipeline.predict = observe_predict\n"
+    )
+    opts = ("--fast-feature-version", "3") if version == 3 else ()
+    trained = _cli(tmp_path, "--train", "--preflight", "off", *opts)
+    assert trained.returncode == 0, trained.stderr
+    path = tmp_path / "models" / "ser_model.ser"
+    verified = verify_artifact(path.read_bytes())
+    report = json.loads(path.with_name("training_report.json").read_text())
+    controls = report["data_controls"]
+    revision = fast_feature_contract(reload_settings().feature_flags, feature_version=version)
+    assert verified.feature_version == controls["feature_version"] == version
+    assert controls["feature_contract"] == revision
+    assert report["artifact_metadata"]["model_id"] == revision
+
+    def direct(file: Path) -> np.ndarray:
+        decoded = decode_file(file, max_duration_s=3, feature_version=version)
+        assert isinstance(decoded, DecodedAudio)
+        audio = canonicalize(decoded, feature_version=version)
+        return extract_feature_from_signal(
+            audio.samples, audio.sample_rate, feature_version=version
+        )
+
+    train = sorted(tmp_path.glob("[01]-*.wav"))
+    test = sorted(tmp_path.glob("3-*.wav"))
+    for partition, files in (("train", train), ("test", test)):
+        expected = np.stack([direct(file) for file in files])
+        actual = np.load(tmp_path / f"{partition}-rows.npy", allow_pickle=False)
+        assert actual.shape == expected.shape
+        np.testing.assert_allclose(
+            actual[np.argsort(actual[:, 0])],
+            expected[np.argsort(expected[:, 0])],
+            atol=1e-9,
+            rtol=0,
+        )
+
+    with training_operation_scope(TrainingOperation(fast_feature_version=5 - version)):
+        with UtteranceAnalyzer.load(
+            profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
+        ) as analyzer:
+            record = analyzer.analyze(sample)
+    assert record["status"] == "ok"
+    expected = verified.classifier.predict_proba(direct(sample)[np.newaxis, :])[0]
+    assert record["labels"] == pytest.approx(
+        dict(zip(verified.labels, expected, strict=True)), abs=1e-9, rel=0
+    )
