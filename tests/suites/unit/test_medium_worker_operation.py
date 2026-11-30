@@ -583,3 +583,95 @@ def test_run_inference_operation_in_process_timeout_logs_failure() -> None:
         )
 
     assert phase_events == [("inference", 11.0, "medium")]
+
+
+_LOADED_ENCODER: dict[str, object] = {
+    "model_id": "facebook/wav2vec2-xls-r-300m",
+    "revision": "13c621bf60edceade45b15915ef17bfbe73e4979",
+    "files": {
+        "config.json": "0bffa0d0e98153e883b828d86491f3c6062cb563dc9d7a9cfd1790da30c286ac",
+        "model.safetensors": "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+        "preprocessor_config.json": (
+            "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"
+        ),
+    },
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _EncoderBackendStub:
+    encoder_provenance: dict[str, object]
+
+
+def _prepare_with_recorded_encoder(path: str, recorded: object) -> PreparedMediumOperation:
+    settings = config.reload_settings()
+    request = InferenceRequest(file_path="sample.wav", language="en", save_transcript=False)
+    loaded_model = _LoadedModelStub(
+        artifact_metadata={
+            "backend_id": "hf_xlsr",
+            "profile": "medium",
+            "backend_model_id": settings.models.medium_model_id,
+            "provenance": {"encoder": recorded},
+        }
+    )
+    backend = _EncoderBackendStub(encoder_provenance=_LOADED_ENCODER)
+    common: dict[str, object] = {
+        "load_medium_model": lambda _settings, _model_id: loaded_model,
+        "ensure_medium_compatible_model": lambda _loaded_model, _model_id: None,
+        "warn_on_runtime_selector_mismatch": lambda _loaded_model, _device, _dtype: None,
+        "read_audio_file": lambda _file_path: (np.ones(8, dtype=np.float32), 16_000),
+        "build_medium_backend": lambda _settings, _model_id, _device, _dtype: backend,
+        "model_unavailable_error_factory": LookupError,
+        "model_load_error_factory": RuntimeError,
+    }
+    if path == "process":
+        return prepare_process_operation(
+            _PayloadStub(request, settings, settings.models.medium_model_id),
+            resolve_runtime_policy=lambda _settings: _RuntimePolicyStub("cpu", "float32"),
+            prepare_medium_backend_runtime=lambda _backend: None,
+            **common,  # type: ignore[arg-type]
+        )
+    return prepare_in_process_operation(
+        request=request,
+        settings=settings,
+        loaded_model=None,
+        backend=None,
+        expected_backend_model_id=settings.models.medium_model_id,
+        runtime_device="cpu",
+        runtime_dtype="float32",
+        **common,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("path", ["process", "in-process"])
+@pytest.mark.parametrize(
+    ("recorded", "named"),
+    [
+        ({**_LOADED_ENCODER, "revision": "1a640f32ac3e39899438a2931f9924c02f080a54"}, "revision"),
+        (
+            {
+                **_LOADED_ENCODER,
+                "files": {
+                    **dict(_LOADED_ENCODER["files"]),  # type: ignore[call-overload]
+                    "config.json": "0" * 64,
+                },
+            },
+            "config.json",
+        ),
+        (None, "records no encoder"),
+    ],
+)
+def test_medium_inference_refuses_a_model_trained_with_another_encoder(
+    path: str, recorded: object, named: str
+) -> None:
+    with pytest.raises(LookupError, match=named) as raised:
+        _prepare_with_recorded_encoder(path, recorded)
+
+    assert "\n" not in str(raised.value)
+
+
+@pytest.mark.parametrize("path", ["process", "in-process"])
+def test_medium_inference_accepts_a_model_trained_with_the_loaded_encoder(path: str) -> None:
+    prepared = _prepare_with_recorded_encoder(path, dict(_LOADED_ENCODER))
+
+    assert prepared.backend.encoder_provenance == _LOADED_ENCODER
