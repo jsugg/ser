@@ -380,3 +380,34 @@ def test_v3_tonnetz_minimum_is_1536() -> None:
     assert np.isfinite(
         dsp.extract_feature_from_signal(audio[:1536], 16_000, feature_version=3)
     ).all()
+
+
+def test_v3_feature_vectors() -> None:
+    from tests.suites.unit.utils._handcrafted_v3_signals import pcm_sha256, signals
+    from threadpoolctl import threadpool_limits
+
+    from ser._internal.utils.audio_utils import to_canonical_audio
+
+    reference = Path(__file__).with_name("handcrafted_vectors_v3.json")
+    fixture = json.loads(reference.read_text(encoding="utf-8"))["signals"]
+    maxima = {name: 0.0 for name in ("mfcc", "chroma", "mel", "contrast", "tonnetz")}
+    bounds = (0, 40, 52, 180, 187, 193)
+    observed = set()
+    with threadpool_limits(limits=1, user_api="blas"):
+        for key, rate, seed, pcm in signals():
+            observed.add(key)
+            row = fixture[key]
+            assert (row["rate"], row["seed"], row["pcm_sha256"]) == (rate, seed, pcm_sha256(pcm))
+            audio = to_canonical_audio(pcm, rate, feature_version=3)
+            actual = dsp.extract_feature_from_signal(
+                audio.samples, audio.sample_rate, feature_version=3
+            )
+            expected = np.asarray(row["features"], dtype=np.float64)
+            assert actual.shape == expected.shape == (193,)
+            assert np.isfinite(expected).all()
+            differences = np.abs(actual - expected)
+            for index, name in enumerate(maxima):
+                delta = float(differences[bounds[index] : bounds[index + 1]].max())
+                maxima[name] = max(maxima[name], delta)
+    assert observed == set(fixture)
+    assert all(delta <= 1e-9 for delta in maxima.values()), maxima
