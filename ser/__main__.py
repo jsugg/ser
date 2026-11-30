@@ -39,6 +39,7 @@ from ser._internal.models.training_orchestration import (
 from ser._internal.models.training_readiness import TrainingMode, TrainingOperation
 from ser._internal.runtime.phase_timing import format_duration
 from ser._internal.utils.logger import configure_logging, get_logger
+from ser._internal.utils.numerical import silence_fnv_hashing_warning
 from ser._internal.utils.subtitles import SUPPORTED_SUBTITLE_FORMATS
 from ser.config import AppConfig, reload_settings, settings_override
 from ser.diagnostics.domain import PreflightMode
@@ -530,6 +531,7 @@ def _run_inference_or_exit(args: argparse.Namespace, *, active_settings: object)
 
 def main() -> None:
     """Parses CLI arguments and runs training or inference workflows."""
+    silence_fnv_hashing_warning()
     load_dotenv()
     pre_parser = _build_pre_parser()
     pre_args, pre_remaining = pre_parser.parse_known_args()

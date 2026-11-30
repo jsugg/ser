@@ -151,6 +151,7 @@ after its first published distribution.
 
 ### Fixed
 
+- Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
 - New fast models use handcrafted feature version 2, with magnitude-based
   contrast and vectors that agree within 1e-9 across tested NumPy versions
   and BLAS thread counts. Existing models retain version 1. Inspect a safe
