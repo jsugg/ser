@@ -538,3 +538,36 @@ def test_an_output_that_cannot_be_created_is_one_error_line(
         (tmp_path / "locked").chmod(0o755)
     assert result == (1, "", "ser-bench: error: output_unwritable\n")
     assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before
+
+
+def test_a_warning_that_only_starts_with_the_legacy_model_notice_is_shown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
+    comparator = _runs.write_model(
+        tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
+    )
+    other = LEGACY_MODEL_NOTICE + " unrelated suffix"
+
+    def resolver(settings: AppConfig) -> LoadedModelCard:
+        warnings.warn(other, FutureWarning, stacklevel=2)
+        return load_model_card(comparator)
+
+    monkeypatch.setattr(
+        run_module,
+        "run_benchmark",
+        functools.partial(
+            run_benchmark,
+            observer_factory=_runs.RecordingFactory(),
+            comparator_resolver=resolver,
+            code_version_provider=lambda: _runs.CODE,
+        ),
+    )
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        status, _, err = _call(
+            "run", "--bundle", bundle.root, "--model", model, "--out", tmp_path / "out"
+        )
+    assert (status, err) == (0, "")
+    assert [str(w.message) for w in shown] == [other]
