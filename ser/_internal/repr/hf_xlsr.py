@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
+import json
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Protocol, cast
+from types import ModuleType
+from typing import Final, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -30,6 +33,65 @@ from ser._internal.utils.torch_inference import (
 )
 
 logger = get_logger(__name__)
+
+WEIGHTS_FILE: Final[str] = "model.safetensors"
+PINNED_WEIGHTS_SHA256: Final[dict[tuple[str, str], str]] = {
+    (
+        "facebook/wav2vec2-xls-r-300m",
+        "13c621bf60edceade45b15915ef17bfbe73e4979",
+    ): "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+}
+
+
+def _resolve_hub_file(
+    repo_id: str, filename: str, *, revision: str | None, cache_dir: Path | None
+) -> Path:
+    hub = importlib.import_module("huggingface_hub")
+    return Path(
+        hub.hf_hub_download(
+            repo_id,
+            filename,
+            revision=revision,
+            cache_dir=None if cache_dir is None else str(cache_dir),
+        )
+    )
+
+
+def read_verified_weights(
+    repo_id: str, revision: str | None, *, cache_dir: Path | None = None
+) -> tuple[bytes, str, str]:
+    """Reads an encoder's safetensors weights once and checks them against the pinned digest.
+
+    Returns the bytes, their SHA-256 and the commit they came from. The caller must load
+    the model from these bytes, never from the file again.
+    """
+    label = f"{repo_id}@{revision or 'main'}"
+    try:
+        path = _resolve_hub_file(repo_id, WEIGHTS_FILE, revision=revision, cache_dir=cache_dir)
+        data = path.read_bytes()
+    except Exception as err:
+        raise RuntimeError(
+            f"{label}: {WEIGHTS_FILE} is not available at this commit ({type(err).__name__})."
+        ) from err
+    digest = hashlib.sha256(data).hexdigest()
+    expected = None if revision is None else PINNED_WEIGHTS_SHA256.get((repo_id, revision))
+    if expected is not None and digest != expected:
+        raise RuntimeError(
+            f"{label}: {WEIGHTS_FILE} has SHA-256 digest {digest}, not the pinned {expected}."
+        )
+    return data, digest, path.parent.name
+
+
+def _model_from_weights(
+    transformers_module: ModuleType, config: object, weights: bytes
+) -> _EncoderModel:
+    safetensors_torch = importlib.import_module("safetensors.torch")
+    model_class = transformers_module.MODEL_MAPPING[type(config)]
+    state_dict = safetensors_torch.load(weights)
+    return cast(
+        _EncoderModel,
+        model_class.from_pretrained(None, config=config, state_dict=state_dict),
+    )
 
 
 class _FeatureExtractor(Protocol):
@@ -131,6 +193,7 @@ class XLSRBackend:
         self._model = model
         self._uses_injected_components = feature_extractor is not None and model is not None
         self._torch_runtime: TorchRuntime | None = None
+        self._weights_revision: str | None = None
 
     @property
     def backend_id(self) -> str:
@@ -141,6 +204,8 @@ class XLSRBackend:
     def model_revision(self) -> str | None:
         """Returns the exact Hugging Face commit resolved by the loaded model."""
         _, model = self._ensure_runtime_components()
+        if self._weights_revision is not None:
+            return self._weights_revision
         revision = getattr(model.config, "_commit_hash", None)
         return revision.strip() if isinstance(revision, str) and revision.strip() else None
 
@@ -309,38 +374,32 @@ class XLSRBackend:
 
         self._ensure_dependencies_available()
         transformers_module = importlib.import_module("transformers")
-        auto_feature_extractor = getattr(transformers_module, "AutoFeatureExtractor", None)
-        auto_model = getattr(transformers_module, "AutoModel", None)
-        if auto_feature_extractor is None or auto_model is None:
-            raise RuntimeError(
-                "transformers package does not expose AutoFeatureExtractor/AutoModel."
-            )
-
-        cache_kwargs: dict[str, str] = {}
         if self._cache_dir is not None:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_kwargs["cache_dir"] = str(self._cache_dir)
-        if self._requested_revision is not None:
-            cache_kwargs["revision"] = self._requested_revision
-
-        feature_extractor = cast(
-            _FeatureExtractor,
-            auto_feature_extractor.from_pretrained(self._model_id, **cache_kwargs),
+        weights, _, weights_revision = read_verified_weights(
+            self._model_id, self._requested_revision, cache_dir=self._cache_dir
         )
         try:
-            model = cast(
-                _EncoderModel,
-                auto_model.from_pretrained(
-                    self._model_id,
-                    use_safetensors=True,
-                    **cache_kwargs,
-                ),
+            config_data = self._read_json(weights_revision, "config.json")
+            extractor_data = self._read_json(weights_revision, "preprocessor_config.json")
+            config = transformers_module.AutoConfig.for_model(
+                config_data.pop("model_type"), **config_data
             )
+            extractor_class = getattr(
+                transformers_module, str(extractor_data["feature_extractor_type"])
+            )
+            if not issubclass(extractor_class, transformers_module.FeatureExtractionMixin):
+                raise TypeError("preprocessor_config.json names no feature extractor class.")
+            feature_extractor = cast(_FeatureExtractor, extractor_class.from_dict(extractor_data))
+            model = _model_from_weights(transformers_module, config, weights)
         except Exception as err:
             raise RuntimeError(
-                f"{self._model_id}@{self._requested_revision or 'main'}: the encoder "
-                "could not be loaded from model.safetensors; no other weight file is tried."
+                f"{self._model_id}@{weights_revision}: the encoder could not be loaded from "
+                f"{WEIGHTS_FILE} ({type(err).__name__}); no other weight file is tried."
             ) from err
+        finally:
+            del weights
+        self._weights_revision = weights_revision
         model.eval()
         runtime = self._get_torch_runtime()
         if runtime is not None:
@@ -348,6 +407,15 @@ class XLSRBackend:
         self._feature_extractor = feature_extractor
         self._model = model
         return feature_extractor, model
+
+    def _read_json(self, revision: str, filename: str) -> dict[str, object]:
+        path = _resolve_hub_file(
+            self._model_id, filename, revision=revision, cache_dir=self._cache_dir
+        )
+        data = json.loads(path.read_bytes())
+        if not isinstance(data, dict):
+            raise TypeError(f"{filename} does not hold a JSON object.")
+        return cast(dict[str, object], data)
 
     def _get_torch_runtime(self) -> TorchRuntime | None:
         """Lazily resolves optional torch runtime selectors."""
