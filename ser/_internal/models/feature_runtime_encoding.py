@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
 from ser._internal.data import EmbeddingCache
 from ser._internal.data.embedding_cache import EmbeddingCacheEntry
 from ser._internal.repr import EncodedSequence, FeatureBackend
 from ser._internal.repr.runtime_policy import resolve_feature_runtime_policy
-from ser._internal.utils.audio_utils import read_audio_file
+from ser._internal.utils.audio_utils import (
+    CANONICAL_SAMPLE_RATE,
+    AudioDecodeError,
+    read_audio_file,
+    reject_git_lfs_pointer,
+)
 from ser.config import AppConfig, ProfileRuntimeConfig
 
 
@@ -27,6 +34,33 @@ class ReadAudioFile(Protocol):
         start_seconds: float | None = None,
         duration_seconds: float | None = None,
     ) -> tuple[NDArray[np.float32], int]: ...
+
+
+def read_canonical_audio(
+    file_path: str,
+    *,
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+) -> tuple[NDArray[np.float32], int]:
+    """Decodes a file, cuts the segment at the native rate, then converts it to 16 kHz mono.
+
+    The same steps and converter as fast training and analysis, so every profile sees
+    the same samples for the same file.
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Audio file not found: {file_path}")
+    if not path.is_file():
+        raise OSError(f"Path is not a regular file: {file_path}")
+    reject_git_lfs_pointer(path)
+    decoded = decode_file(path, max_duration_s=float("inf"))
+    if not isinstance(decoded, DecodedAudio):
+        raise AudioDecodeError(f"Audio file could not be decoded: {file_path}")
+    rate = decoded.sample_rate_hz
+    first = round((start_seconds or 0.0) * rate)
+    stop = None if duration_seconds is None else first + round(duration_seconds * rate)
+    canonical = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
+    return canonical.samples, CANONICAL_SAMPLE_RATE
 
 
 class RuntimePolicyLike(Protocol):

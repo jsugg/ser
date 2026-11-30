@@ -9,10 +9,12 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 import ser._internal.models.feature_runtime_encoding as helpers
 from ser._internal.data.embedding_cache import EmbeddingCacheEntry
 from ser._internal.repr import EncodedSequence, PoolingWindow
+from ser._internal.utils.audio_utils import AudioDecodeError, AudioIntegrityError
 
 
 class _RuntimePolicyStub:
@@ -159,3 +161,29 @@ def test_encode_sequence_with_cache_uses_compute_callback() -> None:
     assert captured["duration_seconds"] == 1.0
     assert captured["sample_rate"] == 16_000
     assert captured["audio_dtype"] == np.float32
+
+
+def test_read_canonical_audio_keeps_the_failure_classes_of_the_native_reader(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(FileNotFoundError):
+        helpers.read_canonical_audio(str(tmp_path / "missing.wav"))
+    pointer = tmp_path / "pointer.wav"
+    pointer.write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:00\n")
+    with pytest.raises(AudioIntegrityError):
+        helpers.read_canonical_audio(str(pointer))
+    garbage = tmp_path / "garbage.wav"
+    garbage.write_bytes(b"not audio at all")
+    with pytest.raises(AudioDecodeError):
+        helpers.read_canonical_audio(str(garbage))
+
+
+def test_read_canonical_audio_returns_16khz_mono(tmp_path: Path) -> None:
+    path = tmp_path / "clip.wav"
+    sf.write(path, np.zeros((24_000, 2), dtype=np.float32), 48_000)
+
+    samples, rate = helpers.read_canonical_audio(str(path))
+
+    assert rate == 16_000
+    assert samples.dtype == np.float32
+    assert samples.shape == (8_000,)

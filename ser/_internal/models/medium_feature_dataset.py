@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from functools import partial
 from typing import TypeVar, cast
 
 import numpy as np
@@ -12,6 +11,7 @@ import numpy as np
 from ser._internal.data import EmbeddingCache, Utterance
 from ser._internal.models.feature_runtime_encoding import (
     encode_sequence_with_cache,
+    read_canonical_audio,
     resolve_effective_model_id,
 )
 from ser._internal.models.medium_noise_controls import MediumNoiseControlStats
@@ -25,7 +25,6 @@ from ser._internal.models.profile_training_preparation import (
 from ser._internal.models.training_orchestration import handle_sample_encoding_failure
 from ser._internal.pool import mean_std_pool, temporal_pooling_windows
 from ser._internal.repr import EncodedSequence, PoolingWindow, XLSRBackend
-from ser._internal.utils.audio_utils import read_audio_file
 from ser.config import AppConfig
 
 _UtteranceT = TypeVar("_UtteranceT", bound=UtteranceLike)
@@ -74,10 +73,7 @@ def encode_medium_sequence(
         frame_stride_seconds=settings.medium_runtime.pool_window_stride_seconds,
         log_prefix="Medium",
         logger=logger,
-        read_audio=partial(
-            read_audio_file,
-            audio_read_config=settings.audio_read,
-        ),
+        read_audio=read_canonical_audio,
     )
 
 

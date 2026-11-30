@@ -151,6 +151,17 @@ def _prepare_audio_buffer(raw_audio: NDArray[np.float32]) -> NDArray[np.float32]
     return _normalize_audio(prepared)
 
 
+def reject_git_lfs_pointer(path: Path) -> None:
+    """Raises AudioIntegrityError when the file holds a Git LFS pointer instead of audio."""
+    with path.open("rb") as audio_file:
+        if audio_file.read(len(_GIT_LFS_POINTER_PREFIX)) == _GIT_LFS_POINTER_PREFIX:
+            raise AudioIntegrityError(
+                f"Audio file is an unmaterialized Git LFS pointer: {path}. "
+                "Install Git LFS, then run `git lfs pull` and `git lfs checkout` "
+                "in the dataset checkout."
+            )
+
+
 def read_audio_file(
     file_path: str,
     *,
@@ -177,13 +188,7 @@ def read_audio_file(
         raise FileNotFoundError(f"Audio file not found: {file_path}")
     if not path.is_file():
         raise OSError(f"Path is not a regular file: {file_path}")
-    with path.open("rb") as audio_file:
-        if audio_file.read(len(_GIT_LFS_POINTER_PREFIX)) == _GIT_LFS_POINTER_PREFIX:
-            raise AudioIntegrityError(
-                f"Audio file is an unmaterialized Git LFS pointer: {file_path}. "
-                "Install Git LFS, then run `git lfs pull` and `git lfs checkout` "
-                "in the dataset checkout."
-            )
+    reject_git_lfs_pointer(path)
 
     logger.debug("Starting to read audio file.")
     last_error: Exception | None = None

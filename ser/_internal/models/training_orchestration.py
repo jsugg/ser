@@ -31,7 +31,10 @@ from ..pool import mean_std_pool, temporal_pooling_windows  # noqa: TID251
 from ..repr import FeatureBackend  # noqa: TID251
 from ..utils.audio_utils import read_audio_file  # noqa: TID251
 from ..utils.logger import get_logger  # noqa: TID251
-from .feature_runtime_encoding import encode_sequence_with_cache  # noqa: TID251
+from .feature_runtime_encoding import (  # noqa: TID251
+    encode_sequence_with_cache,
+    read_canonical_audio,
+)
 from .profile_runtime import (  # noqa: TID251
     ACCURATE_BACKEND_ID,
     ACCURATE_RESEARCH_BACKEND_ID,
@@ -387,6 +390,12 @@ def _run_selected_backend_smoke_unbounded(
             current_sample: Utterance = sample,
         ) -> tuple[NDArray[np.float32], int]:
             del file_path
+            if profile == "medium":
+                return read_canonical_audio(
+                    str(current_sample.audio_path),
+                    start_seconds=start_seconds,
+                    duration_seconds=duration_seconds,
+                )
             return read_audio_file(
                 str(current_sample.audio_path),
                 start_seconds=start_seconds,
