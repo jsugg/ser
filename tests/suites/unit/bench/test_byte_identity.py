@@ -468,3 +468,24 @@ def test_a_run_whose_audit_fails_is_refused_by_replay_and_comparison(tmp_path: P
             repository=repo.repository,
         )
     assert not (tmp_path / "cmp").exists()
+
+
+@pytest.mark.parametrize("codec", ["decoder", "resampler"])
+def test_a_recorded_codec_other_than_the_bundles_pin_is_refused(tmp_path: Path, codec: str) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    version = replay["environment"][codec]["version"]
+    replay["environment"][codec]["version"] = ("9" if version[0] != "9" else "8") + version[1:]
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+    with pytest.raises(EnvironmentMismatchError):
+        replay_run(bundle.root, run_dir, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_recorded_platform_is_not_compared(tmp_path: Path) -> None:
+    bundle, run_dir = _archived(tmp_path, synth.clean_spec())
+    replay = json.loads((run_dir / "replay.json").read_bytes())
+    replay["environment"]["platform"] = "another-platform"
+    (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
+    replay_run(bundle.root, run_dir, tmp_path / "out")
+    assert (tmp_path / "out" / "replay.json").read_bytes() == (run_dir / "replay.json").read_bytes()

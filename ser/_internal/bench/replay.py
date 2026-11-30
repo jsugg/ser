@@ -231,7 +231,8 @@ def _card(run_dir: Path, files: Mapping[str, bytes], role: str) -> LoadedModelCa
 
 
 def _check_bundle(bundle: LoadedBundle, replay: ReplayManifest) -> None:
-    """Check 5: the bundle's recomputed digests are the ones the run bound."""
+    """Check 5: the bundle's recomputed digests are the ones the run bound, and the
+    recorded decoder and resampler are the bundle's pins (the platform is not compared)."""
     manifest = bundle.manifest
     recomputed = {
         "id": manifest["bundle_id"],
@@ -245,6 +246,12 @@ def _check_bundle(bundle: LoadedBundle, replay: ReplayManifest) -> None:
         raise BundleError("bundle_invalid", "files", "the bundle is not the one the run bound")
     if not schemas.json_equal(dict(replay["protocol"]), dict(manifest["protocol"])):
         raise RunIntegrityError
+    environment = replay["environment"]
+    preprocessing = manifest["preprocessing"]
+    for codec in ("decoder", "resampler"):
+        pinned = {k: preprocessing[codec][k] for k in ("name", "version", "components")}
+        if not schemas.json_equal(dict(environment[codec]), pinned):
+            raise EnvironmentMismatchError
 
 
 def _code_accepted(
@@ -450,7 +457,9 @@ def replay_run(
     4. cards load from ``inputs/<role>-card.json`` with ``load_model_card(...,
        inventory_path=inputs/<role>-inventory.jsonl)``; card bytes are never rewritten
        and the paths inside a card are not followed;
-    5. the bundle's recomputed digests equal ``replay.json``'s ``bundle``;
+    5. the bundle's recomputed digests equal ``replay.json``'s ``bundle``, and its
+       ``environment`` decoder and resampler equal the bundle's pins (name, version,
+       components; ``environment_mismatch``); ``platform`` is recorded, never compared;
     6. every archive's header equals the bundle (id, manifest and ledger SHA-256), its
        card (``ModelIdentityRef``), the configuration's ``input_rate``, and the bound
        call and timeout; its ``code`` equals ``observation_code``, except that a
@@ -480,7 +489,7 @@ def replay_run(
         PlanError: ``plan_uncommitted`` or ``history_incomplete`` (check 3), or
             ``plan_mismatch`` (check 7).
         BundleError: The bundle is not the one the run bound (check 5).
-        EnvironmentMismatchError: Check 8.
+        EnvironmentMismatchError: Check 8, or a recorded codec other than the pin (check 5).
         AuditFailedError: The bundle fails the leakage audit (protocol 6), checked
             after check 6 and before any score.
     """
