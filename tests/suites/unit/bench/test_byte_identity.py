@@ -81,7 +81,6 @@ def test_outputs_hold_no_time_host_user_or_path(tmp_path: Path) -> None:
             assert key not in data, name
 
 
-@PENDING
 def test_a_changed_archive_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     archive = run_dir / "predictions" / "model.jsonl"
@@ -91,7 +90,6 @@ def test_a_changed_archive_is_refused(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-@PENDING
 def test_an_existing_output_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     (tmp_path / "out").mkdir()
@@ -155,7 +153,6 @@ def test_a_consistently_rehashed_archive_missing_a_row_is_refused(tmp_path: Path
     assert not (tmp_path / "out").exists()
 
 
-@PENDING
 def test_an_extra_bound_file_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     (run_dir / "inputs" / "notes.txt").write_bytes(b"x\n")
@@ -164,7 +161,6 @@ def test_an_extra_bound_file_is_refused(tmp_path: Path) -> None:
         replay_run(bundle.root, run_dir, tmp_path / "out")
 
 
-@PENDING
 def test_bound_files_out_of_name_order_are_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     replay = json.loads((run_dir / "replay.json").read_bytes())
@@ -174,7 +170,6 @@ def test_bound_files_out_of_name_order_are_refused(tmp_path: Path) -> None:
         replay_run(bundle.root, run_dir, tmp_path / "out")
 
 
-@PENDING
 def test_another_numpy_version_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     replay = json.loads((run_dir / "replay.json").read_bytes())
@@ -184,12 +179,10 @@ def test_another_numpy_version_is_refused(tmp_path: Path) -> None:
         replay_run(bundle.root, run_dir, tmp_path / "out")
 
 
-@PENDING
 def test_the_scoring_code_identity_is_the_digest_of_the_package_files() -> None:
     assert scoring_code_sha256() == _runs.scoring_code_sha256()
 
 
-@PENDING
 def test_another_scoring_code_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     replay = json.loads((run_dir / "replay.json").read_bytes())
