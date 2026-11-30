@@ -366,8 +366,6 @@ def load_verified_encoder(
         )
     transformers_module = importlib.import_module("transformers")
     pinned = PINNED_FILE_SHA256.get((repo_id, revision), {})
-    if cache_dir is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
     weights, weights_digest, weights_revision = read_verified_weights(
         repo_id, revision, cache_dir=cache_dir
     )

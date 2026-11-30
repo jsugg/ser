@@ -841,3 +841,25 @@ def test_safetensors_parser_reads_what_the_reference_writer_wrote() -> None:
 
     assert set(parsed) == {"a", "b"}
     assert all(torch.equal(cast(Any, parsed[name]), tensors[name]) for name in tensors)
+
+
+def test_load_verified_encoder_creates_nothing_in_the_cache_root_it_only_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    files = tiny_encoder_files()
+    populated = tmp_path / "populated"
+    snapshot = populated / "models--unit-test--xlsr-tiny" / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for name, data in files.items():
+        (snapshot / name).write_bytes(data)
+    before = sorted(populated.rglob("*"))
+    missing = tmp_path / "missing"
+
+    hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=populated)
+    with pytest.raises(RuntimeError, match="not available"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=missing)
+
+    assert sorted(populated.rglob("*")) == before
+    assert not missing.exists()
