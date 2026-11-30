@@ -83,6 +83,52 @@ def test_show_refuses_a_missing_file_with_exit_code_2(tmp_path: Path) -> None:
     assert missing.stderr.startswith("ser models show: ")
 
 
+_TRUST_WARNING = "Conversion unpickles and can execute code. Only convert files you trust."
+
+
+def _legacy(path: Path) -> Path:
+    x = np.random.default_rng(20).normal(size=(24, 3))
+    labels = ["calm", "happy"] * 12
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=20).fit(x, labels)
+    path.write_bytes(pickle.dumps(build_model_artifact(model, 3, len(x), labels)))
+    return path
+
+
+def test_convert_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
+    loop, out = tmp_path / "input-loop", tmp_path / "out.ser"
+    loop.symlink_to(loop)
+    result = _models("convert", "--trust-pickle", str(loop), str(out))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        _TRUST_WARNING,
+        "ser models convert: The model file could not be read.",
+    ]
+    assert not out.exists()
+
+
+def test_convert_refuses_an_output_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
+    legacy, loop = _legacy(tmp_path / "legacy.pkl"), tmp_path / "output-loop"
+    loop.symlink_to(loop)
+    result = _models("convert", "--trust-pickle", str(legacy), str(loop))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        _TRUST_WARNING,
+        "ser models convert: The destination could not be resolved.",
+    ]
+    assert loop.is_symlink()
+
+
+def test_show_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
+    loop = tmp_path / "input-loop"
+    loop.symlink_to(loop)
+    result = _models("show", str(loop))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == ["ser models show: The model file could not be read."]
+
+
 def test_show_prints_the_verified_licence_record(tmp_path: Path) -> None:
     path = tmp_path / "model.ser"
     x = np.random.default_rng(1).normal(size=(24, 3))

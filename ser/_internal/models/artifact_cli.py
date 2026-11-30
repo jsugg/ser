@@ -70,8 +70,17 @@ def destination_taken(destination: Path) -> bool:
     return True
 
 
+def _resolve(path: Path, refusal: str) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        raise ValueError(refusal) from None
+
+
 def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
-    if source.resolve() == destination.resolve():
+    if _resolve(source, "The model file could not be read.") == _resolve(
+        destination, "The destination could not be resolved."
+    ):
         raise ValueError("The source and destination must be different files.")
     if destination_taken(destination):
         raise ValueError("The destination already exists.")

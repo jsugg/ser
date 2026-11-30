@@ -10,8 +10,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `ser models show` and `ser models convert` exit with code 2, not 1, when they refuse
-  their input (a missing, unreadable or invalid model, invalid provenance, or an output
-  that cannot be written), as `ser models set-policy` does. The messages are unchanged.
+  their input (a missing, unreadable or invalid model, invalid provenance, a path that
+  cannot be resolved, such as a symbolic-link loop, or an output that cannot be written),
+  as `ser models set-policy` does. The messages are unchanged; a path that cannot be
+  resolved, which used to fail with a logged error and exit 1, now gets one line.
 - A fast `training_report.json` records the model's file name in `model_artifacts`, not
   its absolute path. It no longer records `dataset_glob_pattern`, at the top level or in
   `provenance`, which named the RAVDESS pattern whatever datasets were used;
