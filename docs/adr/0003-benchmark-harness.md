@@ -233,9 +233,10 @@ Refusals (`ModelCardError`): not such a document, `model_card_required`; a schem
 artifact; `observe.open_observer` loads it with `expected_sha256` and `check_against_manifest` compares SHA-256,
 profile, `model_id`, `public_id`, labels in order and `baseline` (`model_mismatch`). A model whose manifest
 declares a confidence floor or a proven-language set is refused (`model_reading_policy`,
-`observe.refuse_reading_policy`): with `call.language = null` it answers `language_unproven` or `low_confidence`
-instead of a reading, so every row would fail. The policy-free copy of the same weights is what is benchmarked;
-scoring a policy is a later protocol version.
+`observe.refuse_reading_policy`): with `call.language = null` a proven-language set withholds every row
+(`language_unproven`) and a floor withholds the rows below it (`low_confidence`), so the score would measure the
+policy, not the classifier. The policy-free copy of the same weights is what is benchmarked; scoring a policy is a
+later protocol version.
 
 **Effective level (open question O2, decided).** A level is never `verified` from a card's claim, only from
 evidence the harness checks. `verified` needs the inventory's SHA-256 recorded in the artifact's own metadata, and

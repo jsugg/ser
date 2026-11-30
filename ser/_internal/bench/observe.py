@@ -53,9 +53,10 @@ class _AnalyzerObserver:
 def refuse_reading_policy(manifest: ModelManifest) -> None:
     """O-1: a model that declares a confidence floor or a proven-language set is refused.
 
-    Under ``call.language = null`` such a model answers ``language_unproven`` or
-    ``low_confidence`` instead of a reading, so every row would fail; the policy-free
-    copy of the same weights is what a benchmark scores.
+    Under ``call.language = null`` a proven-language set withholds every row
+    (``language_unproven``) and a floor withholds the rows below it
+    (``low_confidence``), so the score would measure the policy, not the classifier;
+    the policy-free copy of the same weights is what a benchmark scores.
 
     Raises:
         ModelCardError: ``model_reading_policy``.
