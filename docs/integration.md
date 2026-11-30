@@ -787,6 +787,8 @@ What you must know before you run it on your own backlog:
   or `low_confidence` record, including null. An `ok` record with a proven-language set ID requires a
   hint. If work remains and the loaded model declares a set, every checkpoint `ok` row's hint must
   belong to it. Failure of any of these checks exits 2 and leaves the checkpoint unchanged.
+  If the command reports `The existing output was written with another language hint.`, rerun with
+  the hints originally used for those rows or choose a new `--out` path.
 - **One writer.** A second run on the same output while the first holds the lock exits 2 without
   writing. On platforms without `fcntl`, you must make sure there is only one writer yourself.
 - **Crash safety.** This example simulates a process crash. Each successful atomic replacement

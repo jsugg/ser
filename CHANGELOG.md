@@ -36,7 +36,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
-
+  The command now reads the previously ignored manifest `language` key and refuses the input
+  if the value is invalid.
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.
