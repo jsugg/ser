@@ -9,6 +9,7 @@ import socket
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -497,15 +498,14 @@ def test_xlsr_backend_loads_weights_with_the_recorded_digest(
     hub.publish(TINY_REPO, TINY_COMMIT, files)
     digest = hashlib.sha256(files["model.safetensors"]).hexdigest()
     _pin(monkeypatch, TINY_REPO, TINY_COMMIT, digest)
-    safetensors_torch = pytest.importorskip("safetensors.torch")
     loaded_digests: list[str] = []
-    original_load = safetensors_torch.load
+    original_parse = hf_xlsr_module._tensors_from_safetensors  # pyright: ignore[reportPrivateUsage]
 
-    def recording_load(data: bytes) -> object:
+    def recording_parse(data: bytearray) -> dict[str, object]:
         loaded_digests.append(hashlib.sha256(data).hexdigest())
-        return original_load(data)
+        return original_parse(data)
 
-    monkeypatch.setattr(safetensors_torch, "load", recording_load)
+    monkeypatch.setattr(hf_xlsr_module, "_tensors_from_safetensors", recording_parse)
     backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
 
     encoded = backend.encode_sequence(np.zeros(16_000, dtype=np.float32), sample_rate=16_000)
@@ -776,3 +776,68 @@ def test_pinned_encoder_refuses_a_changed_config_file(
         hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
 
     assert "\n" not in str(raised.value)
+
+
+def test_encoder_tensors_are_views_over_the_verified_buffer(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+    _pin_all(monkeypatch, files)
+    parsed: list[tuple[bytearray, dict[str, object]]] = []
+    original = hf_xlsr_module._tensors_from_safetensors  # pyright: ignore[reportPrivateUsage]
+
+    def recording(buffer: bytearray) -> dict[str, object]:
+        tensors = original(buffer)
+        parsed.append((buffer, tensors))
+        return tensors
+
+    monkeypatch.setattr(hf_xlsr_module, "_tensors_from_safetensors", recording)
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    [(buffer, _)] = parsed
+    assert hashlib.sha256(buffer).hexdigest() == encoder.file_digests["model.safetensors"]
+    start = np.frombuffer(buffer, dtype=np.uint8).ctypes.data
+    model = cast(Any, encoder.model)
+    for tensor in (*model.parameters(), *model.buffers()):
+        address = tensor.data_ptr()
+        assert start <= address < start + len(buffer)
+
+
+def _safetensors(header: dict[str, object], data: bytes) -> bytearray:
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    return bytearray(len(encoded).to_bytes(8, "little") + encoded + data)
+
+
+@pytest.mark.parametrize(
+    "buffer",
+    [
+        bytearray(b"\x00" * 4),
+        bytearray((10**9).to_bytes(8, "little") + b"{}"),
+        _safetensors({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [3], "data_offsets": [0, 8]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [1], "data_offsets": [2, 6]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [-2], "data_offsets": [0, 8]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "PICKLE", "shape": [8], "data_offsets": [0, 8]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [2], "data_offsets": [8, 0]}}, b"\x00" * 8),
+    ],
+)
+def test_safetensors_parser_refuses_a_malformed_buffer(buffer: bytearray) -> None:
+    pytest.importorskip("torch")
+    with pytest.raises(ValueError):
+        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_safetensors_parser_reads_what_the_reference_writer_wrote() -> None:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    tensors = {"a": torch.arange(6, dtype=torch.float32).reshape(2, 3), "b": torch.ones(4)}
+
+    parsed = hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
+        bytearray(safetensors_torch.save(tensors))
+    )
+
+    assert set(parsed) == {"a", "b"}
+    assert all(torch.equal(cast(Any, parsed[name]), tensors[name]) for name in tensors)

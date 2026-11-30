@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -145,18 +146,34 @@ def _check_digest(label: str, filename: str, digest: str, expected: str | None) 
         )
 
 
+def _read_once(path: Path) -> bytearray:
+    with path.open("rb") as stream:
+        data = bytearray(os.fstat(stream.fileno()).st_size)
+        view = memoryview(data)
+        filled = 0
+        while filled < len(data):
+            count = stream.readinto(view[filled:])
+            if not count:
+                raise OSError(f"{path.name} became shorter while it was read.")
+            filled += count
+        view.release()
+        if stream.read(1):
+            raise OSError(f"{path.name} grew while it was read.")
+    return data
+
+
 def read_verified_weights(
     repo_id: str, revision: str | None, *, cache_dir: Path | None = None
-) -> tuple[bytes, str, str]:
+) -> tuple[bytearray, str, str]:
     """Reads an encoder's safetensors weights once and checks them against the pinned digest.
 
-    Returns the bytes, their SHA-256 and the commit they came from. The caller must load
-    the model from these bytes, never from the file again.
+    Returns the bytes, their SHA-256 and the commit they came from. The caller must build
+    the model from this buffer, never from the file again.
     """
     label = f"{repo_id}@{revision or 'main'}"
     try:
         path = _resolve_hub_file(repo_id, WEIGHTS_FILE, revision=revision, cache_dir=cache_dir)
-        data = path.read_bytes()
+        data = _read_once(path)
     except Exception as err:
         raise RuntimeError(
             f"{label}: {WEIGHTS_FILE} is not available at this commit ({type(err).__name__})."
@@ -165,6 +182,59 @@ def read_verified_weights(
     pinned = PINNED_FILE_SHA256.get((repo_id, revision or ""), {})
     _check_digest(label, WEIGHTS_FILE, digest, pinned.get(WEIGHTS_FILE))
     return data, digest, path.parent.name
+
+
+_SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
+    "F64": ("float64", 8),
+    "F32": ("float32", 4),
+    "F16": ("float16", 2),
+    "BF16": ("bfloat16", 2),
+}
+
+
+def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
+    """Tensors as views over one safetensors buffer, every offset and length checked."""
+    torch = importlib.import_module("torch")
+    if len(buffer) < 8:
+        raise ValueError("model.safetensors is shorter than its header length.")
+    header_size = int.from_bytes(buffer[:8], "little")
+    base = 8 + header_size
+    if base > len(buffer):
+        raise ValueError("model.safetensors header runs past the end of the file.")
+    header = json.loads(bytes(buffer[8:base]))
+    if not isinstance(header, dict):
+        raise ValueError("model.safetensors header is not a JSON object.")
+    tensors: dict[str, object] = {}
+    for name, entry in header.items():
+        if name == "__metadata__":
+            continue
+        dtype = entry.get("dtype") if isinstance(entry, dict) else None
+        if dtype not in _SAFETENSORS_DTYPES:
+            raise ValueError(f"model.safetensors tensor {name!r} has no supported dtype.")
+        dtype_name, itemsize = _SAFETENSORS_DTYPES[dtype]
+        shape, offsets = entry.get("shape"), entry.get("data_offsets")
+        if not isinstance(shape, list) or not all(
+            type(size) is int and size >= 0 for size in shape
+        ):
+            raise ValueError(f"model.safetensors tensor {name!r} has an invalid shape.")
+        if not (
+            isinstance(offsets, list)
+            and len(offsets) == 2
+            and all(type(offset) is int for offset in offsets)
+            and 0 <= offsets[0] <= offsets[1] <= len(buffer) - base
+        ):
+            raise ValueError(f"model.safetensors tensor {name!r} has invalid offsets.")
+        count = int(np.prod(shape, dtype=np.int64))
+        if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
+            raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
+        tensors[name] = (
+            torch.frombuffer(
+                buffer, dtype=getattr(torch, dtype_name), count=count, offset=base + offsets[0]
+            ).reshape(shape)
+            if count
+            else torch.empty(shape, dtype=getattr(torch, dtype_name))
+        )
+    return tensors
 
 
 def _encoder_state_dict(tensors: Mapping[str, object]) -> dict[str, object]:
@@ -178,11 +248,10 @@ def _encoder_state_dict(tensors: Mapping[str, object]) -> dict[str, object]:
 
 
 def _model_from_weights(
-    transformers_module: ModuleType, config: object, weights: bytes
+    transformers_module: ModuleType, config: object, weights: bytearray
 ) -> _EncoderModel:
     torch = importlib.import_module("torch")
-    safetensors_torch = importlib.import_module("safetensors.torch")
-    state = _encoder_state_dict(safetensors_torch.load(weights))
+    state = _encoder_state_dict(_tensors_from_safetensors(weights))
     with torch.device("meta"):
         model = transformers_module.Wav2Vec2Model(config)
     model.load_state_dict(state, strict=True, assign=True)
