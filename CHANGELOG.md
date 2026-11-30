@@ -20,8 +20,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `provenance.dataset_ids` lists the datasets the training read.
 - `provenance.dependency_manifest_fingerprint`, in training reports and in the metadata of
   `medium` and `accurate` models, is the SHA-256 of `uv.lock`. It looked for the lock in the
-  package directory, never found it and recorded `"unavailable"`. Without a lock it is
-  `null`, with `dependency_manifest_fingerprint_reason` beside it.
+  package directory, never found it and recorded `"unavailable"`. Without a lock, a
+  training report records it as `null`, with `dependency_manifest_fingerprint_reason`
+  beside it; model metadata omits both.
 - The integration guide and ADR 0004 state that two models written by `fast` training with
   the same feature layout share a `model_id`, that a converted model carries the revision
   its envelope declared, and that only `model_sha256` identifies a model file.

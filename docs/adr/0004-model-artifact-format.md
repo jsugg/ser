@@ -65,9 +65,10 @@ explicit baseline opt-in retains ADR 0001's baseline identity and licence
 rules. Pickle conversion is an explicit trusted-input operation; it
 deserializes the legacy envelope. Safe inspection and loading read only data.
 Use `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser` only with a
-trusted legacy envelope, and `ser models show NEW.ser` to inspect it. A refusal
-by either command exits with code 2 and one line on stderr, after any warning
-`convert` prints.
+trusted legacy envelope, and `ser models show NEW.ser` to inspect it. Once its
+arguments are parsed, either command refuses with exit code 2 and one line on
+stderr, after any warning `convert` prints; an argument error also exits 2,
+with the parser's usage lines.
 
 The provenance JSON contains `datasets` (an array of records with `name`,
 `licence`, `licence_class` and `source`) and `training_audio` (an object
