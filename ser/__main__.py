@@ -550,6 +550,10 @@ def main() -> None:
     """Parses CLI arguments and runs training or inference workflows."""
     silence_fnv_hashing_warning()
     load_dotenv()
+    if sys.argv[1:2] == ["bench"]:
+        from ser._internal.bench.cli import run_bench_command
+
+        raise SystemExit(run_bench_command(sys.argv[2:], stdout=sys.stdout, stderr=sys.stderr))
     pre_parser = _build_pre_parser()
     pre_args, pre_remaining = pre_parser.parse_known_args()
     configure_logging(pre_args.log_level)

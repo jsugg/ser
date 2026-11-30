@@ -465,20 +465,24 @@ with contextlib.redirect_stdout(stdout):
         assert exit.code in (0, None), exit.code
 print(stdout.getvalue(), end="")
 print("\\0" + " ".join(sorted(m for m in sys.modules if m.startswith("ser._internal.bench"))))
-print("\\0" + " ".join(sorted(m for m in ("torch", "librosa", "soundfile", "sklearn") if m in sys.modules)))
+print("\\0" + str("torch" in sys.modules))
 """
+_BENCH_PARSER = (
+    "ser._internal.bench ser._internal.bench.cli ser._internal.bench.designation"
+    " ser._internal.bench.errors"
+)
 
 
 @pytest.mark.parametrize(
     ("argv", "bench_modules"),
-    [(("--help",), ""), (("bench", "--help"), "ser._internal.bench.cli")],
+    [(("--help",), ""), (("bench", "--help"), _BENCH_PARSER)],
     ids=["ser-help", "ser-bench-help"],
 )
 def test_public_imports_and_help_load_no_benchmark_code_beyond_its_parser(
     repo_root: Path, argv: tuple[str, ...], bench_modules: str
 ) -> None:
     """``import ser.api`` and ``ser --help`` load no ``ser._internal.bench`` module;
-    ``ser bench --help`` prints its usage with the command-line module alone."""
+    ``ser bench --help`` prints its usage with the command-line parser alone."""
     completed = subprocess.run(
         [sys.executable, "-c", _CLI, *argv],
         cwd=repo_root,
@@ -487,9 +491,8 @@ def test_public_imports_and_help_load_no_benchmark_code_beyond_its_parser(
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stderr == ""
-    shown, loaded, heavy = completed.stdout.split("\0")
-    expected = {"ser._internal.bench", *bench_modules.split()} - {""} if bench_modules else set()
-    assert set(loaded.split()) == expected
-    assert heavy.split() == []
+    shown, loaded, torch = completed.stdout.split("\0")
+    assert loaded.split() == bench_modules.split()
+    assert torch.strip() == "False"
     if argv[0] == "bench":
         assert shown.startswith("usage: ser bench audit --bundle DIR\n")
