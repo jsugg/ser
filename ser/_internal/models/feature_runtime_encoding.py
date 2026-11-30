@@ -6,9 +6,8 @@ import logging
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
-import librosa
 import numpy as np
 from numpy.typing import NDArray
 
@@ -23,7 +22,13 @@ from ser._internal.utils.audio_utils import (
     read_audio_file,
     reject_git_lfs_pointer,
 )
+from ser._internal.utils.numerical import import_numerical
 from ser.config import AppConfig, ProfileRuntimeConfig
+
+if TYPE_CHECKING:
+    import librosa
+else:
+    librosa = import_numerical("librosa")
 
 
 class ReadAudioFile(Protocol):
