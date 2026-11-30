@@ -112,6 +112,56 @@ def test_build_model_artifact_persists_provenance_payload() -> None:
     assert loaded.artifact_metadata["provenance"] == provenance
 
 
+_ENCODER = {
+    "model_id": "facebook/wav2vec2-xls-r-300m",
+    "revision": "13c621bf60edceade45b15915ef17bfbe73e4979",
+    "files": {
+        "config.json": "1" * 64,
+        "model.safetensors": "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+        "preprocessor_config.json": "2" * 64,
+    },
+}
+
+
+def _medium_artifact(provenance: dict[str, object]) -> dict[str, object]:
+    return artifact_envelope.build_model_artifact(
+        model=_classifier(),
+        feature_vector_size=4,
+        training_samples=12,
+        labels=["happy", "sad"],
+        backend_id="hf_xlsr",
+        profile="medium",
+        feature_dim=4,
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        pooling_strategy="mean_std",
+        provenance=provenance,
+    )
+
+
+def test_model_artifact_keeps_the_encoder_weights_commit_and_file_digests() -> None:
+    loaded = artifact_envelope.deserialize_model_artifact(
+        _medium_artifact({"profile": "medium", "encoder": _ENCODER})
+    )
+
+    assert loaded.artifact_metadata is not None
+    assert loaded.artifact_metadata["provenance"] == {"profile": "medium", "encoder": _ENCODER}
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        {**_ENCODER, "revision": "main"},
+        {**_ENCODER, "model_id": ""},
+        {**_ENCODER, "files": {"model.safetensors": "not-a-digest"}},
+        {**_ENCODER, "files": []},
+    ],
+)
+def test_model_artifact_refuses_a_malformed_encoder_record(encoder: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="encoder"):
+        _medium_artifact({"encoder": encoder})
+
+
 def test_build_training_report_includes_provenance_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
