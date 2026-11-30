@@ -156,6 +156,20 @@ after its first published distribution.
 
 ### Fixed
 
+- Medium training reads every clip as 16 kHz mono through the same conversion
+  as fast training and analysis, so 48 kHz corpora such as RAVDESS and MESD
+  train; before, the first 48 kHz clip stopped training. Medium inference reads
+  audio the same way, and the XLS-R encoder refuses any other rate. Medium audio
+  is no longer peak-normalised.
+- The default medium encoder is pinned to the commit that publishes its
+  `model.safetensors`, and the file's SHA-256 is checked before every load, so
+  it loads offline from the cache and records the commit its weights came from.
+  Medium models trained before this change record the wrong encoder commit and
+  were trained on peak-normalised audio; they no longer load, so retrain them.
+  Earlier embedding cache entries under
+  `<tmp_folder>/medium_embeddings/hf_xlsr/facebook__wav2vec2-xls-r-300m/` are no
+  longer read and can be deleted. Prepared plans from earlier versions are
+  refused as stale; prepare again.
 - Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
 - New fast models use handcrafted feature version 2, with magnitude-based
   contrast and vectors that agree within 1e-9 across tested NumPy versions
