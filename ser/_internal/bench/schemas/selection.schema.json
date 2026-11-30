@@ -2,6 +2,13 @@
   "$id": "https://github.com/jsugg/ser/schemas/ser.bench.selection/v1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "if": {
+    "properties": {
+      "comparisons": {
+        "minItems": 1
+      }
+    }
+  },
   "properties": {
     "candidates": {
       "items": {
@@ -226,7 +233,6 @@
         "pattern": "^[0-9]+/[0-9]+$",
         "type": "string"
       },
-      "minItems": 2,
       "type": "array"
     },
     "tie_break": {
@@ -255,6 +261,13 @@
     "selected",
     "tie_break"
   ],
+  "then": {
+    "properties": {
+      "tail_levels": {
+        "minItems": 2
+      }
+    }
+  },
   "title": "Confirmatory selection result (protocol 10.5)",
   "type": "object"
 }

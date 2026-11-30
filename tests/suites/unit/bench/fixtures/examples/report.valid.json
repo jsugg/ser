@@ -179,7 +179,11 @@
       "language": "und",
       "n_speakers": 4,
       "n_units": 4,
-      "reference_labels": [],
+      "reference_labels": [
+        "angry",
+        "happy",
+        "neutral"
+      ],
       "resampling_unit": "speaker_group",
       "results": {
         "chance": {
