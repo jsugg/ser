@@ -31,6 +31,16 @@ Arrays are base64-encoded little-endian float32 or float64 bytes with an
 explicit shape; their binary values and dtype survive conversion. No
 training state, arbitrary import names, or executable objects are stored.
 
+The trainer fits and scores its held-out windows with every native thread
+pool limited to one thread. Matrix products in the fit sum in an order set by
+the thread count, so without the limit the weights differed in the last bits
+at 1, 2 and 4 threads, and on real data held-out predictions differed for up
+to 23% of clips. With it, the same inputs and seed give the same file bytes
+(apart from the creation time) whatever the caller's thread settings, on the
+same CPU and libraries. Another CPU or another build of the maths library can
+still differ in the last bits. The training report records the limit as
+`data_controls.fit_thread_limit`; the manifest has no field for it.
+
 The reader validates framing, both digests, the schema, and tensor
 dimensions before constructing an inference model. It uses NumPy and
 SciPy for the same dense operations, in the same order and dtype as the
