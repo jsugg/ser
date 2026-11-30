@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -277,7 +278,6 @@ def test_an_inventory_id_absent_from_the_bundle_never_verifies_separation(
     assert assessment.level == "declared"
 
 
-@PENDING
 def test_an_unresolved_id_beside_a_test_overlap_keeps_both_flags(tmp_path: Path) -> None:
     written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
     test_row = synth.first_in([r for r in written.rows if r.dataset == "synth-alpha"], "test")
@@ -302,6 +302,56 @@ def test_an_unresolved_id_beside_a_test_overlap_keeps_both_flags(tmp_path: Path)
         "declared",
         1,
     )
+
+
+def _first_protocol_dataset() -> str:
+    text = (Path(__file__).resolve().parents[4] / "docs" / "benchmark-protocol.md").read_text()
+    found = re.search(r"^\| `([a-z0-9-]+)` \|", text, re.MULTILINE)
+    assert found is not None
+    return found.group(1)
+
+
+@pytest.mark.parametrize(
+    ("named", "collections", "flagged"),
+    [
+        (["unlisted-corpus"], [], {"corpus-a", "corpus-b"}),
+        ([], ["unlisted-studio"], {"corpus-a", "corpus-b"}),
+        (["corpus-a-studio"], [], set()),
+        (["corpus-a"], [], set()),
+        ([_first_protocol_dataset()], [], set()),
+        ([], [], set()),
+    ],
+    ids=[
+        "unnamed-dataset",
+        "unnamed-stage-collection",
+        "bundle-collection",
+        "bundle-dataset",
+        "protocol-dataset",
+        "nothing-named",
+    ],
+)
+def test_a_training_source_the_harness_cannot_name_flags_every_test_dataset(
+    named: list[str], collections: list[str], flagged: set[str]
+) -> None:
+    """A string the card names that is no bundle dataset, source collection or identity
+    node and no dataset of protocol section 3 may be a training-only entry of the source
+    policy, so nothing rules out sharing with any test dataset."""
+    bundle = _bundle(
+        manifest={
+            "datasets": [
+                _dataset("corpus-a", "train_dev_test", True),
+                _dataset("corpus-b", "train_dev_test", True),
+            ]
+        },
+        rows=[("corpus-a", "t", "test", "a"), ("corpus-b", "t", "test", "b")],
+        cards={
+            "corpus-a": _dataset_card("corpus-a-studio"),
+            "corpus-b": _dataset_card("corpus-b-studio"),
+        },
+    )
+    stages = [{"all_rows_known": True, "name": "fit", "source_collections": collections}]
+    card = _runs.model_card("synth-m", b"m", named=named, stages=stages)
+    assert _assess(card, bundle).overlap_unverified == frozenset(flagged)
 
 
 def test_naming_a_test_speaker_node_sets_test_overlap(tmp_path: Path) -> None:

@@ -6,7 +6,6 @@ import dataclasses
 from pathlib import Path
 
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.audit import render_audit, run_audit
 from ser._internal.bench.bundle import load_bundle
@@ -53,14 +52,12 @@ def _audit(tmp_path: Path, spec: synth.BundleSpec) -> tuple[synth.WrittenBundle,
     return written, render_audit(result), result.passed
 
 
-@PENDING
 def test_clean_bundle_passes_with_the_exact_6_2_block(tmp_path: Path) -> None:
     written, text, passed = _audit(tmp_path, synth.clean_spec())
     assert passed
     assert text == _block(written, bundle_id="synth-clean-v1")
 
 
-@PENDING
 def test_shared_audio_fails_with_the_exact_6_2_block(tmp_path: Path) -> None:
     spec = synth.shared_audio_spec()
     written, text, passed = _audit(tmp_path, spec)
@@ -75,7 +72,6 @@ def test_shared_audio_fails_with_the_exact_6_2_block(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_speaker_shared_between_train_and_test_fails(tmp_path: Path) -> None:
     spec = synth.shared_speaker_spec()
     written, text, passed = _audit(tmp_path, spec)
@@ -90,7 +86,6 @@ def test_a_speaker_shared_between_train_and_test_fails(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_wrong_recorded_ledger_digest_fails(tmp_path: Path) -> None:
     written, text, passed = _audit(tmp_path, synth.wrong_ledger_digest_spec())
     assert not passed
@@ -101,7 +96,6 @@ def test_a_wrong_recorded_ledger_digest_fails(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_manifest_row_missing_from_the_ledger_fails(tmp_path: Path) -> None:
     written, text, passed = _audit(tmp_path, synth.row_missing_from_ledger_spec())
     assert not passed
@@ -114,7 +108,6 @@ def test_a_manifest_row_missing_from_the_ledger_fails(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_a_test_only_dataset_without_speaker_identity_passes(tmp_path: Path) -> None:
     written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
     result = run_audit(load_bundle(written.root), None)
@@ -128,7 +121,6 @@ def test_a_test_only_dataset_without_speaker_identity_passes(tmp_path: Path) -> 
     )
 
 
-@PENDING
 def test_a7_flags_a_shared_source_collection_without_failing(tmp_path: Path) -> None:
     spec = synth.no_speaker_spec()
     spec.datasets = [
@@ -144,7 +136,6 @@ def test_a7_flags_a_shared_source_collection_without_failing(tmp_path: Path) -> 
     assert result.source_in_training == frozenset({"synth-gamma"})
 
 
-@PENDING
 def test_a_model_assessment_fills_the_provenance_line(tmp_path: Path) -> None:
     written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     assessment = ProvenanceAssessment(
@@ -162,14 +153,12 @@ def test_a_model_assessment_fills_the_provenance_line(tmp_path: Path) -> None:
     )
 
 
-@PENDING
 def test_an_unresolved_pair_is_counted_and_never_fails(tmp_path: Path) -> None:
     written, text, passed = _audit(tmp_path, synth.declared_pair_spec())
     assert passed
     assert text == _block(written, bundle_id="synth-pair-unresolved-v1", unresolved=1)
 
 
-@PENDING
 def test_source_nodes_on_a_dataset_without_speaker_identity_still_pass(tmp_path: Path) -> None:
     written, text, passed = _audit(tmp_path, synth.source_nodes_spec())
     assert passed

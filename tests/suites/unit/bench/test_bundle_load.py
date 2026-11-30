@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench import bundle as bundle_module
 from ser._internal.bench.bundle import (
@@ -399,7 +398,6 @@ def test_a_role_the_protocol_does_not_allow_is_refused(
     _expect("bundle_invalid", _write(tmp_path, spec(), card_and_rehash).root, "L5")
 
 
-@PENDING
 def test_a_dataset_id_the_protocol_does_not_list_is_refused(tmp_path: Path) -> None:
     spec = synth.no_speaker_spec()
     for r in spec.rows:

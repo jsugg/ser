@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.contracts import Report
 from ser._internal.bench.render import escape_cell, render_markdown
@@ -19,12 +18,10 @@ def _report() -> Report:
     return json.loads((EXAMPLES / "report.valid.json").read_bytes())  # type: ignore[no-any-return]
 
 
-@PENDING
 def test_the_example_report_renders_to_the_golden_file() -> None:
     assert render_markdown(_report()) == (EXAMPLES / "report.md").read_bytes().decode("utf-8")
 
 
-@PENDING
 def test_rendering_depends_on_values_not_on_key_order() -> None:
     report = _report()
     reordered = json.loads(json.dumps(report, sort_keys=False)[::1])
@@ -32,7 +29,6 @@ def test_rendering_depends_on_values_not_on_key_order() -> None:
     assert render_markdown(reordered) == render_markdown(report)
 
 
-@PENDING
 def test_a_changed_value_changes_the_rendering() -> None:
     report = _report()
     changed = copy.deepcopy(report)
@@ -40,7 +36,6 @@ def test_a_changed_value_changes_the_rendering() -> None:
     assert render_markdown(changed) != render_markdown(report)
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("text", "escaped"),
     [
@@ -56,7 +51,6 @@ def test_cells_escape_markdown_and_control_characters(text: str, escaped: str) -
     assert escape_cell(text) == escaped
 
 
-@PENDING
 def test_a_string_from_the_report_cannot_break_a_table() -> None:
     report = _report()
     changed = copy.deepcopy(report)
@@ -66,14 +60,12 @@ def test_a_string_from_the_report_cannot_break_a_table() -> None:
     assert text.count("\n") == render_markdown(report).count("\n")
 
 
-@PENDING
 def test_an_empty_optional_section_is_left_out_with_its_heading() -> None:
     report = _report()
     assert all(x["comparator_datasets"] == [] for x in report["acceptance"]["languages"])
     assert "### fast@16k on the reference labels" not in render_markdown(report)
 
 
-@PENDING
 def test_the_comparator_on_the_reference_labels_has_its_own_table() -> None:
     report = _report()
     changed = copy.deepcopy(report)
@@ -90,7 +82,6 @@ def test_the_comparator_on_the_reference_labels_has_its_own_table() -> None:
     )
 
 
-@PENDING
 def test_a_backtick_in_a_report_string_renders_as_escaped_plain_text() -> None:
     report = _report()
     changed = copy.deepcopy(report)

@@ -899,11 +899,12 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
 - **O6** `docs/adr/README.md` indexes this record; that line is the only part of the file this change owns.
 - **O7** `docs/adr` is listed in `.gitignore`; this record is force-added as ADR 0001 was. Narrowing that ignore is
   a separate change.
-- **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of the protocol at commit a68c260 (`6dd31b88…b797`). If the
-  protocol bytes that merge differ, the change that merges this record updates the constant and every copy of the
-  digest (`_synthetic_bundle.PROTOCOL`, and the `bundle`, `replay-manifest`, `report`, `selection-plan` examples
-  and `report.md`) in one commit; a difference that changes a rule also needs a new protocol version (protocol 1,
-  first paragraph) and a revision of this record.
+- **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of `docs/benchmark-protocol.md` as committed
+  (`1fbb1d1b…e0e3`, the document since 0fd3cf6, whose only change after 39d3e83 is the wording of one licence
+  cell), and `test_protocol_document.py` hashes the file against it. When the protocol bytes change, that change
+  updates the constant and every copy of the digest (`_synthetic_bundle.PROTOCOL`, and the `bundle`,
+  `replay-manifest`, `report`, `selection-plan` examples and `report.md`) in one commit; a difference that changes
+  a rule also needs a new protocol version (protocol 1, first paragraph) and a revision of this record.
 - **O9** (10.4, line 556: "the E3-4 check on the owner's Portuguese recordings is recorded (status and turn count
   only)"). Decided by the lead: a presence condition. `accepted` needs a `pt` entry in the own-recordings file; its
   status and turn count are reported and never compared, so `not_recorded` with zero or null turns passes and a

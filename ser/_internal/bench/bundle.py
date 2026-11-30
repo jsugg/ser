@@ -10,6 +10,7 @@ from __future__ import annotations
 import bisect
 import itertools
 import re
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -55,7 +56,6 @@ from ser._internal.bench.contracts import (
     SplitLedgerEntry,
 )
 from ser._internal.bench.errors import (
-    NOT_IMPLEMENTED,
     BenchErrorCode,
     BundleCheck,
     BundleError,
@@ -136,7 +136,61 @@ def protocol_dataset_rule(dataset_id: str) -> DatasetRule | None:
     any role, qualification and category map unchecked. Every other id the table does
     not list gets ``DatasetRule(frozenset(), False, None)``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if dataset_id.startswith(SYNTHETIC_DATASET_PREFIX):
+        return None
+    return _PROTOCOL_DATASETS.get(dataset_id, _UNLISTED)
+
+
+_PROTOCOL_DATASETS: Final[Mapping[str, DatasetRule]] = {
+    "crema-d": DatasetRule(
+        frozenset({"train_dev_test"}),
+        False,
+        types.MappingProxyType(
+            {
+                "ANG": "angry",
+                "DIS": "disgust",
+                "FEA": "fearful",
+                "HAP": "happy",
+                "NEU": "neutral",
+                "SAD": "sad",
+            }
+        ),
+    ),
+    "mesd": DatasetRule(
+        frozenset({"test_only", "train_dev_test"}),
+        True,
+        types.MappingProxyType(
+            {
+                "anger": "angry",
+                "disgust": "disgust",
+                "fear": "fearful",
+                "happiness": "happy",
+                "neutral": "neutral",
+                "sadness": "sad",
+            }
+        ),
+    ),
+    "ravdess": DatasetRule(
+        frozenset({"train_dev_test"}),
+        False,
+        types.MappingProxyType(
+            {
+                "01": "neutral",
+                "02": "calm",
+                "03": "happy",
+                "04": "sad",
+                "05": "angry",
+                "06": "fearful",
+                "07": "disgust",
+                "08": "surprised",
+            }
+        ),
+    ),
+}
+"""Protocol section 3's table and 4.1's maps for the datasets the document names. The
+source policy may hold further entries the document does not list; without that file
+as an input, they are refused like any other unlisted id."""
+_UNLISTED: Final = DatasetRule(frozenset(), False, None)
 
 
 @dataclass(frozen=True, slots=True)

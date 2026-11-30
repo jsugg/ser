@@ -24,7 +24,7 @@ import soundfile
 PROTOCOL = {
     "id": "ser-bench-protocol",
     "version": 1,
-    "document_sha256": "6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797",
+    "document_sha256": "1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a98daa0c457582adee0e3",
 }
 CONTRACTS = {
     "audio_hash": "pcm16k-s16le-v1",
