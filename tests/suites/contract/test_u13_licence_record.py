@@ -347,5 +347,5 @@ def test_unknown_class_is_refused(tmp_path: Path) -> None:
     with pytest.raises(AnalysisModelLoadError, match="dataset licence class"):
         UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
     shown = _run_all({"unknown": ["models", "show", str(model.path)]})
-    assert shown["unknown"].returncode == 1
+    assert shown["unknown"].returncode == 2
     assert "dataset licence class" in shown["unknown"].stderr
