@@ -7,6 +7,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
 ### Added
 
 - Fast training can opt into feature version 3 with `ser --train --fast-feature-version 3`.
@@ -221,5 +223,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0
