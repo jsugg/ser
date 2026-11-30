@@ -78,6 +78,7 @@ def _set(path: tuple[str, ...], value: Any) -> Preprocessing:
         (("decoder", "options", "dtype"), "float32"),
         (("decoder", "options", "always_2d"), 1),
         (("decoder", "options", "fill_value"), None),
+        (("resampler", "name"), "resampy"),
         (("resampler", "version"), "0.0.1"),
         (("resampler", "components", "soxr"), "0.0.1"),
         (("resampler", "components", "samplerate"), "0.0.1"),

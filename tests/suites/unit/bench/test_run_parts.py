@@ -265,8 +265,13 @@ def test_the_installed_legacy_artifact_becomes_the_comparator(
         _legacy(OTHER_LEGACY),
         _legacy(artifact_format="safe", baseline=False),
         _legacy(baseline=False),
+        _legacy(
+            identity=ModelIdentity(
+                "medium", f"baseline:medium-handcrafted@{PINNED}", PINNED, LABEL_SET, LABELS
+            )
+        ),
     ],
-    ids=["another-legacy-artifact", "safe", "not-baseline"],
+    ids=["another-legacy-artifact", "safe", "not-baseline", "wrong-profile"],
 )
 def test_an_installed_model_other_than_the_pinned_legacy_artifact_is_refused(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: ModelManifest
@@ -301,6 +306,33 @@ def test_another_valid_legacy_artifact_is_refused_before_it_is_unpickled(
             default_comparator(_settings(tmp_path))
     assert caught.value.code == "comparator_invalid"
     assert opened == []
+
+
+def test_a_symbolic_link_to_the_pinned_artifact_is_read_through_and_named_by_the_link(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = write_legacy_model(tmp_path / "fast.pkl", feature_size=8)
+    monkeypatch.setattr(run, "LEGACY_FAST_ARTIFACT_SHA256", synth.sha256_hex(target.read_bytes()))
+    (tmp_path / "linked.pkl").symlink_to(target)
+    settings = _settings(tmp_path)
+    linked = dataclasses.replace(
+        settings, models=dataclasses.replace(settings.models, model_file_name="linked.pkl")
+    )
+    with pytest.warns(FutureWarning):
+        direct = default_comparator(settings)
+    with pytest.warns(FutureWarning):
+        through_link = default_comparator(linked)
+    assert through_link.artifact_path == tmp_path / "linked.pkl"
+    assert through_link.card["artifact"]["path"] == "linked.pkl"
+    assert through_link.card["artifact"]["sha256"] == direct.card["artifact"]["sha256"]
+    assert through_link.card_sha256 != direct.card_sha256
+    (tmp_path / "dangling.pkl").symlink_to(tmp_path / "absent.pkl")
+    dangling = dataclasses.replace(
+        settings, models=dataclasses.replace(settings.models, model_file_name="dangling.pkl")
+    )
+    with pytest.raises(ModelCardError) as caught:
+        default_comparator(dangling)
+    assert caught.value.code == "comparator_invalid"
 
 
 def test_the_pin_is_the_artifact_protocol_6_1_describes() -> None:
