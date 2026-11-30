@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Final, Literal
 
 from ser.domain import EmotionSegment, TimelineEntry, TranscriptWord
 from ser.profiles import ProfileName
@@ -64,6 +64,10 @@ class AnalysisTargets:
     p95_real_time_factor: float = 0.5
     cold_start_s: float = 20.0
     steady_memory_bytes: int = 1_000_000_000
+
+
+MAX_WORKER_START_TIMEOUT_S: Final = 86_400.0
+"""The largest ``worker_start_timeout_s``: one day, which every platform's waits accept."""
 
 
 @dataclass(frozen=True)
