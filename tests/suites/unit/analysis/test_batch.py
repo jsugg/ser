@@ -10,6 +10,7 @@ import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Never, cast
 
@@ -27,6 +28,7 @@ from ser.api import (
     UtteranceRecord,
 )
 from ser.config import get_settings
+from ser.runtime.contracts import LanguageHint
 
 _ROW = '{"id":"first","path":"audio/x.wav"}\n'
 _NOTICE = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
@@ -52,13 +54,36 @@ def no_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
 
 
+@dataclass
+class _StandInManifest:
+    proven_languages: tuple[LanguageHint, ...] | None = None
+
+
 @pytest.fixture
-def analyzed_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+def model_manifest() -> _StandInManifest:
+    return _StandInManifest()
+
+
+@pytest.fixture
+def analyzed_languages() -> list[LanguageHint | None]:
+    return []
+
+
+@pytest.fixture
+def analyzed_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    analyzed_languages: list[LanguageHint | None],
+    model_manifest: _StandInManifest,
+) -> list[Path]:
     paths: list[Path] = []
 
     class StandIn:
-        def analyze(self, path: Path) -> UtteranceRecord:
+        def __init__(self, manifest: _StandInManifest) -> None:
+            self.model_manifest = manifest
+
+        def analyze(self, path: Path, *, language: LanguageHint | None = None) -> UtteranceRecord:
             paths.append(path)
+            analyzed_languages.append(language)
             return {
                 "schema_version": UTTERANCE_SCHEMA_VERSION,
                 "ser_version": "1.0.0",
@@ -79,7 +104,7 @@ def analyzed_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
     @contextmanager
     def load(**kwargs: object) -> Iterator[StandIn]:
-        yield StandIn()
+        yield StandIn(model_manifest)
 
     monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
     return paths
@@ -291,6 +316,58 @@ def test_batch_without_fcntl_keeps_stale_staging(
     assert _run("--manifest", manifest, "--out", out) == 0
     assert stale.exists()
     assert not (manifest.parent / ".out.jsonl.lock").exists()
+
+
+@pytest.mark.usefixtures("analyzed_paths")
+def test_batch_passes_each_resolved_language(
+    manifest: Path, analyzed_languages: list[LanguageHint | None]
+) -> None:
+    manifest.write_text('{"id":"first","path":"audio/x.wav","language":"en"}\n')
+    with manifest.open("a") as stream:
+        stream.write('{"id":"second","path":"audio/y.wav","language":null}\n')
+    assert (
+        _run("--manifest", manifest, "--out", manifest.parent / "hinted.jsonl", "--language", "es")
+        == 0
+    )
+    manifest.write_text(_ROW)
+    assert _run("--manifest", manifest, "--out", manifest.parent / "unhinted.jsonl") == 0
+    assert analyzed_languages == ["en", "es", None]
+
+
+def test_batch_refuses_an_unproven_resume_hint_before_analysis(
+    manifest: Path,
+    analyzed_paths: list[Path],
+    model_manifest: _StandInManifest,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model_manifest.proven_languages = ("en",)
+    out = manifest.parent / "out.jsonl"
+    args = ("--manifest", manifest, "--out", out)
+    assert _run(*args, "--language", "en") == 0
+    row = json.loads(out.read_bytes())
+    labels = {"calm": 1.0}
+    row["record"].update(
+        status="ok",
+        proven_language_set_id="test/en",
+        labels=labels,
+        top_label="calm",
+        confidence=1.0,
+        frames=[{"start_s": 0.0, "end_s": 1.0, "labels": labels}],
+        audio={"duration_s": 1.0, "input_sample_rate_hz": 16000},
+    )
+    checkpoint = (json.dumps(row) + "\n").encode()
+    out.write_bytes(checkpoint)
+    with manifest.open("a") as stream:
+        stream.write('{"id":"second","path":"audio/y.wav"}\n')
+    analyzed_paths.clear()
+
+    assert _run(*args, "--language", "es") == 2
+    assert capsys.readouterr() == (
+        "",
+        "ser analyze: The existing output was written with another language hint.\n",
+    )
+    assert analyzed_paths == []
+    assert out.read_bytes() == checkpoint
 
 
 @pytest.mark.usefixtures("no_model")

@@ -7,6 +7,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
+  The command now reads the previously ignored manifest `language` key and refuses the input
+  if the value is invalid.
+
 ### Changed
 
 - `ser models show` and `ser models convert` exit with code 2, not 1, when they refuse

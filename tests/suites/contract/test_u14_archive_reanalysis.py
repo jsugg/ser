@@ -5,15 +5,13 @@ Every turn that can be analysed has its own length, so each row's record must
 carry the duration of the turn its id names; and its scores, top label and frames must
 be those a direct in-process analysis of that turn's file gives.
 
-``ser analyze`` passes no language hint (ADR 0002), so with a model that declares a
-proven-language set every turn that scores is ``language_unproven``, its scores withheld
-with ``language`` null. That test pins today's command and fails once it has a language
-option or reads a language from the manifest; it must then pass the hint.
+A manifest language hint can give a turn a reading under a model with a proven-language
+set. Without a hint, scored turns are ``language_unproven`` and their withheld output
+records a null language.
 """
 
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -25,7 +23,6 @@ from tests.suites.contract._support import (
     batch_rows,
     clean_environment,
     samples_of,
-    ser_command,
     truncated_header_wav,
     write_manifest,
 )
@@ -99,9 +96,9 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
         assert _scores(record) == pytest.approx(_scores(direct), abs=SCORE_TOLERANCE), key
 
 
-def test_with_a_proven_language_set_the_batch_gives_no_reading_for_any_turn(
-    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer], tmp_path: Path
-) -> None:
+def _analyse_archive_with_language_policy(
+    tmp_path: Path, *, manifest_language: dict[str, str]
+) -> tuple[dict[str, Path], dict[str, UtteranceRecord]]:
     model = write_safe_model(
         tmp_path / "proven.ser",
         proven_languages=("en", "es", "pt"),
@@ -116,22 +113,10 @@ def test_with_a_proven_language_set_the_batch_gives_no_reading_for_any_turn(
     }
     manifest = write_manifest(
         tmp_path / "in.jsonl",
-        [{"id": key, "path": str(path), "language": "en"} for key, path in paths.items()],
+        [{"id": key, "path": str(path), **manifest_language} for key, path in paths.items()],
     )
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
-    help_text = subprocess.run(
-        ser_command("analyze", "--help"),
-        env=clean_environment(),
-        capture_output=True,
-        text=True,
-        timeout=BATCH_WAIT_S,
-        check=True,
-    ).stdout
-    assert (
-        re.search(r"lang", help_text, re.IGNORECASE) is None
-    ), "ser analyze has a language option: pass the hint and expect ok here"
-
     result = subprocess.run(
         batch_command(manifest, out, model.path),
         env=clean_environment(),
@@ -140,15 +125,42 @@ def test_with_a_proven_language_set_the_batch_gives_no_reading_for_any_turn(
     )
 
     assert result.returncode == 0, result.stderr[-500:]
-    rows = dict(batch_rows(out))
+    return paths, {key: cast(UtteranceRecord, row) for key, row in batch_rows(out)}
+
+
+def test_the_batch_honours_the_manifest_language(
+    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer], tmp_path: Path
+) -> None:
+    paths, rows = _analyse_archive_with_language_policy(
+        tmp_path, manifest_language={"language": "en"}
+    )
+    assert {key: record["status"] for key, record in rows.items()} == {
+        "turn-1": "ok",
+        "turn-2": "ok",
+        "turn-3": "silent",
+        "turn-4": "unreadable",
+    }
+    for key, record in rows.items():
+        assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, "all/v1")
+        assert "unaccepted_model_output" not in record
+        if record["status"] == "ok":
+            direct = inline_analyzers[0].analyze(paths[key], language="en")
+            assert record["top_label"] == direct["top_label"]
+            assert _spans(record) == _spans(direct)
+            assert _scores(record) == pytest.approx(_scores(direct), abs=SCORE_TOLERANCE), key
+
+
+def test_the_batch_gives_no_reading_without_a_language_hint(
+    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer], tmp_path: Path
+) -> None:
+    paths, rows = _analyse_archive_with_language_policy(tmp_path, manifest_language={})
     assert {key: record["status"] for key, record in rows.items()} == {
         "turn-1": "language_unproven",
         "turn-2": "language_unproven",
         "turn-3": "silent",
         "turn-4": "unreadable",
     }
-    for key, row in rows.items():
-        record = cast(UtteranceRecord, row)
+    for key, record in rows.items():
         assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, "all/v1")
         if record["status"] != "language_unproven":
             assert "unaccepted_model_output" not in record
