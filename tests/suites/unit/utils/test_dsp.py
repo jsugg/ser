@@ -411,3 +411,15 @@ def test_v3_feature_vectors() -> None:
                 maxima[name] = max(maxima[name], delta)
     assert observed == set(fixture)
     assert all(delta <= 1e-9 for delta in maxima.values()), maxima
+
+
+def test_v3_seventh_contrast_band_includes_only_3300_to_below_3600_hz() -> None:
+    n_fft = 1600
+    magnitude = np.ones((n_fft // 2 + 1, 1), dtype=np.float64)
+    magnitude[:330, 0] = 40.0
+    magnitude[330, 0] = 20.0
+    magnitude[360, 0] = 80.0
+
+    seventh = dsp._portable_contrast(magnitude, n_fft)[6, 0]
+
+    assert seventh == pytest.approx(10 * np.log10(20.0), abs=1e-12, rel=0)
