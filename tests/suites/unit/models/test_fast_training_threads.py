@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_info, threadpool_limits
 
 from ser._internal.data import Utterance
@@ -164,6 +166,38 @@ def test_fast_training_limits_its_fit_and_restores_the_callers_pools(
 
     expected = [{fast_training.FIT_THREAD_LIMIT}] * (1 if fail else 2)
     assert seen == expected
+
+
+class _RecordingScaler(StandardScaler):
+    seen: list[set[int]] = []
+
+    def fit(self, X: object, y: object = None, sample_weight: object = None) -> _RecordingScaler:
+        type(self).seen.append(_thread_counts())
+        fitted: _RecordingScaler = super().fit(X, y, sample_weight)
+        return fitted
+
+
+def test_the_scaler_is_fitted_inside_the_limit_too(tmp_path: Path) -> None:
+    _RecordingScaler.seen = []
+    run = _Run()
+    settings = AppConfig(emotions={})
+
+    def _pipeline() -> Pipeline:
+        pipeline = training_support.create_classifier(settings)
+        assert isinstance(pipeline, Pipeline)
+        assert isinstance(pipeline.steps[0][1], StandardScaler)
+        pipeline.steps[0] = ("scaler", _RecordingScaler())
+        return pipeline
+
+    rng = np.random.default_rng(3)
+    y_train: list[str] = [*_LABELS, *_LABELS]
+    y_test: list[str] = list(_LABELS[:4])
+    rows = (rng.normal(size=(16, 3)), rng.normal(size=(4, 3)), y_train, y_test)
+    hooks = _hooks(tmp_path, run, _pipeline, rows)
+    with threadpool_limits(limits=3):
+        _train(hooks)
+
+    assert _RecordingScaler.seen == [{fast_training.FIT_THREAD_LIMIT}]
 
 
 def test_fast_training_report_records_the_fit_thread_limit(tmp_path: Path) -> None:

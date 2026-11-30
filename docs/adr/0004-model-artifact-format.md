@@ -41,6 +41,13 @@ same CPU and libraries. Another CPU or another build of the maths library can
 still differ in the last bits. The training report records the limit as
 `data_controls.fit_thread_limit`; the manifest has no field for it.
 
+The limit applies to the whole process while the fit and the scoring run, not
+to the training thread alone: other threads of a host process that use the
+maths libraries during that time also run on one thread. The guarantee, and
+the restoring of the caller's settings afterwards, hold only if nothing else
+changes the thread settings meanwhile; two trainings overlapping in one
+process, or a host that changes its own limits during a fit, can break both.
+
 The reader validates framing, both digests, the schema, and tensor
 dimensions before constructing an inference model. It uses NumPy and
 SciPy for the same dense operations, in the same order and dtype as the
