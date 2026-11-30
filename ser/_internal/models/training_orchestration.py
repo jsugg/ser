@@ -573,6 +573,9 @@ def ensure_entrypoint_readiness(
         )
         logger.info("CHECK %-25s %s", phase.replace("_", " "), status)
     if not report.ready:
+        for finding in report.findings:
+            if finding.blocking:
+                logger.error("%s", " ".join(finding.message.split()))
         raise TrainingReadinessError(report)
     logger.info(
         "READY profile=%s plan=%s",
