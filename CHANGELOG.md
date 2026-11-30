@@ -7,6 +7,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
+  another digest before anything in it is deserialised, as `load` does.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added
@@ -57,8 +62,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
-  another digest before anything in it is deserialised, as `load` does.
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.

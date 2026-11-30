@@ -729,6 +729,13 @@ scores. In order:
 
 1. **Scoring revision.** The cohort is the plan's candidates and its comparator on the plan's bundle. Its scoring
    revision `S` is one SER commit: every run of the cohort observes and scores there, with a clean tree.
+   Clean is checked on the files themselves, not by `git status` alone (`run.code_version`): the index equals
+   `S`; every tracked file of the package, read without filters or line-ending conversion, hashes to its blob,
+   with the same type and executable bit; no file is untracked, except where a `.gitignore` identical to the
+   one in `S` ignores it; no entry is marked assume-unchanged or skip-worktree. Two checkouts that Git itself
+   reports clean are therefore refused with `plan_uncommitted`: one whose files were rewritten on checkout
+   (`core.autocrlf` or an `eol` attribute; clone again with `git -c core.autocrlf=false clone`), and one on a
+   filesystem that does not keep Git's executable bit (use a filesystem that does).
 2. **Results branch and run log.** Results are kept in the repository the harness reads plans from
    (`designation.GitRepository`; by default the SER repository), on one branch published to the shared remote, the
    results branch (for example `bench/results`). The run log is one file on it, `bench/run-log.jsonl`.

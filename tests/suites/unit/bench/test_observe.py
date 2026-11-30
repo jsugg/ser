@@ -16,8 +16,7 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
 import ser.api
-from ser._internal.bench import predictions
-from ser._internal.bench.contracts import CallOptions, PredictionRow
+from ser._internal.bench.contracts import CallOptions
 from ser._internal.bench.errors import ModelCardError
 from ser._internal.bench.observe import inspect_fast_model, open_observer
 from ser._internal.bench.provenance import LoadedModelCard, load_model_card
@@ -99,34 +98,6 @@ def analyzer(
     fake = type("Fake", (FakeAnalyzer,), {"loads": [], "manifest": _manifest(card)})
     monkeypatch.setattr(ser.api, "UtteranceAnalyzer", fake)
     yield fake
-
-
-@pytest.fixture(autouse=True)
-def rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand-ins for ``predictions.row_from_record`` and ``row_from_exception``."""
-
-    def from_record(dataset: str, sample_id: str, record: Any) -> PredictionRow:
-        return {
-            "dataset": dataset,
-            "sample_id": sample_id,
-            "outcome": "returned",
-            "status": record["status"],
-            "error": None,
-            "probabilities": {k: repr(v) for k, v in record["labels"].items()},
-        }
-
-    def from_exception(dataset: str, sample_id: str, error: BaseException) -> PredictionRow:
-        return {
-            "dataset": dataset,
-            "sample_id": sample_id,
-            "outcome": "raised",
-            "status": None,
-            "error": type(error).__name__,
-            "probabilities": None,
-        }
-
-    monkeypatch.setattr(predictions, "row_from_record", from_record)
-    monkeypatch.setattr(predictions, "row_from_exception", from_exception)
 
 
 def test_load_gets_the_cards_artifact_digest_and_the_runs_settings(

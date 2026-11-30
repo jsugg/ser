@@ -16,8 +16,7 @@ from tests.suites.contract._safe_model import SafeModel, write_safe_model
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
-from ser._internal.bench import predictions
-from ser._internal.bench.contracts import CallOptions, PredictionRow
+from ser._internal.bench.contracts import CallOptions
 from ser._internal.bench.errors import ModelCardError
 from ser._internal.bench.observe import open_observer
 from ser._internal.bench.provenance import LoadedModelCard, load_model_card
@@ -25,35 +24,6 @@ from ser._internal.bench.run import default_comparator, probe_native_rates
 from ser.config import AppConfig, reload_settings
 
 CALL: CallOptions = synth.CALL  # type: ignore[assignment]
-
-
-@pytest.fixture(autouse=True)
-def rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand-ins for ``predictions.row_from_record`` and ``row_from_exception``."""
-
-    def from_record(dataset: str, sample_id: str, record: Any) -> PredictionRow:
-        labels = record["labels"]
-        return {
-            "dataset": dataset,
-            "sample_id": sample_id,
-            "outcome": "returned",
-            "status": record["status"],
-            "error": None,
-            "probabilities": None if labels is None else {k: repr(v) for k, v in labels.items()},
-        }
-
-    def from_exception(dataset: str, sample_id: str, error: BaseException) -> PredictionRow:
-        return {
-            "dataset": dataset,
-            "sample_id": sample_id,
-            "outcome": "raised",
-            "status": None,
-            "error": type(error).__name__,
-            "probabilities": None,
-        }
-
-    monkeypatch.setattr(predictions, "row_from_record", from_record)
-    monkeypatch.setattr(predictions, "row_from_exception", from_exception)
 
 
 def _card(model: SafeModel, directory: Path, **changes: Any) -> LoadedModelCard:

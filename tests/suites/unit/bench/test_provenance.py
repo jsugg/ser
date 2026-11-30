@@ -11,7 +11,6 @@ from typing import Any, cast
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench import provenance as provenance_module
 from ser._internal.bench.audit import run_audit
