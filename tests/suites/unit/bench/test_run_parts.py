@@ -147,6 +147,18 @@ def test_a_committed_rule_that_ignores_only_an_ignore_file_lets_it_hide_nothing(
     assert code_version()["clean_tree"] is False
 
 
+def test_a_directory_only_a_local_exclude_ignores_does_not_shelter_an_ignore_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _committed(monkeypatch, tmp_path)
+    (tmp_path / ".git" / "info" / "exclude").write_text("other\n")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / ".gitignore").write_text("*\n")
+    (tmp_path / "other" / "payload").write_text("")
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is False
+
+
 def test_an_ignore_file_under_a_directory_a_committed_rule_ignores_changes_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
