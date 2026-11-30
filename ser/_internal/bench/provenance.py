@@ -26,7 +26,7 @@ from ser._internal.bench.contracts import (
     ResultFlag,
     TrainingInventoryEntry,
 )
-from ser._internal.bench.errors import NOT_IMPLEMENTED, ModelCardError
+from ser._internal.bench.errors import ModelCardError
 from ser._internal.bench.identity import speaker_groups
 from ser.runtime.contracts import ModelManifest
 
@@ -285,9 +285,11 @@ def legacy_fast_named() -> tuple[str, ...]:
     """Dataset ids protocol 6.1 states the legacy ``fast`` artifact was fitted on, sorted.
 
     A derived comparator card carries them in ``named``, so A6 sets ``test_overlap`` on
-    those datasets' comparator results.
+    those datasets' comparator results. Protocol 6.1: "The legacy ``fast`` artifact was
+    trained on all 24 RAVDESS actors", true of the artifact ``run.default_comparator``
+    pins (O-3).
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return ("ravdess",)
 
 
 def derive_comparator_card(
