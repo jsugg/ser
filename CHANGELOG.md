@@ -17,6 +17,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Compare that number only within the same feature version. For telephone-band (8 kHz) audio,
   the 3200–6400 Hz contrast number still differs from wide-band audio in version 3 because
   the source lacks frequencies above 4 kHz.
+- Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
+  The command now reads the previously ignored manifest `language` key and refuses the input
+  if the value is invalid.
 
 ### Changed
 

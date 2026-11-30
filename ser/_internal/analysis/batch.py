@@ -33,6 +33,7 @@ from ser.api import (
     UtteranceStatus,
 )
 from ser.config import AppConfig
+from ser.runtime.contracts import LanguageHint
 from ser.runtime.schema import _NO_READING_STATUSES
 
 _CHUNK_ROWS = 32
@@ -42,7 +43,9 @@ _STAGING_LENGTH = 8
 _STAGING_NAME = re.compile(
     rf"\.(.+){re.escape(_STAGING_MARKER)}[{_STAGING_ALPHABET}]{{{_STAGING_LENGTH}}}", re.DOTALL
 )
+_LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
+_LANGUAGE_MISMATCH = "The existing output was written with another language hint."
 
 
 class _InvalidBatch(ValueError):
@@ -60,6 +63,7 @@ class _BatchArgs(argparse.Namespace):
     directory: Path | None
     out: Path
     model: Path | None
+    language: LanguageHint | None
     allow_legacy_baseline: bool
     threads: int
     progress: bool
@@ -70,12 +74,14 @@ class _BatchArgs(argparse.Namespace):
 class _InputRow:
     id: str
     path: Path
+    language: LanguageHint | None
 
 
 @dataclass(frozen=True)
 class _Checkpoint:
     statuses: Counter[str]
     model_sha256: str | None
+    ok_indices: list[int]
 
 
 def _positive_int(value: str) -> int:
@@ -98,6 +104,11 @@ def _parser() -> _BatchParser:
     source.add_argument("--dir", dest="directory", type=Path, help="Directory of WAV recordings")
     parser.add_argument(
         "--out", type=Path, required=True, help="Output JSONL path in a separate directory"
+    )
+    parser.add_argument(
+        "--language",
+        choices=_LANGUAGES,
+        help="Language hint for every recording without its own (en, es or pt)",
     )
     parser.add_argument("--model", type=Path, help="Override the configured fast model")
     parser.add_argument(
@@ -131,7 +142,7 @@ def _json_object(line: bytes) -> dict[str, object] | None:
         return None
 
 
-def _manifest_rows(manifest: Path) -> list[_InputRow]:
+def _manifest_rows(manifest: Path, default_language: LanguageHint | None) -> list[_InputRow]:
     if not manifest.is_file():
         raise _InvalidBatch("The manifest must be a regular file.")
     rows: list[_InputRow] = []
@@ -139,8 +150,9 @@ def _manifest_rows(manifest: Path) -> list[_InputRow]:
     with manifest.open("rb") as stream:
         for number, line in enumerate(stream, 1):
             entry = _json_object(line)
-            row_id = entry.get("id") if entry is not None else None
-            path = entry.get("path") if entry is not None else None
+            if entry is None:
+                raise _InvalidBatch(f"Invalid manifest row {number}.")
+            row_id, path = entry.get("id"), entry.get("path")
             if not isinstance(row_id, str) or not isinstance(path, str) or not path or "\0" in path:
                 raise _InvalidBatch(f"Invalid manifest row {number}.")
             try:
@@ -149,20 +161,24 @@ def _manifest_rows(manifest: Path) -> list[_InputRow]:
                 raise _InvalidBatch(f"Invalid path in manifest row {number}.") from None
             if row_id in seen:
                 raise _InvalidBatch(f"Duplicate ID in manifest row {number}.")
+            language = entry.get("language")
+            if language is not None and language not in _LANGUAGES:
+                raise _InvalidBatch(f"Invalid manifest row {number}.")
             seen.add(row_id)
-            rows.append(_InputRow(row_id, manifest.parent / path))
+            hint = default_language if language is None else cast(LanguageHint, language)
+            rows.append(_InputRow(row_id, manifest.parent / path, hint))
     return rows
 
 
 def _inputs(args: _BatchArgs) -> tuple[list[_InputRow], Path]:
     if args.manifest is not None:
-        rows = _manifest_rows(args.manifest)
+        rows = _manifest_rows(args.manifest, args.language)
     else:
         assert args.directory is not None
         if not args.directory.is_dir():
             raise _InvalidBatch("--dir must name an existing directory.")
         rows = [
-            _InputRow(path.name, path)
+            _InputRow(path.name, path, args.language)
             for path in sorted(args.directory.iterdir())
             if path.suffix.lower() == ".wav" and path.is_file()
         ]
@@ -202,6 +218,8 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
 
     digest: str | None = None
     counts: Counter[str] = Counter()
+    ok_indices: list[int] = []
+    language_mismatch = False
     with stream:
         for index, line in enumerate(stream):
             entry = _json_object(line) if line.endswith(b"\n") else None
@@ -232,9 +250,20 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
                 raise _InvalidBatch(
                     "The existing output contains an invalid status or model digest."
                 )
+            hint = rows[index].language
+            if status in _NO_READING_STATUSES:
+                withheld = _object(record["unaccepted_model_output"])
+                if withheld is None or "language" not in withheld or withheld["language"] != hint:
+                    language_mismatch = True
+            elif status == "ok":
+                ok_indices.append(index)
+                if record["proven_language_set_id"] is not None and hint is None:
+                    language_mismatch = True
             digest = sha256
             counts[status] += 1
-    return _Checkpoint(counts, digest)
+    if language_mismatch:
+        raise _InvalidBatch(_LANGUAGE_MISMATCH)
+    return _Checkpoint(counts, digest, ok_indices)
 
 
 @contextmanager
@@ -339,10 +368,19 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
             settings=settings,
         )
         with loaded as analyzer:
+            proven_languages = analyzer.model_manifest.proven_languages
+            if (
+                checkpoint is not None
+                and proven_languages is not None
+                and any(
+                    rows[index].language not in proven_languages for index in checkpoint.ok_indices
+                )
+            ):
+                raise _InvalidBatch(_LANGUAGE_MISMATCH)
             chunk: list[bytes] = []
             for index in range(skipped, len(rows)):
                 row = rows[index]
-                record = analyzer.analyze(row.path)
+                record = analyzer.analyze(row.path, language=row.language)
                 counts[record["status"]] += 1
                 line = json.dumps({"id": row.id, "record": record}, allow_nan=False)
                 chunk.append(line.encode("ascii") + b"\n")
