@@ -8,7 +8,6 @@ import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench import _toy as toy
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.contracts import PredictionsHeader
 from ser._internal.bench.errors import RunIntegrityError
@@ -22,6 +21,15 @@ from ser._internal.bench.predictions import (
 from ser.api import UtteranceRecord
 
 SAMPLE = "synth-alpha:s01/take-1.wav"
+
+TOY_IDS_OUTSIDE_THE_GRAMMAR = pytest.mark.xfail(
+    strict=True,
+    raises=RunIntegrityError,
+    reason=(
+        "the protocol 12 toy ids do not follow the sample_id grammar of protocol 2.1, which "
+        "the predictions schema enforces; see report E3-2c-A"
+    ),
+)
 
 
 def _record(status: str, labels: dict[str, float] | None) -> UtteranceRecord:
@@ -44,7 +52,6 @@ def _record(status: str, labels: dict[str, float] | None) -> UtteranceRecord:
     }
 
 
-@PENDING
 def test_a_returned_vector_is_kept_as_repr_strings() -> None:
     labels = {"angry": 0.1 + 0.2, "happy": 0.5, "neutral": 0.1, "sad": 0.09999999999999996}
     row = row_from_record("synth-alpha", SAMPLE, _record("ok", labels))
@@ -58,13 +65,11 @@ def test_a_returned_vector_is_kept_as_repr_strings() -> None:
     }
 
 
-@PENDING
 def test_a_non_ok_status_has_null_probabilities() -> None:
     row = row_from_record("synth-alpha", SAMPLE, _record("too_short", None))
     assert (row["outcome"], row["status"], row["probabilities"]) == ("returned", "too_short", None)
 
 
-@PENDING
 def test_a_non_finite_vector_is_archived_without_values() -> None:
     labels = {"angry": math.nan, "happy": 0.5, "neutral": 0.25, "sad": 0.25}
     row = row_from_record("synth-alpha", SAMPLE, _record("ok", labels))
@@ -76,7 +81,6 @@ def test_a_non_finite_vector_is_archived_without_values() -> None:
     )
 
 
-@PENDING
 def test_an_exception_keeps_only_its_class_name() -> None:
     row = row_from_exception("synth-alpha", SAMPLE, TimeoutError("/private/path took too long"))
     assert row == {
@@ -113,7 +117,7 @@ def _toy_archive() -> PredictionsArchive:
     return PredictionsArchive(header=header, rows=tuple(toy.prediction_rows()))  # type: ignore[arg-type]
 
 
-@PENDING
+@TOY_IDS_OUTSIDE_THE_GRAMMAR
 def test_an_archive_is_canonical_lines_and_round_trips() -> None:
     archive = _toy_archive()
     data = serialise_predictions(archive)
@@ -124,21 +128,19 @@ def test_an_archive_is_canonical_lines_and_round_trips() -> None:
     assert parse_predictions(data) == archive
 
 
-@PENDING
 def test_rows_out_of_order_are_not_serialised() -> None:
     archive = _toy_archive()
     with pytest.raises(ValueError):
         serialise_predictions(PredictionsArchive(archive.header, tuple(reversed(archive.rows))))
 
 
-@PENDING
 def test_a_non_canonical_archive_is_refused() -> None:
     archive = _toy_archive()
     with pytest.raises(RunIntegrityError):
         parse_predictions(serialise_predictions(archive).replace(b'"outcome":', b'"outcome": '))
 
 
-@PENDING
+@TOY_IDS_OUTSIDE_THE_GRAMMAR
 def test_an_ok_row_with_a_wrong_length_vector_is_archived_as_returned() -> None:
     row = row_from_record("synth-alpha", SAMPLE, _record("ok", {}))
     assert (row["outcome"], row["status"], row["probabilities"]) == ("returned", "ok", {})
@@ -149,7 +151,6 @@ def test_an_ok_row_with_a_wrong_length_vector_is_archived_as_returned() -> None:
     assert parse_predictions(serialise_predictions(edited)) == edited
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("old", "new"),
     [
