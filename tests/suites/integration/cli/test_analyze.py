@@ -607,6 +607,25 @@ def test_batch_rejects_invalid_manifest_language(tmp_path: Path, language: objec
     assert not out.exists()
 
 
+def test_batch_checks_manifest_language_before_output(tmp_path: Path) -> None:
+    manifest = tmp_path / "input.jsonl"
+    out = tmp_path / "missing" / "output.jsonl"
+    manifest.write_text('{"id":"clip","path":"audio/missing.wav","language":"fr"}\n')
+    invalid_row = _run("--manifest", manifest, "--out", out)
+    assert invalid_row.returncode == 2
+    assert invalid_row.stdout == ""
+    assert invalid_row.stderr == "ser analyze: Invalid manifest row 1.\n"
+
+    manifest.write_text('{"id":"clip","path":"audio/missing.wav","language":"en"}\n')
+    invalid_out = _run("--manifest", manifest, "--out", out)
+    assert invalid_out.returncode == 2
+    assert invalid_out.stdout == ""
+    assert (
+        invalid_out.stderr == "ser analyze: The output directory must exist and be a directory.\n"
+    )
+    assert not out.parent.exists()
+
+
 @pytest.fixture(scope="module")
 def proven_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path) -> Path:
     directory = tmp_path_factory.mktemp("proven-batch-model")
