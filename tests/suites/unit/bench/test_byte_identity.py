@@ -15,10 +15,12 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench.decision import required_contrast_count
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import (
     EnvironmentMismatchError,
     OutputExistsError,
+    PlanError,
     RunIntegrityError,
 )
 from ser._internal.bench.render import render_markdown
@@ -243,6 +245,118 @@ def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
             expected[f"{side}/{name}"] = synth.sha256_hex((run_dir / name).read_bytes())
     assert [f["name"] for f in comparison["files"]] == sorted(expected)
     assert {f["name"]: f["sha256"] for f in comparison["files"]} == expected
+
+
+def _plan(bundle: synth.WrittenBundle, run_dir: Path, repo: _runs.PlanRepository) -> bytes:
+    """A plan whose one candidate and comparator are the cards of ``run_dir``."""
+    cards = {
+        role: json.loads((run_dir / f"inputs/{role}-card.json").read_bytes())
+        for role in ("model", "comparator")
+    }
+    languages = _runs.plan_languages(bundle)
+    contrasts = required_contrast_count(
+        {x["language"]: x["required_datasets"] for x in languages}, frozenset()
+    )
+    examples = Path(__file__).parent / "fixtures" / "examples"
+    plan = {
+        "bundle": {
+            "id": bundle.manifest["bundle_id"],
+            "manifest_sha256": bundle.manifest_sha256,
+            "split_ledger_sha256": bundle.split_ledger_sha256,
+        },
+        "candidates": [
+            {
+                "artifact_sha256": cards["model"]["artifact"]["sha256"],
+                "card_sha256": synth.sha256_hex((run_dir / "inputs/model-card.json").read_bytes()),
+                "label_set_id": "ser-8-v1",
+                "provenance": "declared",
+            }
+        ],
+        "comparator": {
+            "artifact_sha256": cards["comparator"]["artifact"]["sha256"],
+            "call": synth.CALL,
+            "card_sha256": synth.sha256_hex((run_dir / "inputs/comparator-card.json").read_bytes()),
+            "code_revision": repo.scoring,
+            "timeout_seconds": 120,
+        },
+        "cost_evidence_sha256": "0" * 64,
+        "familywise": {"candidate_pairs": 0, "m": 0, "required_contrasts": contrasts},
+        "languages": languages,
+        "protocol": synth.PROTOCOL,
+        "schema": "ser.bench.selection-plan/v1",
+        "thresholds": json.loads((examples / "selection-plan.valid.json").read_bytes())[
+            "thresholds"
+        ],
+    }
+    return synth.dumps_document(plan)
+
+
+def _planned_runs(
+    tmp_path: Path, bundle: synth.WrittenBundle
+) -> tuple[_runs.PlanRepository, list[Path]]:
+    """Two reported runs of one reference-label candidate, observed at the scoring
+    revision and made under one designated plan."""
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    runs = []
+    for side in ("a", "b"):
+        run_dir = tmp_path / side
+        _runs.write_run_dir(
+            bundle, run_dir, model_labels=synth.REFERENCE_LABELS, model_label_set_id="ser-8-v1"
+        )
+        runs.append(run_dir)
+    data = _plan(bundle, runs[0], repo)
+    ref = repo.commit_plan(data)
+    for run_dir in runs:
+        (run_dir / "inputs/selection-plan.json").write_bytes(data)
+        _runs.observed_at(run_dir, list(_runs.CONFIGURATION_FILES.values()), repo.scoring)
+        _runs.rebind(
+            run_dir,
+            observation_code=repo.code(),
+            selection_plan={"commit": ref.commit, "path": ref.path},
+        )
+        replayed = tmp_path / f"{run_dir.name}-replayed"
+        replay_run(bundle.root, run_dir, replayed, repository=repo.repository)
+        for file in ("report.json", "report.md"):
+            (run_dir / file).write_bytes((replayed / file).read_bytes())
+    return repo, runs
+
+
+@PENDING
+def test_a_comparison_reads_the_log_it_is_given(tmp_path: Path) -> None:
+    """The same two planned runs against three logs: one without ``b``'s line, one that
+    logged both before the designation, and one that logged both after it."""
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    repo, runs = _planned_runs(tmp_path, bundle)
+    lines = [_runs.run_log_line(r) for r in runs]
+    plan = json.loads((runs[0] / "replay.json").read_bytes())["selection_plan"]
+    logs = {
+        "missing": repo.commit_log(lines[:1], parent=repo.scoring),
+        "late": repo.commit_log(lines, parent=repo.scoring),
+        "timely": repo.commit_log(lines, parent=plan["commit"]),
+    }
+
+    def compare(log: PlanRef, out: Path) -> dict[str, Any]:
+        compare_runs(
+            bundle.root, runs[0], runs[1], "reference", out, run_log=log, repository=repo.repository
+        )
+        return json.loads((out / "comparison.json").read_bytes())  # type: ignore[no-any-return]
+
+    with pytest.raises(PlanError) as caught:
+        compare(logs["missing"], tmp_path / "missing")
+    assert caught.value.code == "run_not_logged"
+    assert not (tmp_path / "missing").exists()
+
+    for name, late in (("late", True), ("timely", False)):
+        comparison = compare(logs[name], tmp_path / name)
+        assert (comparison["run_log_commit"], comparison["run_log_path"]) == (
+            logs[name].commit,
+            logs[name].path,
+        )
+        held = _runs.blob_bytes(repo.root, logs[name])
+        assert comparison["run_log_sha256"] == synth.sha256_hex(held)
+        entries = comparison["datasets"] + comparison["languages"]
+        assert entries
+        assert all(("late_designation" in e["flags"]) is late for e in entries), name
 
 
 @PENDING

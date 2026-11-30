@@ -259,6 +259,33 @@ def _observed(
     return _score(dataset, rows, scored) if keep else _Scored(None, None)
 
 
+def _state(
+    bundle: LoadedBundle, dataset_id: str, truth: Mapping[str, str], scored: Sequence[str]
+) -> _Dataset:
+    units = resampling_units(bundle, dataset_id)
+    return _Dataset(dataset_id, truth, tuple(scored), units, _weights(dataset_id, len(units)))
+
+
+def _truth(bundle: LoadedBundle, dataset_id: str) -> dict[str, str]:
+    return {e["sample_id"]: cast(str, e["label"]) for e in scored_entries(bundle, dataset_id)}
+
+
+def uar_resamples(
+    bundle: LoadedBundle,
+    dataset_id: str,
+    archive: PredictionsArchive,
+    labels: Sequence[str],
+    scored: Sequence[str],
+) -> tuple[Fraction | None, tuple[Fraction | None, ...] | None]:
+    """UAR of ``archive`` (observed with ``labels``) on ``dataset_id`` scored on
+    ``scored``, and its value on each resample of protocol 8.3; ``None`` when ``N = 0``."""
+    state = _state(bundle, dataset_id, _truth(bundle, dataset_id), scored)
+    result = _observed(state, archive, labels, scored)
+    if result.metrics is None:
+        return None, None
+    return result.metrics.uar, None if result.values is None else result.values[0]
+
+
 def _majority(bundle: LoadedBundle, dataset: _Dataset) -> tuple[_Scored, bool]:
     """Protocol 9: the label of ``K`` with most train rows, else with most test rows;
     the second value says it came from the test rows (``majority_from_test``)."""
@@ -284,18 +311,19 @@ def _majority(bundle: LoadedBundle, dataset: _Dataset) -> tuple[_Scored, bool]:
     return _score(dataset, rows, scored), from_test
 
 
-def _interval(values: Sequence[Fraction | None]) -> tuple[Fraction, Fraction] | None:
-    """``bootstrap.interval`` at ``DESCRIPTIVE_LEVELS``, sorting only the distinct values."""
+def percentile_interval(
+    values: Sequence[Fraction | None], levels: tuple[Fraction, Fraction] = DESCRIPTIVE_LEVELS
+) -> tuple[Fraction, Fraction] | None:
+    """``bootstrap.interval``, sorting only the distinct values."""
     counts = Counter(values)
     if not values or None in counts:
         return None
     ordered = [v for v in sorted(cast(list[Fraction], list(counts))) for _ in range(counts[v])]
-    lower, upper = DESCRIPTIVE_LEVELS
-    return linear_percentile(ordered, lower), linear_percentile(ordered, upper)
+    return linear_percentile(ordered, levels[0]), linear_percentile(ordered, levels[1])
 
 
-def _means(columns: Sequence[Sequence[Fraction | None]]) -> tuple[Fraction | None, ...]:
-    """Per resample, the mean of the datasets' values (protocol 8.4)."""
+def mean_per_resample(columns: Sequence[Sequence[Fraction | None]]) -> tuple[Fraction | None, ...]:
+    """Per resample, the mean of the datasets' values (protocol 8.4, 10.2)."""
     memo: dict[tuple[Fraction | None, ...], Fraction | None] = {}
     means = []
     for per_b in zip(*columns, strict=True):
@@ -321,7 +349,7 @@ def _intervals(scored: _Scored) -> tuple[Intervals, bool]:
         point = None if metrics is None else getattr(metrics, name)
         bounds = None
         if point is not None and scored.values is not None:
-            bounds = _interval(scored.values[i])
+            bounds = percentile_interval(scored.values[i])
             undefined |= bounds is None
         result[name] = None if bounds is None else _bounds(bounds)
     return Intervals(uar=result["uar"], macro_f1=result["macro_f1"], ece=result["ece"]), undefined
@@ -442,7 +470,7 @@ def _language_result(scored: Sequence[_Scored], block: Sequence[LanguageFlag]) -
         if point is not None and not block:
             columns = [s.values[i] for s in scored if s.values is not None]
             if len(columns) == len(scored):
-                bounds = _interval(_means(columns))
+                bounds = percentile_interval(mean_per_resample(columns))
             if bounds is None:
                 flags.add("ci_undefined")
         intervals[name] = None if bounds is None else _bounds(bounds)
@@ -544,21 +572,15 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
         dataset_id = entry["id"]
         label_set_id = cast(str, entry["label_set_id"])
         dataset_labels = manifest["label_sets"][label_set_id]
-        truth = {
-            row["sample_id"]: cast(str, row["label"]) for row in scored_entries(bundle, dataset_id)
-        }
+        truth = _truth(bundle, dataset_id)
         for sample_id in truth:
             rate = row_for(bundle, dataset_id, sample_id)["native_sample_rate_hz"]
             if rate is not None:
                 native_rates.add(rate)
-        units = resampling_units(bundle, dataset_id)
-        state = _Dataset(
-            id=dataset_id,
-            truth=truth,
-            scored=scored_labels(dataset_labels, model_labels, truth.values()),
-            units=units,
-            weights=_weights(dataset_id, len(units)),
+        state = _state(
+            bundle, dataset_id, truth, scored_labels(dataset_labels, model_labels, truth.values())
         )
+        units = state.units
         states[dataset_id] = state
         rows_not_in_model = sum(label not in state.scored for label in truth.values())
         majority, from_test = _majority(bundle, state)
@@ -778,6 +800,9 @@ __all__ = [
     "ScoringInputs",
     "build_replay_manifest",
     "build_report",
+    "mean_per_resample",
     "model_identity",
+    "percentile_interval",
     "serialise_report",
+    "uar_resamples",
 ]
