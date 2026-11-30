@@ -32,6 +32,11 @@ their provenance the repository, the commit the weights came from, and the
 SHA-256 of these three files. The prepared plan records the same commit as
 `model_revision`.
 
+The one loading path is `load_verified_encoder(repo_id, revision, *, cache_dir=None)`
+in `ser/_internal/repr/hf_xlsr.py`; it returns the model, its preprocessor, the
+weights' commit and the file digests. With the hub offline it reads a populated
+cache and opens no connection.
+
 ### The medium encoder
 
 The default medium encoder is

@@ -9,6 +9,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Final, Protocol, cast
@@ -145,6 +146,84 @@ class _EncoderModel(Protocol):
     def __call__(self, **kwargs: object) -> _ModelOutput:
         """Runs forward pass and returns hidden-state outputs."""
         ...
+
+
+@dataclass(frozen=True)
+class VerifiedEncoder:
+    """An encoder and its preprocessor, built from weights whose digest was checked."""
+
+    feature_extractor: _FeatureExtractor
+    model: _EncoderModel
+    model_id: str
+    revision: str
+    file_digests: Mapping[str, str]
+
+
+def _read_json_file(
+    repo_id: str, revision: str, filename: str, cache_dir: Path | None
+) -> tuple[dict[str, object], str]:
+    raw = _resolve_hub_file(repo_id, filename, revision=revision, cache_dir=cache_dir).read_bytes()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise TypeError(f"{filename} does not hold a JSON object.")
+    return cast(dict[str, object], data), hashlib.sha256(raw).hexdigest()
+
+
+def load_verified_encoder(
+    repo_id: str, revision: str | None, *, cache_dir: Path | None = None
+) -> VerifiedEncoder:
+    """Loads an encoder pinned to a full commit from its digest-checked safetensors weights.
+
+    The weights are read once, checked, and the model is built from those bytes. Nothing
+    but ``model.safetensors`` is ever loaded, and every failure is one ``RuntimeError`` line.
+    """
+    if revision is None or not _FULL_COMMIT.fullmatch(revision):
+        raise RuntimeError(
+            f"{repo_id}@{revision or ''}: the encoder is not pinned to a commit; "
+            f"set it as {repo_id}@<40-character commit hash>."
+        )
+    transformers_module = importlib.import_module("transformers")
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    weights, weights_digest, weights_revision = read_verified_weights(
+        repo_id, revision, cache_dir=cache_dir
+    )
+    try:
+        config_data, config_digest = _read_json_file(
+            repo_id, weights_revision, "config.json", cache_dir
+        )
+        extractor_data, extractor_digest = _read_json_file(
+            repo_id, weights_revision, "preprocessor_config.json", cache_dir
+        )
+        config = transformers_module.AutoConfig.for_model(
+            config_data.pop("model_type"), **config_data
+        )
+        extractor_class = getattr(
+            transformers_module, str(extractor_data["feature_extractor_type"])
+        )
+        if not issubclass(extractor_class, transformers_module.FeatureExtractionMixin):
+            raise TypeError("preprocessor_config.json names no feature extractor class.")
+        feature_extractor = cast(_FeatureExtractor, extractor_class.from_dict(extractor_data))
+        model = _model_from_weights(transformers_module, config, weights)
+    except Exception as err:
+        raise RuntimeError(
+            f"{repo_id}@{weights_revision}: the encoder could not be loaded from "
+            f"{WEIGHTS_FILE} ({type(err).__name__}); no other weight file is tried."
+        ) from err
+    finally:
+        del weights
+    model.eval()
+    return VerifiedEncoder(
+        feature_extractor=feature_extractor,
+        model=model,
+        model_id=repo_id,
+        revision=weights_revision,
+        file_digests={
+            "config.json": config_digest,
+            "preprocessor_config.json": extractor_digest,
+            WEIGHTS_FILE: weights_digest,
+        },
+    )
 
 
 class XLSRBackend:
@@ -392,58 +471,18 @@ class XLSRBackend:
             return self._feature_extractor, self._model
 
         self._ensure_dependencies_available()
-        transformers_module = importlib.import_module("transformers")
-        revision = self._requested_revision
-        if revision is None or not _FULL_COMMIT.fullmatch(revision):
-            raise RuntimeError(
-                f"{self._model_id}@{revision or ''}: the encoder is not pinned to a commit; "
-                f"set it as {self._model_id}@<40-character commit hash>."
-            )
-        if self._cache_dir is not None:
-            self._cache_dir.mkdir(parents=True, exist_ok=True)
-        weights, weights_digest, weights_revision = read_verified_weights(
+        encoder = load_verified_encoder(
             self._model_id, self._requested_revision, cache_dir=self._cache_dir
         )
-        try:
-            config_data = self._read_json(weights_revision, "config.json")
-            extractor_data = self._read_json(weights_revision, "preprocessor_config.json")
-            config = transformers_module.AutoConfig.for_model(
-                config_data.pop("model_type"), **config_data
-            )
-            extractor_class = getattr(
-                transformers_module, str(extractor_data["feature_extractor_type"])
-            )
-            if not issubclass(extractor_class, transformers_module.FeatureExtractionMixin):
-                raise TypeError("preprocessor_config.json names no feature extractor class.")
-            feature_extractor = cast(_FeatureExtractor, extractor_class.from_dict(extractor_data))
-            model = _model_from_weights(transformers_module, config, weights)
-        except Exception as err:
-            raise RuntimeError(
-                f"{self._model_id}@{weights_revision}: the encoder could not be loaded from "
-                f"{WEIGHTS_FILE} ({type(err).__name__}); no other weight file is tried."
-            ) from err
-        finally:
-            del weights
-        self._weights_revision = weights_revision
-        self._file_digests[WEIGHTS_FILE] = weights_digest
-        model.eval()
+        feature_extractor, model = encoder.feature_extractor, encoder.model
+        self._weights_revision = encoder.revision
+        self._file_digests = dict(encoder.file_digests)
         runtime = self._get_torch_runtime()
         if runtime is not None:
             move_model_to_runtime(model, runtime)
         self._feature_extractor = feature_extractor
         self._model = model
         return feature_extractor, model
-
-    def _read_json(self, revision: str, filename: str) -> dict[str, object]:
-        path = _resolve_hub_file(
-            self._model_id, filename, revision=revision, cache_dir=self._cache_dir
-        )
-        raw = path.read_bytes()
-        self._file_digests[filename] = hashlib.sha256(raw).hexdigest()
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise TypeError(f"{filename} does not hold a JSON object.")
-        return cast(dict[str, object], data)
 
     def _get_torch_runtime(self) -> TorchRuntime | None:
         """Lazily resolves optional torch runtime selectors."""

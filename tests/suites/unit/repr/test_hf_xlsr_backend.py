@@ -576,3 +576,60 @@ def test_xlsr_backend_refuses_a_pinned_encoder_without_safetensors_weights(
         backend.prepare_runtime()
 
     assert hub.requests == [(TINY_REPO, "model.safetensors", TINY_COMMIT)]
+
+
+def test_load_verified_encoder_returns_the_encoder_only_after_its_digest_matched(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, digests["model.safetensors"])
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert encoder.revision == TINY_COMMIT
+    assert dict(encoder.file_digests) == digests
+    assert encoder.model.config.hidden_size == 8
+    with pytest.raises(ValueError, match="sampled with 16000 and not 48000"):
+        encoder.feature_extractor(
+            np.zeros(48_000, dtype=np.float32),
+            sampling_rate=48_000,
+            return_tensors="pt",
+            padding=False,
+        )
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, "0" * 64)
+    with pytest.raises(RuntimeError, match="not the pinned") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+    assert "\n" not in str(raised.value)
+
+
+def test_load_verified_encoder_reads_an_offline_cache_without_the_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    files = tiny_encoder_files()
+    snapshot = tmp_path / "models--unit-test--xlsr-tiny" / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for name, data in files.items():
+        (snapshot / name).write_bytes(data)
+    _pin(
+        monkeypatch, TINY_REPO, TINY_COMMIT, hashlib.sha256(files["model.safetensors"]).hexdigest()
+    )
+    connections: list[object] = []
+
+    def refuse_connection(*args: object, **kwargs: object) -> None:
+        connections.append(args)
+        raise OSError("network access is not allowed in unit tests")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse_connection)
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
+
+    assert encoder.revision == TINY_COMMIT
+    assert connections == []
+    other = "f" * 40
+    with pytest.raises(RuntimeError, match=f"{TINY_REPO}@{other}: model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, other, cache_dir=tmp_path)
+    assert connections == []
