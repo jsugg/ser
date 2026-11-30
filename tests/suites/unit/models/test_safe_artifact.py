@@ -367,7 +367,7 @@ def test_conversion_preserves_destination_created_during_encoding(
         artifact_cli.run_models_command(
             ["convert", "--trust-pickle", str(legacy), str(destination)]
         )
-        == 1
+        == 2
     )
     assert destination.read_bytes() == b"another conversion"
 
@@ -460,7 +460,7 @@ def test_conversion_validates_inputs_before_legacy_read(
     else:
         destination.touch()
     try:
-        assert run_models_command([*args, str(source), str(destination)]) == 1
+        assert run_models_command([*args, str(source), str(destination)]) == 2
         assert not witness.exists()
         if invalid == "provenance":
             assert (
@@ -514,7 +514,7 @@ def test_unreadable_provenance_error(
                 str(tmp_path / "out.ser"),
             ]
         )
-        == 1
+        == 2
     )
     error = capsys.readouterr().err
     assert "provenance file" in error
@@ -655,7 +655,7 @@ def test_read_only_conversion_directory_is_refused_before_legacy_read(
             artifact_cli.run_models_command(
                 ["convert", "--trust-pickle", str(source), str(readonly / "out.ser")]
             )
-            == 1
+            == 2
         )
     finally:
         readonly.chmod(0o755)
