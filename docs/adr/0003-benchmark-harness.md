@@ -1,7 +1,9 @@
 # ADR 0003: Benchmark harness
 
-- Status: proposed. Contracts, schemas, stubs and tests only; the implementation is brief E3-2b, in the three
-  changes of decision 9.
+- Status: implemented. All three changes of decision 9 have landed: every module of `ser/_internal/bench/`,
+  `ser bench` registered in `ser/__main__.py`, and every test of `tests/suites/unit/bench/` runs without an
+  expected-failure marker. Open: `NATIVE_FALLBACK_REVISION` is `None` (O13), training revisions on the model card
+  (owed to a later wave) and the protocol corrections listed at the end.
 - Contract source: `docs/benchmark-protocol.md`, protocol `ser-bench-protocol` version 1. Section numbers below
   ("protocol 6.2") are that document's. The harness pins its SHA-256 in
   `ser._internal.bench.contracts.PROTOCOL_DOCUMENT_SHA256` (rule for a changed protocol: O8).
