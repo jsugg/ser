@@ -17,6 +17,7 @@ from typing import cast
 from ser._internal.bench.canonical_json import check_probability_text, dumps_line, loads_strict
 from ser._internal.bench.contracts import SCHEMA_PREDICTIONS, PredictionRow, PredictionsHeader
 from ser._internal.bench.errors import RunIntegrityError
+from ser._internal.bench.identity import parse_sample_id
 from ser._internal.bench.schemas import SchemaValidationError, validate
 from ser.runtime.schema import UtteranceRecord
 
@@ -95,7 +96,9 @@ def parse_predictions(data: bytes) -> PredictionsArchive:
 
     Each line is read with ``canonical_json.loads_strict``, validated against the
     schema, and must re-serialise to its own bytes; every probability must pass
-    ``canonical_json.check_probability_text``; ``header.rows`` must equal the row count;
+    ``canonical_json.check_probability_text``; every ``sample_id`` must pass
+    ``identity.parse_sample_id`` with its row's dataset as prefix; ``header.rows`` must
+    equal the row count;
     rows are strictly increasing in ``(dataset, sample_id)``.
 
     Raises:
@@ -109,6 +112,12 @@ def parse_predictions(data: bytes) -> PredictionsArchive:
         raise RunIntegrityError()
     for row in rows:
         if not isinstance(row, dict) or "schema" in row:
+            raise RunIntegrityError()
+        try:
+            prefix = parse_sample_id(row["sample_id"]).dataset
+        except ValueError:
+            raise RunIntegrityError() from None
+        if prefix != row["dataset"]:
             raise RunIntegrityError()
         probabilities = row["probabilities"]
         for text in probabilities.values() if isinstance(probabilities, dict) else ():

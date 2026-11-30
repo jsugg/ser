@@ -192,3 +192,24 @@ def test_a_malformed_archive_is_refused(old: bytes, new: bytes) -> None:
     assert old in data
     with pytest.raises(RunIntegrityError):
         parse_predictions(data.replace(old, new, 1))
+
+
+@pytest.mark.parametrize(
+    ("dataset", "sample_id"),
+    [
+        ("toy", "toy:./file.wav"),
+        ("toy", "toy:/file.wav"),
+        ("toy", "toy:é.wav"),
+        ("toy", "other:s1/01.wav"),
+    ],
+    ids=["dot-component", "absolute-path", "not-nfc", "prefix-of-another-dataset"],
+)
+def test_a_row_id_outside_the_sample_id_grammar_is_refused(dataset: str, sample_id: str) -> None:
+    archive = _toy_archive()
+    first = archive.rows[0]
+    baseline = PredictionsArchive({**archive.header, "rows": 1}, (first,))
+    data = serialise_predictions(baseline)
+    assert parse_predictions(data) == baseline
+    row = {**first, "dataset": dataset, "sample_id": sample_id}
+    with pytest.raises(RunIntegrityError):
+        parse_predictions(serialise_predictions(PredictionsArchive(baseline.header, (row,))))  # type: ignore[arg-type]
