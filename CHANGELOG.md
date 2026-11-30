@@ -12,6 +12,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
   The command now reads the previously ignored manifest `language` key and refuses the input
   if the value is invalid.
+- `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to
+  start (default: `AnalysisConfig.worker_start_timeout_s`, 60 s). A start that runs out of
+  time now prints a message naming the option instead of
+  `analysis could not complete; check the model and settings.`
 
 ### Changed
 

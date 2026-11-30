@@ -799,6 +799,12 @@ What you must know before you run it on your own backlog:
   a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of
   `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and
   `--summary` write to stderr; stdout stays empty.
+- **Worker start.** The worker gets `--worker-start-timeout SECONDS` to start, by default
+  `worker_start_timeout_s` of `AnalysisConfig` (60 s). A first start compiles the feature code (see
+  [Start-up, the compile cache, and worker versus in-process](#start-up-the-compile-cache-and-worker-versus-in-process)),
+  and on a busy machine it can take longer than that. A start that does not finish in time exits 1
+  with `ser analyze: the analysis worker did not start within 60 s; raise --worker-start-timeout.`
+  Zero, negative, NaN and infinite values exit 2.
 
 ## Versioning: what you can rely on
 
