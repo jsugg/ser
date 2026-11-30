@@ -411,3 +411,35 @@ def test_v3_silence_and_short_feature_boundaries(
             result = analyzer.analyze(np.full(size, 0.25, dtype=np.float32), sample_rate_hz=16000)
             assert result["status"] == status
     assert {call[-1] for call in canonical_calls} == {3}
+
+
+def test_restarted_worker_keeps_v3_scores_for_resampled_audio(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ser._internal.analysis.worker import WorkerSupervisor
+
+    model = contrast_model(tmp_path / "v3.ser", 3)
+    rate = 8_000
+    samples = tone(0.5, sample_rate_hz=rate)
+    with load_artifact(model, INLINE) as inline:
+        expected = inline.analyze(samples, sample_rate_hz=rate)
+    assert expected["status"] == "ok"
+    assert expected["labels"] is not None
+
+    config = replace(UNHURRIED, timeout_floor_s=120.0, worker_start_timeout_s=120.0)
+    with load_artifact(model, config) as analyzer:
+        before = analyzer.analyze(samples, sample_rate_hz=rate)
+        assert before["status"] == "ok"
+        assert before["labels"] == pytest.approx(expected["labels"], abs=1e-12, rel=0)
+        runner = analyzer._session.runner
+        assert isinstance(runner, WorkerSupervisor)
+        child = runner._worker
+        assert child is not None
+        child.kill()
+        with runner._condition:
+            assert runner._condition.wait_for(lambda: not child.alive, timeout=10.0)
+
+        after = analyzer.analyze(samples, sample_rate_hz=rate)
+        assert runner._worker is not child
+        assert after["status"] == "ok"
+        assert after["labels"] == pytest.approx(expected["labels"], abs=1e-12, rel=0)
