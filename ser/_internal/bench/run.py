@@ -132,8 +132,9 @@ def _ignore_rules_are_committed(package: Path) -> bool:
     """Every rule the untracked listing obeys comes from a ``.gitignore`` HEAD records.
 
     The listing reads the working ``.gitignore`` files, so an edited one, or an untracked
-    one that ignores itself, would hide files. Each tracked one must be its index blob,
-    read raw, and an untracked one may sit only where a tracked one's rule ignores it.
+    one a rule hides, would hide files. Each tracked one must be its index blob, read raw;
+    an untracked one may sit only in a directory a tracked rule ignores, which the listing
+    never enters. A rule that ignores the file alone leaves its directory read.
     """
     algorithm = _object_format(package)
     top = _run_git(package, "rev-parse", "--show-toplevel")
@@ -141,7 +142,7 @@ def _ignore_rules_are_committed(package: Path) -> bool:
     hidden = _run_git(
         package,
         *("ls-files", "--others", "--ignored", "--exclude-per-directory=.gitignore"),
-        *("-z", "--", _IGNORE_FILES),
+        *("-z", "--full-name", "--", _IGNORE_FILES),
     )
     if algorithm is None or top.returncode or tracked.returncode or hidden.returncode:
         return False
@@ -149,16 +150,22 @@ def _ignore_rules_are_committed(package: Path) -> bool:
     entries = tracked.stdout.split(b"\0")[:-1]
     if not all(_entry_matches(root, entry, algorithm) for entry in entries):
         return False
-    if not hidden.stdout:
+    directories = {os.path.dirname(path) for path in hidden.stdout.split(b"\0")[:-1]}
+    if not directories:
         return True
-    # Fields per path: the rule's file (from the top), its line, the rule, the path.
-    reasons = _run_git(package, "check-ignore", "-v", "-z", "--stdin", stdin=hidden.stdout)
+    if b"" in directories:
+        return False
+    # Fields per directory: the rule's file (from the top), its line, the rule, the path.
+    reasons = _run_git(
+        root, "check-ignore", "-v", "-z", "--stdin", stdin=b"\0".join(sorted(directories)) + b"\0"
+    )
     fields = reasons.stdout.split(b"\0")[:-1]
     committed = {entry.partition(b"\t")[2] for entry in entries}
     return (
         reasons.returncode == 0
-        and len(fields) == 4 * hidden.stdout.count(b"\0")
+        and len(fields) == 4 * len(directories)
         and committed.issuperset(fields[0::4])
+        and not any(rule.startswith(b"!") for rule in fields[2::4])
     )
 
 

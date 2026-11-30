@@ -129,12 +129,30 @@ def test_an_uncommitted_ignore_file_does_not_hide_untracked_files(
     assert code_version()["clean_tree"] is False
 
 
+@pytest.mark.parametrize("rule", ["other/.gitignore", ".gitignore", "!other/\nother/.gitignore"])
+def test_a_committed_rule_that_ignores_only_an_ignore_file_lets_it_hide_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rule: str
+) -> None:
+    _git(tmp_path, "init", "-q")
+    _fake_package(monkeypatch, tmp_path)
+    (tmp_path / ".gitignore").write_text(f"{rule}\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "add", "--force", ".gitignore")
+    _git(tmp_path, "commit", "-qm", "source")
+    assert code_version()["clean_tree"] is True
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / ".gitignore").write_text("payload\n")
+    (tmp_path / "other" / "payload").write_text("")
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is False
+
+
 def test_an_ignore_file_under_a_directory_a_committed_rule_ignores_changes_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _git(tmp_path, "init", "-q")
     _fake_package(monkeypatch, tmp_path)
-    (tmp_path / ".gitignore").write_text(".venv\n")
+    (tmp_path / ".gitignore").write_text(".venv\nbuild/\n")
     _git(tmp_path, "add", "-A")
     _git(tmp_path, "commit", "-qm", "source")
     environment = tmp_path / ".venv" / "lib"
@@ -142,6 +160,9 @@ def test_an_ignore_file_under_a_directory_a_committed_rule_ignores_changes_nothi
     (tmp_path / ".venv" / ".gitignore").write_text("*\n")
     (environment / ".gitignore").write_text("build/\n")
     (environment / "module.py").write_text("")
+    (tmp_path / "build" / "sub dir").mkdir(parents=True)
+    (tmp_path / "build" / "sub dir" / ".gitignore").write_text("!kept\n")
+    (tmp_path / "build" / "sub dir" / "kept").write_text("")
     assert code_version()["clean_tree"] is True
 
 
