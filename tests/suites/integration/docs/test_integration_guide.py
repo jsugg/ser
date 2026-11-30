@@ -64,7 +64,7 @@ _SHELL = (
     "batch-resume",
     "batch-changed-input",
     "batch-legacy",
-    "batch-no-hint",
+    "batch-language",
     "run-inline",
 )
 _ONLY = {
@@ -78,7 +78,7 @@ _ONLY = {
     "run-policy": "convert",
     "policy.json": "convert",
     "run-set-policy": "convert",
-    "batch-no-hint": "convert",
+    "batch-language": "convert",
 }
 _READERS = ("publisher", "convert")
 _PLACEHOLDER = "<publisher-digest>"
@@ -370,14 +370,14 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
     for printed in (first.stderr, resumed.stderr):
         assert f"`{printed.splitlines()[-1]}`" in text
     if guide.reader == "convert":
-        unhinted = guide.outputs["batch-no-hint"]
-        assert _summary(unhinted.stderr) == {
+        hinted = guide.outputs["batch-language"]
+        assert _summary(hinted.stderr) == {
             "analyzed": 2,
             "read": 2,
             "skipped": 0,
-            "statuses": {"language_unproven": 2},
+            "statuses": {"low_confidence": 2},
         }
-        _shown(unhinted.stderr.splitlines()[-1])
+        _shown(hinted.stderr.splitlines()[-1])
         for row in _rows(guide.work / "results" / "hinted.jsonl"):
             record = row["record"]
             assert (record["confidence_floor"], record["proven_language_set_id"]) == (
@@ -385,7 +385,7 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
                 "stand-in-en",
             )
             assert record["top_label"] is None
-            assert record["unaccepted_model_output"]["language"] is None
+            assert record["unaccepted_model_output"]["language"] == "en"
     rows = _rows(guide.work / "results" / "readings.jsonl")
     assert [row["id"] for row in rows] == [f"call-{i:02d}" for i in range(1, 63)]
     assert [row["record"]["status"] for row in rows[-3:]] == ["ok", "silent", "unreadable"]

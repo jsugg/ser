@@ -10,6 +10,8 @@ after its first published distribution.
 
 ### Added
 
+- Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
+
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.

@@ -4,14 +4,21 @@
 
 `ser analyze --manifest in.jsonl --out out.jsonl` reads UTF-8 JSON Lines. Each line
 must be an object with a unique, opaque string `id` and a nonempty string `path`.
-Relative paths are relative to the manifest's directory. Other fields are ignored.
+Relative paths are relative to the manifest's directory. Fields other than `id`,
+`path` and `language` are ignored.
 `--dir` instead selects direct `.wav` files (case-insensitive extension), sorted
 by filename, using the full filename including extension as the ID. It follows
 symlinked `.wav` files and skips symlink loops.
 
 Each output line is `{"id": <input ID>, "record": <unchanged ser.utterance/v2 record>}`.
-The batch command does not supply a language hint. A model with a proven-language set
-therefore returns `language_unproven` if scoring succeeds.
+`--language {en,es,pt}` supplies a default hint for both manifest and directory inputs.
+A manifest row can override it with a `language` of `"en"`, `"es"` or `"pt"`.
+A null or omitted value uses the command-line hint if given, and other language values
+invalidate the row.
+On resume, `language_unproven` and `low_confidence` records must have the same
+withheld language as the current hint, including null.
+An `ok` record with a proven-language set ID requires a hint, and when work remains,
+every `ok` row's hint must belong to the loaded model's set if it declares one.
 Rows are written in input order. Missing, corrupt and other per-file analysis
 failures get their normal analysis status and count as completed. Malformed input
 rows and duplicate IDs cannot be mapped unambiguously to results: the entire input
