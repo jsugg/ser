@@ -10,22 +10,18 @@ published until a non-conflicting distribution name is chosen and the owner expl
 ending tag-only distribution: live state captured on 2026-07-05 showed PyPI project `ser` version
 `0.1.0` pointing at another repository and TestPyPI project `ser` returning 404.
 
-**Do not publish any GitHub Release** (including a prerelease, or a draft that gets published).
-Both publish workflows start on every `on: release: types: [published]` event regardless of
-prerelease status; only their jobs filter by prerelease:
+Publishing a GitHub Release starts no publishing workflow. `.github/workflows/python-publish.yml`
+(PyPI) and `.github/workflows/python-publish-testpypi.yml` (TestPyPI) start only on
+`workflow_dispatch`, by hand, with two inputs: `tag` and `confirm`, which must be the same existing
+annotated tag. Their first job, `verify-ci`, fails unless the two inputs match, the tag exists and is
+annotated, and its commit is reachable from `main`; it then checks out `refs/tags/<tag>` and nothing
+else. The upload jobs, `publish-to-pypi` and `publish-to-testpypi`, additionally require the
+repository variable `SER_ALLOW_PYPI_PUBLISH` or `SER_ALLOW_TESTPYPI_PUBLISH` to be `true` and run in
+the `pypi` or `testpypi` environment.
 
-- `.github/workflows/python-publish.yml` (trigger at lines 3–5): `verify-ci` (line 16),
-  `release-required` (line 125), and `publish-to-pypi` (line 218) filter on
-  `github.event.release.prerelease == false`; `publish-to-pypi` additionally requires repository
-  variable `vars.SER_ALLOW_PYPI_PUBLISH == 'true'` (line 218).
-- `.github/workflows/python-publish-testpypi.yml` (trigger at lines 3–5): `verify-ci` (line 16),
-  `release-required` (line 103), and `publish-to-testpypi` (line 190) filter on
-  `github.event.release.prerelease == true`; `publish-to-testpypi` additionally requires repository
-  variable `vars.SER_ALLOW_TESTPYPI_PUBLISH == 'true'` (line 190).
-
-Leaving `SER_ALLOW_PYPI_PUBLISH` and `SER_ALLOW_TESTPYPI_PUBLISH` unset blocks the upload jobs, not
-the workflows themselves from starting. Keep both variables unset and do not publish any GitHub
-Release.
+Publishing to a package index is not authorized: keep both variables unset and do not start either
+workflow. The workflow contract tests in
+`tests/suites/integration/architecture/test_ci_workflow_contracts.py` pin these triggers and guards.
 
 ## Tagging a version (current release process)
 
@@ -61,7 +57,16 @@ Release.
    ```
    To keep transcription, install `ser[transcript] @ git+https://github.com/jsugg/ser.git@vX.Y.Z`
    and put `ffmpeg` on `PATH`.
-6. Do not create or publish a GitHub Release for the tag.
+6. Optionally publish a GitHub Release for the tag. Use the tag's `CHANGELOG.md` section as the
+   notes and attach the wheel and sdist built from the tag:
+   ```bash
+   git switch --detach refs/tags/vX.Y.Z
+   uv build
+   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <changelog-section.md> \
+     dist/ser-X.Y.Z-py3-none-any.whl dist/ser-X.Y.Z.tar.gz
+   ```
+   Attach nothing else. Private model files are never attached to a release. A published GitHub
+   Release starts no publishing workflow.
 
 ## Rolling back a bad tag
 
@@ -99,12 +104,16 @@ name has been chosen and the owner has explicitly authorized ending tag-only dis
    workflow/environment.
 4. Ensure default CI passed for the exact release commit on `main`.
 
-### Stage 2: TestPyPI prerelease rehearsal (required before production PyPI)
+### Stage 2: TestPyPI rehearsal (required before production PyPI)
 
-1. Set `SER_ALLOW_TESTPYPI_PUBLISH=true` for the rehearsal window and publish a GitHub prerelease
-   to run `.github/workflows/python-publish-testpypi.yml`.
+1. Set `SER_ALLOW_TESTPYPI_PUBLISH=true` for the rehearsal window, then start
+   `.github/workflows/python-publish-testpypi.yml` by hand for the tag, typing it twice:
+   ```bash
+   gh workflow run python-publish-testpypi.yml --ref main -f tag=vX.Y.Z -f confirm=vX.Y.Z
+   ```
+   A reviewer of the `testpypi` environment approves the upload job.
 2. Review the `testpypi-release-evidence` artifact:
-   - release tag and release id;
+   - release tag, workflow run id, and the actor who started the run;
    - release commit SHA;
    - required gate result;
    - build result;
@@ -114,8 +123,12 @@ name has been chosen and the owner has explicitly authorized ending tag-only dis
 
 ### Stage 3: Production PyPI release (only after Stage 2 passes)
 
-1. Set `SER_ALLOW_PYPI_PUBLISH=true` for the production release window and publish the
-   non-prerelease GitHub Release to run `.github/workflows/python-publish.yml`.
+1. Set `SER_ALLOW_PYPI_PUBLISH=true` for the production release window, then start
+   `.github/workflows/python-publish.yml` by hand for the same tag, typing it twice:
+   ```bash
+   gh workflow run python-publish.yml --ref main -f tag=vX.Y.Z -f confirm=vX.Y.Z
+   ```
+   A reviewer of the `pypi` environment approves the upload job.
 2. Review the `pypi-release-evidence` artifact and verify the uploaded PyPI project files.
 3. Remove or reset `SER_ALLOW_PYPI_PUBLISH` after the release window unless continuous production
    publishing has been explicitly approved.
@@ -143,7 +156,8 @@ required, update the publish workflow and the workflow contract tests in the sam
 ## Emergency bypass
 
 Use environment or ruleset bypass only for urgent security fixes when the normal path is unavailable.
-Preserve the prohibition on publishing GitHub Releases while distribution remains tag-only. Record:
+Preserve the prohibition on starting either publishing workflow while distribution remains
+tag-only. Record:
 
 - reason for bypass;
 - actor approving and performing the bypass;
