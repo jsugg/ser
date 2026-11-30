@@ -12,6 +12,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser models show` and `ser models convert` exit with code 2, not 1, when they refuse
   their input (a missing, unreadable or invalid model, invalid provenance, or an output
   that cannot be written), as `ser models set-policy` does. The messages are unchanged.
+- A fast `training_report.json` records the model's file name in `model_artifacts`, not
+  its absolute path. It no longer records `dataset_glob_pattern`, at the top level or in
+  `provenance`, which named the RAVDESS pattern whatever datasets were used;
+  `provenance.dataset_ids` lists the datasets the training read.
+- `provenance.dependency_manifest_fingerprint`, in training reports and in the metadata of
+  `medium` and `accurate` models, is the SHA-256 of `uv.lock`. It looked for the lock in the
+  package directory, never found it and recorded `"unavailable"`. Without a lock it is
+  `null`, with `dependency_manifest_fingerprint_reason` beside it.
 
 ## [1.1.0] - 2026-11-29
 
