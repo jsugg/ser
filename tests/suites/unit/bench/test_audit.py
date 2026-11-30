@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 
 from tests.suites.unit.bench import _synthetic_bundle as synth
@@ -17,6 +18,7 @@ def _block(
     *,
     bundle_id: str,
     recorded_ledger: str | None = None,
+    recorded_identity: str | None = None,
     counts: str = "manifest_rows=19 ledger_rows=19 missing_from_ledger=0 missing_from_manifest=0",
     splits: str = "rows=19 train=6 dev=2 test=10 excluded=1",
     speakers: str = "train/dev=0 train/test=0 dev/test=0",
@@ -29,11 +31,13 @@ def _block(
     ledger = written.split_ledger_sha256
     recorded = recorded_ledger or ledger
     identity = written.identity_ledger_sha256
-    failed = recorded != ledger or offending
+    recorded_id = recorded_identity or identity
+    failed = recorded != ledger or recorded_id != identity or offending
     lines = [
         f"ser-bench leakage-audit protocol=1 bundle={bundle_id}",
         f"ledger_sha256={recorded} recomputed={ledger} match={'true' if recorded == ledger else 'false'}",
-        f"identity_ledger_sha256={identity} recomputed={identity} match=true",
+        f"identity_ledger_sha256={recorded_id} recomputed={identity} "
+        f"match={'true' if recorded_id == identity else 'false'}",
         counts,
         splits,
         f"shared_speakers {speakers} unresolved_pairs={unresolved}",
@@ -167,4 +171,37 @@ def test_source_nodes_on_a_dataset_without_speaker_identity_still_pass(tmp_path:
         bundle_id="synth-nospk-sources-v1",
         counts="manifest_rows=14 ledger_rows=14 missing_from_ledger=0 missing_from_manifest=0",
         splits="rows=14 train=6 dev=2 test=6 excluded=0",
+    )
+
+
+def test_a_wrong_recorded_identity_ledger_digest_fails(tmp_path: Path) -> None:
+    spec = synth.clean_spec()
+    spec.bundle_id = "synth-wrong-identity-digest-v1"
+    recorded = synth.sha256_hex(b"not the identity ledger")
+
+    def tamper(files: dict[str, bytes]) -> None:
+        manifest = json.loads(files["manifest.json"])
+        manifest["identity_ledger_sha256"] = recorded
+        files["manifest.json"] = synth.dumps_document(manifest)
+
+    spec.tamper.append(tamper)
+    written, text, passed = _audit(tmp_path, spec)
+    assert not passed
+    assert text == _block(
+        written, bundle_id="synth-wrong-identity-digest-v1", recorded_identity=recorded
+    )
+
+
+def test_audio_repeated_inside_one_partition_fails(tmp_path: Path) -> None:
+    spec = synth.clean_spec()
+    spec.bundle_id = "synth-duplicate-test-audio-v1"
+    tests = [r for r in spec.rows if r.dataset == "synth-alpha" and r.split == "test"]
+    tests[1].audio = tests[0].audio
+    written, text, passed = _audit(tmp_path, spec)
+    assert not passed
+    assert text == _block(
+        written,
+        bundle_id="synth-duplicate-test-audio-v1",
+        duplicates=1,
+        offending=(synth.pcm16k_sha256(tests[0].audio),),
     )
