@@ -12,7 +12,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
 
 from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.bundle import LoadedBundle, protocol_dataset_rule
@@ -401,7 +401,9 @@ def assess_provenance(
     ``sample_id`` or ``audio_sha256`` shows a row of ``t``, never its revision, and a
     complete inventory does not identify it. The bundle's card rules sharing out only
     for the revision it gives, by its ``may_share``; any other revision has no card
-    here, so every test dataset is flagged (protocol sections 3 and 6.1).
+    here, so every test dataset is flagged (protocol sections 3 and 6.1). A reached name
+    that is no bundle dataset, source collection or identity node and that section 3
+    does not list counts as such a ``t`` (``UNNAMED_SOURCE_IS_TRAINING_ONLY``).
 
     None of these stops a run (protocol 6, A6); a malformed card is refused earlier by
     ``load_model_card``.
@@ -499,9 +501,11 @@ def assess_provenance(
     }
     reached |= (named | stage_collections) - datasets.keys()
     evidence = trained_revisions or {}
+    bundle_names = frozenset().union(*collections.values(), *nodes.values())
     overlap_unverified: set[str] = set()
     for t in sorted(reached):
-        if not _is_training_only(t, datasets.get(t)):
+        unnamed = UNNAMED_SOURCE_IS_TRAINING_ONLY and t not in bundle_names
+        if not _is_training_only(t, datasets.get(t), unnamed=unnamed):
             continue
         dataset_card = bundle.cards.get(t)
         shares = test_datasets
@@ -516,11 +520,22 @@ def assess_provenance(
     )
 
 
-def _is_training_only(dataset: str, entry: BundleDataset | None) -> bool:
-    """Protocol section 3, or the bundle itself, makes ``dataset`` training-only."""
+UNNAMED_SOURCE_IS_TRAINING_ONLY: Final = True
+"""A name the model card reaches that is no bundle dataset, source collection or
+identity node, and no dataset protocol section 3 names, is treated as a training-only
+entry of the source policy, which the harness does not read (protocol 3, 6.1)."""
+
+
+def _is_training_only(dataset: str, entry: BundleDataset | None, *, unnamed: bool) -> bool:
+    """Protocol section 3, or the bundle itself, makes ``dataset`` training-only; with
+    ``unnamed``, so does a name protocol section 3 does not list."""
     if entry is not None and entry["role"] == "training_only":
         return True
     if dataset.startswith(SYNTHETIC_DATASET_PREFIX):
         return False
     rule = protocol_dataset_rule(dataset)
-    return rule is not None and rule.roles == frozenset({"training_only"})
+    if rule is None:
+        return False
+    return rule.roles == frozenset({"training_only"}) or (
+        unnamed and entry is None and not rule.roles
+    )
