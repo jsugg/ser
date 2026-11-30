@@ -820,3 +820,66 @@ def test_batch_resume_refuses_unproven_language_for_ok_rows(
         tmp_path, proven_batch_model, "--language", "en", status="ok"
     )
     _assert_language_resume_refused(_run(*args, "--language", "es"), out, checkpoint)
+
+
+def test_batch_resume_refuses_changing_language_of_low_confidence_row(
+    tmp_path: Path, batch_model: Path
+) -> None:
+    model = _convert_batch_model(
+        tmp_path,
+        batch_model,
+        {
+            "confidence_floor": 1.0,
+            "proven_language_set": {"id": "fixture/en-pt", "languages": ["en", "pt"]},
+        },
+    )
+    manifest = _tone_manifest(tmp_path, [{}])
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", model)
+    first = _run(*args, "--language", "en")
+    assert first.returncode == 0, first.stderr
+    (row,) = _rows(out)
+    assert row["record"]["status"] == "low_confidence"
+    assert row["record"]["unaccepted_model_output"]["language"] == "en"
+    checkpoint = out.read_bytes()
+
+    _assert_language_resume_refused(_run(*args, "--language", "pt"), out, checkpoint)
+
+
+def test_batch_resume_compares_the_manifest_language(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{"language": "es"}])
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", proven_batch_model, "--language", "en")
+    first = _run(*args)
+    assert first.returncode == 0, first.stderr
+    (row,) = _rows(out)
+    assert row["record"]["status"] == "language_unproven"
+    assert row["record"]["unaccepted_model_output"]["language"] == "es"
+    checkpoint = out.read_bytes()
+
+    same_hint = _run(*args)
+    assert same_hint.returncode == 0, same_hint.stderr
+    assert out.read_bytes() == checkpoint
+
+    entry = json.loads(manifest.read_text())
+    entry["language"] = "pt"
+    manifest.write_text(json.dumps(entry) + "\n")
+    _assert_language_resume_refused(_run(*args), out, checkpoint)
+
+
+def test_batch_resume_refuses_removing_language_from_finished_ok_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}])
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", proven_batch_model)
+    first = _run(*args, "--language", "en")
+    assert first.returncode == 0, first.stderr
+    (row,) = _rows(out)
+    assert row["record"]["status"] == "ok"
+    assert row["record"]["proven_language_set_id"] == "fixture/v1"
+    checkpoint = out.read_bytes()
+
+    _assert_language_resume_refused(_run(*args), out, checkpoint)
