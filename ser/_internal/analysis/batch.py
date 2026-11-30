@@ -356,7 +356,7 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
             chunk: list[bytes] = []
             for index in range(skipped, len(rows)):
                 row = rows[index]
-                record = analyzer.analyze(row.path)
+                record = analyzer.analyze(row.path, language=row.language)
                 counts[record["status"]] += 1
                 line = json.dumps({"id": row.id, "record": record}, allow_nan=False)
                 chunk.append(line.encode("ascii") + b"\n")

@@ -580,7 +580,9 @@ def test_batch_rejects_invalid_language_option(tmp_path: Path) -> None:
     assert result.returncode == 2
     assert result.stdout == ""
     assert "--language {en,es,pt}" in result.stderr
-    assert result.stderr.endswith("ser analyze: error: invalid arguments (see ser analyze --help)\n")
+    assert result.stderr.endswith(
+        "ser analyze: error: invalid arguments (see ser analyze --help)\n"
+    )
     assert not out.exists()
 
 
@@ -599,3 +601,101 @@ def test_batch_rejects_invalid_manifest_language(tmp_path: Path, language: objec
     assert result.stderr == "ser analyze: Invalid manifest row 2.\n"
     assert not out.exists()
 
+
+@pytest.fixture(scope="module")
+def proven_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path) -> Path:
+    directory = tmp_path_factory.mktemp("proven-batch-model")
+    return _convert_batch_model(
+        directory, batch_model, {"proven_language_set": {"id": "fixture/v1", "languages": ["en"]}}
+    )
+
+
+def _tone_manifest(tmp_path: Path, entries: list[dict[str, object]]) -> Path:
+    audio = write_wav(tmp_path / "audio" / "tone.wav", tone(0.35))
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(
+        "".join(
+            json.dumps({"id": str(index), "path": str(audio.relative_to(tmp_path)), **entry}) + "\n"
+            for index, entry in enumerate(entries)
+        )
+    )
+    return manifest
+
+
+@pytest.mark.parametrize(
+    ("option", "status", "withheld_language"),
+    [
+        ((), "language_unproven", None),
+        (("--language", "en"), "ok", None),
+        (("--language", "es"), "language_unproven", "es"),
+    ],
+)
+def test_batch_uses_language_option(
+    tmp_path: Path,
+    proven_batch_model: Path,
+    option: tuple[str, ...],
+    status: str,
+    withheld_language: str | None,
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}])
+    out = tmp_path / "output.jsonl"
+    result = _run("--manifest", manifest, "--out", out, "--model", proven_batch_model, *option)
+    assert result.returncode == 0, result.stderr
+    (row,) = _rows(out)
+    record = row["record"]
+    assert record["status"] == status
+    if status == "language_unproven":
+        assert record["unaccepted_model_output"]["language"] == withheld_language
+
+
+def test_batch_manifest_language_overrides_option(tmp_path: Path, proven_batch_model: Path) -> None:
+    manifest = _tone_manifest(tmp_path, [{"language": "en"}, {"language": "es"}])
+    out = tmp_path / "output.jsonl"
+    result = _run(
+        "--manifest", manifest, "--out", out, "--model", proven_batch_model, "--language", "es"
+    )
+    assert result.returncode == 0, result.stderr
+    first, second = _rows(out)
+    assert first["record"]["status"] == "ok"
+    assert second["record"]["status"] == "language_unproven"
+    assert second["record"]["unaccepted_model_output"]["language"] == "es"
+
+
+def test_batch_null_and_missing_language_use_option(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{"language": None}, {}])
+    out = tmp_path / "output.jsonl"
+    result = _run(
+        "--manifest", manifest, "--out", out, "--model", proven_batch_model, "--language", "en"
+    )
+    assert result.returncode == 0, result.stderr
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok", "ok"]
+
+
+def test_batch_directory_uses_language_option(tmp_path: Path, proven_batch_model: Path) -> None:
+    audio = write_wav(tmp_path / "audio" / "tone.wav", tone(0.35))
+    out = tmp_path / "output.jsonl"
+    result = _run(
+        "--dir", audio.parent, "--out", out, "--model", proven_batch_model, "--language", "en"
+    )
+    assert result.returncode == 0, result.stderr
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok"]
+
+
+def test_batch_language_preserves_scores_without_proven_set(
+    tmp_path: Path, safe_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}])
+    unhinted = tmp_path / "unhinted.jsonl"
+    hinted = tmp_path / "hinted.jsonl"
+    args = ("--manifest", manifest, "--model", safe_batch_model)
+    first = _run(*args, "--out", unhinted)
+    second = _run(*args, "--out", hinted, "--language", "en")
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 0, second.stderr
+    (before,) = _rows(unhinted)
+    (after,) = _rows(hinted)
+    assert before["record"]["status"] == after["record"]["status"] == "ok"
+    assert before["record"]["labels"] == after["record"]["labels"]
+    assert before["record"]["frames"] == after["record"]["frames"]
