@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -29,7 +30,7 @@ from ser.api import (
     UtteranceRecord,
 )
 from ser.config import get_settings
-from ser.runtime.contracts import LanguageHint
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S, LanguageHint
 
 _ROW = '{"id":"first","path":"audio/x.wav"}\n'
 _NOTICE = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
@@ -134,24 +135,44 @@ def loaded_configs(monkeypatch: pytest.MonkeyPatch) -> list[AnalysisConfig]:
     return configs
 
 
+_TIMEOUT_REFUSED = (
+    "\nser analyze: error: --worker-start-timeout takes seconds above 0 and at most 86400"
+    " (see ser analyze --help)\n"
+)
+
+
 @pytest.mark.parametrize(
-    ("args", "expected"),
-    [((), AnalysisConfig().worker_start_timeout_s), (("--worker-start-timeout", "600.5"), 600.5)],
-    ids=["default", "option"],
+    ("value", "expected"),
+    [("600.5", 600.5), (str(MAX_WORKER_START_TIMEOUT_S), MAX_WORKER_START_TIMEOUT_S)],
+    ids=["option", "bound"],
 )
 def test_batch_worker_start_timeout_reaches_the_configuration(
-    manifest: Path,
-    loaded_configs: list[AnalysisConfig],
-    args: tuple[str, ...],
-    expected: float,
+    manifest: Path, loaded_configs: list[AnalysisConfig], value: str, expected: float
 ) -> None:
-    assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl", *args) == 1
+    out = manifest.parent / "out.jsonl"
+    assert _run("--manifest", manifest, "--out", out, "--worker-start-timeout", value) == 1
     assert [config.worker_start_timeout_s for config in loaded_configs] == [expected]
 
 
+def test_batch_worker_start_timeout_defaults_to_the_configurations(
+    manifest: Path, loaded_configs: list[AnalysisConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @dataclass(frozen=True)
+    class OtherDefault(AnalysisConfig):
+        worker_start_timeout_s: float = 123.25
+
+    monkeypatch.setattr(batch, "AnalysisConfig", OtherDefault)
+    assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl") == 1
+    assert [config.worker_start_timeout_s for config in loaded_configs] == [123.25]
+    assert "(default: 123.25; at most 86400)" in " ".join(batch._parser().format_help().split())
+
+
 @pytest.mark.usefixtures("no_model")
-@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf"])
-def test_batch_refuses_a_worker_start_timeout_that_is_not_positive_and_finite(
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-5", "nan", "inf", "1e308", repr(math.nextafter(MAX_WORKER_START_TIMEOUT_S, math.inf))],
+)
+def test_batch_refuses_a_worker_start_timeout_out_of_bounds(
     manifest: Path, value: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out = manifest.parent / "out.jsonl"
@@ -159,23 +180,30 @@ def test_batch_refuses_a_worker_start_timeout_that_is_not_positive_and_finite(
         _run("--manifest", manifest, "--out", out, f"--worker-start-timeout={value}")
     assert error.value.code == 2
     stderr = capsys.readouterr().err
+    assert stderr.startswith("usage: ser analyze")
     assert "[--worker-start-timeout SECONDS]" in stderr
-    assert stderr.endswith("\nser analyze: error: invalid arguments (see ser analyze --help)\n")
-    assert value not in stderr
+    assert stderr.endswith(_TIMEOUT_REFUSED)
 
 
+@pytest.mark.parametrize(
+    ("value", "shown"), [("90", "90"), ("0.123456789", "0.123456789"), ("2.5", "2.5")]
+)
 def test_batch_names_the_option_when_the_worker_does_not_start_in_time(
-    manifest: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    manifest: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+    shown: str,
 ) -> None:
     def load(**kwargs: object) -> Never:
         raise AnalysisModelLoadError(worker.START_TIMEOUT_MESSAGE)
 
     monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
     out = manifest.parent / "out.jsonl"
-    assert _run("--manifest", manifest, "--out", out, "--worker-start-timeout", "90") == 1
+    assert _run("--manifest", manifest, "--out", out, "--worker-start-timeout", value) == 1
     assert capsys.readouterr() == (
         "",
-        "ser analyze: the analysis worker did not start within 90 s;"
+        f"ser analyze: the analysis worker did not start within {shown} s;"
         " raise --worker-start-timeout.\n",
     )
 

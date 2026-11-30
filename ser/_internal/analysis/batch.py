@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import errno
 import json
-import math
 import os
 import re
 import secrets
@@ -36,7 +35,7 @@ from ser.api import (
     UtteranceStatus,
 )
 from ser.config import AppConfig
-from ser.runtime.contracts import LanguageHint
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S, LanguageHint
 from ser.runtime.schema import _NO_READING_STATUSES
 
 _CHUNK_ROWS = 32
@@ -49,6 +48,9 @@ _STAGING_NAME = re.compile(
 _LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
 _LANGUAGE_MISMATCH = "The existing output was written with another language hint."
+_TIMEOUT_REFUSAL = (
+    f"--worker-start-timeout takes seconds above 0 and at most {MAX_WORKER_START_TIMEOUT_S:g}"
+)
 
 
 class _InvalidBatch(ValueError):
@@ -58,6 +60,8 @@ class _InvalidBatch(ValueError):
 class _BatchParser(argparse.ArgumentParser):
     def error(self, message: str) -> Never:
         # argparse can embed unrecognized arguments and invalid values in message.
+        if message == f"argument --worker-start-timeout: {_TIMEOUT_REFUSAL}":
+            super().error(f"{_TIMEOUT_REFUSAL} (see ser analyze --help)")
         super().error("invalid arguments (see ser analyze --help)")
 
 
@@ -96,9 +100,12 @@ def _positive_int(value: str) -> int:
 
 
 def _positive_seconds(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(_TIMEOUT_REFUSAL) from None
+    if not 0 < number <= MAX_WORKER_START_TIMEOUT_S:
+        raise argparse.ArgumentTypeError(_TIMEOUT_REFUSAL)
     return number
 
 
@@ -138,7 +145,8 @@ def _parser() -> _BatchParser:
         metavar="SECONDS",
         help=(
             "Time the analysis worker may take to start; a first start compiles the feature"
-            " code and can take longer on a busy machine (default: %(default)s)"
+            " code and can take longer on a busy machine (default: %(default)s;"
+            f" at most {MAX_WORKER_START_TIMEOUT_S:g})"
         ),
     )
     parser.add_argument(
@@ -444,7 +452,8 @@ def run_analyze_command(argv: Sequence[str], *, settings: AppConfig) -> int:
         if isinstance(error, AnalysisModelLoadError) and str(error) == START_TIMEOUT_MESSAGE:
             print(
                 "ser analyze: the analysis worker did not start within"
-                f" {args.worker_start_timeout:g} s; raise --worker-start-timeout.",
+                f" {repr(args.worker_start_timeout).removesuffix('.0')} s;"
+                " raise --worker-start-timeout.",
                 file=sys.stderr,
             )
         else:
