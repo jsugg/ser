@@ -20,7 +20,11 @@ from ser._internal.repr import HandcraftedBackend
 from ser._internal.repr.backend import EncodedSequence
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, read_audio_file
 from ser._internal.utils.dsp import extract_feature_from_signal as _extract_feature_from_signal
-from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, require_feature_version
+from ser._internal.utils.feature_version import (
+    CURRENT_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+    require_feature_version,
+)
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, AudioReadConfig, FeatureFlags, reload_settings
 
@@ -77,6 +81,9 @@ def fast_training_vectors(
             ser_version = metadata.version("ser")
         except metadata.PackageNotFoundError:
             ser_version = ser.__version__
+        dependencies: tuple[str, ...] = ("librosa", "numpy", "scipy")
+        if feature_version == PORTABLE_FEATURE_VERSION:
+            dependencies += ("soxr",)
         key = json.dumps(
             [
                 fast_feature_contract(feature_flags, feature_version=feature_version),
@@ -91,7 +98,7 @@ def fast_training_vectors(
                     for pool in threadpool_info()
                     if pool["user_api"] == "blas"
                 ),
-                [ser_version, *(metadata.version(name) for name in ("librosa", "numpy", "scipy"))],
+                [ser_version, *(metadata.version(name) for name in dependencies)],
                 audio_digest,
                 sample.start_seconds,
                 sample.duration_seconds,
@@ -119,7 +126,9 @@ def fast_training_vectors(
                 pass
             recomputed = True
 
-    decoded = decode_file(sample.audio_path, max_duration_s=float("inf"))
+    decoded = decode_file(
+        sample.audio_path, max_duration_s=float("inf"), feature_version=feature_version
+    )
     if not isinstance(decoded, DecodedAudio):
         raise ValueError(f"Cannot decode fast training sample {sample.sample_id!r}.")
     rate = decoded.sample_rate_hz
@@ -127,7 +136,9 @@ def fast_training_vectors(
     stop = (
         None if sample.duration_seconds is None else first + round(sample.duration_seconds * rate)
     )
-    audio = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
+    audio = canonicalize(
+        DecodedAudio(decoded.samples[first:stop], rate), feature_version=feature_version
+    )
     rows = extract_fast_windows(audio, backend, deadline_monotonic_s=float("inf")).vectors
     if cached is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)

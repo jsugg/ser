@@ -574,11 +574,11 @@ def test_read_is_bounded_when_size_is_underreported(
 def test_unknown_feature_version_is_named(safe_bytes: bytes, tmp_path: Path) -> None:
     size = int.from_bytes(safe_bytes[14:18], "big")
     manifest = json.loads(safe_bytes[18 : 18 + size])
-    manifest["features"]["version"] = 3
+    manifest["features"]["version"] = 4
     header = json.dumps(manifest).encode()
     body = safe_bytes[:14] + len(header).to_bytes(4, "big") + header + safe_bytes[18 + size : -32]
     changed = body + hashlib.sha256(body).digest()
-    with pytest.raises(AnalysisModelLoadError, match="feature version 3"):
+    with pytest.raises(AnalysisModelLoadError, match="feature version 4"):
         open_model(
             changed,
             profile="fast",
@@ -609,10 +609,28 @@ def test_unknown_feature_version_is_named(safe_bytes: bytes, tmp_path: Path) -> 
         timeout=60,
     )
     assert result.returncode == 1
-    assert "feature version 3" in result.stderr
+    assert "feature version 4" in result.stderr
 
 
-def test_conversion_preserves_trained_feature_version(tmp_path: Path) -> None:
+def test_v3_artifact_round_trips_recorded_feature_version() -> None:
+    data = artifact_safe.encode_model(
+        _fit(7),
+        feature_version=3,
+        model_id="portable",
+        enabled_features=("contrast",),
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("fixture", "MIT", "open", "https://example.org"),),
+    )
+    verified = artifact_safe.verify_artifact(data)
+    features = verified.manifest["features"]
+    assert isinstance(features, dict)
+    assert features["version"] == 3
+    _, opened = open_model(data, profile="fast", expected_sha256=None, allow_legacy_baseline=False)
+    assert opened.metadata.feature_version == 3
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_conversion_preserves_trained_feature_version(tmp_path: Path, version: int) -> None:
     from ser._internal.models.artifact_cli import run_models_command
 
     path = tmp_path / "trained.pkl"
@@ -623,7 +641,7 @@ def test_conversion_preserves_trained_feature_version(tmp_path: Path) -> None:
                 feature_vector_size=7,
                 labels=["calm", "happy", "sad"],
                 training_samples=48,
-                model_revision="handcrafted-v2-16000hz-contrast",
+                model_revision=f"handcrafted-v{version}-16000hz-contrast",
             )
         )
     )
@@ -632,7 +650,7 @@ def test_conversion_preserves_trained_feature_version(tmp_path: Path) -> None:
     verified = artifact_safe.verify_artifact(converted.read_bytes())
     features = verified.manifest["features"]
     assert isinstance(features, dict)
-    assert features["version"] == 2
+    assert features["version"] == version
 
 
 def test_read_only_conversion_directory_is_refused_before_legacy_read(

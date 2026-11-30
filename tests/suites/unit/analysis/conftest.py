@@ -172,10 +172,16 @@ def canonical_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, ...]]
     original = audio_utils.to_canonical_audio
 
     def spy(
-        samples: NDArray[np.generic], sample_rate: int, *, channel_axis: int = 1
+        samples: NDArray[np.generic],
+        sample_rate: int,
+        *,
+        channel_axis: int = 1,
+        feature_version: int = 1,
     ) -> CanonicalAudio:
-        result = original(samples, sample_rate, channel_axis=channel_axis)
-        calls.append((samples, sample_rate, channel_axis, result))
+        result = original(
+            samples, sample_rate, channel_axis=channel_axis, feature_version=feature_version
+        )
+        calls.append((samples, sample_rate, channel_axis, result, feature_version))
         return result
 
     monkeypatch.setattr(audio_utils, "to_canonical_audio", spy)
