@@ -464,11 +464,12 @@ def test_the_legacy_model_notice_never_reaches_the_streams(
             code_version_provider=lambda: _runs.CODE,
         ),
     )
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(record=True) as shown:
         warnings.simplefilter("error")
         status, out, err = _call(
             "run", "--bundle", bundle.root, "--model", model, "--out", tmp_path / "out"
         )
+    assert shown == []
     if outcome == "success":
         assert (status, err) == (0, "")
         digest = synth.sha256_hex((tmp_path / "out" / "report.json").read_bytes())

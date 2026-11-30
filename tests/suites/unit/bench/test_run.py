@@ -562,6 +562,7 @@ def test_a_fallback_archive_is_taken_only_from_the_pinned_native_revision(
     with pytest.raises(BenchError) as caught:
         _run(request, factory, native_fallback_revision=pin)
     assert caught.value.code == code
+    assert [c for c in factory.calls if c.dataset != "probe"] == []
     _nothing_written(tmp_path, request)
 
 
