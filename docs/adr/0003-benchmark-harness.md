@@ -1034,3 +1034,10 @@ writes the test named, which decides it.
   naming the revisions a model trained on, and `run.py` passes no `trained_revisions`, so a real run flags every
   test dataset `overlap_unverified` once a training-only dataset is reached. Making the flag selective needs that
   field, or supplied-card loading (protocol 3).
+
+**Protocol corrections for its next revision** (second implementation wave). The protocol document is pinned and
+stays as it is until then.
+
+- **Toy sample ids** (12, lines 698 to 703; 2.1): the toy's ids (`toy-s1-01` …) break the grammar of 2.1, which
+  every bench schema enforces, so they cannot appear in an archive. `test_predictions.py` writes them as
+  `toy:<speaker>/<take>.wav`; the next revision should give section 12 ids of that form.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import typing
 
 import pytest
 from tests.suites.unit.bench import _runs
@@ -18,18 +19,11 @@ from ser._internal.bench.predictions import (
     row_from_record,
     serialise_predictions,
 )
-from ser.api import UtteranceRecord
+from ser.api import UtteranceRecord, UtteranceStatus
 
 SAMPLE = "synth-alpha:s01/take-1.wav"
 
-TOY_IDS_OUTSIDE_THE_GRAMMAR = pytest.mark.xfail(
-    strict=True,
-    raises=RunIntegrityError,
-    reason=(
-        "the protocol 12 toy ids do not follow the sample_id grammar of protocol 2.1, which "
-        "the predictions schema enforces; see report E3-2c-A"
-    ),
-)
+STATUSES: tuple[str, ...] = typing.get_args(UtteranceStatus.__value__)
 
 
 def _record(status: str, labels: dict[str, float] | None) -> UtteranceRecord:
@@ -65,9 +59,15 @@ def test_a_returned_vector_is_kept_as_repr_strings() -> None:
     }
 
 
-def test_a_non_ok_status_has_null_probabilities() -> None:
-    row = row_from_record("synth-alpha", SAMPLE, _record("too_short", None))
-    assert (row["outcome"], row["status"], row["probabilities"]) == ("returned", "too_short", None)
+@pytest.mark.parametrize("status", [s for s in STATUSES if s != "ok"])
+def test_a_non_ok_status_has_null_probabilities(status: str) -> None:
+    row = row_from_record("synth-alpha", SAMPLE, _record(status, None))
+    assert (row["outcome"], row["status"], row["error"], row["probabilities"]) == (
+        "returned",
+        status,
+        None,
+        None,
+    )
 
 
 @pytest.mark.parametrize("status", ["language_unproven", "low_confidence"])
@@ -110,6 +110,15 @@ def test_an_exception_keeps_only_its_class_name() -> None:
     }
 
 
+def _toy_rows() -> list[dict[str, object]]:
+    """Protocol 12's rows with ids in the grammar of 2.1: section 12 departs from it."""
+    rows = toy.prediction_rows()
+    for row in rows:
+        speaker, take = str(row["sample_id"]).removeprefix("toy-").split("-")
+        row["sample_id"] = f"toy:{speaker}/{take}.wav"
+    return rows
+
+
 def _toy_archive() -> PredictionsArchive:
     header: PredictionsHeader = {
         "schema": "ser.bench.predictions/v1",
@@ -131,17 +140,16 @@ def _toy_archive() -> PredictionsArchive:
         "code": _runs.CODE,
         "rows": 20,
     }
-    return PredictionsArchive(header=header, rows=tuple(toy.prediction_rows()))  # type: ignore[arg-type]
+    return PredictionsArchive(header=header, rows=tuple(_toy_rows()))  # type: ignore[arg-type]
 
 
-@TOY_IDS_OUTSIDE_THE_GRAMMAR
 def test_an_archive_is_canonical_lines_and_round_trips() -> None:
     archive = _toy_archive()
     data = serialise_predictions(archive)
     lines = data.splitlines(keepends=True)
     assert len(lines) == 21
     assert lines[0] == toy.dumps_line(archive.header)
-    assert lines[1:] == [toy.dumps_line(r) for r in toy.prediction_rows()]
+    assert lines[1:] == [toy.dumps_line(r) for r in _toy_rows()]
     assert parse_predictions(data) == archive
 
 
@@ -152,12 +160,12 @@ def test_rows_out_of_order_are_not_serialised() -> None:
 
 
 def test_a_non_canonical_archive_is_refused() -> None:
-    archive = _toy_archive()
+    data = serialise_predictions(_toy_archive())
+    assert parse_predictions(data) == _toy_archive()
     with pytest.raises(RunIntegrityError):
-        parse_predictions(serialise_predictions(archive).replace(b'"outcome":', b'"outcome": '))
+        parse_predictions(data.replace(b'"outcome":', b'"outcome": '))
 
 
-@TOY_IDS_OUTSIDE_THE_GRAMMAR
 def test_an_ok_row_with_a_wrong_length_vector_is_archived_as_returned() -> None:
     row = row_from_record("synth-alpha", SAMPLE, _record("ok", {}))
     assert (row["outcome"], row["status"], row["probabilities"]) == ("returned", "ok", {})
@@ -173,13 +181,14 @@ def test_an_ok_row_with_a_wrong_length_vector_is_archived_as_returned() -> None:
     [
         (b'"timeout_seconds":120', b'"timeout_seconds":NaN'),
         (b'"rows":20', b'"rows":19'),
-        (b'"0.95"', b'"0.950"'),
+        (b'"0.95"', b'"0.95000000000000001"'),
         (b'"outcome":"returned"', b'"outcome":"returned","outcome":"returned"'),
     ],
     ids=["nan-timeout", "row-count", "probability-repr", "duplicate-key"],
 )
 def test_a_malformed_archive_is_refused(old: bytes, new: bytes) -> None:
     data = serialise_predictions(_toy_archive())
+    assert parse_predictions(data) == _toy_archive()
     assert old in data
     with pytest.raises(RunIntegrityError):
         parse_predictions(data.replace(old, new, 1))
