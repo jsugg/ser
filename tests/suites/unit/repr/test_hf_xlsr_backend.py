@@ -34,7 +34,12 @@ class _FakeModelOutput:
 
 
 class _FakeFeatureExtractor:
-    """Deterministic extractor stub that returns the raw chunk as model input."""
+    """Deterministic 16 kHz extractor stub that returns the raw chunk as model input.
+
+    Like the hub preprocessor, it rejects any other sampling rate.
+    """
+
+    sampling_rate = 16_000
 
     def __call__(
         self,
@@ -44,16 +49,22 @@ class _FakeFeatureExtractor:
         return_tensors: str,
         padding: bool,
     ) -> dict[str, object]:
-        del sampling_rate, return_tensors, padding
+        del return_tensors, padding
+        if sampling_rate != self.sampling_rate:
+            raise ValueError(
+                "Please make sure that the provided `raw_speech` input was sampled with "
+                f"{self.sampling_rate} and not {sampling_rate}."
+            )
         return {"input_values": np.asarray(audio, dtype=np.float32)}
 
 
 class _FakeModel:
     """Deterministic encoder stub producing chunk-size dependent frame outputs."""
 
-    def __init__(self, hidden_size: int) -> None:
+    def __init__(self, hidden_size: int, samples_per_frame: int = 4) -> None:
         self.config = _FakeModelConfig(hidden_size=hidden_size)
         self.call_sizes: list[int] = []
+        self._samples_per_frame = samples_per_frame
 
     def eval(self) -> None:
         """No-op eval mode for protocol compatibility."""
@@ -61,7 +72,7 @@ class _FakeModel:
     def __call__(self, **kwargs: object) -> _FakeModelOutput:
         input_values = np.asarray(kwargs["input_values"], dtype=np.float32)
         self.call_sizes.append(int(input_values.size))
-        frame_count = max(1, int(np.ceil(input_values.size / 4.0)))
+        frame_count = max(1, int(np.ceil(input_values.size / self._samples_per_frame)))
         base = np.arange(
             frame_count * self.config.hidden_size,
             dtype=np.float32,
@@ -109,11 +120,11 @@ def test_xlsr_backend_encode_sequence_preserves_shape_and_chunk_timestamps() -> 
     backend = XLSRBackend(
         max_chunk_seconds=1.5,
         feature_extractor=_FakeFeatureExtractor(),
-        model=_FakeModel(hidden_size=3),
+        model=_FakeModel(hidden_size=3, samples_per_frame=12_000),
     )
-    audio = np.arange(12, dtype=np.float32)  # 3.0s at 4 Hz
+    audio = np.arange(48_000, dtype=np.float32)  # 3.0s at 16 kHz
 
-    encoded = backend.encode_sequence(audio, sample_rate=4)
+    encoded = backend.encode_sequence(audio, sample_rate=16_000)
 
     assert encoded.embeddings.shape == (4, 3)
     np.testing.assert_allclose(
@@ -187,11 +198,11 @@ def test_xlsr_backend_chunked_encoding_is_bounded_and_monotonic() -> None:
         feature_extractor=_FakeFeatureExtractor(),
         model=model,
     )
-    audio = np.linspace(0.0, 1.0, 12, dtype=np.float32)  # 3 chunks at 4 Hz
+    audio = np.linspace(0.0, 1.0, 48_000, dtype=np.float32)  # 3 chunks at 16 kHz
 
-    encoded = backend.encode_sequence(audio, sample_rate=4)
+    encoded = backend.encode_sequence(audio, sample_rate=16_000)
 
-    assert model.call_sizes == [4, 4, 4]
+    assert model.call_sizes == [16_000, 16_000, 16_000]
     assert np.all(np.diff(encoded.frame_start_seconds) >= 0.0)
     assert np.all(np.diff(encoded.frame_end_seconds) >= 0.0)
     assert float(encoded.frame_start_seconds[0]) == pytest.approx(0.0)
@@ -208,9 +219,9 @@ def test_xlsr_backend_rejects_invalid_audio_contracts() -> None:
     with pytest.raises(ValueError, match="sample_rate"):
         backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=0)
     with pytest.raises(ValueError, match="mono"):
-        backend.encode_sequence(np.ones((2, 2), dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.ones((2, 2), dtype=np.float32), sample_rate=16_000)
     with pytest.raises(ValueError, match="at least one sample"):
-        backend.encode_sequence(np.asarray([], dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.asarray([], dtype=np.float32), sample_rate=16_000)
 
 
 def test_xlsr_backend_retries_non_finite_chunk_in_float32(
@@ -262,7 +273,7 @@ def test_xlsr_backend_retries_non_finite_chunk_in_float32(
         model=_NaNThenFiniteModel(hidden_size=2),
     )
 
-    encoded = backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=4)
+    encoded = backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=16_000)
 
     assert np.all(np.isfinite(encoded.embeddings))
     assert model_move_dtypes == ["float32"]
@@ -317,7 +328,7 @@ def test_xlsr_backend_resets_runtime_state_when_float32_fallback_fails(
     backend._uses_injected_components = False  # pyright: ignore[reportPrivateUsage]
 
     with pytest.raises(RuntimeError, match="runtime state was reset"):
-        backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=16_000)
 
     assert backend._torch_runtime is None  # pyright: ignore[reportPrivateUsage]
     assert backend._feature_extractor is None  # pyright: ignore[reportPrivateUsage]

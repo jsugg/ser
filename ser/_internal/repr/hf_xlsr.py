@@ -23,6 +23,7 @@ from ser._internal.repr.backend import (
     PoolingWindow,
     overlap_frame_mask,
 )
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser._internal.utils.logger import get_logger
 from ser._internal.utils.torch_inference import (
     TorchRuntime,
@@ -255,6 +256,11 @@ class XLSRBackend:
         """
         if sample_rate <= 0:
             raise ValueError("sample_rate must be a positive integer.")
+        if sample_rate != CANONICAL_SAMPLE_RATE:
+            raise ValueError(
+                f"XLS-R expects audio sampled at {CANONICAL_SAMPLE_RATE} Hz, not {sample_rate} Hz; "
+                "convert it with audio_utils.to_canonical_audio."
+            )
         if audio.ndim != 1:
             raise ValueError("audio must be mono (1D array).")
         if audio.size == 0:
