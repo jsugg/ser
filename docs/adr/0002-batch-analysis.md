@@ -39,6 +39,9 @@ If the command reports `The existing output was written with another language hi
 rerun with the hints originally used for those rows or choose a new `--out` path.
 The refusal leaves the existing output unchanged.
 
+For a finished output, SER skips model loading because no rows remain, so a hint outside the
+model's proven set can pass the resume checks and leave the existing rows as they are.
+
 On platforms with `fcntl`, SER acquires an exclusive, non-blocking `flock` on
 `.<output name>.lock` in the output directory before reading the checkpoint or
 loading the model. A competing writer exits 2 without writing output or loading
