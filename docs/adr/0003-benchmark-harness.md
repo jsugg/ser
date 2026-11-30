@@ -416,7 +416,10 @@ parser (`tests/suites/integration/architecture/test_api_import_boundary.py`).
 
 Each scored row is read with `bundle.audio_bytes` and decoded from those bytes in both passes (steps 10 and
 12), so the samples observed are the samples whose rate and 16 kHz hash were just checked; a failure to read,
-decode or match a scored row in either pass is `audio_identity_mismatch`.
+decode or match a scored row in either pass is `audio_identity_mismatch`. The float32 cast of protocol 2.2 is
+`run.call_samples` for every configuration: a finite sample beyond float32's range becomes an infinity
+without a warning, the call answers `unreadable` (its conversion refuses non-finite samples), and that answer
+is archived, a failed row (2.2, second paragraph; protocol 7).
 
 **Reason**
 

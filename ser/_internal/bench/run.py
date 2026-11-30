@@ -682,6 +682,19 @@ def _verified(bundle: LoadedBundle, entry: SplitLedgerEntry) -> _Verified:
     return _Verified(decoded, samples_16k)
 
 
+def call_samples(samples: NDArray[np.float64]) -> NDArray[np.float32]:
+    """The 2.1 output cast to float32 for the call (protocol 2.2), the same for every
+    configuration.
+
+    A finite sample beyond float32's range casts to an infinity of its sign, with no
+    warning: the call receives the cast as 2.2 says, its conversion answers
+    ``unreadable`` for non-finite samples, and the row is archived as that answer, a
+    failed row (2.2, second paragraph; section 7)."""
+    with np.errstate(over="ignore"):
+        cast: NDArray[np.float32] = samples.astype(np.float32)
+    return cast
+
+
 def _check_fallback(
     data: bytes, inputs: _Inputs, entries: Sequence[SplitLedgerEntry], revision: str
 ) -> None:
@@ -764,10 +777,10 @@ def _observe(
         rows: dict[Configuration, list[PredictionRow]] = {c: [] for c in observed}
         for entry, verified in _second_pass(inputs.bundle, entries):
             dataset, sample_id = entry["dataset"], entry["sample_id"]
-            at_16k = verified.samples_16k.astype(np.float32)
+            at_16k = call_samples(verified.samples_16k)
             for configuration in observed:
                 if configuration == "fast@native":
-                    samples = verified.native.samples.astype(np.float32)
+                    samples = call_samples(verified.native.samples)
                     rate = verified.native.sample_rate_hz
                 else:
                     samples, rate = at_16k, TARGET_SAMPLE_RATE_HZ
@@ -877,6 +890,7 @@ __all__ = [
     "ObserverFactory",
     "RunOutcome",
     "RunRequest",
+    "call_samples",
     "code_version",
     "default_comparator",
     "probe_native_rates",
