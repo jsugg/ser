@@ -246,8 +246,7 @@ def test_unexpected_restart_exception_sets_failed_and_can_retry(
         assert runner.state == "failed"
         assert starts == 2
         assert analyzer.analyze(tone(0.5), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "ok"
-        assert starts == 3
-        assert runner.state == "ready"
+        assert (starts, runner.state) == (3, "ready")
 
 
 def _load_blocking(
