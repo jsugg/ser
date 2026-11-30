@@ -111,6 +111,7 @@ def _fit_tiny_torch_head(
     labels: tuple[str, ...] = MEDIUM_LABELS,
     seed: int = 7,
 ) -> object:
+    pytest.importorskip("torch")
     import torch
 
     torch.manual_seed(seed)
@@ -216,6 +217,42 @@ def test_medium_profile_is_registered_in_backend_loaders() -> None:
     assert "medium" in loaders
 
 
+def test_offline_encoder_names_the_extra_when_torch_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    from ser._internal.analysis.medium import build_offline_xlsr_encoder
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: None if name == "torch" else find_spec(name)
+    )
+    with pytest.raises(AnalysisModelLoadError, match=r"torch.*ser\[medium\]"):
+        build_offline_xlsr_encoder("example/xlsr", cache_dir=tmp_path)
+
+
+def test_explicit_encoder_revision_never_uses_an_unrelated_conversion(tmp_path: Path) -> None:
+    from ser._internal.analysis.medium import resolve_cached_xlsr_paths
+
+    repo = tmp_path / "models--example--xlsr"
+    pinned = repo / "snapshots" / "pinned"
+    pinned.mkdir(parents=True)
+    for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin"):
+        (pinned / name).touch()
+    conversion = repo / "snapshots" / "other"
+    conversion.mkdir()
+    (conversion / "model.safetensors").touch()
+    ref = repo / "refs" / "refs" / "pr" / "1"
+    ref.parent.mkdir(parents=True)
+    ref.write_text("other", encoding="utf-8")
+
+    resolved = resolve_cached_xlsr_paths("example/xlsr@pinned", cache_dir=tmp_path)
+
+    assert resolved is not None
+    assert resolved.weights_dir == pinned
+
+
 def test_medium_contract_with_fitted_torch_head_and_stand_in_encoder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -246,10 +283,11 @@ def test_medium_contract_with_fitted_torch_head_and_stand_in_encoder(
     monkeypatch.setattr(medium_module, "build_offline_xlsr_encoder", _build)
     model_path = _write_medium_safe_artifact(tmp_path / "medium.ser")
 
-    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE) as analyzer:
-        samples = tone(1.5, sample_rate_hz=CANONICAL_RATE_HZ)
-        first = analyzer.analyze(samples, sample_rate_hz=CANONICAL_RATE_HZ, language="es")
-        second = analyzer.analyze(samples, sample_rate_hz=CANONICAL_RATE_HZ, language="es")
+    config = AnalysisConfig(isolation="inline", timeout_floor_s=120.0)
+    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config) as analyzer:
+        samples = tone(1.5, sample_rate_hz=48_000)[:-1]
+        first = analyzer.analyze(samples, sample_rate_hz=48_000, language="es")
+        second = analyzer.analyze(samples, sample_rate_hz=48_000, language="es")
         too_short = analyzer.analyze(tone(0.1), sample_rate_hz=CANONICAL_RATE_HZ)
         silent = analyzer.analyze(
             np.zeros(CANONICAL_RATE_HZ, dtype=np.float32), sample_rate_hz=CANONICAL_RATE_HZ
@@ -257,6 +295,7 @@ def test_medium_contract_with_fitted_torch_head_and_stand_in_encoder(
         unreadable = analyzer.analyze(tmp_path / "missing.wav")
 
     assert encoder_builds == 1
+    assert extractor.calls == [(CANONICAL_RATE_HZ, 24_000)] * 2
     assert first["status"] == "ok"
     assert_valid_record(first, analyzer.model_manifest)
     assert without_timing(first) == without_timing(second)
@@ -376,7 +415,7 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
 def test_medium_inline_mode_does_not_mutate_env_or_torch_threads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     import ser._internal.analysis.medium as medium_module
 

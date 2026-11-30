@@ -33,7 +33,9 @@ def _cached_xlsr_available() -> bool:
     return resolve_cached_xlsr_paths(_XLSR_MODEL_ID) is not None
 
 
-def _build_real_medium_artifact(path: Path, *, hidden_size: int = 1024) -> Path:
+def _build_real_medium_artifact(
+    path: Path, *, hidden_size: int = 1024, max_chunk_seconds: float = 30.0
+) -> Path:
     import torch
 
     from ser._internal.analysis.medium_head import serialize_torch_mlp_head
@@ -70,6 +72,7 @@ def _build_real_medium_artifact(path: Path, *, hidden_size: int = 1024) -> Path:
         labels=_LABELS,
         dropout=0.0,
         encoder_model_id=_XLSR_MODEL_ID,
+        max_chunk_seconds=max_chunk_seconds,
     )
     script = cast(dict[str, object], json.loads(payload_bytes.decode("utf-8")))
     return write_artifact(
@@ -87,10 +90,10 @@ def test_real_xlsr_medium_backend_runs_offline_without_opening_sockets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Loads the real cached XLS-R 300M encoder with sockets blocked and analyses 48 kHz audio."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
     if not _cached_xlsr_available():
         pytest.skip(f"{_XLSR_MODEL_ID} is not in the local Hugging Face cache")
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
 
     monkeypatch.setattr(
         artifact_module,
@@ -98,18 +101,16 @@ def test_real_xlsr_medium_backend_runs_offline_without_opening_sockets(
         lambda: (SyntheticSafeFormat(), artifact_module.LegacyPickleFormat()),
     )
 
-    model_path = _build_real_medium_artifact(tmp_path / "medium_real.ser")
+    model_path = _build_real_medium_artifact(tmp_path / "medium_real.ser", max_chunk_seconds=2.0)
     wav_48k = tmp_path / "utterance_48k.wav"
-    samples_48k = tone(2.0, sample_rate_hz=48_000)
+    duration_s = 2.01
+    samples_48k = tone(duration_s, sample_rate_hz=48_000)
     sf.write(wav_48k, samples_48k, 48_000, subtype="FLOAT")
-
-    # Pre-import urllib3 before arming the audit hook because urllib3's module import
-    # probes IPv6 support via socket.bind(('::1', 0)).
-    import transformers  # noqa: F401
 
     opened_sockets: list[tuple[str, tuple[object, ...]]] = []
     block_events = frozenset(
         {
+            "socket.__new__",
             "socket.connect",
             "socket.bind",
             "socket.getaddrinfo",
@@ -132,6 +133,10 @@ def test_real_xlsr_medium_backend_runs_offline_without_opening_sockets(
         timeout_floor_s=120.0,
         timeout_per_audio_second=60.0,
     )
+    offline_flags = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    env_before = tuple(os.environ.get(flag) for flag in offline_flags)
+    prior_threads = torch.get_num_threads()
+    torch.set_num_threads(2)
     active = True
     try:
         with UtteranceAnalyzer.load(
@@ -139,9 +144,10 @@ def test_real_xlsr_medium_backend_runs_offline_without_opening_sockets(
         ) as analyzer:
             first = analyzer.analyze(wav_48k)
             second = analyzer.analyze(samples_48k, sample_rate_hz=48_000)
-            rec_16k = analyzer.analyze(tone(2.0), sample_rate_hz=CANONICAL_RATE_HZ)
+            rec_16k = analyzer.analyze(tone(duration_s), sample_rate_hz=CANONICAL_RATE_HZ)
     finally:
         active = False
+        torch.set_num_threads(prior_threads)
 
     assert opened_sockets == []
     assert first["status"] == "ok"
@@ -152,4 +158,4 @@ def test_real_xlsr_medium_backend_runs_offline_without_opening_sockets(
     assert_valid_record(second, analyzer.model_manifest)
     assert_valid_record(rec_16k, analyzer.model_manifest)
     assert without_timing(first) == without_timing(second)
-    assert "HF_HUB_OFFLINE" not in os.environ
+    assert tuple(os.environ.get(flag) for flag in offline_flags) == env_before

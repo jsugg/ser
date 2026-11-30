@@ -664,14 +664,18 @@ into the worker. `fast` and `medium` are registered; `accurate` and `accurate-re
 **Rule: the `medium` backend**
 
 - **Encoder loading and offline guarantees.** `load_medium` loads the frozen XLS-R encoder once per
-  process strictly from local cache (`local_files_only=True`; in worker mode it also sets
+  backend instance strictly from local cache (`local_files_only=True`; in worker mode it also sets
   `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` and caps `torch` CPU threads to `max_threads`;
   inline mode leaves process-wide environment and thread settings untouched per D3). A missing
-  cached encoder fails at `load` with `AnalysisModelLoadError` and makes no network request.
+  cached encoder fails at `load` with `AnalysisModelLoadError` and makes no network request. The
+  configuration and checkpoint must come from the same local snapshot. Medium requires
+  `ser[medium]`.
 - **Audio and long clips.** Input enters through the canonical 16 kHz mono seam (D7) before reaching
   the encoder. Utterances above `max_duration_s` return `too_long` before conversion (D11). Within
   `[min_duration_s, max_duration_s]`, audio longer than the encoder's chunk window (default 30 s) is
   encoded in sequential bounded chunks by `XLSRBackend.encode_sequence` with contiguous timestamps.
+  A final chunk shorter than the encoder's convolution input is zero-padded without changing its
+  timestamps or the record's duration.
 - **Frames and pooling.** Encoded frames are grouped into deterministic temporal windows (default
   1.0 s size, 1.0 s stride) and pooled with `mean_std_pool` (`2 * hidden_size` features). Per-window
   class probabilities are scored by the loaded head (`ser._internal.analysis.medium_head` seam) and
@@ -680,6 +684,10 @@ into the worker. `fast` and `medium` are registered; `accurate` and `accurate-re
   rather than spawning a subprocess per call.
 - **Core import isolation.** Importing `ser.api` does not import `torch` or `transformers`; both are
   loaded lazily inside the `medium` backend loader.
+
+ADR 0004's file reader currently opens only `fast` safe artifacts. The medium head loader accepts
+a data-only payload after artifact verification; the medium contract tests supply that payload
+through a test format. The public safe-file reader still needs a medium format entry.
 
 **Tests (`test_analyzer_load.py`, `test_medium_backend.py`, `test_medium_analyzer_offline.py`)**
 

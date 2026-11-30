@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
@@ -19,6 +20,7 @@ from ser._internal.analysis.backend import (
     BackendScores,
     coverage_weighted_mean,
 )
+from ser._internal.analysis.errors import AnalysisModelLoadError
 from ser._internal.analysis.medium_head import (
     DEFAULT_MEDIUM_MAX_CHUNK_S,
     LoadedMediumHead,
@@ -70,6 +72,14 @@ def _default_hf_hub_cache_dir() -> Path:
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
+def _require_medium_dependencies() -> None:
+    missing = [name for name in ("torch", "transformers") if importlib.util.find_spec(name) is None]
+    if missing:
+        raise AnalysisModelLoadError(
+            f"Medium analysis requires {', '.join(missing)}. Install `ser[medium]`."
+        )
+
+
 def _has_safetensors(directory: Path) -> bool:
     return (directory / "model.safetensors").is_file() or (
         directory / "model.safetensors.index.json"
@@ -89,8 +99,8 @@ def resolve_cached_xlsr_paths(
 ) -> CachedXLSRPaths | None:
     """Locates cached config and weight snapshots for ``model_id`` without network access.
 
-    Handles both direct local directories and standard Hugging Face Hub cache layouts,
-    including auto-converted safetensors weights cached under ``refs/refs/pr/*``.
+    Handles direct local directories and standard Hugging Face Hub cache layouts.
+    Weights and configuration must come from the same snapshot.
     """
     local_path = Path(model_id)
     if local_path.is_dir():
@@ -135,15 +145,6 @@ def resolve_cached_xlsr_paths(
     if _has_safetensors(config_dir):
         return CachedXLSRPaths(config_dir, config_dir, use_safetensors=True)
 
-    pr_refs_dir = repo_dir / "refs" / "refs" / "pr"
-    if pr_refs_dir.is_dir():
-        for pr_ref in sorted(pr_refs_dir.iterdir()):
-            if not pr_ref.is_file():
-                continue
-            pr_snapshot = snapshots_dir / pr_ref.read_text(encoding="utf-8").strip()
-            if pr_snapshot.is_dir() and _has_safetensors(pr_snapshot):
-                return CachedXLSRPaths(config_dir, pr_snapshot, use_safetensors=True)
-
     if _has_pytorch_bin(config_dir):
         return CachedXLSRPaths(config_dir, config_dir, use_safetensors=False)
 
@@ -161,9 +162,10 @@ def build_offline_xlsr_encoder(
     if not offline:
         raise ValueError("Utterance analysis never permits online encoder downloads.")
 
+    _require_medium_dependencies()
     cached = resolve_cached_xlsr_paths(model_id, cache_dir=cache_dir)
     if cached is None:
-        raise RuntimeError("Cached XLS-R encoder weights were not found locally.")
+        raise AnalysisModelLoadError("Cached XLS-R encoder weights were not found locally.")
 
     transformers_module = importlib.import_module("transformers")
     auto_config = getattr(transformers_module, "AutoConfig", None)
@@ -179,6 +181,24 @@ def build_offline_xlsr_encoder(
         _FeatureExtractor,
         auto_feature_extractor.from_pretrained(str(cached.config_dir), local_files_only=True),
     )
+    minimum_samples = 1
+    for kernel, stride in reversed(tuple(zip(config.conv_kernel, config.conv_stride, strict=True))):
+        minimum_samples = (minimum_samples - 1) * stride + kernel
+
+    def extract_features(
+        audio: NDArray[np.float32],
+        *,
+        sampling_rate: int,
+        return_tensors: str,
+        padding: bool,
+    ) -> Mapping[str, object]:
+        # Pad only the encoder input; XLSRBackend timestamps the original chunk.
+        if audio.size < minimum_samples:
+            audio = np.pad(audio, (0, minimum_samples - audio.size))
+        return feature_extractor(
+            audio, sampling_rate=sampling_rate, return_tensors=return_tensors, padding=padding
+        )
+
     model = cast(
         _EncoderModel,
         auto_model.from_pretrained(
@@ -194,7 +214,7 @@ def build_offline_xlsr_encoder(
         max_chunk_seconds=max_chunk_seconds,
         device="cpu",
         dtype="float32",
-        feature_extractor=feature_extractor,
+        feature_extractor=extract_features,
         model=model,
     )
 
@@ -302,17 +322,15 @@ def _configure_worker_runtime(max_threads: int) -> None:
 def load_medium(
     request: BackendLoadRequest,
     *,
-    encoder_builder: Callable[..., XLSRBackend] | None = None,
+    encoder_builder: _EncoderBuilder | None = None,
 ) -> MediumBackend:
     """Loads the medium head and offline XLS-R encoder once for the process."""
+    if encoder_builder is None:
+        _require_medium_dependencies()
     if request.max_threads is not None:
         _configure_worker_runtime(request.max_threads)
     head = load_medium_head(request)
-    builder: _EncoderBuilder = (
-        cast(_EncoderBuilder, encoder_builder)
-        if encoder_builder is not None
-        else build_offline_xlsr_encoder
-    )
+    builder = encoder_builder if encoder_builder is not None else build_offline_xlsr_encoder
     encoder = builder(
         head.encoder_model_id,
         max_chunk_seconds=head.max_chunk_seconds,
