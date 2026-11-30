@@ -255,10 +255,12 @@ def test_segment_bounds_the_loader_accepts_decode_to_the_ledger_hash(
     spec.tamper.append(bounds_as)
     loaded = load_bundle(synth.write_bundle(spec, tmp_path / "bundle").root)
     row = next(r for r in loaded.rows if r["sample_id"] == synth.SEGMENT_SAMPLE_ID)
-    assert all(type(v) is token for v in row["segment"].values())
+    segment = row["segment"]
+    assert segment is not None
+    assert all(type(v) is token for v in segment.values())
     ledger = next(e for e in loaded.split_ledger if e["sample_id"] == row["sample_id"])
     clip = _wav(tmp_path, audio_bytes(loaded, row))
-    decoded = decode_mono(clip, row["segment"], _decoder())
+    decoded = decode_mono(clip, segment, _decoder())
     assert pcm16k_sha256(resample_16k(decoded, _resampler())) == ledger["audio_sha256"]
 
 
