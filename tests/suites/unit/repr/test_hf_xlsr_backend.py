@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import json
 import socket
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -507,18 +506,27 @@ def test_xlsr_backend_does_not_retry_a_failed_weights_load(
         raise TypeError("unexpected keyword argument")
 
     monkeypatch.setattr(hf_xlsr_module, "_model_from_weights", failing_build)
+    transformers = pytest.importorskip("transformers")
+    other_loads: list[object] = []
+
+    def recording_from_pretrained(*args: object, **kwargs: object) -> object:
+        other_loads.append(args)
+        raise OSError("no other weight file may be loaded")
+
+    for loader in (transformers.AutoModel, transformers.PreTrainedModel):
+        monkeypatch.setattr(loader, "from_pretrained", recording_from_pretrained)
 
     backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
-    with pytest.raises(RuntimeError, match="model.safetensors"):
+    with pytest.raises(RuntimeError, match="no other weight file is tried"):
         backend.prepare_runtime()
 
     assert len(attempts) == 1
+    assert other_loads == []
     assert {name for _, name, _ in hub.requests} == {
         "model.safetensors",
         "config.json",
         "preprocessor_config.json",
     }
-    assert json.loads(files["config.json"])["model_type"] == "wav2vec2"
 
 
 @pytest.mark.parametrize(
