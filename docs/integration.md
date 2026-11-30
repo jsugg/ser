@@ -815,9 +815,14 @@ What you must know before you run it on your own backlog:
 - **Worker start.** The worker gets `--worker-start-timeout SECONDS` to start, by default
   `worker_start_timeout_s` of `AnalysisConfig` (60 s). A first start compiles the feature code (see
   [Start-up, the compile cache, and worker versus in-process](#start-up-the-compile-cache-and-worker-versus-in-process)),
-  and on a busy machine it can take longer than that. A start that does not finish in time exits 1
-  with `ser analyze: the analysis worker did not start within 60 s; raise --worker-start-timeout.`
-  Zero, negative, NaN and infinite values exit 2.
+  and on a busy machine it can take longer than that. If the first start does not finish in time,
+  the command exits 1 with
+  `ser analyze: the analysis worker did not start within 60 s; raise --worker-start-timeout.`
+  If the worker dies later in the run, it is restarted with the same limit. A restart that fails,
+  including one that runs out of time, logs the warning `Analysis worker restart failed.`; the row
+  waiting on it gets `model_error`, or `timeout` if its own deadline passed first, the next row tries
+  one more start, and the run exits 0 once every row is written. The option takes seconds above 0
+  and at most 86400 (one day); any other value exits 2.
 
 ## Versioning: what you can rely on
 
