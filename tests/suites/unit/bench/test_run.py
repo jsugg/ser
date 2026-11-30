@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -12,11 +14,13 @@ from typing import Any
 
 import numpy as np
 import pytest
+import soundfile
+from numpy.typing import NDArray
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
 import ser.api
-from ser._internal.bench.contracts import CallOptions
+from ser._internal.bench.contracts import CallOptions, PredictionRow
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import (
     AudioIdentityError,
@@ -684,3 +688,84 @@ def test_a_derived_comparator_whose_labels_the_bundle_names_otherwise_is_refused
     assert caught.value.code == "comparator_invalid"
     assert factory.opened == []
     _nothing_written(tmp_path, request)
+
+
+HUGE_SAMPLE_ID = "synth-beta:b/clip-1.wav"
+
+
+def _huge_spec() -> synth.BundleSpec:
+    """``clean_spec`` with one scored file of finite float64 PCM beyond float32's range."""
+    spec = synth.clean_spec()
+    row = next(r for r in spec.rows if f"{r.dataset}:{r.path}" == HUGE_SAMPLE_ID)
+    buffer = io.BytesIO()
+    soundfile.write(buffer, np.tile([1e100, -1e100], 4000), 16_000, subtype="DOUBLE", format="WAV")
+    row.audio = buffer.getvalue()
+    return spec
+
+
+class _NonFiniteIsUnreadable:
+    """Answers ``unreadable`` to samples with a non-finite value, as the public call's
+    conversion step does (``pipeline.run_pipeline`` step 3)."""
+
+    def __init__(self, inner: Observer) -> None:
+        self.inner = inner
+
+    def observe(
+        self, dataset: str, sample_id: str, samples: NDArray[np.float32], sample_rate_hz: int
+    ) -> PredictionRow:
+        row = self.inner.observe(dataset, sample_id, samples, sample_rate_hz)
+        if np.isfinite(samples).all():
+            return row
+        return PredictionRow(
+            dataset=dataset,
+            sample_id=sample_id,
+            outcome="returned",
+            status="unreadable",
+            error=None,
+            probabilities=None,
+        )
+
+
+def test_samples_beyond_float32_are_cast_and_their_answer_archived_as_a_failed_row(
+    tmp_path: Path,
+) -> None:
+    """Protocol 2.2: the call takes the 2.1 output cast to float32; a finite value beyond
+    float32's range casts to an infinity, the call answers ``unreadable`` and the row is a
+    failed row (2.2, section 7). No warning is shown and the run stays byte-identical."""
+    inner = _runs.RecordingFactory()
+
+    @contextmanager
+    def factory(
+        card: LoadedModelCard, call: CallOptions, settings: AppConfig
+    ) -> Iterator[Observer]:
+        with inner(card, call, settings) as observer:
+            yield _NonFiniteIsUnreadable(observer)
+
+    request = _request(tmp_path, _huge_spec())
+    again = replace(request, out=tmp_path / "again")
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("error")
+        _run(request, factory)
+        _run(again, factory)
+    assert shown == []
+    assert _runs.tree(request.out) == _runs.tree(again.out)
+    huge = [c for c in inner.calls if c.sample_id == HUGE_SAMPLE_ID]
+    assert len(huge) == 6
+    assert all(c.samples.dtype == np.float32 and np.isinf(c.samples).all() for c in huge)
+    clean = _request(tmp_path / "clean", synth.clean_spec())
+    _run(clean)
+    for name in _runs.CONFIGURATION_FILES.values():
+        rows = [json.loads(line) for line in (request.out / name).read_bytes().splitlines()[1:]]
+        failed = next(r for r in rows if r["sample_id"] == HUGE_SAMPLE_ID)
+        assert (failed["outcome"], failed["status"], failed["probabilities"]) == (
+            "returned",
+            "unreadable",
+            None,
+        )
+        reference = (clean.out / name).read_bytes().splitlines()[1:]
+        assert [json.loads(line) for line in reference if HUGE_SAMPLE_ID.encode() not in line] == [
+            r for r in rows if r["sample_id"] != HUGE_SAMPLE_ID
+        ]
+    report = json.loads((request.out / "report.json").read_bytes())
+    beta = next(d for d in report["datasets"] if d["id"] == "synth-beta")
+    assert beta["results"]["model"]["n_failed"] == 2
