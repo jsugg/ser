@@ -577,14 +577,17 @@ def test_predict_emotions_detailed_rejects_feature_size_mismatch(
         em.predict_emotions_detailed("sample.wav")
 
 
+@pytest.mark.parametrize("version", [1, 2])
 def test_predict_emotions_detailed_uses_explicit_settings_without_ambient_lookup(
     monkeypatch: pytest.MonkeyPatch,
+    version: int,
 ) -> None:
     """Detailed prediction should bind explicit settings into the feature extractor."""
     settings = cast(em.AppConfig, SimpleNamespace(torch_runtime=SimpleNamespace()))
     loaded_model = em.LoadedModel(
         model=_PredictOnlyModel(["neutral"]),
         expected_feature_size=3,
+        artifact_metadata={"model_revision": f"handcrafted-v{version}-16000hz-mfcc"},
     )
     sentinel = InferenceResult(schema_version="v1", segments=[], frames=[])
     captured: dict[str, object] = {}
@@ -644,6 +647,25 @@ def test_predict_emotions_detailed_uses_explicit_settings_without_ambient_lookup
     assert isinstance(extract_feature_frames_fn, partial)
     assert extract_feature_frames_fn.func is em.extract_feature_frames
     assert extract_feature_frames_fn.keywords == {"settings": settings}
+
+
+@pytest.mark.parametrize(
+    ("version", "message"), [(3, "ser models convert"), (4, "feature version 4")]
+)
+def test_predict_emotions_detailed_refuses_direct_legacy_future_revision(
+    version: int,
+    message: str,
+) -> None:
+    from ser._internal.models.fast_model import FastArtifactLoadError
+    from ser.config import reload_settings
+
+    model = em.LoadedModel(
+        _PredictOnlyModel(["neutral"]),
+        3,
+        {"model_revision": f"handcrafted-v{version}-16000hz-mfcc"},
+    )
+    with pytest.raises(FastArtifactLoadError, match=message):
+        em.predict_emotions_detailed("sample.wav", loaded_model=model, settings=reload_settings())
 
 
 def test_predict_emotions_returns_legacy_segments_from_detailed_output(

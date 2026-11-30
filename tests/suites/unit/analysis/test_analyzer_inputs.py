@@ -25,6 +25,7 @@ import ser._internal.analysis.artifact as artifact_module
 import ser._internal.analysis.backend as backend_module
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser.api import AnalysisConfig, AnalysisUsageError, LanguageHint, UtteranceAnalyzer
+from ser.runtime.contracts import AnalysisIsolation
 
 
 def _centroid_model(tmp_path: Path, config: AnalysisConfig | None = None) -> UtteranceAnalyzer:
@@ -127,7 +128,7 @@ def test_native_channels_and_rate_reach_the_shared_seam(
     assert analyzer.analyze(wav)["status"] == "ok"
 
     assert len(canonical_calls) == 1
-    samples, rate, channel_axis, result = canonical_calls[0]
+    samples, rate, channel_axis, result, _ = canonical_calls[0]
     assert isinstance(samples, np.ndarray) and samples.shape == (44_100, 2)
     assert (rate, channel_axis) == (44_100, 1)
     assert isinstance(result, CanonicalAudio)
@@ -176,7 +177,7 @@ def test_source_and_canonical_samples_reach_their_respective_boundaries(
             record = analyzer.analyze(samples, sample_rate_hz=rate)
 
     assert record["status"] == "ok"
-    [(source, source_rate, axis, canonical)] = canonical_calls
+    [(source, source_rate, axis, canonical, _)] = canonical_calls
     assert isinstance(source, np.ndarray)
     if source.dtype == np.int16:
         np.testing.assert_array_equal(source.reshape(-1), pcm)
@@ -270,3 +271,143 @@ def test_a_worker_refuses_malformed_arguments_the_same_way(
 
     with pytest.raises(AnalysisUsageError):
         _MISUSES["two-dimensional"](analyzer, tmp_path / "unused.wav")
+
+
+def contrast_model(path: Path, version: int) -> Path:
+    from sklearn.neural_network import MLPClassifier
+
+    from ser._internal.models.artifact_safe import encode_model
+    from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
+    classifier = MLPClassifier(hidden_layer_sizes=(1,), solver="lbfgs", random_state=1)
+    classifier.fit(np.random.default_rng(1).normal(size=(12, 7)), ["calm", "happy"] * 6)
+    classifier.coefs_[0][:, 0] = [0.02, 0.04, 0.01, 0.04, 0.02, 0.03, 0.2]
+    classifier.intercepts_[0][:] = 0
+    classifier.coefs_[1][:] = 1
+    classifier.intercepts_[1][:] = -3
+    path.write_bytes(
+        encode_model(
+            classifier,
+            feature_version=version,
+            model_id="contrast",
+            enabled_features=("contrast",),
+            training_audio=TrainingAudioForm(16_000, 1, True),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    return path
+
+
+def direct_contrast_scores(
+    model: Path, samples: np.ndarray, rate: int, version: int
+) -> list[dict[str, float]]:
+    from ser._internal.models.artifact_safe import verify_artifact
+    from ser._internal.utils.audio_utils import to_canonical_audio
+    from ser._internal.utils.dsp import extract_feature_from_signal
+    from ser.config import FeatureFlags
+
+    audio = to_canonical_audio(samples, rate, feature_version=version)
+    flags = FeatureFlags(mfcc=False, chroma=False, mel=False, contrast=True, tonnetz=False)
+    vectors = []
+    start = 0
+    while True:
+        end = start + 48_000
+        window = audio.samples[start:end]
+        vectors.append(
+            extract_feature_from_signal(
+                window, 16_000, feature_flags=flags, feature_version=version
+            )
+        )
+        if end >= audio.samples.size:
+            break
+        start += 16_000
+    verified = verify_artifact(model.read_bytes())
+    return [
+        dict(zip(verified.labels, map(float, row), strict=True))
+        for row in verified.classifier.predict_proba(np.stack(vectors))
+    ]
+
+
+@pytest.mark.parametrize("isolation", ["inline", "worker"])
+def test_v3_paths_and_arrays_use_the_loaded_feature_version(
+    tmp_path: Path, canonical_calls: list[tuple[object, ...]], isolation: AnalysisIsolation
+) -> None:
+    config = AnalysisConfig(isolation=isolation, worker_nice=0, timeout_floor_s=30)
+    model = contrast_model(tmp_path / "v3.ser", 3)
+    with load_artifact(model, config) as analyzer:
+        for rate, count in ((8_000, 2400), (16_000, 4800), (44_100, 145_531)):
+            samples = tone(1, sample_rate_hz=rate, num_samples=count)
+            wav = write_wav(tmp_path / f"{rate}.wav", samples, sample_rate_hz=rate)
+            expected = direct_contrast_scores(model, samples, rate, 3)
+            duration = count / rate
+            spans = [(0, duration)] if rate != 44_100 else [(0, 3), (1, duration)]
+            for source in ("array", "file"):
+                canonical_calls.clear()
+                record = (
+                    analyzer.analyze(samples, sample_rate_hz=rate)
+                    if source == "array"
+                    else analyzer.analyze(wav)
+                )
+                assert record["status"] == "ok"
+                assert record["dimensions"] is None
+                assert record["audio"]["duration_s"] == duration
+                assert record["audio"]["input_sample_rate_hz"] == rate
+                assert record["frames"] is not None
+                assert [(row["start_s"], row["end_s"]) for row in record["frames"]] == spans
+                for row, expected_labels in zip(record["frames"], expected, strict=True):
+                    assert row["labels"] == pytest.approx(expected_labels, abs=1e-12, rel=0)
+                weights = [1] if len(spans) == 1 else [2 / duration, (duration - 2) / duration]
+                assert record["labels"] == pytest.approx(
+                    {
+                        key: sum(
+                            weight * row[key] for weight, row in zip(weights, expected, strict=True)
+                        )
+                        for key in expected[0]
+                    },
+                    abs=1e-12,
+                    rel=0,
+                )
+                if isolation == "inline":
+                    [call] = canonical_calls
+                    assert call[-1] == 3
+                    assert isinstance(call[-2], CanonicalAudio)
+                    assert call[-2].samples.size == (count * 16_000 + rate - 1) // rate
+        silence = analyzer.analyze(np.zeros(2400, dtype=np.float32), sample_rate_hz=8000)
+        assert silence["status"] == "silent"
+
+    if isolation == "inline":
+        samples = tone(0.3, sample_rate_hz=8000)
+        portable = direct_contrast_scores(model, samples, 8000, 3)[0]
+        for version in (1, 2):
+            other = contrast_model(tmp_path / f"v{version}.ser", version)
+            other_scores = direct_contrast_scores(other, samples, 8000, version)[0]
+            with load_artifact(other, config) as analyzer:
+                record = analyzer.analyze(samples, sample_rate_hz=8000)
+            assert record["labels"] == pytest.approx(other_scores, abs=1e-12, rel=0)
+            assert other_scores != pytest.approx(portable, abs=1e-6, rel=0)
+
+
+def test_v3_silence_and_short_feature_boundaries(
+    tmp_path: Path, canonical_calls: list[tuple[object, ...]]
+) -> None:
+    import math
+
+    config = AnalysisConfig(
+        isolation="inline", min_duration_s=0.05, silence_rms_dbfs=20 * math.log10(0.125)
+    )
+    model = contrast_model(tmp_path / "v3.ser", 3)
+    with load_artifact(model, config) as analyzer:
+        for amplitude, status in (
+            (0, "silent"),
+            (0.12499, "silent"),
+            (0.125, "ok"),
+            (0.12501, "ok"),
+        ):
+            result = analyzer.analyze(
+                np.full(4800, amplitude, dtype=np.float32), sample_rate_hz=16000
+            )
+            assert result["status"] == status
+        for size, status in ((1535, "model_error"), (1536, "ok")):
+            result = analyzer.analyze(np.full(size, 0.25, dtype=np.float32), sample_rate_hz=16000)
+            assert result["status"] == status
+    assert {call[-1] for call in canonical_calls} == {3}

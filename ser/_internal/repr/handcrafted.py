@@ -16,6 +16,7 @@ from ser._internal.repr.backend import (
     PoolingWindow,
     overlap_frame_mask,
 )
+from ser._internal.utils.audio_utils import CanonicalSamples
 from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
 from ser.config import FeatureFlags
 
@@ -44,6 +45,10 @@ class HandcraftedBackend(FeatureBackend):
     def backend_id(self) -> str:
         """Stable handcrafted backend identifier."""
         return "handcrafted"
+
+    @property
+    def feature_version(self) -> int:
+        return self._feature_version
 
     @property
     def feature_dim(self) -> int:
@@ -127,7 +132,7 @@ class HandcraftedBackend(FeatureBackend):
 
     def extract_vector(
         self,
-        audio: NDArray[np.float32],
+        audio: CanonicalSamples,
         sample_rate: int,
     ) -> FeatureVector:
         """Extracts one handcrafted feature vector for whole-audio training paths."""

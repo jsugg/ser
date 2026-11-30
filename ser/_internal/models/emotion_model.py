@@ -19,7 +19,9 @@ from ser._internal.models.artifact_loading import (
 )
 from ser._internal.models.fast_model import (
     CanonicalFastModel,
+    FastArtifactLoadError,
     FastRuntimeModel,
+    ensure_legacy_fast_scoring,
     load_fast_model_for_prediction,
 )
 from ser._internal.models.fast_path import (
@@ -32,6 +34,11 @@ from ser._internal.models.model_loading import ResolveModelFn
 from ser._internal.models.model_loading import load_model as _load_model_entrypoint
 from ser._internal.runtime.environment_plan import build_runtime_environment_plan
 from ser._internal.runtime.process_env import temporary_process_env
+from ser._internal.utils.feature_version import (
+    PORTABLE_FEATURE_VERSION,
+    UnsupportedFeatureVersionError,
+    feature_version_from_revision,
+)
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig, reload_settings
 from ser.domain import EmotionSegment
@@ -210,6 +217,14 @@ def predict_emotions_detailed(
                     )
                 )
         return InferenceResult(OUTPUT_SCHEMA_VERSION, segment_predictions(frames), frames)
+    if loaded_model is not None:
+        revision = (active_loaded_model.artifact_metadata or {}).get("model_revision")
+        try:
+            feature_version = feature_version_from_revision(revision)
+        except UnsupportedFeatureVersionError as err:
+            raise FastArtifactLoadError(str(err)) from None
+        if feature_version == PORTABLE_FEATURE_VERSION:
+            ensure_legacy_fast_scoring(active_loaded_model, active_settings)
     runtime_environment = build_runtime_environment_plan(active_settings)
     with temporary_process_env(runtime_environment.torch_runtime):
         return _fast_predict_emotions_detailed_with_model(

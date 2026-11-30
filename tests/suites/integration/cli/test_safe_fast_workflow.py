@@ -1243,3 +1243,56 @@ def test_canonical_pickle_upgrade_advice_leads_to_a_working_state(
                 assert _WARNING not in converted.stderr
     finally:
         models.chmod(0o755)
+
+
+def test_v3_single_file_and_quality_gate_use_the_analyzers_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.unit.analysis.test_analyzer_inputs import (
+        contrast_model,
+        direct_contrast_scores,
+    )
+
+    folder = tmp_path / "models"
+    folder.mkdir()
+    model = contrast_model(folder / "ser_model.ser", 3)
+    audio = tmp_path / "clip.wav"
+    _tone(audio, rate=8000)
+    pcm, rate = sf.read(audio, dtype="int16")
+    expected = direct_contrast_scores(model, pcm, rate, 3)[0]
+
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=model, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        record = analyzer.analyze(audio)
+    assert record["status"] == "ok"
+
+    for worker in (False, True):
+        cli = _cli(
+            tmp_path,
+            "--file",
+            str(audio),
+            "--no-transcript",
+            "--preflight",
+            "off",
+            use_worker=worker,
+        )
+        assert cli.returncode == 0, cli.stderr
+        assert str(record["top_label"]).capitalize() in cli.stdout
+        monkeypatch.setenv("SER_ENABLE_PROFILE_PIPELINE", str(worker).lower())
+        monkeypatch.setenv("SER_FAST_PROCESS_ISOLATION", str(worker).lower())
+        base = reload_settings()
+        settings = replace(base, models=replace(base.models, folder=folder))
+        execution = infer(audio, include_transcript=False, settings=settings)
+        assert execution.detailed_result is not None
+        [frame] = execution.detailed_result.frames
+        assert frame.probabilities == record["labels"]
+
+    predict = _build_fast_predictor(
+        model_file_name=model.name,
+        secure_model_file_name=settings.models.secure_model_file_name,
+        training_report_file_name=settings.models.training_report_file_name,
+        settings=settings,
+    )
+    assert [segment.emotion for segment in predict(str(audio))] == [record["top_label"]]
+    assert record["labels"] == pytest.approx(expected, abs=1e-12, rel=0)

@@ -471,3 +471,23 @@ def test_release_gives_no_language_hint_to_a_model_without_a_proven_set(
     monkeypatch.setattr(run, "run_cell", measured)
     assert run.main(["--release-check", "u8", *opts]) == 0
     capsys.readouterr()
+
+
+def test_release_inspection_names_the_unsupported_feature_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = safe_model(tmp_path / "future.ser")
+    data = path.read_bytes()
+    size = int.from_bytes(data[14:18], "big")
+    manifest = json.loads(data[18 : 18 + size])
+    manifest["features"]["version"] = 4
+    header = json.dumps(manifest).encode()
+    body = data[:14] + len(header).to_bytes(4, "big") + header + data[18 + size : -32]
+    path.write_bytes(body + hashlib.sha256(body).digest())
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    assert run.main(["--release-check", "u8", *release_args(path)]) == 1
+    output = capsys.readouterr()
+    assert "feature version 4" in output.err
+    verdict = json.loads(output.out)
+    assert verdict["error"] == "model_inspection_failed"
+    assert not verdict["passed"] and verdict["runs"] == 0
