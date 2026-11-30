@@ -35,6 +35,10 @@ fresh output when files change or to retry a terminal status. If there is
 unfinished work, the first record's model digest pins the
 resume load; a completed output needs no model load.
 
+If the command reports `The existing output was written with another language hint.`,
+rerun with the hints originally used for those rows or choose a new `--out` path.
+The refusal leaves the existing output unchanged.
+
 On platforms with `fcntl`, SER acquires an exclusive, non-blocking `flock` on
 `.<output name>.lock` in the output directory before reading the checkpoint or
 loading the model. A competing writer exits 2 without writing output or loading
