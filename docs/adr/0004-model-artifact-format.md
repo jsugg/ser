@@ -54,6 +54,10 @@ The reader verifies `label_set_id` as `labels:` followed by the SHA-256
 of the sorted labels encoded as compact ASCII-escaped JSON.
 
 The analyser's `model_id` is the publisher's name, not a content address.
+Training names a `fast` model after its feature layout, for example
+`handcrafted-v2-16000hz-mfcc+chroma+mel+contrast+tonnetz`, so every `fast`
+model with the same layout has the same `model_id`; only `model_sha256` tells
+two of them apart.
 Its `model_sha256` hashes the entire file, including the trailer. The
 explicit baseline opt-in retains ADR 0001's baseline identity and licence
 rules. Pickle conversion is an explicit trusted-input operation; it

@@ -20,6 +20,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `medium` and `accurate` models, is the SHA-256 of `uv.lock`. It looked for the lock in the
   package directory, never found it and recorded `"unavailable"`. Without a lock it is
   `null`, with `dependency_manifest_fingerprint_reason` beside it.
+- The integration guide and ADR 0004 state that every `fast` model with the same feature
+  layout has the same `model_id`; only `model_sha256` tells two of them apart.
 
 ## [1.1.0] - 2026-11-29
 

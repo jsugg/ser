@@ -105,7 +105,9 @@ raises `AnalysisModelLoadError` ("The model licence record is incomplete."), and
 
 Compare the SHA-256 of the actual deployed bytes; a repeated conversion of the same envelope and
 provenance can yield the same digest. That digest equals the `model_sha256` in every record the model
-produces.
+produces. The manifest's `model_id` does not tell two models apart: every `fast` model with the same
+feature layout has the same one, such as `handcrafted-v2-16000hz-mfcc+chroma+mel+contrast+tonnetz`, so
+identify a model by its digest.
 
 `UtteranceAnalyzer.inspect_model(profile=..., model_path=...)` returns a typed analysis manifest without
 starting a worker; it is not the full CLI JSON. `manifest.provenance.datasets` is a tuple of
@@ -487,7 +489,7 @@ is the closed JSON schema `ser.utterance/v2`, with 15 fields in every record and
 |---|---|
 | `schema_version` | it tells you which schema to read the record with |
 | `ser_version` | it is the package version that produced the record |
-| `model_id` | a descriptive label the publisher gave the model (D5); store it, but use the digest as the model's identity |
+| `model_id` | a descriptive label the publisher gave the model (D5); every `fast` model with the same feature layout has the same one, so store it, but use the digest as the model's identity |
 | `model_sha256` | readings are comparable only within one model file; key on it |
 | `label_set_id`, `labels`, `top_label`, `confidence` | the reading; `confidence` is the top score |
 | `frames` | each frame has `start_s`, `end_s` and `labels`; `fast` starts frames every second, uses up to three seconds per frame and stops when a frame reaches the end. Do not treat them as a second verdict (D10) |
