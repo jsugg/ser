@@ -10,7 +10,6 @@ from typing import Any
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.designation import GitRepository, PlanRef
 from ser._internal.bench.errors import BenchError, PlanError, RunIntegrityError
@@ -29,6 +28,14 @@ def _reference_labels(written: synth.WrittenBundle, dataset: str) -> list[str]:
 
 
 OWN_PT = {"language": "pt", "status": "recorded", "turns": 12}
+EXTERNAL_STAGES = [
+    {"all_rows_known": True, "name": "fit", "source_collections": ["synth-external"]}
+]
+EXTERNAL_INVENTORY = [
+    {"audio_sha256": synth.sha256_hex(b"external training file"), "sample_id": None, "stage": "fit"}
+]
+"""A candidate fitted on files of a collection no bundle dataset has, each known by its
+audio digest: every stage listed, nothing of a test partition named (protocol 6.1)."""
 
 
 @dataclass(frozen=True)
@@ -144,12 +151,14 @@ def _setup(
             model_id,
             label_set_id="ser-8-v1",
             labels=synth.REFERENCE_LABELS,
-            inventory=_runs.separating_inventory(written),
-            stages=_runs.SEPARATING_STAGES,
+            inventory=EXTERNAL_INVENTORY,
+            stages=EXTERNAL_STAGES,
         )
         for model_id in CANDIDATES
     }
-    comparator = _runs.write_model(models, "synth-fast", profile="fast")
+    comparator = _runs.write_model(
+        models, "synth-fast", profile="fast", label_set_id="synth-alpha-4-v1"
+    )
     if lost:
         early = _runs.log_line(
             written, cards[CANDIDATES[0]], comparator, repo.scoring, None, _runs.new_attempt()
@@ -251,7 +260,9 @@ def _setup(
             run = _run_candidate(cohort, model_id, None, out, line["attempt"])
             cohort.descriptive[sha_of[model_id]] = run
     if history == "in-plan":
-        ref = _commit_plan_with_line(repo, plan_bytes, base.commit, _line(cohort, CANDIDATES[0], None))
+        ref = _commit_plan_with_line(
+            repo, plan_bytes, base.commit, _line(cohort, CANDIDATES[0], None)
+        )
     else:
         ref = repo.commit_plan(plan_bytes, parent=base.commit)
     cohort = replace(cohort, plan=ref)
@@ -273,7 +284,6 @@ def _setup(
     return cohort
 
 
-@PENDING
 def test_two_tied_candidates_are_ordered_by_cost(tmp_path: Path) -> None:
     cohort = _setup(tmp_path)
     runs = cohort.runs
@@ -327,7 +337,6 @@ def test_two_tied_candidates_are_ordered_by_cost(tmp_path: Path) -> None:
         assert f["sha256"] == synth.sha256_hex((runs[sha] / name).read_bytes())
 
 
-@PENDING
 def test_selection_bytes_do_not_depend_on_the_order_of_runs(tmp_path: Path) -> None:
     cohort = _setup(tmp_path)
     a, b = sorted(cohort.runs)
@@ -338,7 +347,6 @@ def test_selection_bytes_do_not_depend_on_the_order_of_runs(tmp_path: Path) -> N
     assert one == two
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("pt", "accepted"),
     [
@@ -359,7 +367,6 @@ def test_the_portuguese_entry_decides_acceptance_by_presence_only(
         assert (own["status"], own["turns"]) == expected
 
 
-@PENDING
 def test_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
     cohort = _setup(tmp_path, None)
     runs = cohort.runs
@@ -374,7 +381,6 @@ def test_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_a_run_whose_archived_plan_is_not_the_designated_blob_is_refused(tmp_path: Path) -> None:
     cohort = _setup(tmp_path)
     runs = cohort.runs
@@ -388,7 +394,6 @@ def test_a_run_whose_archived_plan_is_not_the_designated_blob_is_refused(tmp_pat
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_a_run_made_under_another_designation_is_refused(tmp_path: Path) -> None:
     """A plan committed after a score of its cohort exists: the earlier run was made under
     the first designation, so nothing shows it was made after the second."""
@@ -414,7 +419,6 @@ def _regenerated(cohort: Cohort, run: Path, out: Path) -> None:
     (run / "report.json").write_bytes((out / "report.json").read_bytes())
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("archives", "whole_run", "code"),
     [
@@ -443,7 +447,6 @@ def test_a_rebound_archive_from_another_clean_revision_is_refused(
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_runs_logged_after_the_designation_are_admitted(tmp_path: Path) -> None:
     """The workflow of decision 10, with a run on another bundle logged before the plan
     and a descriptive run of the cohort logged after it."""
@@ -464,7 +467,6 @@ def test_runs_logged_after_the_designation_are_admitted(tmp_path: Path) -> None:
     ) == (log.commit, log.path, synth.sha256_hex(held))
 
 
-@PENDING
 def test_a_designation_after_logged_descriptive_runs_is_late(tmp_path: Path) -> None:
     """Evasion 1 on the record: both candidates and ``fast@16k`` scored with no plan, the
     plan designated, then only fresh runs under it submitted."""
@@ -476,7 +478,6 @@ def test_a_designation_after_logged_descriptive_runs_is_late(tmp_path: Path) -> 
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 @pytest.mark.parametrize("relogged", [False, True], ids=["as-logged", "logged-again"])
 def test_descriptive_runs_rebound_to_the_designation_are_refused(
     tmp_path: Path, relogged: bool
@@ -505,7 +506,6 @@ def test_descriptive_runs_rebound_to_the_designation_are_refused(
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_a_run_without_a_log_line_is_not_admitted(tmp_path: Path) -> None:
     cohort = _setup(tmp_path, logged=("synth-cand-a",))
     a, b = sorted(cohort.runs)
@@ -515,7 +515,6 @@ def test_a_run_without_a_log_line_is_not_admitted(tmp_path: Path) -> None:
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 @pytest.mark.parametrize("change", ["removed", "altered"])
 def test_a_log_whose_history_lost_or_changed_a_line_is_refused(tmp_path: Path, change: str) -> None:
     """The descriptive lines logged before the plan, then dropped from the log, or
@@ -540,7 +539,6 @@ def test_a_log_whose_history_lost_or_changed_a_line_is_refused(tmp_path: Path, c
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_an_unlogged_retry_is_not_admitted_until_it_is_logged(tmp_path: Path) -> None:
     """A retry of a candidate on the same bundle at the same revision under the same plan
     as its logged first attempt, made as a new attempt: refused until its id is logged."""
@@ -561,7 +559,6 @@ def test_an_unlogged_retry_is_not_admitted_until_it_is_logged(tmp_path: Path) ->
     assert bound[f"{a}/replay.json"] == synth.sha256_hex((retry / "replay.json").read_bytes())
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("times", "code"),
     [(1, "run_not_logged"), (2, "run_log_invalid")],
@@ -593,7 +590,6 @@ def test_two_runs_claiming_one_log_line_are_refused(tmp_path: Path, times: int, 
     assert not (tmp_path / "cmp").exists()
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("clone", "code"), [("full", "run_log_invalid"), ("shallow", "history_incomplete")]
 )
@@ -627,7 +623,6 @@ def test_a_clone_without_complete_history_is_refused(tmp_path: Path, clone: str,
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_a_line_added_in_the_designation_commit_is_late(tmp_path: Path) -> None:
     """A cohort line committed together with the plan in ``P``: ``P`` is not its own
     proper ancestor, so the line is not shown to follow the designation."""
@@ -639,7 +634,6 @@ def test_a_line_added_in_the_designation_commit_is_late(tmp_path: Path) -> None:
     assert not (tmp_path / "sel").exists()
 
 
-@PENDING
 def test_a_line_merged_from_a_branch_without_the_designation_is_late(tmp_path: Path) -> None:
     """A cohort line first added on a branch that never had ``P``, merged after ``P``:
     the commit that added it is the branch's, not the merge."""
@@ -648,7 +642,8 @@ def test_a_line_merged_from_a_branch_without_the_designation_is_late(tmp_path: P
     index = next(
         i
         for i, line in enumerate(lines)
-        if line["selection_plan"] is None and line["bundle"]["id"] == cohort.written.manifest["bundle_id"]
+        if line["selection_plan"] is None
+        and line["bundle"]["id"] == cohort.written.manifest["bundle_id"]
     )
     assert adding_commits(cohort.repo.repository, cohort.log, index) == frozenset({cohort.side})
     a, b = sorted(cohort.runs)

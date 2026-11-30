@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 import ser.api
 from ser._internal.bench.contracts import CallOptions
@@ -34,6 +33,8 @@ from ser._internal.bench.run import LEGACY_FAST_ARTIFACT_SHA256, RunRequest, run
 from ser.config import AppConfig, FeatureFlags, reload_settings
 from ser.runtime.contracts import ModelIdentity, ModelManifest
 
+LABEL_SET = "synth-alpha-4-v1"
+"""A bundle label set with the synthetic labels: a card must name its labels so (decision 3)."""
 RUN_FILES = [
     "inputs/comparator-card.json",
     "inputs/model-card.json",
@@ -51,8 +52,8 @@ def _request(tmp_path: Path, spec: synth.BundleSpec, out: str = "out") -> RunReq
     models = tmp_path / "models"
     return RunRequest(
         bundle=bundle.root,
-        model=_runs.write_model(models, "synth-candidate"),
-        comparator=_runs.write_model(models, "synth-fast", profile="fast"),
+        model=_runs.write_model(models, "synth-candidate", label_set_id=LABEL_SET),
+        comparator=_runs.write_model(models, "synth-fast", profile="fast", label_set_id=LABEL_SET),
         out=tmp_path / out,
         selection_plan=None,
         own_recordings=None,
@@ -70,7 +71,6 @@ def _nothing_written(tmp_path: Path, request: RunRequest) -> None:
     assert not (tmp_path / f"{request.out.name}.incomplete").exists()
 
 
-@PENDING
 def test_a_run_writes_the_run_directory(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     outcome = _run(request)
@@ -91,7 +91,6 @@ def test_a_run_writes_the_run_directory(tmp_path: Path) -> None:
     assert not (tmp_path / "out.incomplete").exists()
 
 
-@PENDING
 def test_two_runs_and_a_replay_agree_byte_for_byte(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     _run(request)
@@ -105,7 +104,6 @@ def test_two_runs_and_a_replay_agree_byte_for_byte(tmp_path: Path) -> None:
     assert {name: original[name] for name in replayed} == replayed
 
 
-@PENDING
 def test_each_configuration_receives_its_own_input(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     factory = _runs.RecordingFactory()
@@ -156,7 +154,6 @@ def test_each_configuration_receives_its_own_input(tmp_path: Path) -> None:
     assert all(c["flags"] == [] for c in report["configurations"])
 
 
-@PENDING
 def test_a_failed_audit_opens_no_observer_and_writes_nothing(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.shared_audio_spec())
     factory = _runs.RecordingFactory()
@@ -167,7 +164,6 @@ def test_a_failed_audit_opens_no_observer_and_writes_nothing(tmp_path: Path) -> 
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 def test_an_existing_output_is_refused_before_anything_else(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.shared_audio_spec())
     request.out.mkdir()
@@ -176,7 +172,6 @@ def test_an_existing_output_is_refused_before_anything_else(tmp_path: Path) -> N
     assert list(request.out.iterdir()) == []
 
 
-@PENDING
 def test_an_existing_staging_directory_is_refused(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     (tmp_path / "out.incomplete").mkdir()
@@ -185,7 +180,6 @@ def test_an_existing_staging_directory_is_refused(tmp_path: Path) -> None:
     assert not request.out.exists()
 
 
-@PENDING
 def test_audio_that_no_longer_hashes_to_its_ledger_entry_is_refused(tmp_path: Path) -> None:
     spec = synth.clean_spec()
     target = "audio/synth-beta/a/clip-1.wav"
@@ -209,7 +203,6 @@ def test_audio_that_no_longer_hashes_to_its_ledger_entry_is_refused(tmp_path: Pa
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 def test_without_a_comparator_card_the_resolver_supplies_it(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     comparator = request.comparator
@@ -233,7 +226,6 @@ def test_without_a_comparator_card_the_resolver_supplies_it(tmp_path: Path) -> N
     assert (request.out / "inputs/comparator-card.json").read_bytes() == comparator.read_bytes()
 
 
-@PENDING
 def test_feature_flags_other_than_the_defaults_are_refused(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     settings = dataclasses.replace(reload_settings(), feature_flags=FeatureFlags(tonnetz=False))
@@ -244,7 +236,6 @@ def test_feature_flags_other_than_the_defaults_are_refused(tmp_path: Path) -> No
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 def test_a_native_rate_the_comparator_refuses_stops_the_run(tmp_path: Path) -> None:
     request = _request(tmp_path, synth.clean_spec())
     factory = _runs.RecordingFactory(refuse_rates=frozenset({48_000}))
@@ -266,7 +257,6 @@ def _fallback_archive(tmp_path: Path, request: RunRequest) -> Path:
     return path
 
 
-@PENDING
 def test_the_native_fallback_archive_is_used_and_flagged(tmp_path: Path) -> None:
     archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
     request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
@@ -279,7 +269,6 @@ def test_the_native_fallback_archive_is_used_and_flagged(tmp_path: Path) -> None
     assert (native["flags"], native["code_revision"]) == (["confounded_code_revision"], "f" * 40)
 
 
-@PENDING
 def test_a_fallback_archive_without_a_refused_rate_is_a_usage_error(tmp_path: Path) -> None:
     archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
     request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
@@ -359,7 +348,6 @@ def _run_planned(
     return run_benchmark(request, observer_factory=factory, repository=repo.repository, **options)
 
 
-@PENDING
 def test_a_run_reads_its_plan_from_the_designated_commit(tmp_path: Path) -> None:
     request, repo, ref, data = _planned(tmp_path)
     (repo.root / ref.path).write_bytes(b"edited in the working tree\n")
@@ -373,7 +361,6 @@ def test_a_run_reads_its_plan_from_the_designated_commit(tmp_path: Path) -> None
     assert report["acceptance"]["comparator_frozen"] is True
 
 
-@PENDING
 def test_a_plan_that_froze_another_comparator_is_refused_before_observing(tmp_path: Path) -> None:
     request, written = _reference_request(tmp_path)
     repo = _runs.PlanRepository.create(tmp_path / "repo")
@@ -388,7 +375,6 @@ def test_a_plan_that_froze_another_comparator_is_refused_before_observing(tmp_pa
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize(
     "case",
     [
@@ -418,7 +404,6 @@ def test_a_plan_not_read_from_its_designated_commit_is_refused(tmp_path: Path, c
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 def test_a_replayed_run_whose_plan_is_not_the_designated_blob_is_refused(tmp_path: Path) -> None:
     request, repo, _, data = _planned(tmp_path)
     _run_planned(request, repo, _runs.RecordingFactory())
@@ -430,7 +415,6 @@ def test_a_replayed_run_whose_plan_is_not_the_designated_blob_is_refused(tmp_pat
     assert not (tmp_path / "replayed").exists()
 
 
-@PENDING
 @pytest.mark.parametrize("commit_graph", [True, False], ids=["commit-graph", "no-commit-graph"])
 def test_a_planned_run_is_refused_when_a_parent_object_is_missing(
     tmp_path: Path, commit_graph: bool
@@ -445,7 +429,6 @@ def test_a_planned_run_is_refused_when_a_parent_object_is_missing(
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize("commit_graph", [True, False], ids=["commit-graph", "no-commit-graph"])
 def test_a_planned_replay_is_refused_when_a_parent_object_is_missing(
     tmp_path: Path, commit_graph: bool
@@ -459,13 +442,14 @@ def test_a_planned_replay_is_refused_when_a_parent_object_is_missing(
     assert not (tmp_path / "replayed").exists()
 
 
-@PENDING
 @pytest.mark.parametrize("path", ["explicit", "derived"])
 def test_on_both_comparator_paths_the_plan_pins_the_comparator_card(
     tmp_path: Path, path: str
 ) -> None:
     request, repo, ref, data = _planned(tmp_path)
-    other = _runs.write_model(tmp_path / "other", "synth-fast", profile="fast", named=["x"])
+    other = _runs.write_model(
+        tmp_path / "other", "synth-fast", profile="fast", named=["x"], label_set_id=LABEL_SET
+    )
     assert synth.sha256_hex(other.read_bytes()) != json.loads(data)["comparator"]["card_sha256"]
     options: dict[str, Any] = {}
     if path == "explicit":
@@ -480,7 +464,6 @@ def test_on_both_comparator_paths_the_plan_pins_the_comparator_card(
     assert factory.opened == []
 
 
-@PENDING
 @pytest.mark.parametrize("path", ["explicit", "derived"])
 def test_a_comparator_card_that_is_not_the_legacy_fast_baseline_is_refused(
     tmp_path: Path, path: str
@@ -501,7 +484,6 @@ def test_a_comparator_card_that_is_not_the_legacy_fast_baseline_is_refused(
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize(
     "answer",
     [
@@ -526,7 +508,6 @@ def test_a_probe_that_says_nothing_about_the_rate_is_not_a_refusal(
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize(
     "answer",
     [
@@ -551,7 +532,6 @@ def test_a_backend_that_always_fails_is_inconclusive_not_a_refused_rate(
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize(
     "answer",
     [("returned", "unreadable", None), ("raised", None, "AnalysisUsageError")],
@@ -568,7 +548,6 @@ def test_a_rate_failure_under_a_passing_control_is_a_refusal(
     assert (request.out / "predictions/fast-native.jsonl").read_bytes() == archive.read_bytes()
 
 
-@PENDING
 @pytest.mark.parametrize(
     ("pin", "code"),
     [("e" * 40, "run_invalid"), (None, "native_rate_unsupported")],
@@ -586,7 +565,6 @@ def test_a_fallback_archive_is_taken_only_from_the_pinned_native_revision(
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize(
     "answer",
     [None, ("returned", "unreadable", None), ("returned", "timeout", None)],
@@ -618,7 +596,6 @@ def test_a_decoded_rate_other_than_the_recorded_one_is_refused(
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 def test_audio_swapped_between_passes_is_refused(tmp_path: Path) -> None:
     """A WAV replaced after every row was verified, when the first observer opens: the
     second pass reads it again and refuses it before it is observed."""
@@ -628,7 +605,9 @@ def test_audio_swapped_between_passes_is_refused(tmp_path: Path) -> None:
     inner = _runs.RecordingFactory()
 
     @contextmanager
-    def factory(card: LoadedModelCard, call: CallOptions, settings: AppConfig) -> Iterator[Observer]:
+    def factory(
+        card: LoadedModelCard, call: CallOptions, settings: AppConfig
+    ) -> Iterator[Observer]:
         if not inner.opened:
             target.write_bytes(synth.wav_bytes([synth.tone(3000.0)]))
         with inner(card, call, settings) as observer:
@@ -643,7 +622,6 @@ def test_audio_swapped_between_passes_is_refused(tmp_path: Path) -> None:
     _nothing_written(tmp_path, request)
 
 
-@PENDING
 @pytest.mark.parametrize("planned", [False, True], ids=["descriptive", "planned"])
 def test_settings_and_the_code_version_are_read_once_per_run(tmp_path: Path, planned: bool) -> None:
     request = _request(tmp_path, synth.clean_spec())
@@ -674,14 +652,15 @@ def test_settings_and_the_code_version_are_read_once_per_run(tmp_path: Path, pla
     assert sorted(reads) == ["code", "settings"]
 
 
-@PENDING
 def test_a_derived_comparator_whose_labels_the_bundle_names_otherwise_is_refused(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The resolver sees no bundle and names an installed artifact's labels against
     ``ser-8-v1`` only; labels that are another bundle label set are refused as a comparator."""
     labels = tuple(synth.SYNTH_LABELS)
-    public = "labels:" + synth.sha256_hex(json.dumps(sorted(labels), separators=(",", ":")).encode())
+    public = "labels:" + synth.sha256_hex(
+        json.dumps(sorted(labels), separators=(",", ":")).encode()
+    )
     pin = LEGACY_FAST_ARTIFACT_SHA256
     manifest = ModelManifest(
         identity=ModelIdentity("fast", f"baseline:fast-handcrafted@{pin}", pin, public, labels),
