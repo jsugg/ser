@@ -591,7 +591,7 @@ def test_batch_rejects_invalid_language_option(tmp_path: Path) -> None:
     assert not out.exists()
 
 
-@pytest.mark.parametrize("language", ["fr", "EN", 1, True, ["en"], {}])
+@pytest.mark.parametrize("language", ["fr", "EN", "", 1, True, ["en"], {}])
 def test_batch_rejects_invalid_manifest_language(tmp_path: Path, language: object) -> None:
     manifest = tmp_path / "input.jsonl"
     manifest.write_text(
@@ -644,6 +644,22 @@ def _tone_manifest(tmp_path: Path, entries: list[dict[str, object]]) -> Path:
         )
     )
     return manifest
+
+
+def test_batch_rejects_invalid_language_in_last_manifest_row(
+    tmp_path: Path, safe_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}] * 39 + [{"language": "fr"}])
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    out = output_dir / "records.jsonl"
+    result = _run(
+        "--manifest", manifest, "--out", out, "--model", safe_batch_model, "--language", "en"
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "ser analyze: Invalid manifest row 40.\n"
+    assert list(output_dir.iterdir()) == []
 
 
 @pytest.mark.parametrize(
