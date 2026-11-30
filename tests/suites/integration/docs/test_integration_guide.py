@@ -528,3 +528,25 @@ def test_the_service_refuses_a_model_other_than_the_deployed_one(converted: _Gui
     assert refused.returncode == 1
     assert "not the one this service was deployed with" in refused.stderr
     assert not (converted.work / "refused.jsonl").exists()
+
+
+def test_fast_feature_version_opt_in_matches_training_help(tmp_path: Path) -> None:
+    from tests.suites.unit.analysis.test_analyzer_inputs import contrast_model
+
+    guide = _GUIDE.read_text(encoding="utf-8")
+    assert "`ser --train --fast-feature-version 3`" in guide
+    assert "`manifest.features.version`" in guide
+
+    help_result = _run(["ser", "--help"], tmp_path)
+    assert help_result.returncode == 0, help_result.stderr
+    help_text = " ".join(help_result.stdout.split())
+    assert "--fast-feature-version {2,3}" in help_text
+    assert (
+        "Handcrafted feature version of the new fast model (default: 2; "
+        "3 gives identical numbers on every supported platform at any input sample rate)"
+    ) in help_text
+
+    model = contrast_model(tmp_path / "portable.ser", 3)
+    shown = _run(["ser", "models", "show", str(model)], tmp_path)
+    assert shown.returncode == 0, shown.stderr
+    assert json.loads(shown.stdout)["manifest"]["features"]["version"] == 3

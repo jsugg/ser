@@ -10,6 +10,9 @@ after its first published distribution.
 
 ### Added
 
+- Fast training can opt into feature version 3 with `ser --train --fast-feature-version 3`.
+  Version 2 is the default. Version 3 reference vectors cover 8, 16, 22.05, 44.1 and 48 kHz
+  with a 1e-9 absolute tolerance per feature group.
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.
@@ -149,7 +152,7 @@ after its first published distribution.
 
 ### Fixed
 
-- New fast models use handcrafted feature version 2, with magnitude-based
+- New fast models default to handcrafted feature version 2, with magnitude-based
   contrast and vectors that agree within 1e-9 across tested NumPy versions
   and BLAS thread counts. Existing models retain version 1. Inspect a safe
   model's version with `ser models show`. Between Linux x86_64 and Intel
