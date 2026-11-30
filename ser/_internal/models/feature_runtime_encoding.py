@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Protocol
 
+import librosa
 import numpy as np
 from numpy.typing import NDArray
 
@@ -39,6 +41,28 @@ class ReadAudioFile(Protocol):
 MEDIUM_AUDIO_FORM: Final[str] = "canonical-16k-mono"
 
 
+def _decode_with_fallback(path: Path) -> DecodedAudio:
+    """Decodes media the primary decoder cannot read, keeping native channels and rate.
+
+    librosa tries soundfile, then audioread (ffmpeg, GStreamer or Core Audio, whichever is
+    installed), as the earlier medium reader did. A RIFF file the primary decoder refused is
+    damaged and stays refused.
+    """
+    with path.open("rb") as stream:
+        if stream.read(4) in (b"RIFF", b"RIFX"):
+            raise AudioDecodeError(f"Audio file could not be decoded: {path}")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            samples, rate = librosa.load(path, sr=None, mono=False)
+    except Exception as err:
+        raise AudioDecodeError(f"Audio file could not be decoded: {path}") from err
+    frames_first = np.asarray(samples, dtype=np.float32).T
+    if frames_first.size == 0:
+        raise AudioDecodeError(f"Audio file could not be decoded: {path}")
+    return DecodedAudio(np.ascontiguousarray(frames_first), int(rate))
+
+
 def read_canonical_audio(
     file_path: str,
     *,
@@ -58,7 +82,7 @@ def read_canonical_audio(
     reject_git_lfs_pointer(path)
     decoded = decode_file(path, max_duration_s=float("inf"))
     if not isinstance(decoded, DecodedAudio):
-        raise AudioDecodeError(f"Audio file could not be decoded: {file_path}")
+        decoded = _decode_with_fallback(path)
     rate = decoded.sample_rate_hz
     first = round((start_seconds or 0.0) * rate)
     stop = None if duration_seconds is None else first + round(duration_seconds * rate)

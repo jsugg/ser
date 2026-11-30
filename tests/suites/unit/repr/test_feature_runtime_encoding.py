@@ -187,3 +187,48 @@ def test_read_canonical_audio_returns_16khz_mono(tmp_path: Path) -> None:
     assert rate == 16_000
     assert samples.dtype == np.float32
     assert samples.shape == (8_000,)
+
+
+def test_read_canonical_audio_falls_back_with_native_channels_and_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.analysis.audio_input import UnreadableAudio
+    from ser._internal.utils import audio_utils
+
+    path = tmp_path / "clip.flac"
+    t = np.arange(44_100, dtype=np.float32) / 44_100
+    stereo = np.column_stack((0.5 * np.sin(2 * np.pi * 220 * t), 0.1 * np.sin(2 * np.pi * 440 * t)))
+    sf.write(path, stereo, 44_100)
+    decoded, _ = sf.read(path, dtype="float32")
+    monkeypatch.setattr(helpers, "decode_file", lambda *_args, **_kwargs: UnreadableAudio())
+    seen: list[tuple[tuple[int, ...], int]] = []
+    convert = audio_utils.to_canonical_audio
+
+    def recording_convert(
+        samples: np.ndarray, sample_rate: int, *, channel_axis: int = 1
+    ) -> audio_utils.CanonicalAudio:
+        seen.append((samples.shape, sample_rate))
+        return convert(samples, sample_rate, channel_axis=channel_axis)
+
+    monkeypatch.setattr(audio_utils, "to_canonical_audio", recording_convert)
+
+    samples, rate = helpers.read_canonical_audio(
+        str(path), start_seconds=0.25, duration_seconds=0.5
+    )
+
+    assert rate == 16_000
+    assert seen == [((22_050, 2), 44_100)]
+    np.testing.assert_allclose(samples, convert(decoded[11_025:33_075], 44_100).samples, atol=1e-6)
+
+
+def test_read_canonical_audio_does_not_fall_back_for_a_damaged_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.analysis.audio_input import UnreadableAudio
+
+    path = tmp_path / "clip.wav"
+    sf.write(path, np.zeros(1_600, dtype=np.float32), 16_000)
+    monkeypatch.setattr(helpers, "decode_file", lambda *_args, **_kwargs: UnreadableAudio())
+
+    with pytest.raises(AudioDecodeError):
+        helpers.read_canonical_audio(str(path))
