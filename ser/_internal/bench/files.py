@@ -12,42 +12,83 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from ser._internal.bench.errors import BundleError, OutputExistsError
+from ser._internal.bench.errors import BenchError, BundleError, OutputExistsError
 
 
 @contextmanager
 def staged_output(out: Path) -> Iterator[Path]:
     """Yields ``<out>.incomplete``, created empty, and renames it to ``out`` on success.
 
-    On any exception the staging directory is removed and ``out`` is never created.
+    Missing parents of ``out`` are created once both names are known to be free. On any
+    exception the staging directory and every parent this call created are removed, and
+    ``out`` is never created.
 
     Raises:
         OutputExistsError: ``out`` or ``<out>.incomplete`` exists (nothing is touched).
+        BenchError: ``output_unwritable`` if ``out`` has no name of its own (``.``,
+            ``..``, a root) or the filesystem refuses to create, write or rename it
+            (a parent that is a file, permission, a read-only or full filesystem).
     """
+    if out.name in ("", ".", ".."):
+        raise BenchError("output_unwritable")
     staging = out.with_name(out.name + ".incomplete")
-    if out.exists() or out.is_symlink():
+    if any(path.exists() or path.is_symlink() for path in (out, staging)):
         raise OutputExistsError
+    created = _missing_directories(out.parent)
     try:
-        staging.mkdir()
-    except FileExistsError:
-        raise OutputExistsError from None
-    try:
-        yield staging
-        if out.exists() or out.is_symlink():
-            raise OutputExistsError
-        staging.rename(out)
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            staging.mkdir()
+        except FileExistsError:
+            if staging.exists() or staging.is_symlink():
+                created = []
+                raise OutputExistsError from None
+            raise BenchError("output_unwritable") from None
+        except OSError:
+            raise BenchError("output_unwritable") from None
+        try:
+            yield staging
+            if out.exists() or out.is_symlink():
+                raise OutputExistsError
+            try:
+                staging.rename(out)
+            except OSError:
+                raise BenchError("output_unwritable") from None
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        for directory in created:
+            try:
+                directory.rmdir()
+            except OSError:
+                break
         raise
 
 
+def _missing_directories(directory: Path) -> list[Path]:
+    """``directory`` and its ancestors that do not exist yet, deepest first."""
+    missing: list[Path] = []
+    while not (directory.exists() or directory.is_symlink()) and directory != directory.parent:
+        missing.append(directory)
+        directory = directory.parent
+    return missing
+
+
 def write_files(directory: Path, files: Mapping[str, bytes]) -> None:
-    """Writes each relative POSIX name's bytes, creating parent directories, mode 0o644."""
+    """Writes each relative POSIX name's bytes, creating parent directories, mode 0o644.
+
+    Raises:
+        BenchError: ``output_unwritable`` if the filesystem refuses a write.
+    """
     for name, data in files.items():
         path = directory.joinpath(*PurePosixPath(name).parts)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        path.chmod(0o644)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o644)
+        except OSError:
+            raise BenchError("output_unwritable") from None
 
 
 MAX_FILE_BYTES = 1 << 29

@@ -3,44 +3,104 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import platform
 import re
 import stat
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+import sys
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
 import ser
-from ser._internal.bench import canonical_json
-from ser._internal.bench.audit import AuditResult
+from ser._internal.bench import canonical_json, schemas
+from ser._internal.bench.aggregate import language_interval_block, reference_labels
+from ser._internal.bench.audit import AuditResult, run_audit
+from ser._internal.bench.bundle import (
+    LoadedBundle,
+    audio_bytes,
+    load_bundle,
+    row_for,
+    scored_entries,
+    verify_scored_audio,
+)
 from ser._internal.bench.contracts import (
+    CONFIGURATIONS,
+    INPUTS_DIR,
     NATIVE_FALLBACK_REVISION,
     NATIVE_PROBE_AMPLITUDE,
     NATIVE_PROBE_FREQUENCY_HZ,
     NATIVE_PROBE_SECONDS,
+    PREDICTIONS_FILES,
     REFERENCE_LABEL_SET_ID,
     REFERENCE_LABELS,
+    REPLAY_MANIFEST_FILE,
+    REPORT_FILE,
+    REPORT_MARKDOWN_FILE,
+    SCHEMA_PREDICTIONS,
     TARGET_SAMPLE_RATE_HZ,
     CallOptions,
     CodeVersion,
+    Configuration,
+    OwnRecordings,
     PredictionRow,
+    PredictionsHeader,
+    SchemaId,
+    SelectionPlan,
+    SplitLedgerEntry,
 )
+from ser._internal.bench.decision import RunIdentity, check_plan, check_plan_against_run
 from ser._internal.bench.designation import (
     GitRepository,
     PlanRef,
     _run_git,
+    read_designated_plan,
     source_package_directory,
+    source_repository,
 )
-from ser._internal.bench.errors import NOT_IMPLEMENTED, BenchError, ModelCardError
+from ser._internal.bench.errors import (
+    AudioIdentityError,
+    BenchError,
+    BenchUsageError,
+    EnvironmentMismatchError,
+    ModelCardError,
+    PlanError,
+    RunIntegrityError,
+)
+from ser._internal.bench.files import staged_output, write_files
 from ser._internal.bench.observe import Observer, inspect_fast_model, open_observer
-from ser._internal.bench.provenance import LoadedModelCard, derive_comparator_card
-from ser.config import AppConfig, reload_settings
+from ser._internal.bench.predictions import (
+    PredictionsArchive,
+    parse_predictions,
+    serialise_predictions,
+)
+from ser._internal.bench.preprocess import (
+    DecodedAudio,
+    check_environment,
+    decode_mono,
+    pcm16k_sha256,
+    resample_16k,
+)
+from ser._internal.bench.provenance import (
+    LoadedModelCard,
+    ProvenanceAssessment,
+    assess_provenance,
+    check_against_bundle,
+    derive_comparator_card,
+    effective_level,
+    load_model_card,
+)
+from ser._internal.bench.render import render_markdown
+from ser._internal.bench.replay import _load_run, _required, scoring_code_sha256
+from ser._internal.bench.report import ScoringInputs, build_replay_manifest, model_identity
+from ser.config import AppConfig, FeatureFlags, reload_settings
 
 type ObserverFactory = Callable[
     [LoadedModelCard, CallOptions, AppConfig], AbstractContextManager[Observer]
@@ -416,10 +476,418 @@ def run_benchmark(
     ``native_fallback_revision`` ``None`` is ``native_rate_unsupported`` whether or not
     an archive is given.
 
+    Every scored row is read through ``bundle.audio_bytes`` (its ``source_sha256``
+    checked on the bytes read) and decoded from those bytes, in step 10 and again in
+    step 12, so the samples observed are the samples whose rate and hash were just
+    verified; any failure to read, decode or match a scored row in either pass is
+    ``audio_identity_mismatch``.
+
     Raises:
         BenchError: Any refusal above; ``out`` and ``out.incomplete`` then do not exist.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    try:
+        with staged_output(request.out) as staging:
+            return _run(
+                request,
+                staging,
+                observer_factory=observer_factory,
+                comparator_resolver=comparator_resolver,
+                code_version_provider=code_version_provider,
+                settings_provider=settings_provider,
+                repository=repository,
+                native_fallback_revision=native_fallback_revision,
+            )
+    except _AuditFailed as failed:
+        return RunOutcome(failed.audit, None)
+
+
+class _AuditFailed(Exception):
+    """Unwinds the staging directory when the audit fails; never leaves this module."""
+
+    def __init__(self, audit: AuditResult) -> None:
+        super().__init__("audit failed")
+        self.audit = audit
+
+
+@dataclass(frozen=True, slots=True)
+class _Inputs:
+    """What steps 2 to 7 read, each once."""
+
+    bundle: LoadedBundle
+    settings: AppConfig
+    code: CodeVersion
+    model: LoadedModelCard
+    model_assessment: ProvenanceAssessment
+    comparator: LoadedModelCard
+    plan: SelectionPlan | None
+    plan_bytes: bytes | None
+    own_recordings: OwnRecordings | None
+    own_recordings_bytes: bytes | None
+    native_archive: bytes | None
+
+
+def _strict(data: bytes, schema: SchemaId) -> object:
+    document = canonical_json.loads_strict(data)
+    schemas.validate(schema, document)
+    return document
+
+
+def _comparator(
+    request: RunRequest, resolver: ComparatorResolver, settings: AppConfig, bundle: LoadedBundle
+) -> LoadedModelCard:
+    """Step 4's comparator; one whose label set the bundle does not hold as the card
+    names it is ``comparator_invalid`` (the resolver derives against ``ser-8-v1`` only)."""
+    card = resolver(settings) if request.comparator is None else load_model_card(request.comparator)
+    artifact = card.card["artifact"]
+    if artifact["profile"] != "fast" or artifact["allow_legacy_baseline"] is not True:
+        raise ModelCardError("comparator_invalid")
+    try:
+        check_against_bundle(card, bundle)
+    except ModelCardError:
+        raise ModelCardError("comparator_invalid") from None
+    return card
+
+
+def _read_input(path: Path, error: BenchError) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        raise error from None
+
+
+def _inputs(
+    request: RunRequest,
+    bundle: LoadedBundle,
+    *,
+    comparator_resolver: ComparatorResolver,
+    code_version_provider: Callable[[], CodeVersion],
+    settings_provider: Callable[[], AppConfig],
+    repository: GitRepository | None,
+) -> _Inputs:
+    """Steps 3 to 6."""
+    settings = settings_provider()
+    code = code_version_provider()
+    model = load_model_card(request.model)
+    check_against_bundle(model, bundle)
+    comparator = _comparator(request, comparator_resolver, settings, bundle)
+
+    plan: SelectionPlan | None = None
+    plan_bytes: bytes | None = None
+    if request.selection_plan is not None:
+        source = source_repository() if repository is None else repository
+        plan_bytes = read_designated_plan(
+            source, request.selection_plan, code["commit"], code["clean_tree"]
+        )
+        try:
+            plan = cast(SelectionPlan, _strict(plan_bytes, "ser.bench.selection-plan/v1"))
+        except ValueError:
+            raise PlanError("plan_invalid") from None
+        check_plan(plan)
+
+    own: OwnRecordings | None = None
+    own_bytes: bytes | None = None
+    if request.own_recordings is not None:
+        own_bytes = _read_input(request.own_recordings, PlanError("own_recordings_invalid"))
+        try:
+            own = cast(OwnRecordings, _strict(own_bytes, "ser.bench.own-recordings/v1"))
+        except ValueError:
+            raise PlanError("own_recordings_invalid") from None
+
+    native: bytes | None = None
+    if request.native_archive is not None:
+        native = _read_input(request.native_archive, RunIntegrityError())
+        parse_predictions(native)
+
+    if settings.feature_flags != FeatureFlags():
+        raise EnvironmentMismatchError()
+    check_environment(bundle.manifest["preprocessing"])
+    return _Inputs(
+        bundle=bundle,
+        settings=settings,
+        code=code,
+        model=model,
+        model_assessment=assess_provenance(model, bundle),
+        comparator=comparator,
+        plan=plan,
+        plan_bytes=plan_bytes,
+        own_recordings=own,
+        own_recordings_bytes=own_bytes,
+        native_archive=native,
+    )
+
+
+def _check_plan(inputs: _Inputs, audit: AuditResult) -> None:
+    """Step 7: the identity this run will observe, as ``replay_run`` rebuilds it."""
+    if inputs.plan is None:
+        return
+    bundle = inputs.bundle
+    preprocessing = bundle.manifest["preprocessing"]
+    required = _required(bundle, audit.source_in_training)
+    mixed = frozenset(
+        language
+        for language, datasets in required.items()
+        if "ci_mixed_units" in language_interval_block(bundle, datasets)
+    )
+    model, comparator = inputs.model, inputs.comparator
+    check_plan_against_run(
+        inputs.plan,
+        RunIdentity(
+            protocol_document_sha256=bundle.manifest["protocol"]["document_sha256"],
+            bundle_id=bundle.manifest["bundle_id"],
+            manifest_sha256=bundle.manifest_sha256,
+            split_ledger_sha256=bundle.split_ledger_sha256,
+            model_artifact_sha256=model.card["artifact"]["sha256"],
+            model_card_sha256=model.card_sha256,
+            model_label_set_id=model.card["label_set"]["id"],
+            model_provenance=effective_level(model.card),
+            comparator_artifact_sha256=comparator.card["artifact"]["sha256"],
+            comparator_card_sha256=comparator.card_sha256,
+            call=preprocessing["call"],
+            timeout_seconds=preprocessing["timeout_seconds"],
+            code=inputs.code,
+            required_datasets=required,
+            reference_labels={
+                d: reference_labels(bundle, d) for ds in required.values() for d in ds
+            },
+            mixed_units=mixed,
+        ),
+    )
+
+
+def _scored(bundle: LoadedBundle) -> list[SplitLedgerEntry]:
+    """Every scored row, datasets in code-point order, each in ledger order."""
+    return [
+        entry
+        for dataset in sorted(d["id"] for d in bundle.manifest["datasets"])
+        for entry in scored_entries(bundle, dataset)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class _Verified:
+    native: DecodedAudio
+    """Steps 1 to 3 at the file's own rate, which is the row's ``native_sample_rate_hz``."""
+    samples_16k: NDArray[np.float64]
+
+
+def _verified(bundle: LoadedBundle, entry: SplitLedgerEntry) -> _Verified:
+    """One scored row read, decoded and checked against the manifest and the ledger."""
+    preprocessing = bundle.manifest["preprocessing"]
+    try:
+        row = row_for(bundle, entry["dataset"], entry["sample_id"])
+        data = audio_bytes(bundle, row)
+        decoded = decode_mono(io.BytesIO(data), row["segment"], preprocessing["decoder"])
+    except (BenchError, KeyError, ValueError):
+        raise AudioIdentityError() from None
+    if decoded.sample_rate_hz != row["native_sample_rate_hz"]:
+        raise AudioIdentityError()
+    samples_16k = resample_16k(decoded, preprocessing["resampler"])
+    if pcm16k_sha256(samples_16k) != entry["audio_sha256"]:
+        raise AudioIdentityError()
+    return _Verified(decoded, samples_16k)
+
+
+def call_samples(samples: NDArray[np.float64]) -> NDArray[np.float32]:
+    """The 2.1 output cast to float32 for the call (protocol 2.2), the same for every
+    configuration.
+
+    A finite sample beyond float32's range casts to an infinity of its sign, with no
+    warning: the call receives the cast as 2.2 says, its conversion answers
+    ``unreadable`` for non-finite samples, and the row is archived as that answer, a
+    failed row (2.2, second paragraph; section 7)."""
+    with np.errstate(over="ignore"):
+        cast: NDArray[np.float32] = samples.astype(np.float32)
+    return cast
+
+
+def _check_fallback(
+    data: bytes, inputs: _Inputs, entries: Sequence[SplitLedgerEntry], revision: str
+) -> None:
+    """The protocol 9 fallback archive binds this bundle, the comparator and the call,
+    comes from ``revision`` with a clean tree and holds exactly the scored rows."""
+    bundle = inputs.bundle
+    preprocessing = bundle.manifest["preprocessing"]
+    archive = parse_predictions(data)
+    header = archive.header
+    if not (
+        header["configuration"] == "fast@native"
+        and header["input_rate"] == "native"
+        and header["bundle_id"] == bundle.manifest["bundle_id"]
+        and header["manifest_sha256"] == bundle.manifest_sha256
+        and header["split_ledger_sha256"] == bundle.split_ledger_sha256
+        and schemas.json_equal(dict(header["model"]), dict(model_identity(inputs.comparator)))
+        and schemas.json_equal(dict(header["call"]), dict(preprocessing["call"]))
+        and schemas.json_equal(header["timeout_seconds"], preprocessing["timeout_seconds"])
+        and header["code"]["commit"] == revision
+        and header["code"]["clean_tree"] is True
+        and [(r["dataset"], r["sample_id"]) for r in archive.rows]
+        == [(e["dataset"], e["sample_id"]) for e in entries]
+    ):
+        raise RunIntegrityError()
+
+
+def _archive(
+    configuration: Configuration, card: LoadedModelCard, inputs: _Inputs, rows: list[PredictionRow]
+) -> bytes:
+    manifest = inputs.bundle.manifest
+    header: PredictionsHeader = {
+        "schema": SCHEMA_PREDICTIONS,
+        "configuration": configuration,
+        "bundle_id": manifest["bundle_id"],
+        "manifest_sha256": inputs.bundle.manifest_sha256,
+        "split_ledger_sha256": inputs.bundle.split_ledger_sha256,
+        "model": model_identity(card),
+        "input_rate": "native" if configuration == "fast@native" else "16k",
+        "call": manifest["preprocessing"]["call"],
+        "timeout_seconds": manifest["preprocessing"]["timeout_seconds"],
+        "code": inputs.code,
+        "rows": len(rows),
+    }
+    return serialise_predictions(PredictionsArchive(header, tuple(rows)))
+
+
+def _observe(
+    inputs: _Inputs,
+    entries: Sequence[SplitLedgerEntry],
+    rates_hz: Sequence[int],
+    observer_factory: ObserverFactory,
+    native_fallback_revision: str | None,
+) -> dict[Configuration, bytes]:
+    """Steps 11 and 12: the archive bytes of each configuration."""
+    call = inputs.bundle.manifest["preprocessing"]["call"]
+    cards: dict[Configuration, LoadedModelCard] = {
+        "model": inputs.model,
+        "fast@16k": inputs.comparator,
+        "fast@native": inputs.comparator,
+    }
+    with ExitStack() as stack:
+        observers = {
+            c: stack.enter_context(observer_factory(cards[c], call, inputs.settings))
+            for c in CONFIGURATIONS
+        }
+        native_rates = sorted(set(rates_hz) - {TARGET_SAMPLE_RATE_HZ})
+        labels = inputs.comparator.card["label_set"]["labels"]
+        refused = probe_native_rates(observers["fast@native"], native_rates, labels)
+        fallback: bytes | None = None
+        if refused:
+            if native_fallback_revision is None or inputs.native_archive is None:
+                raise BenchError("native_rate_unsupported")
+            _check_fallback(inputs.native_archive, inputs, entries, native_fallback_revision)
+            fallback = inputs.native_archive
+        elif inputs.native_archive is not None:
+            raise BenchUsageError("--native-archive without a refused native rate")
+        observed: list[Configuration] = list(
+            CONFIGURATIONS if fallback is None else CONFIGURATIONS[:2]
+        )
+        rows: dict[Configuration, list[PredictionRow]] = {c: [] for c in observed}
+        for entry, verified in _second_pass(inputs.bundle, entries):
+            dataset, sample_id = entry["dataset"], entry["sample_id"]
+            at_16k = call_samples(verified.samples_16k)
+            for configuration in observed:
+                if configuration == "fast@native":
+                    samples = call_samples(verified.native.samples)
+                    rate = verified.native.sample_rate_hz
+                else:
+                    samples, rate = at_16k, TARGET_SAMPLE_RATE_HZ
+                row = observers[configuration].observe(dataset, sample_id, samples, rate)
+                rows[configuration].append(row)
+    archives: dict[Configuration, bytes] = {
+        c: _archive(c, cards[c], inputs, rows[c]) for c in observed
+    }
+    if fallback is not None:
+        archives["fast@native"] = fallback
+    return archives
+
+
+def _second_pass(
+    bundle: LoadedBundle, entries: Sequence[SplitLedgerEntry]
+) -> Iterator[tuple[SplitLedgerEntry, _Verified]]:
+    for entry in entries:
+        yield entry, _verified(bundle, entry)
+
+
+def _run(
+    request: RunRequest,
+    staging: Path,
+    *,
+    observer_factory: ObserverFactory,
+    comparator_resolver: ComparatorResolver,
+    code_version_provider: Callable[[], CodeVersion],
+    settings_provider: Callable[[], AppConfig],
+    repository: GitRepository | None,
+    native_fallback_revision: str | None,
+) -> RunOutcome:
+    bundle = load_bundle(request.bundle)
+    inputs = _inputs(
+        request,
+        bundle,
+        comparator_resolver=comparator_resolver,
+        code_version_provider=code_version_provider,
+        settings_provider=settings_provider,
+        repository=repository,
+    )
+    audit = run_audit(bundle, inputs.model_assessment)
+    _check_plan(inputs, audit)
+    if not audit.passed:
+        raise _AuditFailed(audit)
+    verify_scored_audio(bundle)
+    entries = _scored(bundle)
+    rates = {_verified(bundle, entry).native.sample_rate_hz for entry in entries}
+    archives = _observe(inputs, entries, sorted(rates), observer_factory, native_fallback_revision)
+
+    files: dict[str, bytes] = {
+        f"{INPUTS_DIR}/model-card.json": inputs.model.card_bytes,
+        f"{INPUTS_DIR}/comparator-card.json": inputs.comparator.card_bytes,
+    }
+    for role, card in (("model", inputs.model), ("comparator", inputs.comparator)):
+        if card.inventory_bytes is not None:
+            files[f"{INPUTS_DIR}/{role}-inventory.jsonl"] = card.inventory_bytes
+    if inputs.plan_bytes is not None:
+        files[f"{INPUTS_DIR}/selection-plan.json"] = inputs.plan_bytes
+    if inputs.own_recordings_bytes is not None:
+        files[f"{INPUTS_DIR}/own-recordings.json"] = inputs.own_recordings_bytes
+    for configuration, name in PREDICTIONS_FILES.items():
+        files[name] = archives[configuration]
+    plan_ref = request.selection_plan
+    scoring = ScoringInputs(
+        bundle=bundle,
+        audit=audit,
+        model=inputs.model,
+        model_assessment=inputs.model_assessment,
+        comparator=inputs.comparator,
+        comparator_assessment=assess_provenance(inputs.comparator, bundle),
+        archives={c: parse_predictions(archives[c]) for c in CONFIGURATIONS},
+        archive_sha256={c: canonical_json.sha256_hex(archives[c]) for c in CONFIGURATIONS},
+        selection_plan=inputs.plan,
+        selection_plan_sha256=(
+            None if inputs.plan_bytes is None else canonical_json.sha256_hex(inputs.plan_bytes)
+        ),
+        selection_plan_ref=(
+            None if plan_ref is None else {"commit": plan_ref.commit, "path": plan_ref.path}
+        ),
+        own_recordings=inputs.own_recordings,
+        own_recordings_sha256=(
+            None
+            if inputs.own_recordings_bytes is None
+            else canonical_json.sha256_hex(inputs.own_recordings_bytes)
+        ),
+        code=inputs.code,
+    )
+    replay = build_replay_manifest(
+        scoring,
+        attempt=request.attempt,
+        platform=f"{sys.platform}-{platform.machine()}",
+        scoring_code_sha256=scoring_code_sha256(),
+    )
+    files[REPLAY_MANIFEST_FILE] = canonical_json.dumps_document(replay)
+    write_files(staging, files)
+    scored = _load_run(request.bundle, staging, repository, native_fallback_revision)
+    markdown = render_markdown(json.loads(scored.report_bytes))
+    write_files(
+        staging,
+        {REPORT_FILE: scored.report_bytes, REPORT_MARKDOWN_FILE: markdown.encode("utf-8")},
+    )
+    return RunOutcome(audit, canonical_json.sha256_hex(scored.report_bytes))
 
 
 __all__ = [
@@ -427,6 +895,7 @@ __all__ = [
     "ObserverFactory",
     "RunOutcome",
     "RunRequest",
+    "call_samples",
     "code_version",
     "default_comparator",
     "probe_native_rates",

@@ -1,7 +1,9 @@
 # ADR 0003: Benchmark harness
 
-- Status: proposed. Contracts, schemas, stubs and tests only; the implementation is brief E3-2b, in the three
-  changes of decision 9.
+- Status: implemented. All three changes of decision 9 have landed: every module of `ser/_internal/bench/`,
+  `ser bench` registered in `ser/__main__.py`, and every test of `tests/suites/unit/bench/` runs without an
+  expected-failure marker. Open: `NATIVE_FALLBACK_REVISION` is `None` (O13), training revisions on the model card
+  (owed to a later wave) and the protocol corrections listed at the end.
 - Contract source: `docs/benchmark-protocol.md`, protocol `ser-bench-protocol` version 1. Section numbers below
   ("protocol 6.2") are that document's. The harness pins its SHA-256 in
   `ser._internal.bench.contracts.PROTOCOL_DOCUMENT_SHA256` (rule for a changed protocol: O8).
@@ -284,7 +286,9 @@ carry `test_overlap`. That statement is true of one file only, so the derived pa
 otherwise); an explicit card states its own `named`. The installed file is `settings.models.model_file`, where
 `load` looks, and since the default file name is `ser_model.ser`, a safe model, the derived path needs
 `SER_MODEL_FILE_NAME=ser_model.pkl` or `--comparator`. The resolver sees no bundle, so it derives `label_set.id`
-against `ser-8-v1`, which every bundle holds. The derived card is written to `inputs/comparator-card.json` and
+against `ser-8-v1`, which every bundle holds. `run` checks either comparator card against the bundle
+(`check_against_bundle`) and refuses a failure as `comparator_invalid`: a derived card whose labels are not
+`ser-8-v1`'s but are another bundle label set's carries their alias, which that check refuses. The derived card is written to `inputs/comparator-card.json` and
 replayed like any other. On
 both paths the comparator card must have profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`), and
 the analyser verifies the artifact against it. Neither the installed file nor an explicit card is trusted for U11 by
@@ -334,12 +338,22 @@ Every line ends with LF. Exit status and streams:
   after a passing audit prints no block.
 - A usage error (unknown, missing or repeated flag, stray argument, unknown command, no command, or a `COMMIT:PATH`
   that is not a full commit id and a relative path, D10) is status 1 with
-  `USAGE` then `ser-bench: error: usage` on stderr. `--help` anywhere prints `USAGE` on stdout with status 0 and
-  reads nothing.
+  `USAGE` then `ser-bench: error: usage` on stderr. `--help` anywhere prints `cli.HELP` on stdout with status 0 and
+  reads nothing: `USAGE`, then how to name the comparator when the default model file is the safe
+  `ser_model.ser` (D3), and where the refusal codes are explained (`docs/benchmark-harness.md`).
 
-Nothing else is printed: no progress, no warnings, no timing. Every writing command first refuses an existing
+Nothing else is printed: no progress, no warnings, no timing. Loading the legacy comparator makes the analyser
+raise its legacy-pickle `FutureWarning` (once on `inspect_model`, once on `load`); `run_bench_command` filters
+that one notice out for the whole command, whether it succeeds or is refused, since the comparator is that
+pickle by design and its card records it (pinned under warnings as errors by
+`test_cli.py::test_the_legacy_model_notice_never_reaches_the_streams`). Other warnings keep Python's filters: one
+the harness does not expect is a defect to see. Every writing command first refuses an existing
 `--out` or `<out>.incomplete` (`output_exists`, nothing read or touched), then stages into `<out>.incomplete` and
-renames it to `<out>` on success; on any failure the staging directory is removed.
+renames it to `<out>` on success; on any failure the staging directory is removed. Once both names are free it creates the missing parents of
+`--out`, which a failure removes again. An `--out` without a name of its own (`.`, `..`, a root) and any
+filesystem refusal while creating, writing or renaming the output (a parent that is a file, permission, a
+read-only or full filesystem) is `output_unwritable` (`files.staged_output`, `files.write_files`), one error
+line like every other refusal; `output_exists` stays the code of an existing name.
 
 `run` follows the thirteen steps of `run.run_benchmark`'s docstring; in short: output check; bundle (L1 to L8);
 settings and code version read once; both cards; the plan from its designated commit (`plan_uncommitted`, D10),
@@ -399,7 +413,18 @@ A run directory:
   replay.json  report.json  report.md
 ```
 
-The CLI is **not** registered in `ser/__main__.py` by this change; E3-2b change (c) registers it.
+`ser/__main__.py` dispatches `ser bench` right after `load_dotenv`, before its pre-parser (which would take
+`--log-level` from any position) and outside its generic exception handler (which would add a log line), and
+exits with `run_bench_command`'s status; `run` reads the settings and the code version once each.
+`import ser.api` and `ser --help` load no `ser._internal.bench` module and `ser bench --help` loads only the
+parser (`tests/suites/integration/architecture/test_api_import_boundary.py`).
+
+Each scored row is read with `bundle.audio_bytes` and decoded from those bytes in both passes (steps 10 and
+12), so the samples observed are the samples whose rate and 16 kHz hash were just checked; a failure to read,
+decode or match a scored row in either pass is `audio_identity_mismatch`. The float32 cast of protocol 2.2 is
+`run.call_samples` for every configuration: a finite sample beyond float32's range becomes an infinity
+without a warning, the call answers `unreadable` (its conversion refuses non-finite samples), and that answer
+is archived, a failed row (2.2, second paragraph; protocol 7).
 
 **Reason**
 
@@ -688,8 +713,8 @@ Pure scoring is testable on the toy example without audio or a model. One seam k
 
 ### D9. Three implementation changes
 
-Each removes `@PENDING` from the tests of its modules and turns them green; each is mergeable on its own. After
-(c), `_pending.py` is deleted.
+Each removed `@PENDING` from the tests of its modules and turned them green. All three have landed and
+`_pending.py` is deleted.
 
 | change | implements | tests turned green |
 |---|---|---|
@@ -700,7 +725,7 @@ Each removes `@PENDING` from the tests of its modules and turns them green; each
 `test_audit.py` builds its `ProvenanceAssessment` directly, so (a) needs nothing of `provenance`.
 `test_aggregate.py` and every later file read bundles through (a). `test_select.py` and `test_cli.py`'s
 `compare`/`select` cases make their runs with `run_benchmark`, hence (c). `test_cli.py::test_the_usage_text_is_pinned`
-already passes: `USAGE` is a constant.
+passed before any change: `USAGE` is a constant.
 
 ### D10. The frozen plan, the designated commit and the run log (protocol 9, lines 506 to 509; 10.5, lines 562 to 565)
 
@@ -1004,11 +1029,15 @@ writes the test named, which decides it.
   `NATIVE_FALLBACK_REVISION`, the run binds deterministic evidence of the refused probe and replay requires it, so a
   fallback archive cannot be rebound onto a run whose rates all passed.
   `test_select.py::test_a_fallback_archive_rebound_onto_an_all_pass_run_is_refused`: an all-pass run's native
-  archive replaced by an otherwise valid, rehashed archive at the pin is refused.
+  archive replaced by an otherwise valid, rehashed archive at the pin is refused. Not written yet: while the
+  constant is `None`, `run` and `replay` accept no fallback archive at all (`native_rate_unsupported`,
+  `run_invalid`), so there is nothing to rebind, and the evidence the test checks does not exist until the change
+  that pins the revision defines it. That change writes the test.
 - **Second audio read** (D4, `run.run_benchmark` step 12; protocol 2.2, 11): the second read verifies the rate
   again on the bytes it observes, or reuses the verified bytes.
   `test_run.py::test_audio_swapped_between_passes_is_refused`: a WAV swapped when an observer opens gives
-  `audio_identity_mismatch` before the changed row is observed.
+  `audio_identity_mismatch` before the changed row is observed. Settled by reading the bytes again in step 12
+  and decoding those bytes (D4).
 
 **Implementer follow-ups** (fifth review). Not fixed by this record; the implementing change settles each, and
 writes the tests named, which decide it.

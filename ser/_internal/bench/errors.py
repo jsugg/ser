@@ -35,6 +35,7 @@ type BenchErrorCode = Literal[
     "native_probe_inconclusive",
     "native_rate_unsupported",
     "output_exists",
+    "output_unwritable",
     "own_recordings_invalid",
     "plan_invalid",
     "plan_mismatch",
