@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
+import types
 from dataclasses import dataclass
 
 import numpy as np
@@ -317,3 +319,35 @@ def test_xlsr_backend_resets_runtime_state_when_float32_fallback_fails(
     assert backend._torch_runtime is None  # pyright: ignore[reportPrivateUsage]
     assert backend._feature_extractor is None  # pyright: ignore[reportPrivateUsage]
     assert backend._model is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_xlsr_backend_does_not_retry_without_safetensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed safetensors load must fail closed instead of loading other weight files."""
+    calls: list[dict[str, object]] = []
+
+    class _AutoModel:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: object) -> object:
+            calls.append(kwargs)
+            raise TypeError("unexpected keyword argument 'use_safetensors'")
+
+    class _AutoFeatureExtractor:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: object) -> object:
+            return _FakeFeatureExtractor()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(AutoModel=_AutoModel, AutoFeatureExtractor=_AutoFeatureExtractor),
+    )
+    monkeypatch.setattr(hf_xlsr_module.importlib.util, "find_spec", lambda name: object())
+
+    backend = XLSRBackend(model_id="unit-test/xlsr")
+    with pytest.raises(RuntimeError, match="safetensors"):
+        backend.prepare_runtime()
+
+    assert len(calls) == 1
+    assert calls[0].get("use_safetensors") is True

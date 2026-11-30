@@ -336,16 +336,10 @@ class XLSRBackend:
                     **cache_kwargs,
                 ),
             )
-        except TypeError:
-            model = cast(
-                _EncoderModel,
-                auto_model.from_pretrained(self._model_id, **cache_kwargs),
-            )
         except Exception as err:
             raise RuntimeError(
-                "Failed to load XLSR model with safetensors-only policy. "
-                "Use a model revision that publishes safetensors weights, or "
-                "upgrade torch to >=2.6 for legacy checkpoint loading."
+                f"{self._model_id}@{self._requested_revision or 'main'}: the encoder "
+                "could not be loaded from model.safetensors; no other weight file is tried."
             ) from err
         model.eval()
         runtime = self._get_torch_runtime()
