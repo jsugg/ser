@@ -563,9 +563,19 @@ def _report_model(card: LoadedModelCard, assessment: ProvenanceAssessment) -> Re
     }
 
 
-def _configuration(
-    inputs: ScoringInputs, configuration: Configuration, native_rates: list[int]
-) -> ReportConfiguration:
+def _rates_fed(inputs: ScoringInputs, configuration: Configuration) -> list[int]:
+    """The rates the archive's rows were fed: 16 kHz, or each row's native rate."""
+    rows = inputs.archives[configuration].rows
+    if configuration != "fast@native":
+        return [TARGET_SAMPLE_RATE_HZ] if rows else []
+    rates = {
+        row_for(inputs.bundle, row["dataset"], row["sample_id"])["native_sample_rate_hz"]
+        for row in rows
+    }
+    return sorted(rate for rate in rates if rate is not None)
+
+
+def _configuration(inputs: ScoringInputs, configuration: Configuration) -> ReportConfiguration:
     header = inputs.archives[configuration].header
     native = configuration == "fast@native"
     return {
@@ -575,7 +585,7 @@ def _configuration(
         "call": header["call"],
         "timeout_seconds": header["timeout_seconds"],
         "code_revision": header["code"]["commit"],
-        "sample_rates_fed_hz": native_rates if native else [TARGET_SAMPLE_RATE_HZ],
+        "sample_rates_fed_hz": _rates_fed(inputs, configuration),
         "predictions_sha256": inputs.archive_sha256[configuration],
         "flags": ["confounded_code_revision"] if native and header["code"] != inputs.code else [],
     }
@@ -629,7 +639,6 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     model_labels = inputs.model.card["label_set"]["labels"]
     comparator_labels = inputs.comparator.card["label_set"]["labels"]
     flags = dataset_flags(bundle, inputs.audit.source_in_training)
-    native_rates: set[int] = set()
 
     datasets: list[ReportDataset] = []
     states: dict[str, _Dataset] = {}
@@ -641,10 +650,6 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
         label_set_id = cast(str, entry["label_set_id"])
         dataset_labels = manifest["label_sets"][label_set_id]
         truth = _truth(bundle, dataset_id)
-        for sample_id in truth:
-            rate = row_for(bundle, dataset_id, sample_id)["native_sample_rate_hz"]
-            if rate is not None:
-                native_rates.add(rate)
         state = _state(
             bundle, dataset_id, truth, scored_labels(dataset_labels, model_labels, truth.values())
         )
@@ -774,8 +779,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
         "model": _report_model(inputs.model, inputs.model_assessment),
         "comparator": _report_model(inputs.comparator, inputs.comparator_assessment),
         "configurations": [
-            _configuration(inputs, configuration, sorted(native_rates))
-            for configuration in CONFIGURATIONS
+            _configuration(inputs, configuration) for configuration in CONFIGURATIONS
         ],
         "audit": {"result": audit_result, "text": render_audit(inputs.audit)},
         "datasets": datasets,

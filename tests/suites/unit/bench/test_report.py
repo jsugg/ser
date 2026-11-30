@@ -761,9 +761,23 @@ def test_majority_on_a_train_dev_test_dataset_reads_only_its_train_rows() -> Non
         rows=tuple(r for r in bundle.rows if r["sample_id"] in kept),
         split_ledger=(*test, train),
     )
-    majority = _report(replace(inputs, bundle=bundle))["datasets"][0]["results"]["majority"]
+    archives = {
+        c: replace(a, rows=tuple(r for r in a.rows if r["sample_id"] in kept))
+        for c, a in inputs.archives.items()
+    }
+    narrowed = replace(inputs, bundle=bundle, archives=cast(Any, archives))
+    majority = _report(narrowed)["datasets"][0]["results"]["majority"]
     assert (majority["scored_labels"], majority["accuracy"], majority["flags"]) == (
         ["angry", "happy"],
         "0.333333",
         [],
     )
+
+
+def test_a_configuration_records_only_the_rates_its_rows_were_fed() -> None:
+    inputs = _inputs()
+    empty = {
+        c: replace(a, header={**a.header, "rows": 0}, rows=()) for c, a in inputs.archives.items()
+    }
+    report = _report(replace(inputs, archives=cast(Any, empty)))
+    assert [c["sample_rates_fed_hz"] for c in report["configurations"]] == [[], [], []]
