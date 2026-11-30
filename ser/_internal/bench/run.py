@@ -31,7 +31,12 @@ from ser._internal.bench.contracts import (
     CodeVersion,
     PredictionRow,
 )
-from ser._internal.bench.designation import GitRepository, PlanRef, _run_git
+from ser._internal.bench.designation import (
+    GitRepository,
+    PlanRef,
+    _run_git,
+    source_package_directory,
+)
 from ser._internal.bench.errors import NOT_IMPLEMENTED, BenchError, ModelCardError
 from ser._internal.bench.observe import Observer, inspect_fast_model, open_observer
 from ser._internal.bench.provenance import LoadedModelCard, derive_comparator_card
@@ -162,7 +167,7 @@ def code_version() -> CodeVersion:
     copy inside some other repository has no commit. Clean means ``git status`` lists
     nothing, untracked files included."""
     try:
-        commit, clean = _source_state(Path(ser.__file__).resolve().parent)
+        commit, clean = _source_state(source_package_directory())
     except FileNotFoundError:
         commit, clean = None, False
     return {

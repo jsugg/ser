@@ -25,7 +25,8 @@ import ser._internal.analysis.legacy as legacy_module
 import ser.api
 from ser._internal.bench import run
 from ser._internal.bench.contracts import PredictionRow
-from ser._internal.bench.errors import BenchError, ModelCardError
+from ser._internal.bench.designation import PlanRef, read_designated_plan, source_repository
+from ser._internal.bench.errors import BenchError, ModelCardError, PlanError
 from ser._internal.bench.provenance import load_model_card
 from ser._internal.bench.run import code_version, default_comparator, probe_native_rates
 from ser._internal.bench.schemas import validate
@@ -187,6 +188,38 @@ def test_a_tracked_module_changed_in_type_index_or_mode_reads_unclean(
         module.chmod(0o755)
         assert _git(tmp_path, "status", "--porcelain") == ""
     assert code_version()["clean_tree"] is False
+
+
+def test_an_initialiser_linked_into_another_checkout_names_the_imported_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    (other / "ser").mkdir()
+    (other / "ser" / "__init__.py").write_text("")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "other")
+    source = _git(other, "rev-parse", "HEAD")
+    (other / "plan.json").write_text("{}\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "plan")
+    designation = _git(other, "rev-parse", "HEAD")
+    _git(other, "checkout", "-q", "--detach", source)
+    imported = tmp_path / "imported"
+    imported.mkdir()
+    package = _committed(monkeypatch, imported)
+    (package / "__init__.py").unlink()
+    (package / "__init__.py").symlink_to(other / "ser" / "__init__.py")
+    code = code_version()
+    assert code["commit"] == _git(imported, "rev-parse", "HEAD")
+    assert code["clean_tree"] is False
+    repository = source_repository()
+    assert repository.root.resolve() == imported.resolve()
+    with pytest.raises(PlanError):
+        read_designated_plan(
+            repository, PlanRef(designation, "plan.json"), code["commit"], code["clean_tree"]
+        )
 
 
 def test_outside_a_git_checkout_there_is_no_commit(
