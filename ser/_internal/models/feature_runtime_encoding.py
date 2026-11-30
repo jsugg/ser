@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -34,6 +34,9 @@ class ReadAudioFile(Protocol):
         start_seconds: float | None = None,
         duration_seconds: float | None = None,
     ) -> tuple[NDArray[np.float32], int]: ...
+
+
+MEDIUM_AUDIO_FORM: Final[str] = "canonical-16k-mono"
 
 
 def read_canonical_audio(
@@ -158,6 +161,7 @@ def encode_sequence_with_cache(
     log_prefix: str,
     logger: logging.Logger,
     read_audio: ReadAudioFile = read_audio_file,
+    audio_form: str | None = None,
 ) -> EncodedSequence:
     """Encodes one audio sequence and caches embeddings with runtime selectors."""
     from ser._internal.models.training_orchestration import (  # noqa: TID251
@@ -185,6 +189,7 @@ def encode_sequence_with_cache(
         frame_stride_seconds=frame_stride_seconds,
         start_seconds=start_seconds,
         duration_seconds=duration_seconds,
+        audio_form=audio_form,
         compute=_compute_sequence,
     )
     record_cache_activity(

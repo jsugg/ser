@@ -32,6 +32,7 @@ from ..repr import FeatureBackend  # noqa: TID251
 from ..utils.audio_utils import read_audio_file  # noqa: TID251
 from ..utils.logger import get_logger  # noqa: TID251
 from .feature_runtime_encoding import (  # noqa: TID251
+    MEDIUM_AUDIO_FORM,
     encode_sequence_with_cache,
     read_canonical_audio,
 )
@@ -416,6 +417,7 @@ def _run_selected_backend_smoke_unbounded(
             log_prefix="Readiness smoke",
             logger=logger,
             read_audio=_read_probe,
+            audio_form=MEDIUM_AUDIO_FORM if profile == "medium" else None,
         )
         windows = temporal_pooling_windows(
             encoded,
@@ -439,6 +441,7 @@ def _run_selected_backend_smoke_unbounded(
             log_prefix="Readiness smoke round-trip",
             logger=logger,
             read_audio=_read_probe,
+            audio_form=MEDIUM_AUDIO_FORM if profile == "medium" else None,
         )
         cache_round_trip = cache_round_trip and np.array_equal(
             encoded.embeddings, second.embeddings

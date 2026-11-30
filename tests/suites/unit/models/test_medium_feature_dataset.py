@@ -257,3 +257,33 @@ def test_medium_segment_is_cut_before_canonical_conversion(tmp_path: Path) -> No
     np.testing.assert_array_equal(
         samples, audio_utils.to_canonical_audio(decoded[12_000:36_000], 48_000).samples
     )
+
+
+def test_encode_medium_sequence_keys_its_cache_by_the_canonical_audio_form(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "clip.wav"
+    _write_48khz_stereo(path)
+
+    _encode_file(path, tmp_path)
+    native = EmbeddingCache(tmp_path / "cache").get_or_compute(
+        audio_path=str(path),
+        backend_id=emotion_model.MEDIUM_BACKEND_ID,
+        model_id="unit/xlsr@" + "a" * 40,
+        frame_size_seconds=1.25,
+        frame_stride_seconds=0.5,
+        compute=lambda: _RecordingBackend().encode_sequence(np.zeros(4, np.float32), 16_000),
+    )
+    canonical = EmbeddingCache(tmp_path / "cache").get_or_compute(
+        audio_path=str(path),
+        backend_id=emotion_model.MEDIUM_BACKEND_ID,
+        model_id="unit/xlsr@" + "a" * 40,
+        frame_size_seconds=1.25,
+        frame_stride_seconds=0.5,
+        audio_form=mfd.MEDIUM_AUDIO_FORM,
+        compute=lambda: _RecordingBackend().encode_sequence(np.zeros(4, np.float32), 16_000),
+    )
+
+    assert mfd.MEDIUM_AUDIO_FORM == "canonical-16k-mono"
+    assert native.cache_hit is False
+    assert canonical.cache_hit is True

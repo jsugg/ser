@@ -10,6 +10,7 @@ import numpy as np
 
 from ser._internal.data import EmbeddingCache, Utterance
 from ser._internal.models.feature_runtime_encoding import (
+    MEDIUM_AUDIO_FORM,
     encode_sequence_with_cache,
     read_canonical_audio,
     resolve_effective_model_id,
@@ -74,6 +75,7 @@ def encode_medium_sequence(
         log_prefix="Medium",
         logger=logger,
         read_audio=read_canonical_audio,
+        audio_form=MEDIUM_AUDIO_FORM,
     )
 
 

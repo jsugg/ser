@@ -47,7 +47,7 @@ from .artifact_envelope import DEFAULT_FRAME_SIZE_SECONDS, DEFAULT_FRAME_STRIDE_
 logger: logging.Logger = logging.getLogger(__name__)
 READINESS_SCHEMA_VERSION = 1
 PREPARED_PLAN_SCHEMA_VERSION = 2
-PREPARATION_CODE_VERSION = "ser-training-preparation-v2"
+PREPARATION_CODE_VERSION = "ser-training-preparation-v3"
 PREPARED_CACHE_VERSION = "embedding-cache-v1"
 PROFILE_CACHE_NAMESPACES: Mapping[ProfileName, str] = {
     "fast": "fast_features",
