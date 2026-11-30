@@ -901,9 +901,11 @@ into the worker. `fast` and `medium` are registered; `accurate` and `accurate-re
 - **Core import isolation.** Importing `ser.api` does not import `torch` or `transformers`; both are
   loaded lazily inside the `medium` backend loader.
 
-ADR 0004's file reader currently opens only `fast` safe artifacts. The medium head loader accepts
-a data-only payload after artifact verification; the medium contract tests supply that payload
-through a test format. The public safe-file reader still needs a medium format entry.
+Use `UtteranceAnalyzer.load(profile="medium", model_path=...)`. A trusted legacy medium pickle
+requires baseline opt-in (D4). The analyser passes the verified payload to the backend, which
+deserialises the head from those bytes. Medium records use the same v2 record builder and
+manifest reading policy as fast (D9 and D11). The safe-file reader serves fast today. The
+medium contract tests supply a verified data-only head payload through a test format.
 
 **Tests (`test_analyzer_load.py`, `test_medium_backend.py`, `test_medium_analyzer_offline.py`)**
 

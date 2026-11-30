@@ -16,12 +16,13 @@ from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 from tests.suites.unit.analysis._synthetic_artifacts import SyntheticSafeFormat, write_artifact
 
 import ser._internal.analysis.artifact as artifact_module
+from ser._internal.config.schema import default_profile_model_id
 from ser._internal.heads.torch_head import build_torch_mlp_head
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 
 pytestmark = pytest.mark.integration
 
-_XLSR_MODEL_ID = "facebook/wav2vec2-xls-r-300m"
+_XLSR_MODEL_ID = default_profile_model_id("medium")
 _LABELS: tuple[str, ...] = ("angry", "happy", "neutral", "sad")
 
 
@@ -91,7 +92,7 @@ def test_real_xlsr_medium_backend_runs_offline_without_opening_sockets(
 ) -> None:
     """Loads the real cached XLS-R 300M encoder with sockets blocked and analyses 48 kHz audio."""
     if not _cached_xlsr_available():
-        pytest.skip(f"{_XLSR_MODEL_ID} is not in the local Hugging Face cache")
+        pytest.skip("The XLS-R encoder is missing from the local cache")
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
 

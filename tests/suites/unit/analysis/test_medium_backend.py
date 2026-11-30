@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import pickle
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -14,6 +17,7 @@ import soundfile as sf
 from numpy.typing import NDArray
 from tests.suites.unit.analysis._contract import (
     INLINE,
+    UNHURRIED,
     IoGuard,
     assert_valid_record,
     without_timing,
@@ -31,6 +35,7 @@ from ser.api import (
     AnalysisModelLoadError,
     UtteranceAnalyzer,
 )
+from ser.runtime.contracts import LanguageHint
 
 MEDIUM_LABELS: tuple[str, ...] = ("angry", "happy", "neutral", "sad")
 TINY_HIDDEN_SIZE = 8
@@ -145,8 +150,10 @@ def _write_medium_safe_artifact(
     input_dim: int = TINY_HIDDEN_SIZE * 2,
     hidden_dims: tuple[int, ...] = (12,),
     labels: tuple[str, ...] = MEDIUM_LABELS,
-    encoder_model_id: str = "facebook/wav2vec2-xls-r-300m",
+    encoder_model_id: str = "example/xlsr",
     max_chunk_seconds: float = 30.0,
+    confidence_floor: float | None = None,
+    proven_languages: tuple[LanguageHint, ...] | None = None,
 ) -> Path:
     from ser._internal.analysis.medium_head import serialize_torch_mlp_head
 
@@ -171,6 +178,9 @@ def _write_medium_safe_artifact(
         backend_id="hf_xlsr",
         model_id="medium-test-head-v1",
         label_set_id="medium-test-labels/v1",
+        confidence_floor=confidence_floor,
+        proven_language_set_id="test-languages/v1" if proven_languages is not None else None,
+        proven_languages=proven_languages,
     )
 
 
@@ -208,6 +218,33 @@ def test_importing_ser_api_does_not_load_torch_or_transformers(repo_root: Path) 
         cwd=repo_root,
         capture_output=True,
         text=True,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_medium_imports_numerical_dependencies_through_the_guard(repo_root: Path) -> None:
+    script = """
+from types import ModuleType
+
+from ser._internal.utils import numerical
+
+import_numerical = numerical.import_numerical
+imports = []
+
+def watch(name):
+    imports.append(name)
+    if name == "torch":
+        return ModuleType(name)
+    return import_numerical(name)
+
+numerical.import_numerical = watch
+from ser._internal.analysis.medium import _configure_worker_runtime
+
+_configure_worker_runtime(1)
+assert imports.count("numpy") >= 2 and "torch" in imports, imports
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script], cwd=repo_root, capture_output=True, text=True
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
 
@@ -464,7 +501,7 @@ def test_medium_worker_mode_with_stand_in_loader(
         lambda: {"medium": _load_stand_in_medium_worker},
     )
     model_path = _write_medium_safe_artifact(tmp_path / "medium.ser")
-    config = AnalysisConfig(isolation="worker", max_threads=2, worker_start_timeout_s=30.0)
+    config = replace(UNHURRIED, max_threads=2)
 
     with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config) as analyzer:
         first = analyzer.analyze(tone(1.5, sample_rate_hz=48_000), sample_rate_hz=48_000)
@@ -473,3 +510,82 @@ def test_medium_worker_mode_with_stand_in_loader(
     assert first["status"] == "ok"
     assert_valid_record(first, analyzer.model_manifest)
     assert without_timing(first) == without_timing(second)
+
+
+def test_medium_records_use_the_model_manifest_reading_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    monkeypatch.setattr(backend_module, "_load_medium", _load_stand_in_medium_worker)
+    model_path = _write_medium_safe_artifact(
+        tmp_path / "medium.ser", confidence_floor=1.0, proven_languages=("en",)
+    )
+
+    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE) as analyzer:
+        samples = tone(1.0)
+        unknown_language = analyzer.analyze(samples, sample_rate_hz=CANONICAL_RATE_HZ)
+        low_confidence = analyzer.analyze(samples, sample_rate_hz=CANONICAL_RATE_HZ, language="en")
+
+    assert unknown_language["status"] == "language_unproven"
+    assert low_confidence["status"] == "low_confidence"
+    for record, language in ((unknown_language, None), (low_confidence, "en")):
+        assert record["schema_version"] == "ser.utterance/v2"
+        assert record["confidence_floor"] == 1.0
+        assert record["proven_language_set_id"] == "test-languages/v1"
+        assert record["labels"] is None
+        unaccepted = record.get("unaccepted_model_output")
+        assert unaccepted is not None
+        assert unaccepted["language"] == language
+        assert_valid_record(record, analyzer.model_manifest)
+
+
+def test_medium_scores_the_verified_bytes_of_a_named_legacy_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sklearn.neural_network import MLPClassifier
+
+    from ser._internal.models.artifact_envelope import build_model_artifact
+
+    model = MLPClassifier(max_iter=1, random_state=8)
+    width = TINY_HIDDEN_SIZE * 2
+    labels = np.asarray(MEDIUM_LABELS)
+    model.partial_fit(np.zeros((len(labels), width)), labels, classes=labels)
+    artifact = build_model_artifact(
+        model,
+        feature_vector_size=width,
+        training_samples=4,
+        labels=list(MEDIUM_LABELS),
+        backend_id="hf_xlsr",
+        profile="medium",
+        pooling_strategy="mean_std",
+        backend_model_id="example/xlsr",
+    )
+    data = pickle.dumps(artifact)
+    model_path = tmp_path / "named.pkl"
+    model_path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(backend_module, "_load_medium", _load_stand_in_medium_worker)
+    read_model_file = artifact_module.read_model_file
+
+    def read_and_replace(path: str | os.PathLike[str]) -> bytes:
+        assert path == model_path
+        verified_bytes = read_model_file(path)
+        model_path.write_bytes(b"replaced")
+        return verified_bytes
+
+    monkeypatch.setattr(artifact_module, "read_model_file", read_and_replace)
+    with (
+        pytest.warns(FutureWarning, match="legacy pickle"),
+        UtteranceAnalyzer.load(
+            profile="medium",
+            model_path=model_path,
+            expected_sha256=digest,
+            allow_legacy_baseline=True,
+            config=INLINE,
+        ) as analyzer,
+    ):
+        record = analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert record["model_sha256"] == digest
+    assert_valid_record(record, analyzer.model_manifest)

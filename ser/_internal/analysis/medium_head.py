@@ -8,20 +8,24 @@ here without editing those files.
 from __future__ import annotations
 
 import base64
-import importlib
 import json
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
-
-import numpy as np
-from numpy.typing import NDArray
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from ser._internal.analysis.backend import BackendLoadRequest
 from ser._internal.analysis.legacy import capture_legacy_warnings, load_legacy
+from ser._internal.config.schema import default_profile_model_id
 from ser._internal.heads.torch_head import build_torch_mlp_head, forward_torch_head
+from ser._internal.utils.numerical import import_numerical
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+else:
+    np = import_numerical("numpy")
 
 MEDIUM_BACKEND_ID = "hf_xlsr"
-DEFAULT_MEDIUM_ENCODER_MODEL_ID = "facebook/wav2vec2-xls-r-300m"
+DEFAULT_MEDIUM_ENCODER_MODEL_ID = default_profile_model_id("medium")
 DEFAULT_MEDIUM_WINDOW_SIZE_S = 1.0
 DEFAULT_MEDIUM_WINDOW_STRIDE_S = 1.0
 DEFAULT_MEDIUM_MAX_CHUNK_S = 30.0
@@ -93,7 +97,7 @@ def serialize_torch_mlp_head(
     max_chunk_seconds: float = DEFAULT_MEDIUM_MAX_CHUNK_S,
 ) -> bytes:
     """Serializes a torch MLP head to a pickle-free JSON payload."""
-    torch_module = importlib.import_module("torch")
+    torch_module = import_numerical("torch")
     state_dict_fn = getattr(head, "state_dict", None)
     if not callable(state_dict_fn):
         raise ValueError("Head must expose state_dict().")
@@ -161,13 +165,13 @@ def _load_torch_mlp_payload(payload: bytes) -> LoadedMediumHead:
 
     labels = tuple(raw_labels)
     hidden_dims = tuple(raw_hidden_dims)
+    torch_module = import_numerical("torch")
     head = build_torch_mlp_head(
         input_dim=input_dim,
         hidden_dims=hidden_dims,
         output_dim=len(labels),
         dropout=float(raw_dropout),
     )
-    torch_module = importlib.import_module("torch")
     restored_state: dict[str, object] = {}
     for key, entry in raw_state.items():
         if not isinstance(key, str) or not isinstance(entry, dict):

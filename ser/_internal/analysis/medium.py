@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import importlib
 import importlib.util
 import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast
-
-import numpy as np
-from numpy.typing import NDArray
+from typing import TYPE_CHECKING, Protocol, cast
 
 from ser._internal.analysis.backend import (
     BackendFrame,
@@ -29,12 +25,19 @@ from ser._internal.analysis.medium_head import (
 from ser._internal.pool import mean_std_pool, temporal_pooling_windows
 from ser._internal.repr.hf_xlsr import XLSRBackend, _EncoderModel, _FeatureExtractor
 from ser._internal.utils.audio_utils import CanonicalAudio
+from ser._internal.utils.numerical import import_numerical
 from ser.runtime.contracts import LanguageHint
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+else:
+    np = import_numerical("numpy")
 
 
 @dataclass(frozen=True)
 class CachedXLSRPaths:
-    """Resolved local Hugging Face cache directories for one XLS-R model."""
+    """Local configuration and weight directories for one XLS-R model."""
 
     config_dir: Path
     weights_dir: Path
@@ -59,7 +62,7 @@ class _EncoderBuilder(Protocol):
 
 
 def _default_hf_hub_cache_dir() -> Path:
-    """Resolves the active Hugging Face Hub cache directory without network calls."""
+    """Resolves the active local checkpoint cache directory."""
     hub_cache = os.environ.get("HF_HUB_CACHE")
     if hub_cache:
         return Path(hub_cache)
@@ -99,8 +102,8 @@ def resolve_cached_xlsr_paths(
 ) -> CachedXLSRPaths | None:
     """Locates cached config and weight snapshots for ``model_id`` without network access.
 
-    Handles direct local directories and standard Hugging Face Hub cache layouts.
-    Weights and configuration must come from the same snapshot.
+    Accepts direct local directories and cached snapshots. Weights and
+    configuration must come from the same snapshot.
     """
     local_path = Path(model_id)
     if local_path.is_dir():
@@ -167,7 +170,7 @@ def build_offline_xlsr_encoder(
     if cached is None:
         raise AnalysisModelLoadError("Cached XLS-R encoder weights were not found locally.")
 
-    transformers_module = importlib.import_module("transformers")
+    transformers_module = import_numerical("transformers")
     auto_config = getattr(transformers_module, "AutoConfig", None)
     auto_feature_extractor = getattr(transformers_module, "AutoFeatureExtractor", None)
     auto_model = getattr(transformers_module, "AutoModel", None)
@@ -305,7 +308,7 @@ def _configure_worker_runtime(max_threads: int) -> None:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     try:
-        torch_module = importlib.import_module("torch")
+        torch_module = import_numerical("torch")
     except ModuleNotFoundError:
         return
     set_threads = getattr(torch_module, "set_num_threads", None)
