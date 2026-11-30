@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench import _toy as toy
@@ -718,3 +719,18 @@ def _scored_row(probabilities: dict[str, str]) -> PredictionRow:
         error=None,
         probabilities=probabilities,
     )
+
+
+@pytest.mark.parametrize(
+    ("counted", "expected"),
+    [(False, []), (True, ["provenance_declared"])],
+    ids=["declared-not-counted", "declared-counted"],
+)
+def test_declared_provenance_counts_as_a_model_flag_only_when_switched_on(
+    monkeypatch: pytest.MonkeyPatch, counted: bool, expected: list[str]
+) -> None:
+    monkeypatch.setattr(report_module, "DECLARED_PROVENANCE_IS_A_MODEL_FLAG", counted)
+    report = _report(_inputs("en"))
+    assert report["datasets"][0]["results"]["model"]["flags"] == ["provenance_declared"]
+    en = report["acceptance"]["languages"][0]
+    assert en["model_flags_on_required"] == expected

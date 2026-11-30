@@ -97,6 +97,9 @@ _DESCRIPTIVE_MODEL_FLAGS: Final[frozenset[ResultFlag]] = frozenset(
     }
 )
 """The model flags of protocol sections 1 and 4.3: a result carrying one is descriptive."""
+DECLARED_PROVENANCE_IS_A_MODEL_FLAG: Final = False
+"""Whether ``provenance_declared`` counts in ``model_flags_on_required`` and so makes a
+candidate ineligible; off until the lead decides otherwise."""
 _METRICS: Final = ("uar", "macro_f1", "ece")
 _BINS: Final = range(1, 11)
 
@@ -602,7 +605,8 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     ``ci_undefined`` on a result whose point value exists and whose interval does not. A
     language's ``ci_mixed_units`` or ``ci_unavailable_shared_groups`` is on the language
     and on each of its results. ``model_flags_on_required`` holds the model's
-    descriptive-only flags (protocol 1, 4.3) on ``D_ℓ``. ``own_recordings_turns`` is the
+    descriptive-only flags (protocol 1, 4.3) on ``D_ℓ``, and ``provenance_declared`` too
+    when ``DECLARED_PROVENANCE_IS_A_MODEL_FLAG``. ``own_recordings_turns`` is the
     turn count of a ``recorded`` entry only. With ``N = 0`` a result's ``n_failed`` is 0.
 
     Arrays are ordered as decision 5 fixes: flags by code point, ``configurations`` as
@@ -733,6 +737,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
                 for d in required
                 for flag in by_id[d]["results"]["model"]["flags"]
                 if flag in _DESCRIPTIVE_MODEL_FLAGS
+                or (DECLARED_PROVENANCE_IS_A_MODEL_FLAG and flag == "provenance_declared")
             ),
         )
         accepted = acceptance_language(values, plan_present=plan_present)
