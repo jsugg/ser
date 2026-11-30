@@ -1,4 +1,4 @@
-.PHONY: help setup setup-runtime fmt lint type type-completeness test test-cov check ci train predict optin-all-restricted quality-gate-full prepush prepush-check prepush-hook import-lint lock-check workflow-lint ci-contracts clean
+.PHONY: help setup setup-runtime fmt lint type type-completeness test test-contract test-release-gate test-cov check ci train predict optin-all-restricted quality-gate-full prepush prepush-check prepush-hook import-lint lock-check workflow-lint ci-contracts clean
 
 .DEFAULT_GOAL := help
 
@@ -13,6 +13,8 @@ help:
 	@echo "  type     - run type checks"
 	@echo "  type-completeness - enforce pyright verifytypes public API completeness"
 	@echo "  test     - run tests"
+	@echo "  test-contract - run the utterance analysis contract suite with its timing"
+	@echo "  test-release-gate - run the whole contract suite and every release check; anything short of all passing fails it (set RELEASE_RECORD=path/to/record.json)"
 	@echo "  test-cov - run tests with branch coverage gating"
 	@echo "  check    - lint + type + test"
 	@echo "  prepush  - run local pre-push quality gates (autofix + verify)"
@@ -35,26 +37,70 @@ setup-runtime:
 	SER_SETUP_INCLUDE_DEV=false ./scripts/setup_compatible_env.sh
 
 fmt:
-	uv run --frozen --extra dev pyupgrade --py312-plus --exit-zero-even-if-changed $$(rg --files ser tests -g '*.py')
-	uv run --frozen --extra dev ruff check --fix --ignore TID251 ser tests
-	uv run --frozen --extra dev isort ser tests
-	uv run --frozen --extra dev black ser tests
+	uv run --frozen --extra dev pyupgrade --py312-plus --exit-zero-even-if-changed $$(rg --files ser tests perf -g '*.py')
+	uv run --frozen --extra dev ruff check --fix --ignore TID251 ser tests perf
+	uv run --frozen --extra dev isort ser tests perf
+	uv run --frozen --extra dev black ser tests perf
 
 lint:
-	uv run --frozen --extra dev ruff check --ignore TID251 ser tests
+	uv run --frozen --extra dev ruff check --ignore TID251 ser tests perf
 	bash ./scripts/run_import_lint.sh
-	uv run --frozen --extra dev black --check ser tests
-	uv run --frozen --extra dev isort --check-only ser tests
+	uv run --frozen --extra dev black --check ser tests perf
+	uv run --frozen --extra dev isort --check-only ser tests perf
 
 type:
-	uv run --frozen --extra dev mypy ser tests
-	uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests
+	uv run --frozen --extra dev mypy ser tests perf
+	uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests perf
 
 type-completeness:
 	uv run --frozen --extra dev python scripts/check_type_completeness.py
 
 test:
 	uv run --frozen --extra dev pytest -q
+
+test-contract:
+	uv run --frozen --extra dev pytest -q -s -m contract --durations=5 tests/suites/contract
+
+# The release target owns its pytest run: inherited PYTEST_*, PYTHON* and COVERAGE_*
+# variables are dropped, the options are fixed here, and it passes only if a separate process reads
+# this run's result file and finds every release check and every test passed
+# (tests/suites/contract/_release_gate.py). Make's -n, -t, -q and -i cannot pass it.
+ifneq ($(filter test-release-gate,$(MAKECMDGOALS)),)
+ifneq ($(findstring n,$(firstword -$(MAKEFLAGS)))$(findstring t,$(firstword -$(MAKEFLAGS)))$(findstring q,$(firstword -$(MAKEFLAGS)))$(findstring i,$(firstword -$(MAKEFLAGS))),)
+$(error test-release-gate does not run under make -n, -t, -q or -i)
+endif
+endif
+override RELEASE_GATE_ROOT := $(abspath .)
+override RELEASE_GATE_ARTEFACTS := $(RELEASE_GATE_ROOT)/reports/release-gate
+# The record's path reaches the recipe through the environment, untouched by make's word
+# functions. One modifier per line: make 3.81 does not accept "override export" together.
+override SER_RELEASE_RECORD := $(RELEASE_RECORD)
+export SER_RELEASE_RECORD
+test-release-gate: override SHELL := /bin/sh
+test-release-gate: override .SHELLFLAGS := -c
+test-release-gate:
+	@root='$(RELEASE_GATE_ROOT)'; suite="$$root/tests/suites/contract"; \
+	artefacts='$(RELEASE_GATE_ARTEFACTS)'; invocation_dir=$$(pwd); \
+	clean=$$(env | sed -n \
+		-e 's/^\(PYTEST_[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(COVERAGE_[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(GIT_[A-Za-z0-9_]*\)=.*/-u \1/p'); \
+	dir=$$(mktemp -d) || exit 1; result="$$dir/result.json"; rm -f "$$result"; \
+	rm -rf "$$artefacts" && mkdir -p "$$artefacts" || exit 1; \
+	nonce=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); \
+	cd "$$root" || exit 1; \
+	env $$clean SER_RELEASE_GATE_RESULT="$$result" SER_RELEASE_GATE_NONCE="$$nonce" \
+		SER_RELEASE_RECORD="$$SER_RELEASE_RECORD" SER_RELEASE_RECORD_DIR="$$invocation_dir" \
+		SER_RELEASE_ARTEFACTS="$$artefacts" \
+		uv run --frozen --extra dev python -m pytest -c "$$root/pyproject.toml" \
+		--rootdir="$$root" -p no:cacheprovider -p tests.suites.contract._release_gate \
+		-q -s "$$suite"; \
+	status=$$?; \
+	env $$clean uv run --frozen --extra dev python "$$suite/_release_gate.py" \
+		"$$result" "$$nonce" "$$status" "$$suite"; \
+	verdict=$$?; rm -rf "$$dir"; echo "release gate: verdicts and logs in $$artefacts"; \
+	exit $$verdict
 
 # Measured workers may change to a read-only working directory.
 test-cov: export COVERAGE_FILE := $(CURDIR)/.coverage

@@ -96,7 +96,7 @@ def test_runtime_flags_and_schema_defaults() -> None:
         settings.models.model_cache_dir / "modelscope" / "hub"
     )
     assert settings.models.torch_cache_root == (settings.models.model_cache_dir / "torch")
-    assert settings.models.model_file_name == "ser_model.pkl"
+    assert settings.models.model_file_name == "ser_model.ser"
     assert settings.models.secure_model_file_name == "ser_model.skops"
     assert settings.models.training_report_file_name == "training_report.json"
     assert settings.dataset.manifest_paths == ()

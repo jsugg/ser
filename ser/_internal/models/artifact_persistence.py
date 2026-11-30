@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import pickle
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -68,16 +69,13 @@ def _is_optional_target_write_error(
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
     """Writes binary payload atomically to avoid partial artifacts."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
-    try:
-        with tmp_path.open("wb") as handle:
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / "artifact"
+        with staged.open("xb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        os.replace(staged, path)
 
 
 def atomic_write_text(path: Path, payload: str) -> None:

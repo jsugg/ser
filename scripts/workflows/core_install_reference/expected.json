@@ -1,0 +1,27 @@
+{
+  "source": "uv.lock, Python 3.12, numpy 1.26.4",
+  "clips": {
+    "clip_8k.npy": {
+      "sample_rate_hz": 8000,
+      "status": "ok",
+      "top_label": "happy",
+      "labels": {
+        "angry": 0.015806012070409818,
+        "calm": 0.15263049966573317,
+        "happy": 0.760999704619085,
+        "sad": 0.07056378364477214
+      }
+    },
+    "clip_16k.npy": {
+      "sample_rate_hz": 16000,
+      "status": "ok",
+      "top_label": "calm",
+      "labels": {
+        "angry": 0.034706437843170714,
+        "calm": 0.48966739928176933,
+        "happy": 0.39031835732284503,
+        "sad": 0.08530780555221497
+      }
+    }
+  }
+}

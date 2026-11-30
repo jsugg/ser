@@ -5,6 +5,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
+from sklearn.neural_network import MLPClassifier
+
+from ser._internal.models.artifact_safe import encode_model
+from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
 # Spawned analysis workers also load sitecustomize from the temporary PYTHONPATH.
 _CORE_SITECUSTOMIZE = """
 import sys
@@ -78,3 +85,34 @@ def test_core_analysis_and_doctor(repo_root: Path, tmp_path: Path) -> None:
         assert doctor.returncode == 2, output
         assert f"Transcription backend '{backend}' requires `ser[transcript]`" in output, output
         assert "No module named" not in output, output
+
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=0)
+    model.fit(np.random.default_rng(0).normal(size=(6, 193)), ["happy", "sad"] * 3)
+    models = tmp_path / "data" / "models"
+    models.mkdir(parents=True)
+    (models / "ser_model.ser").write_bytes(
+        encode_model(
+            model,
+            feature_version=1,
+            model_id="core",
+            training_audio=TrainingAudioForm(16_000, 1, True),
+            enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    t = np.arange(32_000) / 16_000
+    sf.write(tmp_path / "clip.wav", 0.2 * np.sin(2 * np.pi * 300 * t), 16_000)
+    for isolated in ("false", "true"):
+        predicted = subprocess.run(
+            [sys.executable, "-m", "ser", "--file", "clip.wav", "--no-transcript"],
+            cwd=tmp_path,
+            env={
+                **env,
+                "SER_ENABLE_PROFILE_PIPELINE": isolated,
+                "SER_FAST_PROCESS_ISOLATION": isolated,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert predicted.returncode == 0, predicted.stderr
+        assert predicted.stdout.startswith("Time EmotionSpeech"), predicted.stdout

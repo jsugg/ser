@@ -33,6 +33,10 @@ from ser.api import (
 
 PROBABILITY_SUM_TOLERANCE = 1e-6
 INLINE = AnalysisConfig(isolation="inline")
+# For worker tests about neither time nor priority: at nice 0, other work in the same cgroup
+# cannot starve the worker, and 30 s per call is a failure bound. Starts keep the default
+# bound, so a worker that never becomes ready fails as fast as before.
+UNHURRIED = AnalysisConfig(timeout_floor_s=30.0, worker_nice=0)
 _ANALYZERS = ExitStack()
 
 
@@ -116,11 +120,18 @@ def record_type_errors(
     if typing.is_typeddict(annotation):
         if not isinstance(value, dict):
             return [f"{path}: expected object"]
-        hints = typing.get_type_hints(annotation)
+        hints = typing.get_type_hints(annotation, include_extras=True)
         mapping = typing.cast(dict[str, object], value)
-        found = [] if set(mapping) == set(hints) else [f"{path}: keys differ"]
+        required = {
+            name
+            for name, hint in hints.items()
+            if typing.get_origin(hint) is not typing.NotRequired
+        }
+        found = [] if required <= mapping.keys() <= hints.keys() else [f"{path}: keys differ"]
         for name, hint in hints.items():
             if name in mapping:
+                if typing.get_origin(hint) is typing.NotRequired:
+                    (hint,) = typing.get_args(hint)
                 found += record_type_errors(mapping[name], hint, f"{path}.{name}")
         return found
     if origin is dict:

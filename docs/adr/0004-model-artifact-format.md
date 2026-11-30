@@ -7,10 +7,11 @@ Use a single binary file with a fixed `SER-MODEL` magic, a big-endian
 JSON weights payload, and a 32-byte SHA-256 trailer. The trailer covers
 every preceding byte, including the header and manifest. The manifest also
 binds the weights payload by SHA-256. These hashes detect corruption, not
-tampering by someone who can recompute them. Compare the entire file's
-SHA-256 against a digest received through a trusted channel for that case.
+tampering by someone who can recompute them. This includes edits to the
+declared feature version. Compare the entire file's SHA-256 against a digest
+received through a trusted channel to verify the selected bytes.
 
-The analyser reads this format by default. Training still writes legacy pickle until the training and CLI migration. Only regular files up to 8 MiB are accepted.
+The analyser reads this format by default. Only regular files up to 8 MiB are accepted.
 
 The manifest records the model and label-set ids, ordered class labels, the
 handcrafted feature set and version, dimension and training audio form,
@@ -40,9 +41,14 @@ scikit-learn versions. A change to these operations must re-run the parity
 tests.
 
 Version 1 rejects unknown versions, including newer ones, and malformed
-or inconsistent state. The manifest must include a `required` list. It is empty today.
-Readers reject unknown entries. M5-2 adds `"calibration"` to this list
-when it includes a calibration block, so older readers refuse that file.
+or inconsistent state. The manifest must include a `required` list. Readers reject
+unknown entries. A manifest with `confidence_floor` (a number in `[0, 1]`) or
+`proven_language_set` (an object with a nonempty, whitespace-free `id` and a
+nonempty `languages` list of unique `en`, `es`, or `pt` codes) must list that key
+in `required` exactly once. Required extensions must be present and valid; omit
+undeclared extensions rather than setting them to null. An older reader refuses
+these files rather than silently ignoring the model's policy. M5-2 adds
+`"calibration"` to this list when it includes a calibration block.
 
 The reader verifies `label_set_id` as `labels:` followed by the SHA-256
 of the sorted labels encoded as compact ASCII-escaped JSON.
@@ -57,10 +63,248 @@ trusted legacy envelope, and `ser models show NEW.ser` to inspect it.
 
 The provenance JSON contains `datasets` (an array of records with `name`,
 `licence`, `licence_class` and `source`) and `training_audio` (an object
-with `sample_rate_hz`, `channels` and `canonical_conversion`). Conversion
+with `sample_rate_hz`, `channels` and `canonical_conversion`). It may also include
+the two policy keys above; the converter adds their `required` entries. Conversion
 without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
-the ADR 0001 three-second frames and one-second stride.
+the ADR 0001 three-second frames and one-second stride. The manifest's
+`features.version` selects the computation described in ADR 0007. The reader
+accepts feature versions 1 and 2 and rejects unknown feature versions. The
+file format version is independent of the feature version.
+
+Training writes no reading policy; its values are chosen afterwards from the
+model's held-out results. `ser models set-policy --policy FILE MODEL.ser OUT.ser`
+declares them on a finished safe model. The policy file holds only the two keys
+above, at least one, with the same validation as conversion provenance. The
+command reads the input once, verifies it, and builds the output from those
+verified bytes. The weights payload is copied byte for byte, and `required` lists
+the declared keys as conversion does. Every other manifest field is kept byte for
+byte when the input manifest is in this writer's canonical encoding, which is
+what training and conversion produce. Any other valid manifest is written in the
+canonical encoding with every retained field equal as a parsed value, and the
+command says on stderr that it re-encoded the manifest. An input that fails
+verification, including one with an unknown `required` entry, is refused, and so
+is any input without the safe magic; nothing is unpickled. An input that already
+declares a policy is refused unless `--replace-policy` is given; the output then
+declares exactly the file's policy.
+
+The output's directory is opened once, and the look-up of an existing output, the
+comparison of its device and inode with the input's, the staging file and the
+publication all go through that directory descriptor. The identities are compared
+again just before publication, so an output that is the input is refused however
+its path was redirected. The copy is staged as `.OUT.set-policy-partial` beside
+`OUT`, then linked into place, or renamed over an existing output only with
+`--overwrite`; an output that appears in between is kept and the command refuses.
+The staging file is removed on an error, SIGINT or SIGTERM. A kill can leave it;
+it is safe to delete, and the next run for the same output deletes a file of
+exactly that name. Both whole-file digests are printed; a changed policy changes
+the digest, so a caller that pins one must take the new one. Every refusal,
+including a path that cannot be resolved or inspected, exits with code 2 and one
+line on stderr.
+
+## Dataset licence classes
+
+Each dataset record has one class: `open`, `non-commercial`, `research-only`,
+`academic-only` or `share-alike`. Fast training maps CREMA-D's catalogue policy
+`share_alike` to the manifest class `share-alike` and records its licence as
+`odbl-1.0`. Use the same pair in conversion provenance for CREMA-D.
+[ODbL 1.0 licence text](https://opendatacommons.org/licenses/odbl/1-0/).
+
+The manifest carries each dataset's class independently. A mix containing
+`share-alike` and any of the other four classes records both classes on
+their respective datasets. The format defines no overall class or precedence.
+A caller's allow-list checks every dataset record.
+
+Readers preserve historical records that declare CREMA-D as `open`. Older
+readers refuse a manifest that declares `share-alike` because the class is
+outside their known set. The class needs no `required` entry.
+
+## Fast training and command-line migration
+
+Fast training publishes `ser_model.ser` atomically in the configured model
+directory. The manifest takes its feature subset from the extractor settings
+and its split digest from the run's split ledger, including for prepared runs.
+It records canonical mono 16 kHz audio after the training feature contract has
+been checked. Dataset provenance comes from the utterances used for fitting,
+with known catalogue records as defaults. Missing or conflicting licence
+information stops publication. The encoder is `none`. Fast training emits
+the safe artifact and training report. Medium, accurate and accurate-research
+keep their existing pickle and optional skops writers.
+
+The old prediction command and release quality gate load safe artifacts with
+the analyser's verification and fast backend. They use the scores from the
+same canonical analysis pipeline. The old prediction command uses its existing
+output schema and display. The quality gate uses the pooled utterance label.
+Safe files are identified by their magic, and a
+verified manifest must declare canonical audio and enabled features. A
+configured or discovered safe model that fails verification is refused.
+Legacy skops support keeps its existing trust checks.
+
+## A named model
+
+This rule holds for every profile and for the release quality gate. A model is
+named when `SER_MODEL_FILE_NAME` is set, or when the configured file name
+differs from the defaults: the built-in `ser_model.ser` and the profile's own
+file name (for example `ser_model_medium_<model id>.pkl`). Setting the variable
+to a default name makes that file a named model, which is then used or refused
+like any other. An empty or blank value counts as unset, not as a name. A named
+model is used or the command refuses with exit code 2; it never gives way to
+another file, so a mistyped name cannot produce results from a different model.
+The refusal gives the file name and the reason, never a directory the user did
+not give or the file's content. The file is chosen once. With process
+isolation the caller never unpickles a model: it reads and hashes a named file
+and hands the worker its path and digest, and the worker loads exactly that
+file. A model file is read once: its digest is compared before anything is
+deserialized, and the object scored is made from those same bytes; the path is
+not opened again. If the file is gone or its bytes changed in between, the
+command refuses with its name. The reasons of the
+medium and accurate profiles are [listed with them](#medium-accurate-and-accurate-research);
+those of the fast profile are:
+
+> mine.ser: The model file does not exist.
+
+> mine.ser: The model file could not be read.
+
+> mine.ser: The configured model does not use the safe model format.
+
+> mine.ser: The safe model digest does not match.
+
+That one stands for any verification failure, each with its own reason.
+
+> mine.ser: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+> mine.pkl: Legacy fast pickle models load only with --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format.
+
+A named file that is not in the safe format and is not a `.ser` goes to the
+legacy path, which then loads only that file, as skops when it is a `.skops`
+file (with skops's trust checks) and as a pickle otherwise. A `.ser` file is
+never unpickled. Under the opt-in, a named pickle that cannot be loaded is refused
+the same way:
+
+> mine.pkl: The legacy pickle could not be unpickled.
+
+> mine.pkl: The legacy pickle does not hold a fast model artifact.
+
+With no name, the command uses `ser_model.ser` by its exact name. If it fails
+verification, the command refuses with its name and reason, as for a named
+model (for example `ser_model.ser: The safe model digest does not match.`). A
+verified safe model there that this command cannot score (training audio not
+canonical, or unknown) gives way, so it never hides a scorable safe model or a
+pickle that works with the opt-in. If it is absent or gives way, a single
+scorable other `ser_model*.ser` file in the models directory is used, and a
+warning naming it reaches stderr inline, with the profile pipeline and process
+isolation, and at `--log-level WARNING`:
+
+> Using the discovered safe fast model ser_model_new.ser; set SER_MODEL_FILE_NAME to choose another.
+
+When `ser_model.ser` gave way, the warning also says why:
+
+> Using the discovered safe fast model ser_model_new.ser; set SER_MODEL_FILE_NAME to choose another. ser_model.ser was not used: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+When it gives way to a legacy pickle under the opt-in, the warning names the
+pickle in the same way:
+
+> Using the discovered legacy model ser_model.pkl; set SER_MODEL_FILE_NAME to choose another. ser_model.ser was not used: This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+A file that changed between its choice and the worker's load is refused:
+
+> ser_model.ser: The model file changed after it was selected.
+
+The other candidates are never ranked by name or age, so a backup, a partial
+file or a file from another run is never chosen over another. With several
+scorable candidates, or any that fails verification, the command refuses with
+exit code 2 and lists them by file name:
+
+> Several safe fast models could be used: ser_model_a.ser, ser_model_b.ser. Set SER_MODEL_FILE_NAME to the file name of the one to use.
+
+> These safe fast models cannot be verified: ser_model_partial.ser (REASON). Set SER_MODEL_FILE_NAME to the file name of the one to use: ser_model_good.ser.
+
+With no scorable candidate the second message ends "Replace or remove them, or
+retrain with `ser --train`." When nothing else is usable, a skipped safe model
+gives:
+
+> This command scores only safe fast models trained on canonical 16 kHz audio. Retrain with `ser --train` to replace this one.
+
+and a models directory with no model file gives:
+
+> Model not found. Train it first with `ser --train`.
+
+On upgrade, an existing `ser_model.pkl` stays in place and is still found by
+discovery. A fast pickle is refused before it is opened, in default and
+isolated mode, with exit code 2:
+
+> Legacy fast pickle models load only with --allow-legacy-baseline or SER_ALLOW_LEGACY_BASELINE=true. Retrain with `ser --train` to move to the safe model format.
+
+The flag and the environment variable resolve into
+`ModelsConfig.allow_legacy_baseline`. The setting governs legacy fast models
+on `ser --file`, `infer` and the release quality gate; `UtteranceAnalyzer.load`
+takes its own `allow_legacy_baseline` argument. It is part of the public
+config snapshot so callers and isolated workers carry the same choice. The
+opt-in emits the analyser's path-free warning once per load.
+
+Each instruction leads to a working state. A historical fast pickle, trained
+on native-rate features, is scored with those features under the opt-in, as
+before. The refusal does not advise conversion: conversion cannot make such a
+model canonical, and the command would skip the result. Retraining is what
+moves it to the safe format. A fast pickle that records a feature contract was
+trained on canonical audio; under the opt-in the command asks for conversion
+with matching provenance:
+
+The advice names a destination that works when followed, checked when the
+message is printed. With the default setting and no `ser_model.ser`:
+
+> This fast pickle records a feature contract. Convert it with matching training provenance into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`.
+
+The converted file is then configured and scored. Conversion refuses an
+existing destination, and a custom file name keeps selecting the pickle, so
+otherwise the advice names the first free `converted.ser`, `converted-2.ser`,
+... and selects it:
+
+> This fast pickle records a feature contract. Convert it with matching training provenance into the models directory: `ser models convert --trust-pickle --provenance FILE OLD.pkl converted.ser`, then set SER_MODEL_FILE_NAME=converted.ser.
+
+When the models directory cannot be written, the advice points elsewhere; an
+absolute `SER_MODEL_FILE_NAME` selects a file outside the models directory:
+
+> This fast pickle records a feature contract. The models directory cannot be written: convert it with matching training provenance into a writable directory you choose, `ser models convert --trust-pickle --provenance FILE OLD.pkl DIR/converted.ser`, then set SER_MODEL_FILE_NAME to the full path of DIR/converted.ser.
+
+## Medium, accurate and accurate-research
+
+These profiles have no safe format yet. Until they have one, their training
+writes pickles and the commands that own them load those files with no opt-in.
+`medium` follows when its backend moves behind the analyser (A1-4) and its
+first head is trained (M5-3); `accurate` follows with its Whisper head (M5-4),
+and `accurate-research` after that.
+
+A named model follows [the rule above](#a-named-model). Besides a missing,
+unreadable or changed file, it is refused when it is a safe model, when it
+does not unpickle, when the pickle is not a current model envelope (an older
+bare estimator, or an unsupported artifact version), when it was trained for
+another profile or encoder, and when its feature vector size differs from
+what the encoder gives:
+
+> mine.ser: The medium profile has no safe model format yet; name a pickle trained for it.
+
+> mine.pkl: The pickle could not be unpickled.
+
+> mine.pkl: The pickle does not hold a model artifact for the medium profile.
+
+> mine.pkl: No compatible model artifact is available for backend_id='hf_xlsr', profile='medium', backend_model_id='facebook/wav2vec2-xls-r-300m'. Train/select a matching artifact and retry.
+
+> mine.pkl: Feature vector size mismatch for medium-profile model. Expected 20, got 16.
+
+A named `.skops` file is opened as skops, with its trust checks, never as a
+pickle. With no name, discovery is unchanged: the profile's default skops
+file and pickle, then other `ser_model*.skops` and `ser_model*.pkl` files,
+the first that loads and matches the profile and encoder. Telling which
+pickle matches needs its metadata, so with process isolation this discovery
+runs in the worker, once: the worker sends the chosen file's name and digest
+with its setup message, before it scores, and scores with the model it found.
+A file other than the profile's default is named on stderr at WARNING level,
+inline and with process isolation:
+
+> Using the discovered medium model ser_model_backup.pkl; set SER_MODEL_FILE_NAME to choose another.
+
+The release quality gate's `--medium-model-file-name` always names its model.
 
 ## Alternatives
 

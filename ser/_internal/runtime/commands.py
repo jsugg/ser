@@ -70,6 +70,8 @@ def classify_training_exception(err: Exception) -> WorkflowErrorDisposition:
 def classify_inference_exception(err: Exception) -> WorkflowErrorDisposition:
     """Classifies one inference exception into CLI logging/exit behavior."""
     from ser._internal.license_check import BackendLicensePolicyError
+    from ser._internal.models.artifact_loading import ModelFeatureMismatchError
+    from ser._internal.models.fast_model import FastArtifactLoadError
     from ser._internal.runtime.accurate_inference import (
         AccurateInferenceExecutionError,
         AccurateInferenceTimeoutError,
@@ -106,6 +108,8 @@ def classify_inference_exception(err: Exception) -> WorkflowErrorDisposition:
             AccurateModelLoadError,
             AccurateModelUnavailableError,
             AccurateInferenceTimeoutError,
+            FastArtifactLoadError,
+            ModelFeatureMismatchError,
             FastModelLoadError,
             FastModelUnavailableError,
             FastInferenceTimeoutError,

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from ser._internal.utils.audio_utils import CanonicalAudio
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.config import FeatureFlags
 from ser.profiles import ProfileName
 from ser.runtime.contracts import LanguageHint, ModelFormat, ModelManifest
@@ -66,6 +67,7 @@ class BackendLoadRequest:
     device: Literal["cpu"] = "cpu"
     feature_flags: FeatureFlags = field(default_factory=FeatureFlags)
     enabled_features: tuple[str, ...] | None = None
+    feature_version: int = LEGACY_FEATURE_VERSION
 
 
 # Loaders must be module-level callables: they pickle by reference into the worker.

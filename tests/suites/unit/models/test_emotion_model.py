@@ -2,6 +2,8 @@
 
 import json
 import pickle
+import warnings
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -16,8 +18,10 @@ import ser._internal.models.training_support as training_support
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
 from ser._internal.features import FeatureFrame
 from ser._internal.models import emotion_model as em
+from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
 from ser._internal.models.medium_noise_controls import MediumNoiseControlStats
+from ser.config import reload_settings
 from ser.runtime.schema import OUTPUT_SCHEMA_VERSION, SegmentPrediction
 
 
@@ -89,6 +93,7 @@ def _set_model_settings(
                 folder=model_path.parent,
                 model_file=model_path,
                 model_file_name=model_path.name,
+                allow_legacy_baseline=True,
                 huggingface_cache_root=model_cache_root / "huggingface",
                 modelscope_cache_root=model_cache_root / "modelscope" / "hub",
                 secure_model_file=resolved_secure_path,
@@ -713,7 +718,7 @@ def test_predict_emotions_detailed_uses_predict_proba(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None: em.LoadedModel(
+        lambda *, settings=None, require_legacy_opt_in=False, named_model_file=False, expected_sha256=None: em.LoadedModel(
             model=model,
             expected_feature_size=2,
         ),
@@ -758,7 +763,7 @@ def test_predict_emotions_detailed_falls_back_without_predict_proba(
     monkeypatch.setattr(
         em,
         "load_model",
-        lambda *, settings=None: em.LoadedModel(
+        lambda *, settings=None, require_legacy_opt_in=False, named_model_file=False, expected_sha256=None: em.LoadedModel(
             model=model,
             expected_feature_size=2,
         ),
@@ -776,4 +781,28 @@ def test_predict_emotions_detailed_falls_back_without_predict_proba(
             confidence=1.0,
             probabilities=None,
         )
+    ]
+
+
+def test_fast_pickle_opt_in_warns_once_per_load(tmp_path: Path) -> None:
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "ser_model_a.pkl").write_bytes(b"not a model")
+    classifier = _build_classifier()
+    labels = ["happy", "sad"] * 2
+    classifier.fit(np.arange(8, dtype=np.float64).reshape(4, 2), labels)
+    (folder / "ser_model_b.pkl").write_bytes(
+        pickle.dumps(build_model_artifact(classifier, 2, 4, labels))
+    )
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=folder, allow_legacy_baseline=True))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded = em.load_model(settings=settings, require_legacy_opt_in=True)
+
+    assert loaded.expected_feature_size == 2
+    notices = [item for item in caught if issubclass(item.category, FutureWarning)]
+    assert [str(item.message) for item in notices] == [
+        "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
     ]

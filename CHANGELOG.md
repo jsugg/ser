@@ -42,9 +42,81 @@ after its first published distribution.
   `SER_STRICT_QUARANTINE`.
 - `SER_DEV_SIZE` (default `0.10`) reserves a deterministic, speaker-isolated
   development partition before windowing.
+- Utterance analysis can now decline to give a reading. Two statuses,
+  `language_unproven` and `low_confidence`, are returned when the model
+  declares a proven-language set that does not include the caller's language
+  hint (or no hint is given), or declares a confidence floor that the result
+  does not reach. Language is checked before confidence. Such records carry
+  `unaccepted_model_output` (`scores`, `confidence`, `language`; typed as
+  `ser.api.UnacceptedModelOutput`) so a consumer can re-evaluate without
+  running inference again. It is not a verdict.
+- Every utterance record now carries the model's policy: `confidence_floor`
+  and `proven_language_set_id`, `null` when the model declares none.
+  `UtteranceAnalyzer.inspect_model` exposes the floor, the set identifier and
+  its languages.
+- Safe model files may declare `confidence_floor` and `proven_language_set` as
+  required manifest extensions. A reader that does not know an extension
+  refuses the file instead of ignoring the model's policy.
+- `ser models set-policy --policy FILE MODEL.ser OUT.ser` declares a reading
+  policy on a copy of a verified safe model, such as one written by training,
+  without retraining. The copy keeps the weights payload byte for byte and the
+  other manifest fields byte for byte for a manifest written by training or
+  conversion, or equal in value otherwise; both digests are printed. A model
+  that already declares a policy is replaced only with `--replace-policy`, and
+  an existing output only with `--overwrite`.
 
 ### Changed
 
+- The analysis worker now runs at nice 5 by default (`AnalysisConfig.worker_nice`), not 19.
+  At the lowest priority a worker sharing one core with a single busy process could not start
+  within the 60 s limit; at 5 it starts and answers, and the other process keeps most of the
+  core. Pass `worker_nice=19` to keep the old behaviour. The start limit stays 60 s.
+- Safe model provenance records CREMA-D (`odbl-1.0`) as `share-alike` in new
+  training artifacts. Conversion accepts the same class. Each dataset keeps
+  its own class. Historical CREMA-D records marked `open` still load and
+  display as written. Older readers refuse files containing `share-alike`.
+- Fast training writes `ser_model.ser` with verified provenance. Fast prediction
+  and the release quality gate score it with the canonical analysis backend.
+  A model named by `SER_MODEL_FILE_NAME` is used or refused with its file name,
+  never replaced by another file. Without a name, `ser_model.ser` is used; if it
+  is absent or cannot be scored, a single other `ser_model*.ser` is used with a
+  warning that names it and says why `ser_model.ser` was not used. Several
+  other candidates, or one that fails verification, including `ser_model.ser`,
+  are refused with their file names. An empty `SER_MODEL_FILE_NAME` is not a name.
+  With process isolation the worker loads exactly the file chosen before it
+  starts and refuses it if it changed.
+- The `medium`, `accurate` and `accurate-research` profiles, and the release
+  quality gate's `--medium-model-file-name`, follow the same rule: a named model
+  is used or refused with exit code 2, its file name and the reason, never
+  replaced by another file, inline and with process isolation. Without a name a
+  discovered file other than the profile's default is named in a warning. A
+  model whose feature vector size differs from the encoder's is refused with
+  exit code 2 and its file name instead of failing with exit code 1. With
+  process isolation the caller never unpickles the model; without a name the
+  worker discovers it once and reports it before it scores.
+- A model file is read once and deserialized from the bytes whose digest was
+  checked. Before, an isolated worker reopened a named model's path after the
+  check, so a file replaced in between was scored; this affected the `fast`
+  profile's named legacy pickles as well as `medium` and `accurate`.
+- The default fast model file (`ModelsConfig.model_file_name`,
+  `SER_MODEL_FILE_NAME`) is now `ser_model.ser`. `UtteranceAnalyzer.load(profile="fast")`
+  without `model_path` no longer opens `ser_model.pkl`; pass `model_path=` or set
+  `SER_MODEL_FILE_NAME=ser_model.pkl` for an existing pickle.
+- A fast `training_report.json` now lists `model_artifacts` as `{"safe": ...}`
+  instead of `{"pickle": ...}`, and its `artifact_version` is the safe format's
+  version.
+- **Breaking:** Fast prediction loads a legacy fast pickle only with
+  `--allow-legacy-baseline`, `SER_ALLOW_LEGACY_BASELINE=true` or
+  `ModelsConfig.allow_legacy_baseline`. Medium and accurate pickles load as
+  before.
+- **Breaking:** Utterance records are now emitted as `ser.utterance/v2`,
+  including `ok` and input-error records. A consumer that accepts only
+  `ser.utterance/v1`, by validating against the v1 schema or by comparing
+  `schema_version`, refuses every record from this version and must be updated
+  to read v2. The v1 schema is unchanged and still returned by
+  `utterance_record_json_schema("ser.utterance/v1")` for records stored
+  earlier. `ser analyze` refuses to resume an output file written with the
+  other record version.
 - **Breaking:** A plain install now provides the CPU-only `fast` core.
   Install `ser[transcript]` and put `ffmpeg` on `PATH` for transcription.
   The `medium` and `accurate` profiles need `ser[medium]`. The
@@ -77,6 +149,23 @@ after its first published distribution.
 
 ### Fixed
 
+- New fast models use handcrafted feature version 2, with magnitude-based
+  contrast and vectors that agree within 1e-9 across tested NumPy versions
+  and BLAS thread counts. Existing models retain version 1. Inspect a safe
+  model's version with `ser models show`. Between Linux x86_64 and Intel
+  macOS the vectors are identical for 16 kHz audio; audio at other rates
+  differs slightly through resampling (ADR 0007 gives the measured size).
+- The core-install score comparison is a required CI step. Its stored
+  reference is a feature version 2 model. Clean installs must reproduce the
+  locked environment's scores for a 16 kHz clip within 1e-9 on every
+  platform, and for an 8 kHz clip within 1e-9 on Linux x86_64 and within 0.1,
+  with the same top label, elsewhere, where the resampler rounds differently.
+- Size the fast training memory check from the audio windows and classifier so large clip
+  inventories can train on machines with enough available memory.
+
+- `UtteranceAnalyzer` no longer returns `model_error` for a fully confident
+  model whose pooled score rounds just past 1: scores within 1e-9 of `[0, 1]`
+  are clamped into it, and values further out are still rejected.
 - Unmaterialized Git LFS pointer files are now reported as a dataset integrity
   problem naming the repair steps, instead of surfacing as an opaque audio
   decode failure during feature extraction.

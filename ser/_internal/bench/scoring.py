@@ -6,12 +6,17 @@ Pure. Everything is a ``Fraction``; rounding happens only in ``canonical_json``.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from math import floor
+from typing import Final
 
+from ser._internal.bench import canonical_json
 from ser._internal.bench.contracts import PredictionRow
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+
+_SUM_TOLERANCE: Final = Fraction(1, 10_000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +45,29 @@ class Tally:
     n_valid: int
 
     def __add__(self, other: Tally) -> Tally:
-        raise NotImplementedError(NOT_IMPLEMENTED)
+        return self.combine(((self, 1), (other, 1)))
+
+    @staticmethod
+    def combine(weighted_tallies: Iterable[tuple[Tally, int]]) -> Tally:
+        """Sum tallies with the multiplicities of their resampling units."""
+        confusion: Counter[tuple[str, str]] = Counter()
+        bin_count: Counter[int] = Counter()
+        bin_correct: Counter[int] = Counter()
+        bin_confidence: defaultdict[int, Fraction] = defaultdict(Fraction)
+        out_of_set_mass = Fraction(0)
+        n_valid = 0
+        for counts, weight in weighted_tallies:
+            for pair, count in counts.confusion.items():
+                confusion[pair] += count * weight
+            for index, count in counts.bin_count.items():
+                bin_count[index] += count * weight
+            for index, correct in counts.bin_correct.items():
+                bin_correct[index] += correct * weight
+            for index, confidence in counts.bin_confidence.items():
+                bin_confidence[index] += confidence * weight
+            out_of_set_mass += counts.out_of_set_mass * weight
+            n_valid += counts.n_valid * weight
+        return Tally(confusion, bin_count, bin_correct, bin_confidence, out_of_set_mass, n_valid)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +109,12 @@ def scored_labels(
     dataset_labels: Sequence[str], model_labels: Sequence[str], test_labels: Iterable[str]
 ) -> tuple[str, ...]:
     """``K = S_d ∩ M_m`` reduced to labels with a test row, in code-point order."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return tuple(sorted(set(dataset_labels).intersection(model_labels, test_labels)))
 
 
 def ece_bin(confidence: Fraction) -> int:
     """``min(10, ⌊10·c⌋ + 1)``: ``ece_bin(Fraction("0.6")) == 7``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return min(10, floor(10 * confidence) + 1)
 
 
 def score_row(
@@ -106,12 +133,55 @@ def score_row(
     ``q = 0``, so it counts in ``K``'s denominators and is never predicted; nothing is
     added to the archive.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    failed = RowScore(true_label, None, None, None)
+    probabilities = observed["probabilities"]
+    if (
+        observed["outcome"] != "returned"
+        or observed["status"] != "ok"
+        or not probabilities
+        or probabilities.keys() != set(model_labels)
+    ):
+        return failed
+
+    values = {
+        label: canonical_json.parse_probability(text) for label, text in probabilities.items()
+    }
+    zero = Fraction(0)
+    if min(values.values()) < 0 or abs(sum(values.values(), zero) - 1) > _SUM_TOLERANCE:
+        return failed
+    in_set = {label: values.get(label, zero) for label in scored}
+    mass = sum(in_set.values(), zero)
+    if mass == 0:
+        return failed
+    prediction = min(in_set, key=lambda label: (-in_set[label], label))
+    return RowScore(true_label, prediction, in_set[prediction] / mass, 1 - mass)
 
 
 def tally(rows: Iterable[RowScore], scored: Sequence[str]) -> Tally:
     """Counts of ``rows`` (all with true label in ``scored``)."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    labels = set(scored)
+    confusion: Counter[tuple[str, str]] = Counter()
+    bin_count: Counter[int] = Counter()
+    bin_correct: Counter[int] = Counter()
+    bin_confidence: defaultdict[int, Fraction] = defaultdict(Fraction)
+    out_of_set_mass = Fraction(0)
+    n_valid = 0
+    for row in rows:
+        if row.true_label not in labels:
+            raise ValueError("true label is outside the scored set")
+        if row.prediction is None:
+            confusion[row.true_label, "no_prediction"] += 1
+            continue
+        if row.prediction not in labels or row.confidence is None or row.out_of_set_mass is None:
+            raise ValueError("invalid scored prediction")
+        confusion[row.true_label, row.prediction] += 1
+        index = ece_bin(row.confidence)
+        bin_count[index] += 1
+        bin_correct[index] += row.prediction == row.true_label
+        bin_confidence[index] += row.confidence
+        out_of_set_mass += row.out_of_set_mass
+        n_valid += 1
+    return Tally(confusion, bin_count, bin_correct, bin_confidence, out_of_set_mass, n_valid)
 
 
 def compute_metrics(counts: Tally, scored: Sequence[str]) -> DatasetMetrics | None:
@@ -122,7 +192,62 @@ def compute_metrics(counts: Tally, scored: Sequence[str]) -> DatasetMetrics | No
     possible on a bootstrap resample, 8.3): two ``angry`` rows predicted ``angry`` and
     ``happy`` with no ``happy`` row give UAR 1/2. ``ece`` is ``None`` when ``N' = 0``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    labels = tuple(scored)
+    columns = (*labels, "no_prediction")
+    confusion = tuple(
+        tuple(counts.confusion.get((label, prediction), 0) for prediction in columns)
+        for label in labels
+    )
+    supports = tuple(map(sum, confusion))
+    n_rows = sum(supports)
+    if not n_rows:
+        return None
+
+    per_class = []
+    n_correct = 0
+    for i, (label, support) in enumerate(zip(labels, supports, strict=True)):
+        if not support:
+            continue
+        correct = confusion[i][i]
+        n_predicted = sum(row[i] for row in confusion)
+        n_correct += correct
+        per_class.append(
+            PerClassValues(
+                label,
+                support,
+                Fraction(correct, support),
+                Fraction(correct, n_predicted) if n_predicted else Fraction(0),
+                Fraction(2 * correct, support + n_predicted),
+            )
+        )
+
+    bins = []
+    calibration_error = Fraction(0)
+    for index in range(1, 11):
+        count = counts.bin_count.get(index, 0)
+        if not count:
+            bins.append(BinValues(index, 0, None, None))
+            continue
+        correct = counts.bin_correct.get(index, 0)
+        confidence_sum = counts.bin_confidence[index]
+        calibration_error += abs(correct - confidence_sum)
+        bins.append(BinValues(index, count, Fraction(correct, count), confidence_sum / count))
+
+    n_valid = counts.n_valid
+    return DatasetMetrics(
+        scored=labels,
+        n_rows=n_rows,
+        n_failed=n_rows - n_valid,
+        coverage=Fraction(n_valid, n_rows),
+        mean_out_of_set_mass=counts.out_of_set_mass / n_valid if n_valid else None,
+        uar=sum((c.recall for c in per_class), Fraction(0)) / len(per_class),
+        macro_f1=sum((c.f1 for c in per_class), Fraction(0)) / len(per_class),
+        accuracy=Fraction(n_correct, n_rows),
+        ece=calibration_error / n_valid if n_valid else None,
+        per_class=tuple(per_class),
+        confusion=confusion,
+        bins=tuple(bins),
+    )
 
 
 __all__ = [

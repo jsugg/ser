@@ -9,7 +9,7 @@
 
 `ser.api.infer()` takes a file path, reloads the model on every call, prints a timeline and transcribes
 by default. A consuming application needs a quiet, load-once call that analyses one utterance and returns
-one JSON-serialisable record, `ser.utterance/v1`, within a hard deadline.
+one JSON-serialisable, versioned utterance record within a hard deadline.
 
 The stubs in `ser/_internal/analysis/` raise `NotImplementedError`. The tests in
 `tests/suites/unit/analysis/` pin each decision below. They are marked
@@ -156,7 +156,10 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
 
 **Rule: process settings (D-d)**
 
-- **The worker.** It runs at `worker_nice` (default 19, the lowest priority). Its native thread pools
+- **The worker.** It runs at `worker_nice` (default 5: below the caller, but able to work beside a
+  busy process on the same core; at 19, the lowest priority, a worker that shares one core with a
+  single busy process gets about 1.4% of it and was measured failing to start within the 60 s
+  limit). Its native thread pools
   are capped at `max_threads` (default 2), and every GPU is hidden from it. A nice value can only be
   raised relative to the caller's, so the worker runs at `max(worker_nice, caller nice)`.
 - **Inline mode.** `isolation="inline"` is an explicit opt-in for callers that isolate SER themselves.
@@ -165,6 +168,149 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
 - **Inline never changes process-wide settings** (nice value, thread pools, environment): the caller
   owns its process. `BackendLoadRequest.max_threads` is `None` inline, and a loader then leaves thread
   settings alone.
+
+**Rule: start-up and the compile cache**
+
+- **Warm-up.** Both modes warm the backend up at `load`, before it returns. The first `analyze`
+  then compiles nothing and imports nothing. In both modes `worker_start_timeout_s` bounds the
+  load plus the warm-up. Inline, the budget is checked after the loader and after the warm-up:
+  past it, the backend is closed and `load` raises `AnalysisModelLoadError`. In-process start
+  cannot interrupt a stage that is already running, so inline `load` can return its error late
+  by up to the length of that stage.
+- **One trust decision.** The fast backend's feature code is compiled by numba on first use,
+  and numba executes the compiled code it reads from its cache: whoever can write that cache can
+  run code as the analyser's user. Inline `load` and the worker's start therefore go through one
+  decision, `cache_policy.compile_cache`, and read compiled code only from a place that, as far as
+  the process can tell at the moment of reading, only its own user could ever have written. Where
+  that cannot be established the code is compiled in memory, the analyser works, and one WARNING
+  says why the cache was not used and what to do. Preparing a cache at deployment is one `load`
+  in either mode, so it goes through the same decision.
+- **A new private namespace.** Compiled code lives in a directory named `ser-compiled` that this
+  version creates itself, mode 0700 whatever the umask. It is looked for, in order:
+  1. under the caller's `NUMBA_CACHE_DIR`;
+  2. under the user cache directory (`$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches`
+     on macOS).
+
+  Every directory above it, from `/` down and checked without following links, must be owned by
+  the current user or root and not writable by group or others unless sticky; missing ones are
+  created 0700. Root is accepted because root can change any file anyway; any other owner is
+  refused, a package manager's or service account included, and so is the overflow user (65534)
+  through which a user namespace shows the real root's files: each of those could replace what
+  lies below, and the process cannot tell them apart from another user. The
+  namespace itself must be owned by the current user with no group or other access. A location
+  that fails is not used and not modified, and the next one is tried; a location that is private
+  but cannot hold the namespace (read-only, for instance) is skipped silently. Where ownership
+  cannot be checked (Windows), there is no cache.
+- **Earlier caches are never used or modified.** A namespace found with wider permissions or
+  another owner is refused with one WARNING that names it and says to delete it; a new private one
+  is created on the next run. The directories earlier versions used (`ser-analysis-worker` under
+  `NUMBA_CACHE_DIR`, `ser/numba` under the user cache) are never read: on the run that creates the
+  new namespace, one WARNING names the old directory and says to delete it. From the next run on
+  the namespace exists and the old directory is not looked at, so the WARNING does not repeat.
+- **Each file, on the open file.** numba reads its cache through two methods of its cache file
+  class; the analyser's cache class replaces both. Each file is opened below the namespace one
+  directory at a time, relative to the directory already opened and without following links, and
+  each directory is checked on its open descriptor (owned by the user, no group or other access).
+  The file is opened without following a link, without blocking, and checked on that descriptor:
+  a regular file, owned by the user, not writable by group or others, link count 1. The same
+  descriptor is then read. A file or anything else at an entry name that fails is not read, and is never renamed,
+  rewritten, deleted or replaced: that function compiles in memory for the rest of the process
+  and nothing is written for it, and one WARNING per start names the entry and says its owner must
+  remove it. Trust comes from the namespace having been private since this version created it,
+  not from a file's current mode, so the WARNING says remove, not repair: making such a file
+  private later does not make its bytes trustworthy. Before an entry is written, an existing one at
+  that name is checked the same way and, if it fails, nothing is written for that function. A
+  per-source directory that fails the check is neither read nor written, with one WARNING. The
+  descriptor of every opened entry is closed on every path.
+  Files are written 0600 to a new name and renamed into place, directories are created 0700.
+- **Only there.** The analyser's cache class picks its location itself: `NUMBA_CACHE_LOCATOR_CLASSES`,
+  `.numba_config.yaml` and numba's own fallbacks (the package `__pycache__`, numba's user-wide
+  directory) are ignored, and the environment is not changed. Compiled code goes to the namespace
+  or nowhere; it never goes beside the installed packages. When no location qualifies, or the
+  per-source subdirectory below the namespace is not private or not writable, that code gets
+  numba's `NullCache`, which neither reads nor writes, and is compiled on each start.
+- **Whose functions.** The policy governs only functions defined in `librosa`, the numerical
+  package SER imports (`ser._internal.utils.numerical.PACKAGES`). numba's cache constructor is
+  replaced once, process-wide, by one that, for those functions, returns the trusted cache while a
+  policy is in force and otherwise a deferred cache that compiles in memory and reads and writes
+  nothing, and that the next load gives the policy. For every other function, in every thread,
+  inside a load or not, it returns exactly what numba would: the same class, location and hits.
+  The host's own `@njit(cache=True)` functions are therefore never redirected.
+- **Imports.** SER imports librosa and numba only through `numerical.import_numerical` (a test
+  checks every module), which always goes through Python's import machinery, so a module another
+  thread is still importing is waited for. With `EAGER_IMPORT` set, librosa compiles while it is
+  imported: numba is then imported and checked first, and the constructor replaced, before
+  librosa. Otherwise nothing compiles at that import; if numba is imported meanwhile after all,
+  the constructor is replaced as soon as numba's caching module has run. This covers
+  `import ser.api`, inline and worker loads, deployment preparation and `ser analyze`.
+- **How it is installed.** A load first checks the names below, then makes the trust decision. The
+  worker puts its policy in force for its whole process before the loader runs; inline, the policy
+  is in force only while `load` runs the loader and the warm-up, under a lock. Either way, librosa
+  functions that already exist are given the policy, and functions created meanwhile keep it. If
+  installation fails midway, what it did is undone; numba's constructor cannot be given back an
+  inherited `__new__` once one was assigned (deleting it breaks construction in CPython), so the
+  undo leaves a pass-through that behaves as numba's own. A library the caller imported before
+  SER, and code the caller compiled before `load`, are the caller's.
+- **The compiler's interface.** The policy relies on these numba names
+  (`numerical.INTERFACE`): in `numba.core.caching`, `Cache` (`load_overload`, `save_overload`),
+  `NullCache`, `FunctionCache._impl_class`, `CacheImpl.get_filename_base`, `IndexDataCacheFile`
+  (`_load_index`, `_load_data`, `_save_index`, `_save_data`, `_data_name`, `_data_path`,
+  `_open_for_write`), `UserProvidedCacheLocator` (`from_function`, `get_cache_path`,
+  `get_source_stamp`, `get_suitable_cache_subpath`) and `_cache_log`; in `numba.core.dispatcher`,
+  `Dispatcher.enable_caching`; in `numba.np.ufunc.ufuncbuilder`, `UFuncDispatcher.enable_caching`.
+  They are checked before any process state changes. If one is
+  missing nothing is changed, and the load raises `AnalysisModelLoadError` naming the installed
+  numba version and saying this SER version cannot guarantee its compiled-code rule with it; an
+  import that would compile at once (`EAGER_IMPORT`) raises `ImportError` with the same text, since
+  it cannot otherwise avoid numba's own cache. Tested at run time with numba 0.63.1 (the locked
+  version on Linux and Apple silicon); the names were also found, by reading the source, in 0.62.1
+  (locked on Intel macOS) and 0.66.0. `pyproject.toml` allows numba `>=0.62,<0.67` (`>=0.63` on
+  Python 3.13, 0.62 on Intel macOS); a clean install resolved numba 0.66.0 in November 2026, outside
+  the version tested at run time.
+- **Open: code outside the analyser.** Training and feature extraction outside `load` and
+  `analyze` (for instance `ser._internal.features.feature_extractor`, which calls the fast
+  backend's window extraction) still use numba's own cache settings. With no `NUMBA_CACHE_DIR`,
+  numba keeps that cache in the `__pycache__` directory beside each cached function's source, inside
+  the installed librosa package, when it can write there, and otherwise in its user-wide directory
+  (`~/.cache/numba` on Linux). Whoever can write the installed packages can therefore write that
+  cache: in a virtual environment its owner and, with the usual umask 002, the owner's group, since
+  numba creates those directories 0775; in a system install, root, and each user's
+  `~/.cache/numba` is created the same way. Bringing that code under the trust decision is separate
+  work.
+- **Open: the directories above the namespace** are checked by name when the location is chosen,
+  not again on each read; between the two only the user or root could change them. Pinning them by
+  descriptor from `/` is separate work. Compiled code an earlier version's inline analyser wrote
+  directly in numba's layout under the caller's `NUMBA_CACHE_DIR` is not named in the upgrade
+  WARNING, because it cannot be told apart from the caller's own numba caches there; it is never
+  read.
+- **No audio-derived data on disk.** librosa can cache function results, resampled audio
+  included, in `LIBROSA_CACHE_DIR`. The worker removes that variable from its environment before
+  librosa's cache module loads, so analysis in the worker never caches results. In-process, librosa
+  decides at import which functions cache and nested calls go through those module bindings, so
+  no uncached form can be called per call; inline `load` therefore raises `AnalysisUsageError`
+  naming `LIBROSA_CACHE_DIR` while librosa's data cache is on, and changes nothing in the caller's
+  process.
+- **What a first start costs.** A first start compiles for roughly 30 CPU-seconds. A prepared
+  private cache removes most of it: prepare it once at deployment with one worker load into a
+  private, persistent `NUMBA_CACHE_DIR`; inline and worker share the namespace. A read-only
+  deployment with no writable private cache pays the compile at every start. At
+  low priority on a busy machine a cold start can exceed the default `worker_start_timeout_s` of
+  60 s; the error raised then says to prepare the cache or raise that setting. No measurement on
+  an idle machine exists yet.
+- **Measured on a busy machine** (fast backend, 1 s clip, three fresh interpreters each, worker
+  mode, a 16-core Linux machine shared with other work; measured once, not a test):
+
+  | Cache | Worker priority | Load (s), three starts | Worker CPU (s) | 1-min load before |
+  |---|---|---|---|---|
+  | cold (empty private cache) | nice 19 | 34.7, 42.8, 48.5 | 38.5, 45.9, 50.4 | 12.5, 15.2, 17.9 |
+  | cold | caller's (nice 5) | 43.0, 48.5, 48.5 | 45.2, 50.3, 51.1 | 11.7, 15.9, 20.5 |
+  | prepared | nice 19 | 7.0, 7.7, 7.6 | 10.0, 10.9, 10.6 | 17.1, 16.9, 20.3 |
+  | prepared | caller's (nice 5) | 6.9, 7.5, 7.3 | 10.0, 10.1, 10.2 | 16.7, 17.1, 20.6 |
+  | none writable | nice 19 | 41.7, 44.7, 48.0 | 45.2, 47.5, 50.7 | 16.3, 18.4, 20.2 |
+  | none writable | caller's (nice 5) | 40.8, 44.4, 37.6 | 44.1, 47.1, 41.1 | 14.8, 17.9, 16.8 |
+
+  Worker CPU includes the worker's imports and model load, about 10 s with a prepared cache. The
+  first and the tenth analysis took 0.17 to 0.35 s in every row.
 
 **Reason**
 
@@ -193,8 +339,8 @@ backend and keeps it loaded. Calls on one analyser are served one at a time, in 
 
 **Tests (`test_analyzer_deadline.py` unless named)**
 
-Real-clock tests allow 50 ms (`_SCHEDULING_SLACK_S`) for thread scheduling only. The rule allows no
-overrun. Event-driven tests with an injected clock are acceptance items (below).
+The supervisor deadline tests use an injected clock and controllable gates. The real-process test
+holds worker eviction until both the hung call and a waiting call have returned.
 
 | Pins | Test |
 |---|---|
@@ -381,21 +527,34 @@ visible; a caller that wants leniency can map unknown hints to `None`.
 - `test_samples_and_float_wav_of_the_same_audio_give_the_same_record`
 - `test_integer_pcm_wav_is_accepted`
 
-### D9. The record `ser.utterance/v1`
+### D9. The utterance record
 
 **Rule**
 
-`UtteranceRecord` has exactly the 13 fields of the plan's example, and `schema_version` is typed
-`Literal["ser.utterance/v1"]`. `utterance_record_json_schema(version)` returns the closed Draft 2020-12
-schema (`additionalProperties: false`). An unknown version raises `ValueError`.
+`UtteranceRecord` describes records emitted as `ser.utterance/v2`.
+`utterance_record_json_schema(version)` returns the closed Draft 2020-12 schema
+(`additionalProperties: false`), defaulting to v2. An unknown version raises `ValueError`.
 
 - **Changes.** Adding, removing or retyping a field requires a new `schema_version`.
-- **Reading old records.** The function keeps the schema of every published version, so a record stays
-  readable through the version it carries.
+- **Reading old records.** The v1 schema is unchanged. V2 adds the model policy and two statuses;
+  validate stored v1 records by passing `"ser.utterance/v1"`.
+- **Readers of v1 only.** Every record emitted from this version on declares `ser.utterance/v2`,
+  `ok` and input-error records included. None validates against the v1 schema: the version constant
+  differs and v1 is closed to the two policy fields. A consumer that accepts only v1 refuses all of
+  them, so it must accept v2 before it upgrades.
 - **`ser_version`.** This is `ser.__version__`. Its SemVer promise is that of `docs/api-stability.md`.
-- **`dimensions`.** This is `null` in v1; real valence and arousal come with v2 (lead ruling 8).
+- **`dimensions`.** This remains `null`; real valence and arousal need a later record version.
 - **Failure statuses.** Any status other than `ok` carries `null` for `labels`, `top_label`, `confidence`
   and `frames`. It still carries every identity field, `audio` as far as known, and `timing_ms`.
+- **Model policy.** Every v2 record includes `confidence_floor` and `proven_language_set_id`. An
+  undeclared value is `null`; legacy pickles declare neither. `inspect_model` exposes the floor, set
+  identifier and member languages on `ModelManifest`.
+- **Withheld output.** Only `language_unproven` and `low_confidence` carry `unaccepted_model_output`.
+  It contains `scores` (validated, normalized utterance scores per label), `confidence` (the
+  maximum of those scores) and `language` (the caller's hint, or `null`). It is not a verdict.
+  Its type is exported as `ser.api.UnacceptedModelOutput`.
+  The policy fields and the recorded confidence and hint support re-evaluation with the
+  identified language set, without running inference again.
 - **Timing (decision D-f).** The clock is `time.monotonic_ns`, floored to whole milliseconds.
   - `timing_ms.features` covers decode, conversion and extraction. `timing_ms.predict` covers scoring.
   - A stage that never started reports 0.
@@ -431,13 +590,14 @@ to the alphabetically first label.
 
 A backend's scores, for the utterance and for each frame, must meet all of these:
 - the keys are exactly the label set;
-- every value is finite and in `[0, 1]`;
+- every value is finite and in `[0, 1]`, except that a value within 1e-9 of that range is rounding
+  and is clamped into it before the sum is checked;
 - the values sum to 1 within 1e-6.
 
 The frames must not leave a gap from 0 to the duration, and must not lie outside it.
 
-Anything else is `model_error`. Valid scores are divided by their sum before they are written, so every
-record satisfies the schema.
+Anything else is `model_error`. Valid scores are clamped into `[0, 1]` and divided by their sum before
+they are written, so every score in a record lies in `[0, 1]` and every record satisfies the schema.
 
 **Rule: frames**
 
@@ -462,7 +622,10 @@ scores are uncalibrated.
 
 Pooled frame scores and separately calibrated utterance scores must not compete as authorities. A plain
 duration-weighted mean would overweight audio that overlapping windows cover several times.
-Renormalising only within 1e-6 removes rounding noise without hiding a broken backend.
+Renormalising only within 1e-6 removes rounding noise without hiding a broken backend. The 1e-9 margin
+on each value is for rounding only: pooling a fully confident `fast` model over unevenly overlapping
+frames gives `1.0000000000000002` for a 5.9 s clip, and the coverage-weighted mean's rounding stays below
+1e-13 for any utterance up to the default 120 s limit.
 
 **Tests (`test_analyzer_record.py`, unless named)**
 
@@ -474,6 +637,7 @@ Renormalising only within 1e-6 removes rounding noise without hiding a broken ba
 | The backend is the authority | `test_backend_utterance_scores_are_the_authority_for_top_label` |
 | Invalid scores are `model_error`, including a value above 1 within the sum tolerance | `test_analyzer_statuses.py::test_invalid_backend_scores_are_a_model_error` |
 | Valid scores are renormalised | `test_valid_scores_are_renormalised_before_they_are_written` |
+| Rounding outside `[0, 1]` is clamped; a fully confident model scores 1 | `test_scores_outside_unit_interval_by_rounding_are_clamped`, `test_fully_confident_fast_model_scores_one` |
 
 ### D11. Statuses, exceptions and their order
 
@@ -491,9 +655,17 @@ Each call goes through these steps in order. The first step that decides the out
    seam, as for NaN or infinite samples, is `unreadable`.
 4. **Silence.** It is decided on the canonical mono signal, by strict less-than (D12).
 5. **Scoring.** The backend scores the audio. If it raises, if the worker dies, or if the scores are
-   invalid (D10), the status is `model_error`. Otherwise it is `ok`.
+   invalid (D10), the status is `model_error`.
+6. **Language eligibility.** With valid scores, a declared proven-language set gives
+   `language_unproven` if the caller's hint is missing or not a member. There is no language detection
+   or fallback. Malformed hints raise at validation (D8). An undeclared set skips this check.
+7. **Confidence.** A declared floor gives `low_confidence` when the record's confidence is strictly
+   below it (`<`). At equality the result is `ok`. There is no rounding or tolerance band: results near
+   the floor can fall on different sides under different thread settings. An undeclared floor skips
+   this check. If neither check withholds the verdict, the result is `ok`.
 
-`timeout` can end any step (D3).
+`timeout` takes precedence over steps 6 and 7: they apply only to a valid scoring outcome
+received before the deadline (D3).
 
 `audio.duration_s` and `audio.input_sample_rate_hz` are the source's values whenever they are known,
 including on `too_short` and `too_long`. Otherwise they are `null`.
@@ -508,7 +680,7 @@ Programming errors and unusable models raise. All exceptions derive from `Analys
 | `AnalysisClosedError`, a subclass of `AnalysisUsageError` | a call made, or still queued, when `close()` began (D3) |
 | `AnalysisModelUnavailableError` | no model is configured, or the file is missing. SER never downloads one |
 | `AnalysisModelLoadError` | the model cannot be read or started, or does not match its profile |
-| `AnalysisModelNotConformingError`, a subclass of `AnalysisModelLoadError` | the cases in D4 and D6 |
+| `AnalysisModelNotConformingError`, a subclass of `AnalysisModelLoadError` | the cases in D4 and D6, or a safe model that records no feature subset. The latter is refused even with the opt-in. |
 
 Errors are raised `from None`, and their messages contain no caller paths. A traceback therefore
 reveals nothing through `__cause__`.
@@ -551,7 +723,7 @@ below the configured threshold. Exact equality is an acceptance item (below).
 - `silence_rms_dbfs=-60.0`;
 - `isolation="worker"`;
 - `max_threads=2`;
-- `worker_nice=19`;
+- `worker_nice=5`;
 - `worker_start_timeout_s=60.0`.
 
 **Rule: targets**
@@ -588,17 +760,31 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files.
+  files, with two exceptions at `load`: numba's compile cache, in the private namespace D3 states,
+  and in worker mode the named semaphore that multiprocessing creates and removes again in shared
+  memory while the worker starts (`/dev/shm/sem.*`, mode 0600, on Linux). `analyze` writes nothing.
+  The tests observe writes made through Python (an audit hook in the caller and in the worker) and
+  list their own directories afterwards. They cannot see a native write outside those
+  directories, the shared-memory semaphore, or pages a library maps.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.
-  - A record at WARNING is written only for a worker eviction, death or failed restart. Every other
-    record is DEBUG; a healthy call writes nothing at WARNING or above.
+  - A record at WARNING is written only for a worker eviction, death or failed restart, and at worker
+    start for each compile-cache location or file not used (D3). Every other record is DEBUG; a
+    healthy call writes nothing at WARNING or above.
   - No record at any level, no exception message and no metric carries audio, file contents,
-    caller-supplied paths or backend content (backend exception text, features, scores). This holds in
+    caller-supplied paths (except the compile-cache directory a D3 WARNING tells the user to
+    delete or repair) or backend content (backend exception text, features, scores). This holds in
     the parent and in the worker.
-  - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none.
-- **Determinism.** The same audio and the same model give the same record apart from `timing_ms`.
+  - Warning filters are preserved. Each opted-in legacy pickle open via `load` or `inspect_model` emits one path-free `FutureWarning` at the caller’s line in the caller’s process. Workers and `analyze` emit none. `ser analyze` prints the notice of its own model load as a stderr line instead; any other load, nested in, concurrent with or after that one, still warns.
+- **Determinism.** For the same input, model, SER version and thread configuration, the record is
+  identical apart from `timing_ms`. In worker mode the thread configuration is the worker's
+  `max_threads`. Inline analysis uses the caller's native thread pools as configured by the caller
+  (D3). Across thread configurations, every corresponding utterance label score, confidence and
+  frame label score differs by at most 1e-6 in absolute value. All other fields except `timing_ms`
+  and `top_label` are identical. If the reference record's highest score exceeds its runner-up by
+  more than 2e-6, every configuration returns the reference record's top label. At or below that
+  margin, each configuration returns the label of its own highest score.
 
 **Reason**
 
@@ -616,7 +802,37 @@ restart is the one event an operator needs to see.
 - `test_logging_and_warnings_are_left_alone`
 - `test_results_are_deterministic`
 
+**Tests (`test_analyzer_startup.py`)**
+
+One real start per mode. Each case runs a fresh interpreter with its own home, working, temporary
+and cache directories, so nothing is compiled beforehand, and sets its own start budget. An audit
+hook in that interpreter (and in the worker it spawns) records every write, and refuses those
+outside the case's allowed directories.
+
+- `test_a_worker_writes_compiled_code_only_to_its_private_cache_and_no_audio_data`: with
+  `NUMBA_CACHE_LOCATOR_CLASSES=InTreeCacheLocator` and librosa's data cache on, at 16 and 22.05 kHz
+- `test_inline_warms_up_at_load_so_the_first_analysis_compiles_and_writes_nothing`: no compile
+  event and no new import in the 1st or 10th call; no write after `load`
+- `test_inline_refuses_to_load_while_the_audio_cache_is_on`
+
+**Tests (`test_analyzer_cache_policy.py`)**
+
+No real start. Placement, earlier caches and the per-file check on temporary directories. The
+trust decision in a fresh interpreter compiling one small function under the same audit hook,
+through the inline session and through the worker's placement: cache hits are counted, so a test
+fails if anything is read from a location others could write, from a file that fails the check,
+from an earlier version's directory, or after the source changed. The worker's start order, the
+timeout message and the inline budget with fake loaders and a fake clock.
+
+`test_compile_cache_fixture.py` runs two test sessions with `NUMBA_CACHE_DIR` exported: each
+compiles into its own private cache under its own temporary base, and the exported directory is
+unchanged.
+
 **Gaps**
+
+The audit hook sees writes made through Python only. Each startup case also lists its own
+directories at the end, which catches a write there by any means, but not one elsewhere. The
+semaphore that multiprocessing creates in `/dev/shm` is not covered (D14, Output).
 
 Memory growth of under 5% across many calls is measured by the C7 harness, not here. The audit hook sees
 only the parent. The worker's load count, I/O, network and logs are acceptance items (below).
@@ -716,8 +932,9 @@ checks each one.
    - Assert each D3 transition, including the result-versus-deadline tie, idle death, a failed restart
      with nobody waiting, and arrival order.
    - Assert that the caller's return never waits on kill, reap or restart.
-2. **One real-process smoke test (D3).** A hung child returns `timeout` within the deadline plus
-   scheduling slack, and the next call succeeds.
+2. **One real-process smoke test (D3).** A hung child produces a `timeout` record before eviction
+   completes. A call waiting for that eviction also returns `timeout`, and a later call succeeds
+   after restart.
 3. **Load count over 100 calls (D14).** The child's own model-load count, counted inside the worker, is
    1 over 100 healthy calls. A wrapper count does not satisfy this.
 4. **Child isolation (D14).**

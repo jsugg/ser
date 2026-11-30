@@ -280,7 +280,7 @@
               "worker_nice": {
                 "annotation": "int",
                 "kind": "attribute",
-                "value": "19"
+                "value": "5"
               },
               "worker_start_timeout_s": {
                 "annotation": "float",
@@ -1094,7 +1094,7 @@
           "contract": {
             "annotation": null,
             "kind": "type alias",
-            "value": "Literal['open', 'non-commercial', 'research-only', 'academic-only']"
+            "value": "Literal['open', 'non-commercial', 'research-only', 'academic-only', 'share-alike']"
           },
           "kind": "alias"
         },
@@ -1269,10 +1269,25 @@
                 "kind": "attribute",
                 "value": null
               },
+              "confidence_floor": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": "None"
+              },
               "identity": {
                 "annotation": "ModelIdentity",
                 "kind": "attribute",
                 "value": null
+              },
+              "proven_language_set_id": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": "None"
+              },
+              "proven_languages": {
+                "annotation": "tuple[LanguageHint, ...] | None",
+                "kind": "attribute",
+                "value": "None"
               },
               "provenance": {
                 "annotation": "ModelProvenance | None",
@@ -1327,6 +1342,11 @@
                 "kind": "attribute",
                 "value": "field(default_factory=lambda: default_profile_model_id('accurate-research'))"
               },
+              "allow_legacy_baseline": {
+                "annotation": "bool",
+                "kind": "attribute",
+                "value": "False"
+              },
               "folder": {
                 "annotation": "Path",
                 "kind": "attribute",
@@ -1355,7 +1375,7 @@
               "model_file_name": {
                 "annotation": "str",
                 "kind": "attribute",
-                "value": "'ser_model.pkl'"
+                "value": "'ser_model.ser'"
               },
               "modelscope_cache_root": {
                 "annotation": "Path",
@@ -1848,7 +1868,33 @@
           "contract": {
             "annotation": "Final",
             "kind": "attribute",
-            "value": "'ser.utterance/v1'"
+            "value": "'ser.utterance/v2'"
+          },
+          "kind": "alias"
+        },
+        "UnacceptedModelOutput": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "confidence": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "language": {
+                "annotation": "Literal['en', 'es', 'pt'] | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "scores": {
+                "annotation": "dict[str, float]",
+                "kind": "attribute",
+                "value": null
+              }
+            }
           },
           "kind": "alias"
         },
@@ -2054,6 +2100,11 @@
                 "kind": "attribute",
                 "value": null
               },
+              "confidence_floor": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": null
+              },
               "dimensions": {
                 "annotation": "None",
                 "kind": "attribute",
@@ -2084,8 +2135,13 @@
                 "kind": "attribute",
                 "value": null
               },
+              "proven_language_set_id": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": null
+              },
               "schema_version": {
-                "annotation": "Literal['ser.utterance/v1']",
+                "annotation": "Literal['ser.utterance/v2']",
                 "kind": "attribute",
                 "value": null
               },
@@ -2108,6 +2164,11 @@
                 "annotation": "str | None",
                 "kind": "attribute",
                 "value": null
+              },
+              "unaccepted_model_output": {
+                "annotation": "NotRequired[UnacceptedModelOutput]",
+                "kind": "attribute",
+                "value": null
               }
             }
           },
@@ -2117,7 +2178,7 @@
           "contract": {
             "annotation": null,
             "kind": "type alias",
-            "value": "Literal['ok', 'too_short', 'too_long', 'silent', 'unreadable', 'timeout', 'model_error']"
+            "value": "Literal['ok', 'too_short', 'too_long', 'silent', 'unreadable', 'timeout', 'model_error', 'low_confidence', 'language_unproven']"
           },
           "kind": "alias"
         },
@@ -2451,14 +2512,14 @@
             "kind": "function",
             "parameters": [
               {
-                "annotation": "Literal['ser.utterance/v1']",
+                "annotation": "Literal['ser.utterance/v1', 'ser.utterance/v2']",
                 "default": "UTTERANCE_SCHEMA_VERSION",
                 "kind": "positional or keyword",
                 "name": "schema_version"
               }
             ],
             "returns": "dict[str, object]",
-            "signature": "(schema_version: Literal['ser.utterance/v1'] = UTTERANCE_SCHEMA_VERSION) -> dict[str, object]"
+            "signature": "(schema_version: Literal['ser.utterance/v1', 'ser.utterance/v2'] = UTTERANCE_SCHEMA_VERSION) -> dict[str, object]"
           },
           "kind": "alias"
         }
@@ -3079,6 +3140,11 @@
                 "kind": "attribute",
                 "value": "field(default_factory=lambda: default_profile_model_id('accurate-research'))"
               },
+              "allow_legacy_baseline": {
+                "annotation": "bool",
+                "kind": "attribute",
+                "value": "False"
+              },
               "folder": {
                 "annotation": "Path",
                 "kind": "attribute",
@@ -3107,7 +3173,7 @@
               "model_file_name": {
                 "annotation": "str",
                 "kind": "attribute",
-                "value": "'ser_model.pkl'"
+                "value": "'ser_model.ser'"
               },
               "modelscope_cache_root": {
                 "annotation": "Path",

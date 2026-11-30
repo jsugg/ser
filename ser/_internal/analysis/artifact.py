@@ -7,23 +7,35 @@ import json
 import os
 import stat
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Final, Protocol, cast
 
 from ser._internal.analysis.errors import (
+    AnalysisFeatureVersionError,
     AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     AnalysisModelUnavailableError,
 )
 from ser._internal.models import artifact_safe
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    UnsupportedFeatureVersionError,
+    feature_version_from_revision,
+)
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
+    LanguageHint,
     LicenceRecord,
     ModelFormat,
     ModelIdentity,
     ModelManifest,
     ModelProvenance,
     TrainingAudioForm,
+)
+
+LEGACY_MODEL_NOTICE: Final = (
+    "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 )
 
 
@@ -44,6 +56,10 @@ class ArtifactMetadata:
     provenance: ModelProvenance | None
     model_revision: str | None = None
     enabled_features: tuple[str, ...] | None = None
+    feature_version: int = LEGACY_FEATURE_VERSION
+    confidence_floor: float | None = None
+    proven_language_set_id: str | None = None
+    proven_languages: tuple[LanguageHint, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +101,8 @@ class SafeModelFormat:
     def open(self, data: bytes) -> OpenedArtifact:
         try:
             verified = artifact_safe.verify_artifact(data)
+        except UnsupportedFeatureVersionError as err:
+            raise AnalysisFeatureVersionError(str(err)) from None
         except ValueError as err:
             raise AnalysisModelLoadError(str(err)) from None
         if verified.enabled_features is None:
@@ -97,7 +115,11 @@ class SafeModelFormat:
                 label_set_id=verified.label_set_id,
                 labels=verified.labels,
                 enabled_features=verified.enabled_features,
+                feature_version=verified.feature_version,
                 training_audio=verified.training_audio,
+                confidence_floor=verified.reading_policy.confidence_floor,
+                proven_language_set_id=verified.reading_policy.proven_language_set_id,
+                proven_languages=verified.reading_policy.proven_languages,
                 provenance=ModelProvenance(
                     payload_sha256=hashlib.sha256(verified.payload).hexdigest(),
                     encoder="none",
@@ -127,6 +149,11 @@ class LegacyPickleFormat:
         metadata = model.artifact_metadata
         if metadata is None:
             raise ValueError("Missing legacy metadata.")
+        revision = cast(str | None, metadata.get("model_revision"))
+        try:
+            feature_version = feature_version_from_revision(revision)
+        except UnsupportedFeatureVersionError as err:
+            raise AnalysisFeatureVersionError(str(err)) from None
         return OpenedArtifact(
             ArtifactMetadata(
                 profile=cast(ProfileName, metadata["profile"]),
@@ -136,7 +163,8 @@ class LegacyPickleFormat:
                 labels=tuple(cast(list[str], metadata["labels"])),
                 training_audio=None,
                 provenance=None,
-                model_revision=cast(str | None, metadata.get("model_revision")),
+                model_revision=revision,
+                feature_version=feature_version,
             ),
             data,
             legacy_version_mismatch=version_mismatch,
@@ -171,7 +199,7 @@ def read_model_file(path: str | os.PathLike[str]) -> bytes:
         raise AnalysisModelLoadError("The model file could not be read.") from None
 
 
-_LICENCE_CLASSES = {"open", "non-commercial", "research-only", "academic-only"}
+_LICENCE_CLASSES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 
 
 def _complete_licence(record: object) -> bool:
@@ -191,6 +219,7 @@ def open_model(
     profile: ProfileName,
     expected_sha256: str | None,
     allow_legacy_baseline: bool,
+    legacy_notice: Callable[[str], None] | None = None,
 ) -> tuple[ModelManifest, OpenedArtifact]:
     """Identifies and verifies model bytes, in this order.
 
@@ -212,6 +241,9 @@ def open_model(
 
     ``model_sha256`` is the model's identity. A safe artifact's ``model_id`` is
     copied verbatim and is not promised unique: two different files may share it.
+
+    An opted-in legacy pickle raises ``FutureWarning`` at the public API caller's
+    line, unless this call was given ``legacy_notice``: then only that is called.
     """
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
@@ -226,14 +258,13 @@ def open_model(
             "The legacy model requires baseline opt-in."
         ) from None
     if legacy:
-        warnings.warn(
-            "Loading a legacy pickle analysis model is deprecated; use a safe model artifact.",
-            FutureWarning,
-            stacklevel=4,
-        )
+        if legacy_notice is None:
+            warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=4)
+        else:
+            legacy_notice(LEGACY_MODEL_NOTICE)
         try:
             opened = artifact_format.open(data)
-        except MemoryError:
+        except (AnalysisFeatureVersionError, MemoryError):
             raise
         except Exception:
             raise AnalysisModelLoadError("The model artifact could not be opened.") from None
@@ -278,13 +309,21 @@ def open_model(
     identity = ModelIdentity(profile, model_id, digest, label_set_id, metadata.labels)
     return (
         ModelManifest(
-            identity, artifact_format.name, metadata.training_audio, provenance, baseline
+            identity,
+            artifact_format.name,
+            metadata.training_audio,
+            provenance,
+            baseline,
+            metadata.confidence_floor,
+            metadata.proven_language_set_id,
+            metadata.proven_languages,
         ),
         opened,
     )
 
 
 __all__ = [
+    "LEGACY_MODEL_NOTICE",
     "ArtifactFormat",
     "ArtifactMetadata",
     "LegacyPickleFormat",

@@ -30,7 +30,7 @@ def test_handcrafted_backend_encode_sequence_uses_frame_boundaries(
     """Encoding should preserve deterministic frame start/end semantics."""
     monkeypatch.setattr(
         "ser._internal.utils.dsp.extract_feature_from_signal",
-        lambda audio, _sample_rate, *, feature_flags=None: np.asarray(
+        lambda audio, _sample_rate, *, feature_flags=None, feature_version=1: np.asarray(
             [float(audio[0]), float(audio[-1])],
             dtype=np.float64,
         ),
@@ -69,7 +69,7 @@ def test_handcrafted_backend_pool_mean_aggregates_overlapping_frames(
     """Pooling should average all frames overlapping each window."""
     monkeypatch.setattr(
         "ser._internal.utils.dsp.extract_feature_from_signal",
-        lambda audio, _sample_rate, *, feature_flags=None: np.asarray(
+        lambda audio, _sample_rate, *, feature_flags=None, feature_version=1: np.asarray(
             [float(audio[0]), float(audio[-1])],
             dtype=np.float64,
         ),
@@ -97,7 +97,7 @@ def test_handcrafted_backend_extract_vector_uses_signal_extractor(
     """extract_vector should preserve legacy whole-signal feature semantics."""
     monkeypatch.setattr(
         "ser._internal.utils.dsp.extract_feature_from_signal",
-        lambda audio, sample_rate, *, feature_flags=None: np.asarray(
+        lambda audio, sample_rate, *, feature_flags=None, feature_version=1: np.asarray(
             [float(audio.size), float(sample_rate)],
             dtype=np.float64,
         ),

@@ -1,11 +1,21 @@
-"""The ``ser.utterance/v1`` record of a successful analysis: scores, frames, timing, identity."""
+"""The record of a successful analysis: scores, frames, timing and identity."""
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import pickle
+import subprocess
+import sys
+import warnings
 from pathlib import Path
 
+import numpy as np
 import pytest
+import soundfile as sf
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis._contract import (
     INLINE,
     assert_valid_record,
@@ -24,7 +34,10 @@ from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 import ser
 from ser._internal.analysis.backend import BackendFrame, coverage_weighted_mean, frame_layout
 from ser._internal.analysis.pipeline import top_label
-from ser.api import UTTERANCE_SCHEMA_VERSION, UtteranceFrame
+from ser._internal.models.artifact_envelope import build_model_artifact
+from ser._internal.models.artifact_safe import encode_model
+from ser.api import UTTERANCE_SCHEMA_VERSION, AnalysisConfig, UtteranceFrame
+from ser.runtime.contracts import AnalysisIsolation, LicenceRecord, TrainingAudioForm
 
 # The fast backend's window and hop (ser/_internal/models/artifact_envelope.py).
 _FAST_FRAME_S = 3.0
@@ -54,6 +67,9 @@ def test_ok_record_meets_every_record_clause(fast_model_path: Path, seconds: flo
     assert record["status"] == "ok"
     assert_valid_record(record, analyzer.model_manifest)
     assert record["dimensions"] is None
+    assert record["confidence_floor"] is None
+    assert record["proven_language_set_id"] is None
+    assert "unaccepted_model_output" not in record
     assert record["audio"] == {
         "duration_s": pytest.approx(seconds, abs=1e-3),
         "input_sample_rate_hz": CANONICAL_RATE_HZ,
@@ -168,6 +184,64 @@ def test_valid_scores_are_renormalised_before_they_are_written(tmp_path: Path) -
             assert scores[label] == pytest.approx(value / total, rel=1e-12)
 
 
+@pytest.mark.usefixtures("scripted")
+def test_scores_outside_unit_interval_by_rounding_are_clamped(tmp_path: Path) -> None:
+    script = {
+        "labels": {"a": 1.0000000000000002, "b": 0.0, "c": -1e-17},
+        "frame_labels": {"a": 0.9999999999999999, "b": 1.1e-16, "c": -2e-16},
+    }
+    with load_artifact(write_artifact(tmp_path / "model.ser", script=script), INLINE) as analyzer:
+        record = analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert record["labels"] == {"a": 1.0, "b": 0.0, "c": 0.0}
+    assert record["confidence"] == 1.0
+    assert record["frames"] is not None
+    assert all(0.0 <= value <= 1.0 for value in record["frames"][0]["labels"].values())
+    assert record["frames"][0]["labels"]["c"] == 0.0
+    assert_valid_record(record, analyzer.model_manifest)
+
+
+def _one_hot_safe_model(path: Path, feature_size: int) -> Path:
+    model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
+    features = np.random.default_rng(0).normal(size=(6, feature_size))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(features, ["a", "b", "c"] * 2)
+    model.coefs_[-1][:] = 0.0
+    model.intercepts_[-1][:] = [1000.0, 0.0, 0.0]
+    path.write_bytes(
+        encode_model(
+            model,
+            feature_version=1,
+            model_id="one-hot",
+            training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+            enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("isolation", ["inline", "worker"])
+def test_fully_confident_fast_model_scores_one(
+    tmp_path: Path, fast_feature_size: int, isolation: AnalysisIsolation
+) -> None:
+    path = _one_hot_safe_model(tmp_path / "one-hot.ser", fast_feature_size)
+    with load_artifact(path, AnalysisConfig(isolation=isolation)) as analyzer:
+        record = analyzer.analyze(tone(5.9), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert record["top_label"] == "a"
+    assert record["confidence"] == 1.0
+    assert record["labels"] == {"a": 1.0, "b": 0.0, "c": 0.0}
+    assert record["frames"] is not None
+    assert all(
+        0.0 <= value <= 1.0 for frame in record["frames"] for value in frame["labels"].values()
+    )
+    assert_valid_record(record, analyzer.model_manifest)
+
+
 @pytest.mark.usefixtures("virtual_analysis_time")
 def test_timing_reports_features_and_predict_separately(tmp_path: Path) -> None:
     script = {"extract_elapsed_s": 0.3, "score_elapsed_s": 0.2}
@@ -223,3 +297,115 @@ def test_fast_public_record_pools_asymmetric_windows(
         {"start_s": 1.0, "end_s": 4.0, "labels": {"a": 0.0, "b": 1.0}},
         {"start_s": 2.0, "end_s": 4.5, "labels": {"a": 0.0, "b": 1.0}},
     ]
+
+
+def _contrast_model() -> MLPClassifier:
+    model = MLPClassifier(hidden_layer_sizes=(1,), activation="identity", max_iter=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(np.random.default_rng(0).normal(size=(4, 7)), ["a", "b"] * 2)
+    model.coefs_[0][:] = 0.0
+    model.coefs_[0][0, 0] = 1.0
+    model.intercepts_[0][:] = -10.0
+    model.coefs_[1][:] = 1.0
+    model.intercepts_[1][:] = 0.0
+    return model
+
+
+@pytest.mark.parametrize(("version", "label"), [(1, "a"), (2, "b")])
+def test_fast_model_scores_using_declared_feature_version(
+    tmp_path: Path, version: int, label: str
+) -> None:
+    path = tmp_path / "model.ser"
+    path.write_bytes(
+        encode_model(
+            _contrast_model(),
+            model_id="versioned-contrast",
+            training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+            enabled_features=("contrast",),
+            feature_version=version,
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    audio = audio_dir / "generated.wav"
+    sf.write(audio, tone(1.0), CANONICAL_RATE_HZ, subtype="FLOAT")
+    with load_artifact(path, INLINE) as analyzer:
+        assert analyzer.analyze(audio)["top_label"] == label
+
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "generated", "path": str(audio.relative_to(tmp_path))}) + "\n"
+    )
+    output = tmp_path / "output.jsonl"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ser",
+            "analyze",
+            "--model",
+            str(path),
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(output),
+        ],
+        check=True,
+        timeout=60,
+    )
+    assert json.loads(output.read_text())["record"]["top_label"] == label
+
+
+def test_legacy_v2_envelope_uses_its_recorded_subset(tmp_path: Path) -> None:
+    path = tmp_path / "model.pkl"
+    path.write_bytes(
+        pickle.dumps(
+            build_model_artifact(
+                model=_contrast_model(),
+                feature_vector_size=7,
+                training_samples=4,
+                labels=["a", "b"],
+                model_revision="handcrafted-v2-16000hz-contrast",
+            )
+        )
+    )
+    with pytest.warns(FutureWarning), load_baseline(path, INLINE) as analyzer:
+        record = analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
+    assert record["top_label"] == "b"
+
+
+@pytest.mark.parametrize(("version", "label"), [(1, "A"), (2, "B")])
+def test_single_file_worker_uses_the_selected_safe_feature_version(
+    tmp_path: Path, version: int, label: str
+) -> None:
+    path = tmp_path / "ser_model.ser"
+    path.write_bytes(
+        encode_model(
+            _contrast_model(),
+            model_id="versioned-contrast",
+            feature_version=version,
+            enabled_features=("contrast",),
+            training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+            datasets=(LicenceRecord("generated", "CC0-1.0", "open", "generated"),),
+        )
+    )
+    audio = tmp_path / "generated.wav"
+    sf.write(audio, tone(1.0), CANONICAL_RATE_HZ, subtype="FLOAT")
+    result = subprocess.run(
+        [sys.executable, "-m", "ser", "--profile", "fast", "--file", str(audio), "--no-transcript"],
+        env=os.environ
+        | {
+            "SER_MODELS_DIR": str(tmp_path),
+            "SER_MODEL_FILE_NAME": path.name,
+            "SER_ENABLE_PROFILE_PIPELINE": "true",
+            "SER_FAST_PROCESS_ISOLATION": "true",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stderr
+    assert any(f" {label} " in line for line in result.stdout.splitlines())

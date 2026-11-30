@@ -27,11 +27,13 @@ from ser._internal.models.artifact_envelope import (
 from ser._internal.models.artifact_loading import (
     load_pickle_model_artifact,
     load_secure_model_artifact,
+    read_model_bytes,
 )
 from ser._internal.models.artifact_persistence import (
     persist_model_artifacts_for_settings,
     read_training_report_feature_size,
 )
+from ser._internal.models.artifact_safe import VERSION as SAFE_ARTIFACT_VERSION
 from ser._internal.models.dataset_controls import (
     build_dataset_controls_for_settings,
 )
@@ -65,6 +67,7 @@ class ModelCandidate(NamedTuple):
 
     path: Path
     artifact_format: ArtifactFormat
+    sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,7 +118,7 @@ def build_training_report(
     test_samples: int,
     feature_vector_size: int,
     labels: list[str],
-    artifacts: PersistedArtifacts,
+    artifacts: PersistedArtifacts | Path,
     artifact_metadata: dict[str, object],
     data_controls: dict[str, object] | None = None,
     provenance: dict[str, object] | None = None,
@@ -126,7 +129,9 @@ def build_training_report(
 
     return build_training_report_for_settings(
         read_settings=lambda: settings,
-        artifact_version=MODEL_ARTIFACT_VERSION,
+        artifact_version=(
+            SAFE_ARTIFACT_VERSION if isinstance(artifacts, Path) else MODEL_ARTIFACT_VERSION
+        ),
         artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
         globber=globber,
         accuracy=accuracy,
@@ -211,8 +216,10 @@ def load_secure_model(candidate: ModelCandidate, settings: AppConfig) -> LoadedM
     """Loads a secure artifact when `skops` is available and trusted."""
 
     assert candidate.artifact_format == "skops"
-    return load_secure_model_artifact(
+    data, digest = read_model_bytes(candidate.path, candidate.sha256)
+    loaded = load_secure_model_artifact(
         candidate_path=candidate.path,
+        data=data,
         model_instance_check=lambda payload: isinstance(payload, MLPClassifier | Pipeline),
         training_report_file=settings.models.training_report_file,
         read_training_report_feature_size=read_training_report_feature_size,
@@ -221,16 +228,20 @@ def load_secure_model(candidate: ModelCandidate, settings: AppConfig) -> LoadedM
             expected_feature_size=expected_feature_size,
         ),
     )
+    return loaded._replace(source_name=candidate.path.name, source_sha256=digest)
 
 
 def load_pickle_model(candidate: ModelCandidate) -> LoadedModel:
     """Loads and validates the compatibility pickle model artifact."""
 
     assert candidate.artifact_format == "pickle"
-    return load_pickle_model_artifact(
+    data, digest = read_model_bytes(candidate.path, candidate.sha256)
+    loaded = load_pickle_model_artifact(
         candidate_path=candidate.path,
         deserialize_payload=_deserialize_model_artifact,
+        data=data,
     )
+    return loaded._replace(source_name=candidate.path.name, source_sha256=digest)
 
 
 def split_utterances(

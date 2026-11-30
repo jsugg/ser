@@ -48,7 +48,9 @@ type BackendInferenceCallable = Callable[[InferenceRequest], InferenceResult]
 type LanguageHint = Literal["en", "es", "pt"]
 type AnalysisIsolation = Literal["worker", "inline"]
 type ModelFormat = Literal["safe", "legacy-pickle"]
-type LicenceClass = Literal["open", "non-commercial", "research-only", "academic-only"]
+type LicenceClass = Literal[
+    "open", "non-commercial", "research-only", "academic-only", "share-alike"
+]
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,7 @@ class AnalysisConfig:
     silence_rms_dbfs: float = -60.0
     isolation: AnalysisIsolation = "worker"
     max_threads: int = 2
-    worker_nice: int = 19
+    worker_nice: int = 5
     worker_start_timeout_s: float = 60.0
     targets: AnalysisTargets = field(default_factory=AnalysisTargets)
 
@@ -150,6 +152,7 @@ class ModelManifest:
 
     ``baseline`` models (legacy pickles, or audio forms other than canonical) load
     only on explicit opt-in and carry a ``baseline:`` prefix in their ``model_id``.
+    ``None`` policy fields mean the model declares no floor or proven language set.
     """
 
     identity: ModelIdentity
@@ -157,3 +160,6 @@ class ModelManifest:
     training_audio: TrainingAudioForm | None
     provenance: ModelProvenance | None
     baseline: bool
+    confidence_floor: float | None = None
+    proven_language_set_id: str | None = None
+    proven_languages: tuple[LanguageHint, ...] | None = None

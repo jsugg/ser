@@ -17,6 +17,7 @@ from typing import Literal, cast
 from ser._internal.analysis.artifact import ArtifactMetadata, OpenedArtifact
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
+    LanguageHint,
     LicenceClass,
     LicenceRecord,
     ModelFormat,
@@ -68,6 +69,9 @@ def write_artifact(
     training_audio: Mapping[str, object] | None = CANONICAL_FORM,
     provenance: ProvenanceMode = "valid",
     datasets: Sequence[Mapping[str, str]] = (RESEARCH_DATASET,),
+    confidence_floor: float | None = None,
+    proven_language_set_id: str | None = None,
+    proven_languages: tuple[LanguageHint, ...] | None = None,
 ) -> Path:
     """Writes one synthetic artifact whose payload is ``script`` as JSON."""
     payload = json.dumps(dict(script or {}), sort_keys=True).encode()
@@ -78,6 +82,9 @@ def write_artifact(
         "model_id": model_id,
         "label_set_id": label_set_id,
         "labels": list(labels),
+        "confidence_floor": confidence_floor,
+        "proven_language_set_id": proven_language_set_id,
+        "proven_languages": proven_languages,
         "training_audio": None if training_audio is None else dict(training_audio),
         "provenance": (
             None
@@ -116,6 +123,7 @@ class SyntheticSafeFormat:
         header = cast(dict[str, object], json.loads(header_line))
         training = cast(dict[str, object] | None, header["training_audio"])
         provenance = cast(dict[str, object] | None, header["provenance"])
+        languages = cast(list[LanguageHint] | None, header["proven_languages"])
         return OpenedArtifact(
             metadata=ArtifactMetadata(
                 profile=cast(ProfileName, header["profile"]),
@@ -133,6 +141,9 @@ class SyntheticSafeFormat:
                     )
                 ),
                 provenance=None if provenance is None else _provenance(provenance),
+                confidence_floor=cast(float | None, header["confidence_floor"]),
+                proven_language_set_id=cast(str | None, header["proven_language_set_id"]),
+                proven_languages=None if languages is None else tuple(languages),
             ),
             payload=payload,
         )

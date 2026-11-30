@@ -8,16 +8,17 @@ import os
 import time
 import weakref
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Condition
 from types import TracebackType
-from typing import Self, overload
+from typing import Self, TypeVar, overload
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ser import __version__
-from ser._internal.analysis import artifact, backend, worker
+from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
@@ -33,7 +34,12 @@ from ser._internal.analysis.pipeline import (
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
 from ser.runtime.contracts import AnalysisConfig, AnalysisTargets, LanguageHint, ModelManifest
-from ser.runtime.schema import UTTERANCE_SCHEMA_VERSION, UtteranceFrame, UtteranceRecord
+from ser.runtime.schema import (
+    UTTERANCE_SCHEMA_VERSION,
+    UnacceptedModelOutput,
+    UtteranceFrame,
+    UtteranceRecord,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +91,7 @@ def _open_model(
     expected_sha256: str | None,
     allow_legacy_baseline: bool,
     settings: AppConfig | None,
+    legacy_notice: Callable[[str], None] | None = None,
 ) -> tuple[ModelManifest, artifact.OpenedArtifact]:
     if model_path is None:
         model_path = (settings if settings is not None else reload_settings()).models.model_file
@@ -93,21 +100,74 @@ def _open_model(
         profile=profile,
         expected_sha256=expected_sha256,
         allow_legacy_baseline=allow_legacy_baseline,
+        legacy_notice=legacy_notice,
     )
 
 
 class _InlineSession:
-    def __init__(self, request: backend.BackendLoadRequest, loader: backend.BackendLoader) -> None:
+    def __init__(
+        self,
+        request: backend.BackendLoadRequest,
+        loader: backend.BackendLoader,
+        start_timeout_s: float,
+    ) -> None:
+        # librosa decides per function, when its module loads, whether to cache results
+        # on disk; nested calls go through those module globals, so no uncached form
+        # can be chosen per call here.
+        if cache_policy.audio_cache_enabled(os.environ):
+            raise AnalysisUsageError(
+                "In-process analysis cannot run while LIBROSA_CACHE_DIR turns on librosa's"
+                " data cache; unset it or use worker isolation."
+            )
+        # Checked between stages only: a stage already running is not interrupted.
+        deadline = time.monotonic() + start_timeout_s
+        try:
+            compile_cache = cache_policy.compile_cache(os.environ)
+        except cache_policy.UnsupportedCompiler as error:
+            raise AnalysisModelLoadError(str(error)) from None
+        try:
+            with cache_policy.installed(compile_cache):
+                self._start(request, loader, deadline)
+        except cache_policy.UnsupportedCompiler as error:
+            raise AnalysisModelLoadError(str(error)) from None
+        except (AnalysisModelLoadError, MemoryError):
+            raise
+        except Exception:
+            raise AnalysisModelLoadError("The analysis backend could not start.") from None
+        finally:
+            for notice in compile_cache.notices():
+                _LOGGER.warning(notice)
+        self._labels = request.manifest.identity.labels
+        self._condition = Condition()
+        self._queue: deque[object] = deque()
+        self._busy = self._closing = self._closed = False
+
+    def _start(
+        self, request: backend.BackendLoadRequest, loader: backend.BackendLoader, deadline: float
+    ) -> None:
         try:
             self._backend = loader(request)
         except MemoryError:
             raise
         except Exception:
             raise AnalysisModelLoadError("The analysis backend could not start.") from None
-        self._labels = request.manifest.identity.labels
-        self._condition = Condition()
-        self._queue: deque[object] = deque()
-        self._busy = self._closing = self._closed = False
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            warm_up = getattr(self._backend, "warm_up", None)
+            if callable(warm_up):
+                warm_up(deadline_monotonic_s=deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+        except BaseException as error:
+            self._backend.close()
+            if isinstance(error, MemoryError) or not isinstance(error, Exception):
+                raise
+            if isinstance(error, TimeoutError):
+                raise AnalysisModelLoadError(
+                    "The analysis backend did not start within worker_start_timeout_s."
+                ) from None
+            raise AnalysisModelLoadError("The analysis backend could not start.") from None
 
     def check_open(self) -> None:
         with self._condition:
@@ -188,20 +248,32 @@ class _LoadedSession:
     runner: _InlineSession | worker.WorkerSupervisor
 
 
-def _record(manifest: ModelManifest, outcome: PipelineOutcome) -> UtteranceRecord:
+def _record(
+    manifest: ModelManifest, outcome: PipelineOutcome, language: LanguageHint | None
+) -> UtteranceRecord:
     identity = manifest.identity
+    status = outcome.status
     labels: dict[str, float] | None = None
     name: str | None = None
     confidence: float | None = None
     frames: list[UtteranceFrame] | None = None
-    if outcome.status == "ok" and outcome.scores is not None:
-        labels = dict(outcome.scores.labels)
-        name, confidence = top_label(labels)
-        frames = [
-            {"start_s": frame.start_s, "end_s": frame.end_s, "labels": dict(frame.labels)}
-            for frame in outcome.scores.frames
-        ]
-    return {
+    unaccepted: UnacceptedModelOutput | None = None
+    if status == "ok" and outcome.scores is not None:
+        scores = dict(outcome.scores.labels)
+        best_label, best_score = top_label(scores)
+        if manifest.proven_languages is not None and language not in manifest.proven_languages:
+            status = "language_unproven"
+        elif manifest.confidence_floor is not None and best_score < manifest.confidence_floor:
+            status = "low_confidence"
+        if status == "ok":
+            labels, name, confidence = scores, best_label, best_score
+            frames = [
+                {"start_s": frame.start_s, "end_s": frame.end_s, "labels": dict(frame.labels)}
+                for frame in outcome.scores.frames
+            ]
+        else:
+            unaccepted = {"scores": scores, "confidence": best_score, "language": language}
+    record: UtteranceRecord = {
         "schema_version": UTTERANCE_SCHEMA_VERSION,
         "ser_version": __version__,
         "model_id": identity.model_id,
@@ -216,9 +288,14 @@ def _record(manifest: ModelManifest, outcome: PipelineOutcome) -> UtteranceRecor
             "duration_s": outcome.duration_s,
             "input_sample_rate_hz": outcome.input_sample_rate_hz,
         },
-        "status": outcome.status,
+        "status": status,
         "timing_ms": {"features": outcome.features_ms, "predict": outcome.predict_ms},
+        "confidence_floor": manifest.confidence_floor,
+        "proven_language_set_id": manifest.proven_language_set_id,
     }
+    if unaccepted is not None:
+        record["unaccepted_model_output"] = unaccepted
+    return record
 
 
 def _job(
@@ -251,6 +328,59 @@ def _job(
             "Expected mono float32 samples and a positive integer rate."
         ) from None
     return AnalysisJob(None, audio, rate, language)
+
+
+def _prepare(
+    profile: ProfileName, config: AnalysisConfig | None, settings: AppConfig | None
+) -> tuple[AnalysisConfig, backend.BackendLoader, AppConfig]:
+    config = config if config is not None else AnalysisConfig()
+    _validate_config(config)
+    loader = _loader(profile)
+    return config, loader, settings if settings is not None else reload_settings()
+
+
+_AnalyzerT = TypeVar("_AnalyzerT", bound="UtteranceAnalyzer")
+
+
+def _start(
+    cls: type[_AnalyzerT],
+    manifest: ModelManifest,
+    opened: artifact.OpenedArtifact,
+    config: AnalysisConfig,
+    loader: backend.BackendLoader,
+    settings: AppConfig,
+) -> _AnalyzerT:
+    request = backend.BackendLoadRequest(
+        manifest.artifact_format,
+        opened.payload,
+        manifest,
+        config.max_threads if config.isolation == "worker" else None,
+        feature_flags=settings.feature_flags,
+        enabled_features=opened.metadata.enabled_features,
+        feature_version=opened.metadata.feature_version,
+    )
+    worker_runner: worker.WorkerSupervisor | None = None
+    if config.isolation == "inline":
+        runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(
+            request, loader, config.worker_start_timeout_s
+        )
+    else:
+        worker_runner = worker.WorkerSupervisor(
+            request,
+            loader,
+            worker.WorkerSettings(
+                config.max_threads, config.worker_nice, config.worker_start_timeout_s
+            ),
+        )
+        runner = worker_runner
+    analyzer = cls(_LoadedSession(manifest, config, runner))
+    if worker_runner is not None:
+        analyzer._finalizer = weakref.finalize(analyzer, worker_runner.close_nowait)
+    return analyzer
+
+
+# Logged by each ``load`` itself, so that the record's function is ``load``.
+_VERSION_MISMATCH = "Legacy analysis model was saved with a different scikit-learn version."
 
 
 class UtteranceAnalyzer:
@@ -286,14 +416,11 @@ class UtteranceAnalyzer:
             AnalysisUsageError: Unsupported profile or invalid ``config``.
             AnalysisModelUnavailableError: No model file for ``profile``.
             AnalysisModelNotConformingError: A baseline model without
-                ``allow_legacy_baseline``.
+                ``allow_legacy_baseline`` or a safe model that records no feature subset.
             AnalysisModelLoadError: The file is unreadable, fails verification or
                 ``expected_sha256``, or the backend cannot start.
         """
-        config = config if config is not None else AnalysisConfig()
-        _validate_config(config)
-        loader = _loader(profile)
-        settings = settings if settings is not None else reload_settings()
+        config, loader, settings = _prepare(profile, config, settings)
         manifest, opened = _open_model(
             profile=profile,
             model_path=model_path,
@@ -301,33 +428,9 @@ class UtteranceAnalyzer:
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
         )
-        request = backend.BackendLoadRequest(
-            manifest.artifact_format,
-            opened.payload,
-            manifest,
-            config.max_threads if config.isolation == "worker" else None,
-            feature_flags=settings.feature_flags,
-            enabled_features=opened.metadata.enabled_features,
-        )
-        worker_runner: worker.WorkerSupervisor | None = None
-        if config.isolation == "inline":
-            runner: _InlineSession | worker.WorkerSupervisor = _InlineSession(request, loader)
-        else:
-            worker_runner = worker.WorkerSupervisor(
-                request,
-                loader,
-                worker.WorkerSettings(
-                    config.max_threads, config.worker_nice, config.worker_start_timeout_s
-                ),
-            )
-            runner = worker_runner
-        analyzer = cls(_LoadedSession(manifest, config, runner))
-        if worker_runner is not None:
-            analyzer._finalizer = weakref.finalize(analyzer, worker_runner.close_nowait)
+        analyzer = _start(cls, manifest, opened, config, loader, settings)
         if opened.legacy_version_mismatch:
-            _LOGGER.warning(
-                "Legacy analysis model was saved with a different scikit-learn version."
-            )
+            _LOGGER.warning(_VERSION_MISMATCH)
         return analyzer
 
     @staticmethod
@@ -405,7 +508,7 @@ class UtteranceAnalyzer:
             known_duration_s=duration,
             config=self._session.config,
         )
-        return _record(self.model_manifest, outcome)
+        return _record(self.model_manifest, outcome, job.language)
 
     def close(self) -> None:
         """Lets the call in flight finish or reach its deadline, then stops the worker.
@@ -429,4 +532,37 @@ class UtteranceAnalyzer:
         self.close()
 
 
-__all__ = ["UtteranceAnalyzer"]
+def load(
+    *,
+    legacy_notice: Callable[[str], None],
+    profile: ProfileName,
+    model_path: str | os.PathLike[str] | None,
+    expected_sha256: str | None,
+    allow_legacy_baseline: bool,
+    config: AnalysisConfig | None,
+    settings: AppConfig | None,
+) -> UtteranceAnalyzer:
+    """``UtteranceAnalyzer.load``, except that this load's legacy notice goes to
+    ``legacy_notice`` instead of a ``FutureWarning``.
+
+    The callback is an argument of this call only, passed down to the opening of
+    this load's model file; every other load, nested, concurrent or later, warns.
+    Named ``load`` so that its log records name the same function as the public
+    load's; import it as ``load_reporting_legacy_notice``.
+    """
+    config, loader, settings = _prepare(profile, config, settings)
+    manifest, opened = _open_model(
+        profile=profile,
+        model_path=model_path,
+        expected_sha256=expected_sha256,
+        allow_legacy_baseline=allow_legacy_baseline,
+        settings=settings,
+        legacy_notice=legacy_notice,
+    )
+    analyzer = _start(UtteranceAnalyzer, manifest, opened, config, loader, settings)
+    if opened.legacy_version_mismatch:
+        _LOGGER.warning(_VERSION_MISMATCH)
+    return analyzer
+
+
+__all__ = ["UtteranceAnalyzer", "load"]

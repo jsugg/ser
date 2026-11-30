@@ -14,7 +14,8 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
+from ser._internal.utils.feature_version import require_feature_version
+from ser.runtime.contracts import LanguageHint, LicenceClass, LicenceRecord, TrainingAudioForm
 
 MAGIC = b"SER-MODEL\0"
 VERSION = 1
@@ -24,8 +25,9 @@ MAX_FILE_SIZE = 8 * 1024 * 1024
 _MAX_MANIFEST = 256 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
-_LICENCES = {"open", "non-commercial", "research-only", "academic-only"}
+_LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
+_READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
 
 type _Float = np.float32 | np.float64
 type _Array = NDArray[_Float]
@@ -226,6 +228,23 @@ class SafeClassifier:
 
 
 @dataclass(frozen=True)
+class ReadingPolicy:
+    confidence_floor: float | None = None
+    proven_language_set_id: str | None = None
+    proven_languages: tuple[LanguageHint, ...] | None = None
+
+
+_NO_READING_POLICY = ReadingPolicy()
+
+
+@dataclass(frozen=True)
+class ConversionProvenance:
+    training_audio: TrainingAudioForm | None = None
+    datasets: tuple[LicenceRecord, ...] = ()
+    reading_policy: ReadingPolicy = _NO_READING_POLICY
+
+
+@dataclass(frozen=True)
 class VerifiedArtifact:
     manifest: dict[str, object]
     payload: bytes
@@ -236,6 +255,8 @@ class VerifiedArtifact:
     training_audio: TrainingAudioForm | None
     datasets: tuple[LicenceRecord, ...]
     enabled_features: tuple[str, ...] | None
+    feature_version: int
+    reading_policy: ReadingPolicy
     _weights: _Weights
 
     @property
@@ -270,7 +291,32 @@ def _audio(value: object) -> TrainingAudioForm | None:
     )
 
 
-def read_conversion_provenance(data: bytes) -> tuple[TrainingAudioForm, tuple[LicenceRecord, ...]]:
+def _reading_policy(fields: dict[str, object]) -> ReadingPolicy:
+    floor: float | None = None
+    if "confidence_floor" in fields:
+        value = fields["confidence_floor"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            raise _invalid("confidence floor")
+        floor = float(value)
+    if "proven_language_set" not in fields:
+        return ReadingPolicy(floor)
+    block = _obj(fields["proven_language_set"], "proven language set")
+    if block.keys() != {"id", "languages"}:
+        raise _invalid("proven language set")
+    identifier = _text(block["id"], "proven language set id")
+    if any(map(str.isspace, identifier)):
+        raise _invalid("proven language set id")
+    languages: list[LanguageHint] = []
+    for item in _items(block["languages"], "proven languages"):
+        if item not in ("en", "es", "pt") or item in languages:
+            raise _invalid("proven languages")
+        languages.append(item)
+    if not languages:
+        raise _invalid("proven languages")
+    return ReadingPolicy(floor, identifier, tuple(languages))
+
+
+def read_conversion_provenance(data: bytes) -> ConversionProvenance:
     metadata = _decode_json(data, "conversion provenance")
     audio = _audio(metadata.get("training_audio"))
     datasets = tuple(
@@ -278,7 +324,16 @@ def read_conversion_provenance(data: bytes) -> tuple[TrainingAudioForm, tuple[Li
     )
     if audio is None or not datasets:
         raise _invalid("conversion provenance")
-    return audio, datasets
+    return ConversionProvenance(audio, datasets, _reading_policy(metadata))
+
+
+def read_reading_policy(data: bytes) -> ReadingPolicy:
+    fields = _decode_json(data, "reading policy")
+    if not fields or fields.keys() - set(_READING_EXTENSIONS):
+        raise ValueError(
+            "A policy file declares confidence_floor, proven_language_set or both, and no other key."
+        )
+    return _reading_policy(fields)
 
 
 def _label_set_id(labels: tuple[str, ...] | list[str]) -> str:
@@ -314,8 +369,15 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     if type(manifest.get("format_version")) is not int or manifest["format_version"] != version:
         raise _invalid("manifest version")
 
-    if manifest.get("required") != [] or "calibration" in manifest:
+    extensions = [key for key in _READING_EXTENSIONS if key in manifest]
+    required = _items(manifest.get("required"), "required extensions")
+    if (
+        len(required) != len(extensions)
+        or any(key not in required for key in extensions)
+        or "calibration" in manifest
+    ):
         raise _invalid("required extensions")
+    reading_policy = _reading_policy(manifest)
     model_id = _text(manifest.get("model_id"), "model id")
     label_set_id = _text(manifest.get("label_set_id"), "label set id")
     if any(c.isspace() for c in model_id + label_set_id):
@@ -328,12 +390,9 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     if manifest.get("profile") != "fast":
         raise _invalid("profile")
     features = _obj(manifest.get("features"), "feature contract")
-    if (
-        features.get("set") != "handcrafted"
-        or type(features.get("version")) is not int
-        or features["version"] != 1
-    ):
-        raise _invalid("feature set or version")
+    if features.get("set") != "handcrafted":
+        raise _invalid("feature set")
+    feature_version = require_feature_version(features.get("version"))
     dimension = _positive(features.get("dimension"), "feature dimension")
     flags = features.get("enabled")
     if flags is not None:
@@ -379,6 +438,8 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         training_audio,
         datasets,
         tuple(cast(list[str], flags)) if flags is not None else None,
+        feature_version,
+        reading_policy,
         weights,
     )
 
@@ -392,12 +453,55 @@ def load_classifier_payload(
     )
 
 
+def _policy_extensions(reading_policy: ReadingPolicy) -> dict[str, object]:
+    extensions: dict[str, object] = {}
+    if reading_policy.confidence_floor is not None:
+        extensions["confidence_floor"] = reading_policy.confidence_floor
+    if (
+        reading_policy.proven_language_set_id is not None
+        or reading_policy.proven_languages is not None
+    ):
+        extensions["proven_language_set"] = {
+            "id": reading_policy.proven_language_set_id,
+            "languages": reading_policy.proven_languages,
+        }
+    return extensions
+
+
+def _frame(manifest: dict[str, object], payload: bytes) -> bytes:
+    header = _encode_json(manifest)
+    body = _HEADER.pack(MAGIC, VERSION, len(header)) + header + payload
+    artifact = body + hashlib.sha256(body).digest()
+    verify_artifact(artifact)
+    return artifact
+
+
+def manifest_is_canonical(data: bytes, verified: VerifiedArtifact) -> bool:
+    """Whether ``data`` holds ``verified``'s manifest in this writer's encoding."""
+    _, _, size = _HEADER.unpack_from(data)
+    return data[_HEADER.size : _HEADER.size + size] == _encode_json(verified.manifest)
+
+
+def declare_reading_policy(verified: VerifiedArtifact, reading_policy: ReadingPolicy) -> bytes:
+    """The verified model with only its reading policy replaced by ``reading_policy``."""
+    extensions = _policy_extensions(reading_policy)
+    if not extensions:
+        raise ValueError("A reading policy declares a confidence floor or a proven-language set.")
+    kept = {
+        key: value
+        for key, value in verified.manifest.items()
+        if key != "required" and key not in _READING_EXTENSIONS
+    }
+    return _frame({**kept, "required": list(extensions), **extensions}, verified.payload)
+
+
 def encode_model(
     model: object,
     *,
     model_id: str,
     training_audio: TrainingAudioForm | None = None,
     enabled_features: tuple[str, ...] | None = None,
+    feature_version: int,
     frame_size_seconds: float = 3.0,
     frame_stride_seconds: float = 1.0,
     pooling_strategy: str = "mean",
@@ -405,6 +509,7 @@ def encode_model(
     split_ledger_digest: str | None = None,
     ser_version: str | None = None,
     created_at: str | None = None,
+    reading_policy: ReadingPolicy = _NO_READING_POLICY,
 ) -> bytes:
     """Converts a fitted fast estimator's numeric prediction state to safe bytes."""
     from sklearn.neural_network import MLPClassifier
@@ -442,17 +547,19 @@ def encode_model(
             "scale": _array_json(scaler.scale_) if scaler is not None and scaler.with_std else None,
         }
     )
+    extensions = _policy_extensions(reading_policy)
     manifest = _encode_json(
         {
             "format_version": VERSION,
-            "required": [],
+            "required": list(extensions),
+            **extensions,
             "profile": "fast",
             "model_id": model_id,
             "label_set_id": _label_set_id(labels),
             "labels": labels,
             "features": {
                 "set": "handcrafted",
-                "version": 1,
+                "version": feature_version,
                 "dimension": int(model.coefs_[0].shape[0]),
                 "enabled": enabled_features,
                 "frame_size_seconds": frame_size_seconds,
