@@ -70,6 +70,23 @@ def test_a_non_ok_status_has_null_probabilities() -> None:
     assert (row["outcome"], row["status"], row["probabilities"]) == ("returned", "too_short", None)
 
 
+@pytest.mark.parametrize("status", ["language_unproven", "low_confidence"])
+def test_a_reading_policy_refusal_archives_no_scores(status: str) -> None:
+    record = _record(status, None)
+    record["unaccepted_model_output"] = {
+        "scores": {"angry": 0.7, "happy": 0.1, "neutral": 0.1, "sad": 0.1},
+        "confidence": 0.7,
+        "language": None,
+    }
+    row = row_from_record("synth-alpha", SAMPLE, record)
+    assert (row["outcome"], row["status"], row["error"], row["probabilities"]) == (
+        "returned",
+        status,
+        None,
+        None,
+    )
+
+
 def test_a_non_finite_vector_is_archived_without_values() -> None:
     labels = {"angry": math.nan, "happy": 0.5, "neutral": 0.25, "sad": 0.25}
     row = row_from_record("synth-alpha", SAMPLE, _record("ok", labels))
