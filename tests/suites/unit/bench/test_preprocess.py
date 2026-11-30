@@ -6,6 +6,8 @@ import copy
 import hashlib
 import json
 import struct
+import warnings
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -289,3 +291,50 @@ def test_a_boolean_or_non_numeric_bound_is_refused(tmp_path: Path, bound: object
     segment: Any = {"start": bound, "end": 12000}
     with pytest.raises(ValueError):
         decode_mono(path, segment, _decoder())
+
+
+def _exact_mean(frame: np.ndarray) -> float:
+    return float(sum(Fraction(float(v)) for v in frame) / len(frame))
+
+
+def test_an_overflowing_frame_takes_its_exact_mean(tmp_path: Path) -> None:
+    big = np.finfo(np.float64).max
+    frames = np.array([[big, big, 1.0, -big, -big], [big, big, 0.0, -big, -big]])
+    path = tmp_path / "cancel.wav"
+    soundfile.write(path, frames, synth.RATE, subtype="DOUBLE")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mono = decode_mono(path, None, _decoder()).samples
+    assert mono.tolist() == [0.2, 0.0]
+    opposed = tmp_path / "opposed.wav"
+    soundfile.write(opposed, np.array([[big] * 4 + [-big] * 4]), synth.RATE, subtype="DOUBLE")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert decode_mono(opposed, None, _decoder()).samples.tolist() == [0.0]
+
+
+def test_overflowing_frames_match_exact_rational_arithmetic(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(2026))
+    big = np.finfo(np.float64).max
+    rows: list[np.ndarray] = []
+    for channels in range(2, 9):
+        count = 20_000 // 7 + (1 if channels == 2 else 0)
+        magnitude = big * rng.uniform(0.5, 1.0, (count, channels))
+        signs = rng.choice([-1.0, 1.0], (count, channels))
+        small = rng.uniform(-1.0, 1.0, (count, channels)) * 10.0 ** rng.integers(
+            -300, 300, (count, channels)
+        )
+        values = np.where(rng.random((count, channels)) < 0.7, magnitude * signs, small)
+        rows.extend(values)
+    assert len(rows) >= 20_000
+    checked = 0
+    for channels in range(2, 9):
+        group = np.array([r for r in rows if len(r) == channels])
+        with np.errstate(over="ignore", invalid="ignore"):
+            overflowing = group[~np.isfinite(group.mean(axis=1))]
+        path = tmp_path / f"fuzz-{channels}.wav"
+        soundfile.write(path, overflowing, synth.RATE, subtype="DOUBLE")
+        mono = decode_mono(path, None, _decoder()).samples
+        assert mono.tolist() == [_exact_mean(frame) for frame in overflowing]
+        checked += len(overflowing)
+    assert checked > 5_000
