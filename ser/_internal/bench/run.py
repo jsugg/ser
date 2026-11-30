@@ -114,7 +114,10 @@ def code_version() -> CodeVersion:
     The source is a checkout only when its repository tracks the package: an installed
     copy inside some other repository has no commit. Clean means ``git status`` lists
     nothing, untracked files included."""
-    commit, clean = _source_state(Path(ser.__file__).resolve().parent)
+    try:
+        commit, clean = _source_state(Path(ser.__file__).resolve().parent)
+    except FileNotFoundError:
+        commit, clean = None, False
     return {
         "commit": commit,
         "clean_tree": clean,

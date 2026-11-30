@@ -151,6 +151,16 @@ def test_outside_a_git_checkout_there_is_no_commit(
     assert (code_version()["commit"], code_version()["clean_tree"]) == (None, False)
 
 
+def test_without_a_git_executable_there_is_no_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _committed(monkeypatch, tmp_path)
+    monkeypatch.setenv("PATH", "")
+    code = code_version()
+    assert (code["commit"], code["clean_tree"]) == (None, False)
+    assert code["ser_version"] == ser.__version__
+
+
 def test_a_copy_the_enclosing_repository_does_not_track_has_no_commit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
