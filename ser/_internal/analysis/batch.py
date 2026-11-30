@@ -73,7 +73,7 @@ class _BatchArgs(argparse.Namespace):
 class _InputRow:
     id: str
     path: Path
-    language: LanguageHint | None = None
+    language: LanguageHint | None
 
 
 @dataclass(frozen=True)
@@ -176,7 +176,7 @@ def _inputs(args: _BatchArgs) -> tuple[list[_InputRow], Path]:
         if not args.directory.is_dir():
             raise _InvalidBatch("--dir must name an existing directory.")
         rows = [
-            _InputRow(path.name, path)
+            _InputRow(path.name, path, args.language)
             for path in sorted(args.directory.iterdir())
             if path.suffix.lower() == ".wav" and path.is_file()
         ]
