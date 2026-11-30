@@ -734,3 +734,36 @@ def test_declared_provenance_counts_as_a_model_flag_only_when_switched_on(
     assert report["datasets"][0]["results"]["model"]["flags"] == ["provenance_declared"]
     en = report["acceptance"]["languages"][0]
     assert en["model_flags_on_required"] == expected
+
+
+def test_majority_on_a_train_dev_test_dataset_reads_only_its_train_rows() -> None:
+    """Protocol 9: the test-partition oracle is for test-only datasets. Here no train row
+    is in ``K = {angry, happy}``, so both counts are zero and the tie goes to ``angry``."""
+    inputs = _inputs()
+    bundle = inputs.bundle
+    kept = {"toy-s1-01", "toy-s1-03", "toy-s2-03"}
+    test = [e for e in bundle.split_ledger if e["sample_id"] in kept]
+    train = cast(
+        SplitLedgerEntry,
+        {
+            **test[0],
+            "label": "neutral",
+            "reason": "assigned",
+            "sample_id": "toy-s9-01",
+            "split": "train",
+        },
+    )
+    manifest = cast(Any, {**bundle.manifest})
+    manifest["datasets"] = [{**bundle.manifest["datasets"][0], "role": "train_dev_test"}]
+    bundle = replace(
+        bundle,
+        manifest=manifest,
+        rows=tuple(r for r in bundle.rows if r["sample_id"] in kept),
+        split_ledger=(*test, train),
+    )
+    majority = _report(replace(inputs, bundle=bundle))["datasets"][0]["results"]["majority"]
+    assert (majority["scored_labels"], majority["accuracy"], majority["flags"]) == (
+        ["angry", "happy"],
+        "0.333333",
+        [],
+    )

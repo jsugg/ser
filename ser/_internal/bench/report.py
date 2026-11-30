@@ -49,6 +49,7 @@ from ser._internal.bench.contracts import (
     ComparatorDataset,
     Configuration,
     DatasetResult,
+    DatasetRole,
     Interval,
     Intervals,
     LanguageFlag,
@@ -341,22 +342,24 @@ def uar_resamples(
     return result.metrics.uar, None if result.values is None else result.values[0]
 
 
-def _majority(bundle: LoadedBundle, dataset: _Dataset) -> tuple[_Scored, bool]:
-    """Protocol 9: the label of ``K`` with most train rows, else with most test rows;
-    the second value says it came from the test rows (``majority_from_test``)."""
+def _majority(bundle: LoadedBundle, dataset: _Dataset, role: DatasetRole) -> tuple[_Scored, bool]:
+    """Protocol 9: the label of ``K`` with most rows in the train partition, or in the
+    test partition for a test-only dataset (the second value, ``majority_from_test``);
+    ties, zero counts included, go to the first label in code-point order."""
     scored = dataset.scored
     if not scored:
         return _Scored(None, None), False
+    from_test = role == "test_only"
     counts: dict[str, int] = {}
-    for entry in bundle.split_ledger:
-        label = entry["label"]
-        if entry["dataset"] == dataset.id and entry["split"] == "train" and label in scored:
-            counts[label] = counts.get(label, 0) + 1
-    from_test = not counts
     if from_test:
         for label in dataset.truth.values():
             if label in scored:
                 counts[label] = counts.get(label, 0) + 1
+    else:
+        for entry in bundle.split_ledger:
+            train = entry["label"]
+            if entry["dataset"] == dataset.id and entry["split"] == "train" and train in scored:
+                counts[train] = counts.get(train, 0) + 1
     label = majority_label(counts, scored)
     rows = {
         sample_id: majority_rows([true], label)[0]
@@ -602,7 +605,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     Flags: ``model_assessment.result_flags`` go on ``model`` only and
     ``comparator_assessment``'s on ``fast@16k`` and ``fast@native`` only;
     ``degenerate_label_set`` on ``model`` when its ``K`` has at most one label;
-    ``majority_from_test`` on ``majority`` when the dataset has no train row in ``K``;
+    ``majority_from_test`` on ``majority`` for a test-only dataset;
     ``ci_undefined`` on a result whose point value exists and whose interval does not. A
     language's ``ci_mixed_units`` or ``ci_unavailable_shared_groups`` is on the language
     and on each of its results. ``model_flags_on_required`` holds the model's
@@ -647,7 +650,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
         units = state.units
         states[dataset_id] = state
         rows_not_in_model = sum(label not in state.scored for label in truth.values())
-        majority, from_test = _majority(bundle, state)
+        majority, from_test = _majority(bundle, state, entry["role"])
         scored = {
             "model": _observed(state, inputs.archives["model"], model_labels, state.scored),
             "fast@16k": _observed(
