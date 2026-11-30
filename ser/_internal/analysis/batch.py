@@ -73,6 +73,7 @@ class _BatchArgs(argparse.Namespace):
 class _InputRow:
     id: str
     path: Path
+    language: LanguageHint | None = None
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,7 @@ def _json_object(line: bytes) -> dict[str, object] | None:
         return None
 
 
-def _manifest_rows(manifest: Path) -> list[_InputRow]:
+def _manifest_rows(manifest: Path, default_language: LanguageHint | None) -> list[_InputRow]:
     if not manifest.is_file():
         raise _InvalidBatch("The manifest must be a regular file.")
     rows: list[_InputRow] = []
@@ -147,8 +148,9 @@ def _manifest_rows(manifest: Path) -> list[_InputRow]:
     with manifest.open("rb") as stream:
         for number, line in enumerate(stream, 1):
             entry = _json_object(line)
-            row_id = entry.get("id") if entry is not None else None
-            path = entry.get("path") if entry is not None else None
+            if entry is None:
+                raise _InvalidBatch(f"Invalid manifest row {number}.")
+            row_id, path = entry.get("id"), entry.get("path")
             if not isinstance(row_id, str) or not isinstance(path, str) or not path or "\0" in path:
                 raise _InvalidBatch(f"Invalid manifest row {number}.")
             try:
@@ -157,14 +159,18 @@ def _manifest_rows(manifest: Path) -> list[_InputRow]:
                 raise _InvalidBatch(f"Invalid path in manifest row {number}.") from None
             if row_id in seen:
                 raise _InvalidBatch(f"Duplicate ID in manifest row {number}.")
+            language = entry.get("language")
+            if language is not None and language not in _LANGUAGES:
+                raise _InvalidBatch(f"Invalid manifest row {number}.")
             seen.add(row_id)
-            rows.append(_InputRow(row_id, manifest.parent / path))
+            hint = default_language if language is None else cast(LanguageHint, language)
+            rows.append(_InputRow(row_id, manifest.parent / path, hint))
     return rows
 
 
 def _inputs(args: _BatchArgs) -> tuple[list[_InputRow], Path]:
     if args.manifest is not None:
-        rows = _manifest_rows(args.manifest)
+        rows = _manifest_rows(args.manifest, args.language)
     else:
         assert args.directory is not None
         if not args.directory.is_dir():

@@ -583,3 +583,19 @@ def test_batch_rejects_invalid_language_option(tmp_path: Path) -> None:
     assert result.stderr.endswith("ser analyze: error: invalid arguments (see ser analyze --help)\n")
     assert not out.exists()
 
+
+@pytest.mark.parametrize("language", ["fr", "EN", 1, True, ["en"], {}])
+def test_batch_rejects_invalid_manifest_language(tmp_path: Path, language: object) -> None:
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(
+        '{"id":"first","path":"audio/missing.wav"}\n'
+        + json.dumps({"id": "second", "path": "audio/missing.wav", "language": language})
+        + "\n"
+    )
+    out = tmp_path / "output.jsonl"
+    result = _run("--manifest", manifest, "--out", out)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "ser analyze: Invalid manifest row 2.\n"
+    assert not out.exists()
+
