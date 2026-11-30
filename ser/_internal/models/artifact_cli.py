@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -77,9 +78,16 @@ class _Refused(Exception):
 
 def _resolve(path: Path, refusal: str) -> Path:
     try:
-        return path.resolve()
+        resolved = path.resolve()
     except (OSError, RuntimeError):
         raise _Refused(refusal) from None
+    try:
+        os.stat(path)
+    except OSError as err:
+        # Python 3.13 resolves a symbolic-link loop without raising.
+        if err.errno == errno.ELOOP:
+            raise _Refused(refusal) from None
+    return resolved
 
 
 def _read(path: Path) -> bytes:
