@@ -568,6 +568,59 @@ def test_batch_sigkill_resume_keeps_every_row_once(tmp_path: Path, batch_model: 
     }
 
 
+def test_v3_batch_scores_and_resume_are_bound_to_the_artifact(tmp_path: Path) -> None:
+    from tests.suites.unit.analysis._contract import without_timing
+    from tests.suites.unit.analysis.test_analyzer_inputs import (
+        contrast_model,
+        direct_contrast_scores,
+    )
+
+    v2 = contrast_model(tmp_path / "v2.ser", 2)
+    v3 = contrast_model(tmp_path / "v3.ser", 3)
+    manifest = tmp_path / "manifest.jsonl"
+    samples = tone(0.35, sample_rate_hz=8000)
+    path = write_wav(tmp_path / "audio" / "clip.wav", samples, sample_rate_hz=8000)
+    rows = [json.dumps({"id": key, "path": "audio/clip.wav"}) + "\n" for key in ("one", "two")]
+    manifest.write_text(rows[0])
+    out = tmp_path / "out.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model")
+    initial = _run(*args, v3)
+    assert initial.returncode == 0, initial.stderr
+    prefix = out.read_bytes()
+
+    manifest.write_text("".join(rows))
+    wrong = _run(*args, v2)
+    assert wrong.returncode == 1
+    assert "analysis could not complete" in wrong.stderr
+    assert out.read_bytes() == prefix
+
+    resumed = _run(*args, v3)
+    assert resumed.returncode == 0, resumed.stderr
+    actual = _rows(out)
+    assert out.read_bytes().startswith(prefix)
+    assert [row["id"] for row in actual] == ["one", "two"]
+
+    old_out = tmp_path / "old.jsonl"
+    manifest.write_text(rows[0])
+    old_args = ("--manifest", manifest, "--out", old_out, "--model")
+    old = _run(*old_args, v2)
+    assert old.returncode == 0, old.stderr
+    old_prefix = old_out.read_bytes()
+    manifest.write_text("".join(rows))
+    attempt = _run(*old_args, v3)
+    assert attempt.returncode == 1 and "analysis could not complete" in attempt.stderr
+    assert old_out.read_bytes() == old_prefix
+
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=v3, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        direct = analyzer.analyze(path)
+    assert _rows(old_out)[0]["record"]["model_id"] == direct["model_id"]
+    assert [without_timing(row["record"]) for row in actual] == [without_timing(direct)] * 2
+    expected = direct_contrast_scores(v3, samples, 8000, 3)[0]
+    assert direct["labels"] == pytest.approx(expected, abs=1e-12, rel=0)
+
+
 def test_batch_help_lists_language() -> None:
     result = _run("--help")
     assert result.returncode == 0, result.stderr

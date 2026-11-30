@@ -205,11 +205,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "Dataset not loaded: fast training requires labeled utterances with speaker identity."
         )
     hooks.ensure_dataset_consents_for_training(utterances=list(utterances_for_consent))
-    revision = fast_feature_contract(
-        settings.feature_flags, feature_version=CURRENT_FEATURE_VERSION
-    )
-
     state = current_training_state()
+    feature_version = state.operation.fast_feature_version
+    revision = fast_feature_contract(settings.feature_flags, feature_version=feature_version)
     plan = None
     if state.operation.prepared_plan is not None:
         plan = validate_operation_plan(
@@ -223,7 +221,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     test_ids: list[str] = []
     if plan is not None:
         payload = read_prepared_feature_payload(plan)
-        validate_fast_feature_contract(payload.metadata, settings.feature_flags)
+        validate_fast_feature_contract(
+            payload.metadata, settings.feature_flags, feature_version=feature_version
+        )
         x_train, x_test = payload.x_train, payload.x_test
         y_train, y_test = payload.y_train, payload.y_test
         train_ids = training_meta_sample_ids(
@@ -318,7 +318,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         model,
         path=model_path,
         model_revision=revision,
-        feature_version=CURRENT_FEATURE_VERSION,
+        feature_version=feature_version,
         feature_flags=settings.feature_flags,
         fit_utterances=[item for item in partitions["train"] if item.sample_id in fitted_ids],
         split_ledger_digest=split_digest,
@@ -344,7 +344,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         provenance=report_provenance,
         data_controls={
             "feature_contract": revision,
-            "feature_version": CURRENT_FEATURE_VERSION,
+            "feature_version": feature_version,
             "split_digest": split_digest,
             "speaker_overlap_count": 0,
             "clip_counts": {name: len(clips) for name, clips in partitions.items()},

@@ -5,12 +5,17 @@ import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import soundfile as sf
 from numpy.typing import NDArray
 
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+    require_feature_version,
+)
 from ser._internal.utils.logger import get_logger
 from ser._internal.utils.numerical import import_numerical
 from ser.config import AudioReadConfig
@@ -21,6 +26,7 @@ else:
     librosa = import_numerical("librosa")
 
 CANONICAL_SAMPLE_RATE = 16_000
+type CanonicalSamples = NDArray[np.float32] | NDArray[np.float64]
 
 logger: logging.Logger = get_logger(__name__)
 _GIT_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
@@ -30,16 +36,20 @@ _GIT_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
 class CanonicalAudio:
     """Canonical waveform with the source rate and unrounded duration."""
 
-    samples: NDArray[np.float32]
+    samples: CanonicalSamples
     sample_rate: int
     original_sample_rate: int
     duration_seconds: float
 
 
 def to_canonical_audio(
-    samples: NDArray[np.generic], sample_rate: int, *, channel_axis: int = 1
+    samples: NDArray[np.generic],
+    sample_rate: int,
+    *,
+    channel_axis: int = 1,
+    feature_version: int = LEGACY_FEATURE_VERSION,
 ) -> CanonicalAudio:
-    """Convert a NumPy waveform to 16 kHz mono float32.
+    """Convert a NumPy waveform to 16 kHz mono in the feature version's precision.
 
     For 2D input, ``channel_axis=1`` means frames first (soundfile's layout);
     pass ``channel_axis=0`` for channels first (librosa's layout). The layout
@@ -59,6 +69,7 @@ def to_canonical_audio(
             not 0 or 1, or the waveform is not a NumPy array, is empty, is not
             1D or 2D, contains non-finite values, or has an unsupported dtype.
     """
+    portable = require_feature_version(feature_version) == PORTABLE_FEATURE_VERSION
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, np.integer)):
         raise ValueError("sample_rate must be a positive integer.")
     source_rate = int(sample_rate)
@@ -91,7 +102,12 @@ def to_canonical_audio(
     else:
         raise ValueError(f"Unsupported audio dtype: {samples.dtype}.")
 
-    mono = _to_mono(np.asarray(scaled, dtype=np.float32))
+    dtype = np.float64 if portable else np.float32
+    mono: CanonicalSamples = (
+        _to_mono(np.asarray(scaled, dtype=np.float64))
+        if portable
+        else _to_mono(np.asarray(scaled, dtype=np.float32))
+    )
     frame_count = samples.shape[0]
     if source_rate != CANONICAL_SAMPLE_RATE:
         length = (frame_count * CANONICAL_SAMPLE_RATE + source_rate - 1) // source_rate
@@ -99,10 +115,13 @@ def to_canonical_audio(
             mono,
             orig_sr=source_rate,
             target_sr=CANONICAL_SAMPLE_RATE,
-            res_type="soxr_hq",
+            res_type="soxr_vhq" if portable else "soxr_hq",
             fix=False,
         )
-        mono = np.asarray(librosa.util.fix_length(resampled, size=length), dtype=np.float32)
+        mono = cast(
+            CanonicalSamples,
+            np.asarray(librosa.util.fix_length(resampled, size=length), dtype=dtype),
+        )
         np.clip(mono, -1.0, 1.0, out=mono)
 
     return CanonicalAudio(mono, CANONICAL_SAMPLE_RATE, source_rate, frame_count / source_rate)
@@ -126,7 +145,9 @@ def _normalize_audio(audiofile: NDArray[np.float32]) -> NDArray[np.float32]:
     return audiofile / max_abs_value
 
 
-def _to_mono(audiofile: NDArray[np.float32]) -> NDArray[np.float32]:
+def _to_mono[Precision: (np.float32, np.float64)](
+    audiofile: NDArray[Precision],
+) -> NDArray[Precision]:
     """Converts multi-channel audio to mono while preserving sample order."""
     if audiofile.ndim == 1:
         return audiofile
@@ -134,9 +155,9 @@ def _to_mono(audiofile: NDArray[np.float32]) -> NDArray[np.float32]:
     if audiofile.ndim == 2:
         # `soundfile` returns shape `(frames, channels)`.
         if audiofile.shape[1] == 0:
-            return np.array([], dtype=np.float32)
-        mixed = np.mean(audiofile, axis=1, dtype=np.float32)
-        return np.asarray(mixed, dtype=np.float32)
+            return np.array([], dtype=audiofile.dtype)
+        mixed = np.mean(audiofile, axis=1, dtype=audiofile.dtype)
+        return np.asarray(mixed, dtype=audiofile.dtype)
 
     raise OSError(f"Unsupported audio shape: {audiofile.shape}")
 

@@ -59,6 +59,11 @@ from pathlib import Path  # noqa: E402
 from packaging.markers import Marker  # noqa: E402
 from packaging.utils import canonicalize_name  # noqa: E402
 
+from ser._internal.utils.feature_version import (  # noqa: E402
+    CURRENT_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "scripts" / "workflows" / "core_install_reference"
 SCRIPT = ROOT / "scripts" / "workflows" / "check_core_install.sh"
@@ -100,7 +105,7 @@ def digest_block(directory: Path) -> str:
     return f"reference_sha256=(\n{lines})\n"
 
 
-def build(out: Path) -> None:
+def build(out: Path, *, feature_version: int = CURRENT_FEATURE_VERSION) -> None:
     import warnings
     from dataclasses import fields
 
@@ -117,7 +122,6 @@ def build(out: Path) -> None:
     from ser._internal.features.feature_extractor import fast_feature_contract
     from ser._internal.models.artifact_safe import encode_model
     from ser._internal.repr.handcrafted import HandcraftedBackend
-    from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
     from ser.api import AnalysisConfig, UtteranceAnalyzer
     from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
@@ -137,7 +141,8 @@ def build(out: Path) -> None:
         return 0.1 * signal / np.abs(signal).max()
 
     flags = FeatureFlags()
-    extractor = HandcraftedBackend(feature_flags=flags, feature_version=CURRENT_FEATURE_VERSION)
+    extractor = HandcraftedBackend(feature_flags=flags, feature_version=feature_version)
+    dtype = np.float64 if feature_version == PORTABLE_FEATURE_VERSION else np.float32
     with threadpool_limits(limits=1):
         labels = ("angry", "calm", "happy", "sad")
         train = []
@@ -151,7 +156,10 @@ def build(out: Path) -> None:
                 signal = voiced(16_000, 1.5, rng.uniform(250, 380), vibrato=7.0)
             else:
                 signal = 0.3 * pink(16_000, 1.5) + 0.2 * voiced(16_000, 1.5, 100.0)
-            audio = canonicalize(DecodedAudio(signal.astype(np.float32)[:, None], 16_000))
+            audio = canonicalize(
+                DecodedAudio(signal.astype(dtype)[:, None], 16_000),
+                feature_version=feature_version,
+            )
             train.extend(
                 extract_fast_windows(audio, extractor, deadline_monotonic_s=float("inf")).vectors
             )
@@ -165,8 +173,8 @@ def build(out: Path) -> None:
         (out / "model.ser").write_bytes(
             encode_model(
                 classifier,
-                model_id=fast_feature_contract(flags, feature_version=CURRENT_FEATURE_VERSION),
-                feature_version=CURRENT_FEATURE_VERSION,
+                model_id=fast_feature_contract(flags, feature_version=feature_version),
+                feature_version=feature_version,
                 enabled_features=tuple(field.name for field in fields(FeatureFlags)),
                 training_audio=TrainingAudioForm(16_000, 1, True),
                 datasets=(LicenceRecord("generated", "MIT", "open", "generated"),),

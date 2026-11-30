@@ -18,6 +18,11 @@ from numpy.typing import NDArray
 
 from ser._internal.utils import audio_utils
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalAudio
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+    require_feature_version,
+)
 
 
 @dataclass(frozen=True)
@@ -67,12 +72,16 @@ def _riff_is_complete(stream: BinaryIO, size: int) -> bool:
 
 
 def decode_file(
-    path: str | os.PathLike[str], *, max_duration_s: float
+    path: str | os.PathLike[str],
+    *,
+    max_duration_s: float,
+    feature_version: int = LEGACY_FEATURE_VERSION,
 ) -> DecodedAudio | UnreadableAudio | OversizedAudio:
     """Reads one audio file without mixing channels or resampling.
 
     A file whose data is shorter than its header declares is unreadable.
     """
+    portable = require_feature_version(feature_version) == PORTABLE_FEATURE_VERSION
     try:
         with open(path, "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -83,11 +92,13 @@ def decode_file(
                 duration = source.frames / source.samplerate
                 if duration > max_duration_s:
                     return OversizedAudio(duration, source.samplerate)
-                dtype: Literal["int16", "int32", "float32"] = "float32"
+                dtype: Literal["int16", "int32", "float32", "float64"] = "float32"
                 if source.subtype == "PCM_16":
                     dtype = "int16"
                 elif source.subtype in ("PCM_24", "PCM_32"):
                     dtype = "int32"
+                elif portable and source.subtype == "DOUBLE":
+                    dtype = "float64"
                 samples = source.read(dtype=dtype)
                 if not 0 < len(samples) == source.frames:
                     return UnreadableAudio()
@@ -96,10 +107,17 @@ def decode_file(
         return UnreadableAudio()
 
 
-def canonicalize(audio: DecodedAudio) -> CanonicalAudio:
+def canonicalize(
+    audio: DecodedAudio, *, feature_version: int = LEGACY_FEATURE_VERSION
+) -> CanonicalAudio:
     """Converts decoded audio with ``audio_utils.to_canonical_audio``, frames first;
     never mixes or resamples itself."""
-    return audio_utils.to_canonical_audio(audio.samples, audio.sample_rate_hz, channel_axis=1)
+    version = require_feature_version(feature_version)
+    if version == LEGACY_FEATURE_VERSION:
+        return audio_utils.to_canonical_audio(audio.samples, audio.sample_rate_hz, channel_axis=1)
+    return audio_utils.to_canonical_audio(
+        audio.samples, audio.sample_rate_hz, channel_axis=1, feature_version=version
+    )
 
 
 __all__ = [

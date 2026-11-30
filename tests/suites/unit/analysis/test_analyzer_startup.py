@@ -231,3 +231,28 @@ def test_inline_refuses_to_load_while_the_audio_cache_is_on(
     assert str(tmp_path) not in result["load_error"][1]
     assert run.writes() == []
     run.untouched()
+
+
+def test_v3_warmup_uses_canonical_double_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from tests.suites.unit.analysis.test_analyzer_inputs import contrast_model
+
+    from ser._internal.analysis.fast import FastBackend
+    from ser._internal.utils.audio_utils import CanonicalAudio
+    from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+    path = contrast_model(tmp_path / "v3.ser", 3)
+    original = FastBackend.extract
+    observed = []
+
+    def extract(self: FastBackend, audio: CanonicalAudio, *, deadline_monotonic_s: float) -> object:
+        observed.append(audio.samples.dtype)
+        return original(self, audio, deadline_monotonic_s=deadline_monotonic_s)
+
+    monkeypatch.setattr(FastBackend, "extract", extract)
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
+    ):
+        assert observed == [np.dtype(np.float64)]

@@ -494,6 +494,7 @@ def _release_model(manifest: ModelManifest) -> dict[str, Any]:
 def _inspect_release_model(
     args: argparse.Namespace, path: Path
 ) -> tuple[ModelManifest | None, str | None]:
+    from ser._internal.analysis.errors import AnalysisFeatureVersionError
     from ser.api import AnalysisModelLoadError, AnalysisModelUnavailableError, UtteranceAnalyzer
 
     try:
@@ -501,6 +502,8 @@ def _inspect_release_model(
             profile=args.profile, model_path=path, allow_legacy_baseline=False
         )
     except (AnalysisModelLoadError, AnalysisModelUnavailableError) as exc:
+        if isinstance(exc, AnalysisFeatureVersionError):
+            print(str(exc), file=sys.stderr)
         error = (
             "legacy_model"
             if str(exc) == "The legacy model requires baseline opt-in."
