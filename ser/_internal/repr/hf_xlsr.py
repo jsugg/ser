@@ -88,7 +88,7 @@ class XLSRBackend:
     def __init__(
         self,
         *,
-        model_id: str = "facebook/wav2vec2-xls-r-300m",
+        model_id: str = "facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979",
         max_chunk_seconds: float = 30.0,
         cache_dir: Path | None = None,
         device: str = "auto",
