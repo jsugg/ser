@@ -16,11 +16,12 @@ from typing import Literal, Never, cast
 
 import pytest
 
-from ser._internal.analysis import batch
+from ser._internal.analysis import batch, worker
 from ser._internal.analysis.batch import run_analyze_command
 from ser._internal.models.artifact_cli import run_models_command
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
+    AnalysisConfig,
     AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     AnalysisModelUnavailableError,
@@ -119,6 +120,64 @@ def test_batch_invalid_arguments_raise_exit_2(
         _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl", *args)
     assert error.value.code == 2
     assert capsys.readouterr().err.endswith("invalid arguments (see ser analyze --help)\n")
+
+
+@pytest.fixture
+def loaded_configs(monkeypatch: pytest.MonkeyPatch) -> list[AnalysisConfig]:
+    configs: list[AnalysisConfig] = []
+
+    def load(**kwargs: object) -> Never:
+        configs.append(cast(AnalysisConfig, kwargs["config"]))
+        raise AnalysisModelLoadError("private-model-path")
+
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
+    return configs
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [((), AnalysisConfig().worker_start_timeout_s), (("--worker-start-timeout", "600.5"), 600.5)],
+    ids=["default", "option"],
+)
+def test_batch_worker_start_timeout_reaches_the_configuration(
+    manifest: Path,
+    loaded_configs: list[AnalysisConfig],
+    args: tuple[str, ...],
+    expected: float,
+) -> None:
+    assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl", *args) == 1
+    assert [config.worker_start_timeout_s for config in loaded_configs] == [expected]
+
+
+@pytest.mark.usefixtures("no_model")
+@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf"])
+def test_batch_refuses_a_worker_start_timeout_that_is_not_positive_and_finite(
+    manifest: Path, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = manifest.parent / "out.jsonl"
+    with pytest.raises(SystemExit) as error:
+        _run("--manifest", manifest, "--out", out, f"--worker-start-timeout={value}")
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "[--worker-start-timeout SECONDS]" in stderr
+    assert stderr.endswith("\nser analyze: error: invalid arguments (see ser analyze --help)\n")
+    assert value not in stderr
+
+
+def test_batch_names_the_option_when_the_worker_does_not_start_in_time(
+    manifest: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def load(**kwargs: object) -> Never:
+        raise AnalysisModelLoadError(worker.START_TIMEOUT_MESSAGE)
+
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
+    out = manifest.parent / "out.jsonl"
+    assert _run("--manifest", manifest, "--out", out, "--worker-start-timeout", "90") == 1
+    assert capsys.readouterr() == (
+        "",
+        "ser analyze: the analysis worker did not start within 90 s;"
+        " raise --worker-start-timeout.\n",
+    )
 
 
 @pytest.mark.usefixtures("no_model")

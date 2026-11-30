@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -24,10 +25,12 @@ from typing import BinaryIO, Never, cast, get_args
 
 from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser._internal.analysis.errors import AnalysisFeatureVersionError
+from ser._internal.analysis.worker import START_TIMEOUT_MESSAGE
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     AnalysisConfig,
     AnalysisError,
+    AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     UtteranceRecord,
     UtteranceStatus,
@@ -66,6 +69,7 @@ class _BatchArgs(argparse.Namespace):
     language: LanguageHint | None
     allow_legacy_baseline: bool
     threads: int
+    worker_start_timeout: float
     progress: bool
     summary: bool
 
@@ -88,6 +92,13 @@ def _positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _positive_seconds(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
     return number
 
 
@@ -119,6 +130,16 @@ def _parser() -> _BatchParser:
         type=_positive_int,
         default=AnalysisConfig().max_threads,
         help="Maximum native threads in the analysis worker (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--worker-start-timeout",
+        type=_positive_seconds,
+        default=AnalysisConfig().worker_start_timeout_s,
+        metavar="SECONDS",
+        help=(
+            "Time the analysis worker may take to start; a first start compiles the feature"
+            " code and can take longer on a busy machine (default: %(default)s)"
+        ),
     )
     parser.add_argument(
         "--progress", action="store_true", help="Report count-only progress to stderr"
@@ -364,7 +385,9 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
             model_path=args.model,
             expected_sha256=checkpoint.model_sha256 if checkpoint is not None else None,
             allow_legacy_baseline=args.allow_legacy_baseline,
-            config=AnalysisConfig(max_threads=args.threads),
+            config=AnalysisConfig(
+                max_threads=args.threads, worker_start_timeout_s=args.worker_start_timeout
+            ),
             settings=settings,
         )
         with loaded as analyzer:
@@ -417,11 +440,18 @@ def run_analyze_command(argv: Sequence[str], *, settings: AppConfig) -> int:
     except AnalysisModelNotConformingError:
         print("ser analyze: model is not conforming; see --allow-legacy-baseline.", file=sys.stderr)
         return 1
-    except AnalysisError:
-        print(
-            "ser analyze: analysis could not complete; check the model and settings.",
-            file=sys.stderr,
-        )
+    except AnalysisError as error:
+        if isinstance(error, AnalysisModelLoadError) and str(error) == START_TIMEOUT_MESSAGE:
+            print(
+                "ser analyze: the analysis worker did not start within"
+                f" {args.worker_start_timeout:g} s; raise --worker-start-timeout.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "ser analyze: analysis could not complete; check the model and settings.",
+                file=sys.stderr,
+            )
         return 1
     except (OSError, UnicodeError):
         print("ser analyze: batch input or output I/O failed.", file=sys.stderr)
