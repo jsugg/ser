@@ -345,10 +345,13 @@ raise its legacy-pickle `FutureWarning` (once on `inspect_model`, once on `load`
 that one notice out for the whole command, whether it succeeds or is refused, since the comparator is that
 pickle by design and its card records it (pinned under warnings as errors by
 `test_cli.py::test_the_legacy_model_notice_never_reaches_the_streams`). Other warnings keep Python's filters: one
-the harness does not expect is a defect to see. `run` creates the parent directories of `--out`. Every writing
-command first refuses an existing
+the harness does not expect is a defect to see. Every writing command first refuses an existing
 `--out` or `<out>.incomplete` (`output_exists`, nothing read or touched), then stages into `<out>.incomplete` and
-renames it to `<out>` on success; on any failure the staging directory is removed.
+renames it to `<out>` on success; on any failure the staging directory is removed. Once both names are free it creates the missing parents of
+`--out`, which a failure removes again. An `--out` without a name of its own (`.`, `..`, a root) and any
+filesystem refusal while creating, writing or renaming the output (a parent that is a file, permission, a
+read-only or full filesystem) is `output_unwritable` (`files.staged_output`, `files.write_files`), one error
+line like every other refusal; `output_exists` stays the code of an existing name.
 
 `run` follows the thirteen steps of `run.run_benchmark`'s docstring; in short: output check; bundle (L1 to L8);
 settings and code version read once; both cards; the plan from its designated commit (`plan_uncommitted`, D10),

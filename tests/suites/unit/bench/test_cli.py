@@ -507,7 +507,7 @@ def test_replay_creates_the_missing_parents_of_its_output(tmp_path: Path) -> Non
 def test_a_refusal_leaves_no_parent_it_created(tmp_path: Path) -> None:
     assert _ser_bench(
         tmp_path, "replay", "--bundle", "absent", "--run", "absent", "--out", "new/parent/out"
-    ) == (1, "", "ser-bench: error: bundle_unreadable\n")
+    ) == (1, "", "ser-bench: error: run_invalid\n")
     assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 

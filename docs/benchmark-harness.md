@@ -42,6 +42,7 @@ A malformed command line prints the usage before that line, with the code `usage
 |---|---|---|
 | `usage` | A flag is unknown, missing, repeated or malformed, or `--native-archive` was given although the comparator took every native rate. | Correct the command line. `COMMIT:PATH` needs the full 40-digit commit id. |
 | `output_exists` | `--out` or `<out>.incomplete` exists. | Choose another `--out`, or delete the leftover staging directory of an interrupted run. |
+| `output_unwritable` | `--out` names no new directory (`.`, `..`, `/`), or the output cannot be created, written or renamed there: a parent is a file, permission is denied, or the filesystem is read-only or full. | Choose an `--out` in a writable directory with free space. |
 | `comparator_invalid` | The comparator is not the pinned legacy `fast` artifact, or its card does not have profile `fast` and `allow_legacy_baseline` true, or its label set is not the one the bundle names for those labels. | See [The comparator](#the-comparator). |
 | `model_card_required` | `--model` or `--comparator` names a model file instead of a card. | Pass the card. |
 | `model_card_invalid` | A card breaks its schema or rules, for example an absolute `artifact.path` (it is relative to the card), or a label set id that the bundle gives other labels. | Fix the card; ADR 0003 decision 3 lists the rules. |

@@ -478,8 +478,6 @@ def run_benchmark(
     Raises:
         BenchError: Any refusal above; ``out`` and ``out.incomplete`` then do not exist.
     """
-    if not (request.out.exists() or request.out.is_symlink()):
-        request.out.parent.mkdir(parents=True, exist_ok=True)
     try:
         with staged_output(request.out) as staging:
             return _run(
