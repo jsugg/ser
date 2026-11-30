@@ -80,8 +80,31 @@ def _source_state(package: Path) -> tuple[str | None, bool]:
     head = _run_git(package, "rev-parse", "--verify", "--quiet", "HEAD")
     if head.returncode != 0:
         return None, False
-    status = _run_git(package, "status", "--porcelain")
-    return os.fsdecode(head.stdout).strip(), status.returncode == 0 and status.stdout == b""
+    return os.fsdecode(head.stdout).strip(), _tree_is_clean(package)
+
+
+def _tree_is_clean(package: Path) -> bool:
+    """No change to tracked content and no untracked file, whatever the local Git setup.
+
+    Command-line options override ``status.showUntrackedFiles``, the submodule ignore
+    settings and the untracked cache; untracked files are listed against the committed
+    ``.gitignore`` files only, never ``core.excludesFile`` or ``info/exclude``; and an
+    entry marked assume-unchanged or skip-worktree, which ``status`` does not compare,
+    counts as a change.
+    """
+    status = _run_git(
+        package, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"
+    )
+    untracked = _run_git(
+        package, "ls-files", "--others", "--exclude-per-directory=.gitignore", "-z", "--", ":/"
+    )
+    flags = _run_git(package, "ls-files", "-v", "-z", "--", ":/")
+    return (
+        status.returncode == untracked.returncode == flags.returncode == 0
+        and status.stdout == b""
+        and untracked.stdout == b""
+        and not any(entry[:1].islower() or entry[:1] == b"S" for entry in flags.stdout.split(b"\0"))
+    )
 
 
 def code_version() -> CodeVersion:

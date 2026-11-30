@@ -76,6 +76,74 @@ def test_a_committed_checkout_is_clean_until_a_file_changes(
     assert (code_version()["commit"], code_version()["clean_tree"]) == (head, False)
 
 
+def _committed(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
+    _git(root, "init", "-q")
+    package = _fake_package(monkeypatch, root)
+    (package / "tracked.py").write_text("x = 1\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "source")
+    assert code_version()["clean_tree"] is True
+    return package
+
+
+@pytest.mark.parametrize(
+    "hide",
+    [
+        "status.showUntrackedFiles=no",
+        "core.untrackedCache=true",
+        "core.excludesFile",
+        "info/exclude",
+    ],
+)
+def test_no_local_git_setting_hides_an_untracked_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hide: str
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    package = _committed(monkeypatch, root)
+    if hide == "core.excludesFile":
+        (tmp_path / "excludes").write_text("*.py\n")
+        _git(root, "config", "core.excludesFile", str(tmp_path / "excludes"))
+    elif hide == "info/exclude":
+        (root / ".git" / "info" / "exclude").write_text("*.py\n")
+    else:
+        key, _, value = hide.partition("=")
+        _git(root, "config", key, value)
+    (package / "extra.py").write_text("y = 2\n")
+    assert code_version()["clean_tree"] is False
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_an_index_flag_does_not_hide_a_changed_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    package = _committed(monkeypatch, tmp_path)
+    _git(tmp_path, "update-index", flag, "ser/tracked.py")
+    (package / "tracked.py").write_text("x = 2\n")
+    assert code_version()["clean_tree"] is False
+
+
+def test_a_submodule_setting_does_not_hide_a_dirty_submodule(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-q")
+    (inner / "a.txt").write_text("a")
+    _git(inner, "add", "-A")
+    _git(inner, "commit", "-qm", "inner")
+    root = tmp_path / "repo"
+    root.mkdir()
+    _committed(monkeypatch, root)
+    _git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "sub")
+    _git(root, "commit", "-qm", "submodule")
+    assert code_version()["clean_tree"] is True
+    _git(root, "config", "status.ignoreSubmodules", "all")
+    _git(root, "config", "diff.ignoreSubmodules", "all")
+    (root / "sub" / "a.txt").write_text("changed")
+    assert code_version()["clean_tree"] is False
+
+
 def test_outside_a_git_checkout_there_is_no_commit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
