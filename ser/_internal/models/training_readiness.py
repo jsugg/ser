@@ -42,6 +42,11 @@ from ..utils.audio_utils import (  # noqa: TID251
     AudioDecodeError,
     AudioIntegrityError,
 )
+from ..utils.feature_version import (  # noqa: TID251
+    CURRENT_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+    require_feature_version,
+)
 from .artifact_envelope import DEFAULT_FRAME_SIZE_SECONDS, DEFAULT_FRAME_STRIDE_SECONDS
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -189,6 +194,7 @@ class TrainingOperation:
     mode: TrainingMode = TrainingMode.TRAIN
     repair: bool = False
     prepared_plan: Path | None = None
+    fast_feature_version: int = CURRENT_FEATURE_VERSION
 
     def validate(self) -> None:
         """Validates mutually compatible operation flags."""
@@ -196,6 +202,9 @@ class TrainingOperation:
             raise ValueError("--repair is valid only with --dry-run or --prepare-only.")
         if self.prepared_plan is not None and self.mode is not TrainingMode.TRAIN:
             raise ValueError("--prepared-plan is valid only for real training.")
+        version = require_feature_version(self.fast_feature_version)
+        if version not in (CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION):
+            raise ValueError(f"Unsupported fast training feature version {version}.")
 
 
 @dataclass(frozen=True, slots=True)

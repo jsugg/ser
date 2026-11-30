@@ -48,10 +48,8 @@ def train_model(*, settings: AppConfig) -> None:
             allow_prepare=False,
         ),
     )
-    if (
-        _training_orchestration.current_training_state().operation.mode
-        is _training_readiness.TrainingMode.DRY_RUN
-    ):
+    operation = _training_orchestration.current_training_state().operation
+    if operation.mode is _training_readiness.TrainingMode.DRY_RUN:
         return
 
     def _build_hooks(active_settings: AppConfig) -> _fast_training.FastTrainingHooks:
@@ -69,6 +67,7 @@ def train_model(*, settings: AppConfig) -> None:
             load_checked_data=lambda utterances: _data_loader.load_checked_fast_data(
                 utterances=utterances,
                 settings=active_settings,
+                feature_version=operation.fast_feature_version,
                 handle_sample_failure=lambda sample, error: (
                     _training_orchestration.handle_sample_encoding_failure(
                         settings=active_settings,

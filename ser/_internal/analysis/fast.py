@@ -20,7 +20,7 @@ from ser._internal.features.feature_extractor import fast_feature_flags_for_revi
 from ser._internal.models.artifact_safe import SafeClassifier, load_classifier_payload
 from ser._internal.repr.handcrafted import HandcraftedBackend
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalAudio
-from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, PORTABLE_FEATURE_VERSION
 from ser.config import FeatureFlags
 from ser.runtime.contracts import LanguageHint
 
@@ -70,11 +70,18 @@ class FastBackend:
         self._labels = labels
         self._extractor = extractor
 
+    @property
+    def feature_version(self) -> int:
+        return self._extractor.feature_version
+
     def warm_up(self, *, deadline_monotonic_s: float) -> None:
         rate = CANONICAL_SAMPLE_RATE
         duration = 3.0
         t = np.arange(round(duration * rate), dtype=np.float64) / rate
-        samples = (0.25 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        tone = 0.25 * np.sin(2 * np.pi * 440 * t)
+        samples = (
+            tone if self.feature_version == PORTABLE_FEATURE_VERSION else tone.astype(np.float32)
+        )
         audio = CanonicalAudio(samples, rate, rate, duration)
         features = self.extract(audio, deadline_monotonic_s=deadline_monotonic_s)
         if time.monotonic() >= deadline_monotonic_s:

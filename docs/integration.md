@@ -28,7 +28,7 @@ them until they land.
 ## Install the core
 
 Create and activate a Python 3.12 or 3.13 virtual environment. Replace `<commit>` with the full Git
-commit you deploy. Use the release tag instead once `v1.1.0` is published.
+commit you deploy, or use a release tag such as `v1.2.0` in its place.
 
 The example test does not run this command, because it needs network access.
 
@@ -62,6 +62,16 @@ export EXPECTED_MODEL_SHA256=<publisher-digest>
 - **By converting your own model.** You have a trusted legacy envelope, `trusted.pkl`, and know its
   real dataset licences and training audio. Follow the rest of this section. The demonstration of a
   legacy model in the [batch section](#stored-recordings-the-batch-command) also applies only to you.
+
+Fast training writes feature version 2 by default. Use `ser --train --fast-feature-version 3`
+to opt in. Pass the same flag when preparing features and when reusing the prepared plan.
+Run `ser models show MODEL.ser` and read `manifest.features.version`.
+Existing version 1 and 2 models keep their feature calculations and scores in the same environment.
+
+The seventh spectral-contrast number covers 3300–3600 Hz in version 3 and 6400–8000 Hz in
+versions 1 and 2. Compare that number only within the same feature version. At version 3,
+telephone-band (8 kHz) audio still gives a different 3200–6400 Hz contrast number from
+wide-band audio because the telephone-band source lacks content above 4 kHz.
 
 The converter accepts a trusted fast handcrafted SER legacy envelope; it is not a generic pickle
 converter. Convert only if you can verify the actual feature and audio contract. The conversion takes
@@ -300,6 +310,8 @@ installed decoder supports. PCM and float WAV work, including 44.1 kHz stereo. A
 one-dimensional NumPy `float32` with a positive built-in `int` rate; finite values outside `[-1, 1]` are
 clipped. Sources that reach conversion are mixed to mono and resampled to 16,000 Hz; an opted-in
 noncanonical baseline was not necessarily trained on that representation (D7, D8).
+The model's feature version selects the conversion and extraction. Version 3 converts in float64
+internally. Array callers supply float32.
 
 - `analyze(path)` takes the rate from the file. Passing a rate with a path is a usage error.
 - `analyze(samples, sample_rate_hz=16_000)` takes the samples and their rate.
@@ -550,12 +562,13 @@ at most about 1.8e-8 per score, and no winner changed. Within one thread setting
 the same audio and model gave an identical record apart from `timing_ms` (D14). Identity across
 dependency builds or machines is not promised ([ADR 0004](adr/0004-model-artifact-format.md), parity).
 
-Across platforms the difference is larger than this tolerance for audio that is not at 16 kHz, so
-re-check a stored reading on the platform that produced it. Between Linux x86_64 and Intel macOS,
-16 kHz audio gave identical scores. Audio at other rates is resampled by a single-precision step that
-rounds differently on the two platforms: on 60 held-out speech clips recorded at 48 kHz, a fast model
-with feature version 2 gave the same status and top label on both, and per-label scores that differed
-by 5.9e-5 at the median and 2.9e-3 at most ([ADR 0007](adr/0007-feature-versions.md)).
+For feature version 2, re-check a stored reading on the platform that produced it when the input
+rate differs from 16 kHz. Between Linux x86_64 and Intel macOS, 16 kHz audio gave identical scores.
+Single-precision resampling rounds differently on the two platforms. On 60 held-out speech clips
+at 48 kHz, a version 2 fast model gave the same status and top label on both, and per-label scores
+that differed by 5.9e-5 at the median and 2.9e-3 at most. Version 3 reference feature vectors agree
+within 1e-9 on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz.
+See [ADR 0007](adr/0007-feature-versions.md).
 
 This program re-analyses every stored `ok` row and reports any that disagree. It reuses `service.py`
 from above, and loads the analyser with the thread setting the rows were stored with:

@@ -185,3 +185,107 @@ def test_expected_scores_are_what_the_locked_environment_gives(
     shutil.copytree(_reference(repo_root), reference)
     compared = _compare(repo_root, reference)
     assert compared.returncode == 0, compared.stderr
+
+
+def test_the_v3_reference_builder_uses_double_audio_and_records_v3(
+    repo_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import runpy
+    from typing import Any
+
+    from ser._internal.analysis import fast
+    from ser._internal.repr import HandcraftedBackend
+    from ser._internal.utils.audio_utils import CanonicalAudio
+
+    for variable in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+    ):
+        monkeypatch.setenv(variable, os.environ.get(variable, "1"))
+    generator = runpy.run_path(
+        str(repo_root / "scripts/workflows/generate_core_install_reference.py")
+    )
+    observations = []
+    original = fast.extract_fast_windows
+
+    def observe(
+        audio: CanonicalAudio,
+        extractor: HandcraftedBackend,
+        *,
+        deadline_monotonic_s: float,
+    ) -> Any:
+        observations.append((audio.samples.dtype, extractor.feature_version))
+        return original(audio, extractor, deadline_monotonic_s=deadline_monotonic_s)
+
+    monkeypatch.setattr(fast, "extract_fast_windows", observe)
+    generator["build"](tmp_path, feature_version=3)
+    assert observations[:64] == [(np.dtype(np.float64), 3)] * 64
+    assert set(observations) == {(np.dtype(np.float64), 3)}
+    artifact = verify_artifact((tmp_path / "model.ser").read_bytes())
+    assert artifact.feature_version == 3
+    assert artifact.model_id == fast_feature_contract(FeatureFlags(), feature_version=3)
+
+
+@pytest.fixture(scope="module")
+def v3_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from tests.suites.unit.analysis._stand_ins import tone
+    from tests.suites.unit.analysis.test_analyzer_inputs import contrast_model
+
+    from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+    reference: Path = tmp_path_factory.mktemp("portable-reference")
+    model = contrast_model(reference / "model.ser", 3)
+    clips: dict[str, dict[str, object]] = {}
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=model, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        for rate in (8000, 16000):
+            pcm = (tone(0.3, sample_rate_hz=rate) * 32768).astype(np.int16)
+            name = f"clip_{rate // 1000}k.npy"
+            np.save(reference / name, pcm, allow_pickle=False)
+            result = analyzer.analyze(pcm.astype(np.float32) / 32768, sample_rate_hz=rate)
+            assert result["status"] == "ok" and result["labels"]
+            clips[name] = {
+                "sample_rate_hz": rate,
+                "status": result["status"],
+                "top_label": result["top_label"],
+                "labels": result["labels"],
+            }
+    (reference / "expected.json").write_text(
+        json.dumps({"source": "generated", "clips": clips}), encoding="utf-8"
+    )
+    return reference
+
+
+@pytest.mark.parametrize(
+    "platform",
+    [_LINUX, _INTEL_MAC, ("Darwin", "arm64"), ("Linux", "aarch64"), ("Windows", "AMD64")],
+)
+def test_v3_resampled_scores_use_the_strict_tolerance_everywhere(
+    repo_root: Path,
+    tmp_path: Path,
+    v3_reference: Path,
+    platform: tuple[str, str],
+) -> None:
+    reference = tmp_path / "reference"
+    shutil.copytree(v3_reference, reference)
+    control = _compare(repo_root, reference, platform)
+    assert control.returncode == 0, control.stderr
+
+    path = reference / "expected.json"
+    expected = json.loads(path.read_text(encoding="utf-8"))
+    labels = expected["clips"]["clip_8k.npy"]["labels"]
+    labels[next(iter(labels))] += 1e-8
+    path.write_text(json.dumps(expected), encoding="utf-8")
+    changed = _compare(repo_root, reference, platform)
+    assert changed.returncode != 0
+    assert "Scores differ from the locked environment" in changed.stderr, changed.stderr
+    assert "clip_8k.npy" in changed.stderr and "tolerance 1e-09" in changed.stderr

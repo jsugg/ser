@@ -7,8 +7,18 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
 ### Added
 
+- Fast training can opt into feature version 3 with `ser --train --fast-feature-version 3`.
+  Version 2 is the default. Version 3 reference vectors agree within 1e-9 per feature group
+  on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz. Existing version 1 and 2
+  models keep their calculations and scores in the same environment. Version 3 uses 3300–3600 Hz
+  for the seventh spectral-contrast number, compared with 6400–8000 Hz in versions 1 and 2.
+  Compare that number only within the same feature version. For telephone-band (8 kHz) audio,
+  the 3200–6400 Hz contrast number still differs from wide-band audio in version 3 because
+  the source lacks frequencies above 4 kHz.
 - Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
   The command now reads the previously ignored manifest `language` key and refuses the input
   if the value is invalid.
@@ -39,6 +49,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fast training gave a different model for the same data and seed when the
+  number of native maths threads differed, and the report did not record it.
+  The fit and the held-out scoring now run on one thread, so on the same CPU
+  and libraries the model is the same at any thread count; the training report
+  records `data_controls.fit_thread_limit`. Another CPU or another build of
+  the maths library can still give a model that differs in the last bits.
 - Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
 
 ## [1.1.0] - 2026-11-29
@@ -211,5 +227,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0

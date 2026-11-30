@@ -20,11 +20,10 @@ from typing import cast
 
 import numpy as np
 import threadpoolctl
-from numpy.typing import NDArray
 from tests.suites.unit.analysis._contract import IoGuard, io_guard
 
 from ser._internal.analysis.backend import BackendFrame, BackendLoadRequest, BackendScores
-from ser._internal.utils.audio_utils import CanonicalAudio
+from ser._internal.utils.audio_utils import CanonicalAudio, CanonicalSamples
 from ser.runtime.contracts import LanguageHint
 
 CENTROID_LABELS: tuple[str, ...] = ("high", "low")
@@ -53,7 +52,7 @@ GATES: dict[str, Gate] = {}
 
 @dataclass(frozen=True)
 class ScriptedCall:
-    samples: NDArray[np.float32]
+    samples: CanonicalSamples
     sample_rate: int
 
 

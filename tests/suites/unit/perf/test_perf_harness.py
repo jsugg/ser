@@ -694,3 +694,47 @@ def test_a_cell_records_how_long_it_waited_for_the_load_to_settle(
     monkeypatch.setattr(system, "system_busy_cores_seconds", lambda: 0.0)
     done = run.run_cell({"threads": 2, "settle_load": settle_load}, pin=False)
     assert done["settle"] == expected
+
+
+def test_performance_loader_uses_v3_from_the_artifact(tmp_path: Path) -> None:
+    from tests.suites.unit.analysis.test_analyzer_inputs import (
+        contrast_model,
+        direct_contrast_scores,
+    )
+
+    path = contrast_model(tmp_path / "v3.ser", 3)
+    digest = release_args(path)[-1]
+    cfg = {
+        "profile": "fast",
+        "model_path": path,
+        "model_sha256": digest,
+        "allow_legacy": False,
+        "worker_nice": 0,
+        "worker_start_timeout_s": 60.0,
+    }
+    probabilities: list[dict[str, float] | None] = []
+
+    class ObserveScores:
+        def analyze(self, audio: Any, *, sample_rate_hz: int, language: Any = None) -> Any:
+            record = analyzer.analyze(audio, sample_rate_hz=sample_rate_hz, language=language)
+            probabilities.append(record["labels"])
+            return record
+
+    probe = make_clip(0.7)[::2].copy()
+    expected_probe = direct_contrast_scores(path, probe, 8000, 3)[0]
+    with run._load(cfg, 1) as analyzer:
+        assert analyzer.model_manifest.identity.model_sha256 == digest
+        observed_probe = analyzer.analyze(probe, sample_rate_hz=8000)
+        assert observed_probe["labels"] == pytest.approx(expected_probe, abs=1e-12, rel=0)
+        cell = measure_cell(
+            ObserveScores(),
+            duration_s=0.35,
+            repeats=2,
+            warmup=1,
+            clock=time.monotonic,
+            sampler=FakeSampler(),
+        )
+    assert cell["statuses"] == {"ok": 2}
+    assert cell["warmup_status_counts"] == {"ok": 1}
+    expected = direct_contrast_scores(path, make_clip(0.35), SAMPLE_RATE_HZ, 3)[0]
+    assert probabilities == [pytest.approx(expected, abs=1e-12, rel=0)] * 3

@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 
 from ser._internal.analysis import audio_input
 from ser._internal.analysis.backend import AnalysisBackend, BackendFrame, BackendScores
+from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.runtime.contracts import AnalysisConfig, LanguageHint
 from ser.runtime.schema import UtteranceStatus
 
@@ -108,8 +109,11 @@ def run_pipeline(
 
     if time.monotonic() >= deadline_monotonic_s():
         return PipelineOutcome("timeout", None, duration, rate, 0, 0)
+    feature_version: int = getattr(backend, "feature_version", LEGACY_FEATURE_VERSION)
     if job.path is not None:
-        decoded = audio_input.decode_file(job.path, max_duration_s=config.max_duration_s)
+        decoded = audio_input.decode_file(
+            job.path, max_duration_s=config.max_duration_s, feature_version=feature_version
+        )
         if isinstance(decoded, audio_input.UnreadableAudio):
             return finish("unreadable")
         rate = decoded.sample_rate_hz
@@ -130,7 +134,7 @@ def run_pipeline(
     if duration > config.max_duration_s:
         return finish("too_long")
     try:
-        canonical = audio_input.canonicalize(decoded)
+        canonical = audio_input.canonicalize(decoded, feature_version=feature_version)
     except ValueError:
         return finish("unreadable")
     if time.monotonic() >= deadline_monotonic_s():
