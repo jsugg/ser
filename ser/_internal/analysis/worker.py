@@ -327,7 +327,7 @@ class AnalysisWorker:
 
 
 _NOT_READY = "The analysis worker did not become ready."
-_OUT_OF_BUDGET = (
+START_TIMEOUT_MESSAGE = (
     "The analysis worker did not become ready within worker_start_timeout_s. A first start"
     " compiles the feature code: prepare the compile cache once with one worker load at"
     " deployment into a private, persistent NUMBA_CACHE_DIR, or raise"
@@ -376,7 +376,7 @@ def start_worker(
                 raise AnalysisModelLoadError(ready.notices[0]) from None
             late = ready is not None and ready.received_at is not None
             if late or time.monotonic() >= deadline:
-                raise AnalysisModelLoadError(_OUT_OF_BUDGET) from None
+                raise AnalysisModelLoadError(START_TIMEOUT_MESSAGE) from None
             raise AnalysisModelLoadError(_NOT_READY) from None
         finally:
             if not started:
@@ -479,7 +479,7 @@ class WorkerSupervisor:
                 lambda: self._state != "starting", timeout=settings.start_timeout_s
             )
             if not ready or self.state != "ready":
-                message = self._start_error if ready else _OUT_OF_BUDGET
+                message = self._start_error if ready else START_TIMEOUT_MESSAGE
                 self._closing = True
                 self._state = "closing"
                 self._condition.notify_all()

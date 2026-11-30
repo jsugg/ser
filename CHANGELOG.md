@@ -17,6 +17,15 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model cards, not model files, and refuses a model that declares a reading policy.
 - `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
   another digest before anything in it is deserialised, as `load` does.
+- `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to
+  start (default: `AnalysisConfig.worker_start_timeout_s`, 60 s; at most 86400). A first
+  start that runs out of time now prints a message naming the option instead of
+  `analysis could not complete; check the model and settings.`
+
+### Fixed
+
+- `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
+  `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
 
 ## [1.2.0] - 2026-11-30
 

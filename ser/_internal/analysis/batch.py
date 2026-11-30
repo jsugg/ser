@@ -24,16 +24,18 @@ from typing import BinaryIO, Never, cast, get_args
 
 from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser._internal.analysis.errors import AnalysisFeatureVersionError
+from ser._internal.analysis.worker import START_TIMEOUT_MESSAGE
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     AnalysisConfig,
     AnalysisError,
+    AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     UtteranceRecord,
     UtteranceStatus,
 )
 from ser.config import AppConfig
-from ser.runtime.contracts import LanguageHint
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S, LanguageHint
 from ser.runtime.schema import _NO_READING_STATUSES
 
 _CHUNK_ROWS = 32
@@ -46,6 +48,9 @@ _STAGING_NAME = re.compile(
 _LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
 _LANGUAGE_MISMATCH = "The existing output was written with another language hint."
+_TIMEOUT_REFUSAL = (
+    f"--worker-start-timeout takes seconds above 0 and at most {MAX_WORKER_START_TIMEOUT_S:g}"
+)
 
 
 class _InvalidBatch(ValueError):
@@ -55,6 +60,8 @@ class _InvalidBatch(ValueError):
 class _BatchParser(argparse.ArgumentParser):
     def error(self, message: str) -> Never:
         # argparse can embed unrecognized arguments and invalid values in message.
+        if message == f"argument --worker-start-timeout: {_TIMEOUT_REFUSAL}":
+            super().error(f"{_TIMEOUT_REFUSAL} (see ser analyze --help)")
         super().error("invalid arguments (see ser analyze --help)")
 
 
@@ -66,6 +73,7 @@ class _BatchArgs(argparse.Namespace):
     language: LanguageHint | None
     allow_legacy_baseline: bool
     threads: int
+    worker_start_timeout: float
     progress: bool
     summary: bool
 
@@ -88,6 +96,16 @@ def _positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(_TIMEOUT_REFUSAL) from None
+    if not 0 < number <= MAX_WORKER_START_TIMEOUT_S:
+        raise argparse.ArgumentTypeError(_TIMEOUT_REFUSAL)
     return number
 
 
@@ -119,6 +137,17 @@ def _parser() -> _BatchParser:
         type=_positive_int,
         default=AnalysisConfig().max_threads,
         help="Maximum native threads in the analysis worker (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--worker-start-timeout",
+        type=_positive_seconds,
+        default=AnalysisConfig().worker_start_timeout_s,
+        metavar="SECONDS",
+        help=(
+            "Time the analysis worker may take to start; a first start compiles the feature"
+            " code and can take longer on a busy machine (default: %(default)s;"
+            f" at most {MAX_WORKER_START_TIMEOUT_S:g})"
+        ),
     )
     parser.add_argument(
         "--progress", action="store_true", help="Report count-only progress to stderr"
@@ -364,7 +393,9 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
             model_path=args.model,
             expected_sha256=checkpoint.model_sha256 if checkpoint is not None else None,
             allow_legacy_baseline=args.allow_legacy_baseline,
-            config=AnalysisConfig(max_threads=args.threads),
+            config=AnalysisConfig(
+                max_threads=args.threads, worker_start_timeout_s=args.worker_start_timeout
+            ),
             settings=settings,
         )
         with loaded as analyzer:
@@ -417,11 +448,19 @@ def run_analyze_command(argv: Sequence[str], *, settings: AppConfig) -> int:
     except AnalysisModelNotConformingError:
         print("ser analyze: model is not conforming; see --allow-legacy-baseline.", file=sys.stderr)
         return 1
-    except AnalysisError:
-        print(
-            "ser analyze: analysis could not complete; check the model and settings.",
-            file=sys.stderr,
-        )
+    except AnalysisError as error:
+        if isinstance(error, AnalysisModelLoadError) and str(error) == START_TIMEOUT_MESSAGE:
+            print(
+                "ser analyze: the analysis worker did not start within"
+                f" {repr(args.worker_start_timeout).removesuffix('.0')} s;"
+                " raise --worker-start-timeout.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "ser analyze: analysis could not complete; check the model and settings.",
+                file=sys.stderr,
+            )
         return 1
     except (OSError, UnicodeError):
         print("ser analyze: batch input or output I/O failed.", file=sys.stderr)
