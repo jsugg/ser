@@ -702,8 +702,8 @@ ser analyze --model model.ser --manifest first-32.jsonl --out results/readings.j
 With the policy-free stand-in model of this guide, this exits 0 and prints on stderr
 `{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`. The summary is the last line
 on stderr; a library may print its own warnings before it. A publisher model can give
-different statuses. If it declares a proven-language set, the command counts successfully scored rows
-as `language_unproven`.
+different statuses. With a proven-language set, successfully scored rows without a hint are
+`language_unproven`.
 Then run the same command over the full list:
 
 <!-- example: batch-resume -->
@@ -745,27 +745,30 @@ status=0; ser analyze --model trusted.pkl --manifest recordings.jsonl --out resu
 It prints `ser analyze: model is not conforming; see --allow-legacy-baseline.` and writes no output,
 only its lock file, `results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
 
-The command passes no language hint and ignores a `language` key in a manifest row (see
-[Known limits](#the-batch-command-passes-no-language-hint)). If you built `policy.ser` in
-[A model's reading policy](#a-models-reading-policy), a manifest that gives every row `"language":
-"en"` still gets no reading for rows whose valid scores arrive within the deadline:
+Use `--language en` when the recordings are in English. A manifest row can supply its own hint.
+In this example, the first row gives `en` and the second uses the command-line hint.
+The model in [A model's reading policy](#a-models-reading-policy) is proven for English and applies
+a confidence floor of 0.9.
 
-<!-- example: batch-no-hint -->
+<!-- example: batch-language -->
 ```bash
-printf '{"id": "en-%s", "path": "a.wav", "language": "en"}\n' 1 2 > hinted.jsonl
-ser analyze --model policy.ser --manifest hinted.jsonl --out results/hinted.jsonl --summary
+printf '{"id": "en-1", "path": "a.wav", "language": "en"}\n{"id": "en-2", "path": "a.wav"}\n' > hinted.jsonl
+ser analyze --model policy.ser --manifest hinted.jsonl --out results/hinted.jsonl --language en --summary
 ```
 
 With the stand-in model of this guide it prints
-`{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"language_unproven": 2}}`, and each record's
-`unaccepted_model_output.language` is `null`.
+`{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"low_confidence": 2}}`, and each record's
+`unaccepted_model_output.language` is `"en"`.
 
 What you must know before you run it on your own backlog:
 
 - **Inputs.** Each manifest line is a JSON object with a unique string `id` and a non-empty string
-  `path`; other keys are ignored, and relative paths resolve against the manifest's directory. A malformed line or a repeated ID exits 2 before any
-  output is written. `--dir DIRECTORY` takes instead the `.wav` files directly in that directory,
-  matched case-insensitively, in filename order, with the filename as ID.
+  `path`. A `language` of `"en"`, `"es"` or `"pt"` overrides `--language`. A missing or null
+  value falls back to `--language` if given, and any other value invalidates the row. Other keys are
+  ignored, and relative paths resolve against the manifest's directory. An invalid row or a repeated
+  ID exits 2 before output is written. `--dir DIRECTORY` takes the `.wav` files directly in that
+  directory, matched case-insensitively, in filename order, with the filename as ID and the
+  command-line hint if given.
 - **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v2 record>}`. The output's
   directory must exist and must not be the directory of any input file. On POSIX a new output file has
   mode `0600`.
@@ -780,7 +783,12 @@ What you must know before you run it on your own backlog:
   status, or after audio files change, write to a fresh output. A checkpoint must hold records of the
   current version; an output written with `ser.utterance/v1` records needs a fresh output. While work
   remains, the model digest in the first written record must match the model you pass, or the run
-  exits 1.
+  exits 1. Resume compares the current hint to the withheld language of every `language_unproven`
+  or `low_confidence` record, including null. An `ok` record with a proven-language set ID requires a
+  hint. If work remains and the loaded model declares a set, every checkpoint `ok` row's hint must
+  belong to it. Failure of any of these checks exits 2 and leaves the checkpoint unchanged.
+  If the command reports `The existing output was written with another language hint.`, rerun with
+  the hints originally used for those rows or choose a new `--out` path.
 - **One writer.** A second run on the same output while the first holds the lock exits 2 without
   writing. On platforms without `fcntl`, you must make sure there is only one writer yourself.
 - **Crash safety.** This example simulates a process crash. Each successful atomic replacement
@@ -811,15 +819,6 @@ package metadata and can be the same for different commits.
 ## Known limits today
 
 These are limits of this revision.
-
-### The batch command passes no language hint
-
-`ser analyze` gives the analyser no language hint, and it ignores a `language` key in a manifest row.
-With a model that declares a proven-language set, every row whose valid scores arrive within the
-deadline is therefore `language_unproven`; rows that end earlier, for example as `silent` or
-`unreadable`, keep that status, as the [batch section](#stored-recordings-the-batch-command) shows.
-For such a model, analyse stored recordings through the Python API with the real hint, as the service
-example does.
 
 ### Start-up needs a writable cache location
 
