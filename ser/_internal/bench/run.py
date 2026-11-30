@@ -99,9 +99,9 @@ def _tree_is_clean(package: Path) -> bool:
 
     Command-line options override ``status.showUntrackedFiles``, the submodule ignore
     settings and the untracked cache; untracked files are listed against the committed
-    ``.gitignore`` files only, never ``core.excludesFile`` or ``info/exclude``; and an
-    entry marked assume-unchanged or skip-worktree, which ``status`` does not compare,
-    counts as a change.
+    ``.gitignore`` files only, never ``core.excludesFile``, ``info/exclude`` or a
+    ``.gitignore`` that differs from HEAD's; and an entry marked assume-unchanged or
+    skip-worktree, which ``status`` does not compare, counts as a change.
     """
     status = _run_git(
         package, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"
@@ -112,10 +112,53 @@ def _tree_is_clean(package: Path) -> bool:
     flags = _run_git(package, "ls-files", "-v", "-z", "--", ":/")
     return (
         _package_matches_head(package)
+        and _ignore_rules_are_committed(package)
         and status.returncode == untracked.returncode == flags.returncode == 0
         and status.stdout == b""
         and untracked.stdout == b""
         and not any(entry[:1].islower() or entry[:1] == b"S" for entry in flags.stdout.split(b"\0"))
+    )
+
+
+_IGNORE_FILES: Final = ":(top,glob)**/.gitignore"
+
+
+def _object_format(package: Path) -> str | None:
+    object_format = _run_git(package, "rev-parse", "--show-object-format")
+    return {b"sha1\n": "sha1", b"sha256\n": "sha256"}.get(object_format.stdout)
+
+
+def _ignore_rules_are_committed(package: Path) -> bool:
+    """Every rule the untracked listing obeys comes from a ``.gitignore`` HEAD records.
+
+    The listing reads the working ``.gitignore`` files, so an edited one, or an untracked
+    one that ignores itself, would hide files. Each tracked one must be its index blob,
+    read raw, and an untracked one may sit only where a tracked one's rule ignores it.
+    """
+    algorithm = _object_format(package)
+    top = _run_git(package, "rev-parse", "--show-toplevel")
+    tracked = _run_git(package, "ls-files", "--stage", "-z", "--full-name", "--", _IGNORE_FILES)
+    hidden = _run_git(
+        package,
+        *("ls-files", "--others", "--ignored", "--exclude-per-directory=.gitignore"),
+        *("-z", "--", _IGNORE_FILES),
+    )
+    if algorithm is None or top.returncode or tracked.returncode or hidden.returncode:
+        return False
+    root = Path(os.fsdecode(top.stdout.removesuffix(b"\n")))
+    entries = tracked.stdout.split(b"\0")[:-1]
+    if not all(_entry_matches(root, entry, algorithm) for entry in entries):
+        return False
+    if not hidden.stdout:
+        return True
+    # Fields per path: the rule's file (from the top), its line, the rule, the path.
+    reasons = _run_git(package, "check-ignore", "-v", "-z", "--stdin", stdin=hidden.stdout)
+    fields = reasons.stdout.split(b"\0")[:-1]
+    committed = {entry.partition(b"\t")[2] for entry in entries}
+    return (
+        reasons.returncode == 0
+        and len(fields) == 4 * hidden.stdout.count(b"\0")
+        and committed.issuperset(fields[0::4])
     )
 
 
@@ -126,8 +169,7 @@ def _package_matches_head(package: Path) -> bool:
     module can compare equal; here the index must equal HEAD and each working file's
     unfiltered bytes must hash to its index entry, with the same type and executable bit.
     """
-    object_format = _run_git(package, "rev-parse", "--show-object-format")
-    algorithm = {b"sha1\n": "sha1", b"sha256\n": "sha256"}.get(object_format.stdout)
+    algorithm = _object_format(package)
     staged = _run_git(
         package, "diff-index", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--", "."
     )

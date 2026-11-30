@@ -76,12 +76,15 @@ def _environment() -> dict[str, str]:
     return environment
 
 
-def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+def _run_git(
+    cwd: Path, *args: str, stdin: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
     """Every Git call: replacement refs off, so an id reads as its own object."""
     return subprocess.run(
         ["git", "--no-replace-objects", *args],
         cwd=cwd,
         env=_environment(),
+        input=stdin,
         capture_output=True,
         check=False,
     )

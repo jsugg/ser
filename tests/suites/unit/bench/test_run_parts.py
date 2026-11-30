@@ -116,6 +116,54 @@ def test_no_local_git_setting_hides_an_untracked_module(
     assert code_version()["clean_tree"] is False
 
 
+@pytest.mark.parametrize("where", ["ser/.gitignore", "ser/added/.gitignore"])
+def test_an_uncommitted_ignore_file_does_not_hide_untracked_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, where: str
+) -> None:
+    _committed(monkeypatch, tmp_path)
+    rules = tmp_path / where
+    rules.parent.mkdir(exist_ok=True)
+    rules.write_text("*\n")
+    (rules.parent / "local_settings.json").write_text("{}\n")
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is False
+
+
+def test_an_ignore_file_under_a_directory_a_committed_rule_ignores_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    _fake_package(monkeypatch, tmp_path)
+    (tmp_path / ".gitignore").write_text(".venv\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "source")
+    environment = tmp_path / ".venv" / "lib"
+    environment.mkdir(parents=True)
+    (tmp_path / ".venv" / ".gitignore").write_text("*\n")
+    (environment / ".gitignore").write_text("build/\n")
+    (environment / "module.py").write_text("")
+    assert code_version()["clean_tree"] is True
+
+
+def test_a_clean_filter_does_not_hide_an_edited_ignore_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    package = _fake_package(monkeypatch, tmp_path)
+    (tmp_path / ".gitignore").write_text(".venv\n*.yaml\n")
+    (tmp_path / ".gitattributes").write_text(".gitignore filter=fixture\n")
+    _git(tmp_path, "config", "filter.fixture.clean", "sed s/json/yaml/")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "source")
+    assert code_version()["clean_tree"] is True
+    # Same length as the committed file: Git takes a changed size as a change unread.
+    (tmp_path / ".gitignore").write_text(".venv\n*.json\n")
+    os.utime(tmp_path / ".gitignore", (1, 1))
+    (package / "local_settings.json").write_text("{}\n")
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is False
+
+
 @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
 def test_an_index_flag_does_not_hide_a_changed_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
