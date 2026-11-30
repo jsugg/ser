@@ -44,6 +44,7 @@ A malformed command line prints the usage before that line, with the code `usage
 | `output_exists` | `--out` or `<out>.incomplete` exists. | Choose another `--out`, or delete the leftover staging directory of an interrupted run. |
 | `comparator_invalid` | The comparator is not the pinned legacy `fast` artifact, or its card does not have profile `fast` and `allow_legacy_baseline` true, or its label set is not the one the bundle names for those labels. | See [The comparator](#the-comparator). |
 | `model_card_required` | `--model` or `--comparator` names a model file instead of a card. | Pass the card. |
+| `model_card_invalid` | A card breaks its schema or rules, for example an absolute `artifact.path` (it is relative to the card), or a label set id that the bundle gives other labels. | Fix the card; ADR 0003 decision 3 lists the rules. |
 | `model_reading_policy` | The model declares a confidence floor or a set of proven languages. | Benchmark the copy of the same weights without a reading policy. |
 | `environment_mismatch` | The installed `soundfile`, `libsndfile`, `librosa` or `soxr` is not the version the bundle pins. | Install the pinned versions. |
 | `audio_identity_mismatch` | A scored file does not decode to the audio the ledger records, or it changed during the run. | Check the bundle's audio files and the decoder versions. |
