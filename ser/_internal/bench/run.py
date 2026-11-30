@@ -153,6 +153,10 @@ def default_comparator(settings: AppConfig) -> LoadedModelCard:
     )
 
 
+NATIVE_PROBE_MAX_RATE_HZ: Final = 384_000
+# 384 kHz is the highest rate common PCM formats record; a tone above it is not built.
+
+
 def _probe_tone(rate_hz: int) -> NDArray[np.float32]:
     n = np.arange(NATIVE_PROBE_SECONDS * rate_hz, dtype=np.float64)
     tone = NATIVE_PROBE_AMPLITUDE * np.sin(2 * np.pi * NATIVE_PROBE_FREQUENCY_HZ * n / rate_hz)
@@ -208,6 +212,8 @@ def probe_native_rates(
       another raised class, ``timeout``, ``too_short``, ``too_long``, ``silent``,
       ``non_finite``, or ``ok`` with other keys.
 
+    A rate above ``NATIVE_PROBE_MAX_RATE_HZ`` is inconclusive and its tone is not built.
+
     The public call names no rate in any status, so these two answers under a passing
     control are the only evidence of a refused rate it can give (O14).
 
@@ -223,6 +229,8 @@ def probe_native_rates(
         raise BenchError("native_probe_inconclusive")
     refused: list[int] = []
     for rate in rates_hz:
+        if rate > NATIVE_PROBE_MAX_RATE_HZ:
+            raise BenchError("native_probe_inconclusive")
         row = _observe_probe(observer, rate)
         if _refused(row):
             refused.append(rate)

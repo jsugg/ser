@@ -7,6 +7,7 @@ import json
 import math
 import platform
 import subprocess
+import tracemalloc
 import warnings
 from pathlib import Path
 from typing import Any
@@ -437,3 +438,19 @@ def test_a_control_that_is_not_accepted_stops_before_any_native_rate(answer: Rep
         _probe((22_050, 48_000), observer)
     assert caught.value.code == "native_probe_inconclusive"
     assert observer.ids == ["probe!16000"]
+
+
+def test_a_rate_beyond_the_probe_bound_is_inconclusive_without_building_its_tone() -> None:
+    observer = Probed()
+    tracemalloc.start()
+    try:
+        with pytest.raises(BenchError) as caught:
+            _probe((48_000, 200_000_000), observer)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert caught.value.code == "native_probe_inconclusive"
+    assert observer.ids == ["probe!16000", "probe!48000"]
+    assert peak < 16 * 1024 * 1024
+    assert run.NATIVE_PROBE_MAX_RATE_HZ == 384_000
+    assert _probe((384_000,), Probed()) == ()
