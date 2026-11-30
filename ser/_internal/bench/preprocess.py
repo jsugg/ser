@@ -112,7 +112,9 @@ def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> Decode
         start, end = segment["start"], segment["end"]
         if not 0 <= start < end <= len(frames):
             raise ValueError("the segment is outside the decoded frames")
-        frames = frames[start:end]
+        if start != int(start) or end != int(end):
+            raise ValueError("a segment bound is not an integer")
+        frames = frames[int(start) : int(end)]
     if len(frames) == 0:
         raise ValueError("the audio has no frames")
     if not np.isfinite(frames).all():

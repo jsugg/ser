@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import struct
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 import soundfile
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
+from ser._internal.bench.bundle import audio_bytes, load_bundle
 from ser._internal.bench.contracts import Decoder, Preprocessing, Resampler, Segment
 from ser._internal.bench.errors import EnvironmentMismatchError
 from ser._internal.bench.preprocess import (
@@ -235,3 +237,33 @@ def test_the_hash_clips_scales_rounds_half_to_even_and_packs_little_endian() -> 
     )
     packed = struct.pack("<9h", -32767, 32767, 32767, -32767, 0, 0, 2, 2, -2)
     assert pcm16k_sha256(samples) == hashlib.sha256(packed).hexdigest()
+
+
+@pytest.mark.parametrize("token", [int, float], ids=["integer", "integral-float"])
+def test_segment_bounds_the_loader_accepts_decode_to_the_ledger_hash(
+    tmp_path: Path, token: type
+) -> None:
+    def bounds_as(files: dict[str, bytes]) -> None:
+        rows = [json.loads(line) for line in files["manifest-rows.jsonl"].splitlines()]
+        for row in rows:
+            if row["segment"]:
+                row["segment"] = {k: token(v) for k, v in row["segment"].items()}
+        files["manifest-rows.jsonl"] = b"".join(synth.dumps_line(r) for r in rows)
+        synth.rehash(files)
+
+    spec = synth.clean_spec()
+    spec.tamper.append(bounds_as)
+    loaded = load_bundle(synth.write_bundle(spec, tmp_path / "bundle").root)
+    row = next(r for r in loaded.rows if r["sample_id"] == synth.SEGMENT_SAMPLE_ID)
+    assert all(type(v) is token for v in row["segment"].values())
+    ledger = next(e for e in loaded.split_ledger if e["sample_id"] == row["sample_id"])
+    clip = _wav(tmp_path, audio_bytes(loaded, row))
+    decoded = decode_mono(clip, row["segment"], _decoder())
+    assert pcm16k_sha256(resample_16k(decoded, _resampler())) == ledger["audio_sha256"]
+
+
+def test_a_bound_with_a_fraction_is_refused(tmp_path: Path) -> None:
+    path = _wav(tmp_path, synth.wav_bytes([synth.noise(5, seconds=1.0)]))
+    segment: Any = {"start": 8000.5, "end": 12000}
+    with pytest.raises(ValueError):
+        decode_mono(path, segment, _decoder())
