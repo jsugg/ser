@@ -263,13 +263,14 @@ def test_the_installed_fast_model_is_inspected_where_load_would_find_it(
             return manifest
 
     monkeypatch.setattr(ser.api, "UtteranceAnalyzer", Inspecting)
-    assert inspect_fast_model(settings) == (manifest, settings.models.model_file)
+    assert inspect_fast_model(settings, "a" * 64) == (manifest, settings.models.model_file)
     assert seen == [
         {
             "profile": "fast",
             "model_path": settings.models.model_file,
             "allow_legacy_baseline": True,
             "settings": settings,
+            "expected_sha256": "a" * 64,
         }
     ]
 
@@ -280,5 +281,5 @@ def test_an_unreadable_installed_fast_model_is_an_invalid_comparator(
     settings: AppConfig = reload_settings()
     models = dataclasses.replace(settings.models, folder=tmp_path, model_file_name="absent.pkl")
     with pytest.raises(ModelCardError) as caught:
-        inspect_fast_model(dataclasses.replace(settings, models=models))
+        inspect_fast_model(dataclasses.replace(settings, models=models), "a" * 64)
     assert caught.value.code == "comparator_invalid"

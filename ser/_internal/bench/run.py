@@ -111,7 +111,7 @@ def default_comparator(settings: AppConfig) -> LoadedModelCard:
         ModelCardError: ``comparator_invalid`` if no ``fast`` model is installed or its
             manifest breaks the legacy pin, or it is not ``LEGACY_FAST_ARTIFACT_SHA256``.
     """
-    manifest, path = inspect_fast_model(settings)
+    manifest, path = inspect_fast_model(settings, LEGACY_FAST_ARTIFACT_SHA256)
     card = derive_comparator_card(manifest, path, {REFERENCE_LABEL_SET_ID: list(REFERENCE_LABELS)})
     if card["artifact"]["sha256"] != LEGACY_FAST_ARTIFACT_SHA256:
         raise ModelCardError("comparator_invalid")

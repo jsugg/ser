@@ -10,6 +10,8 @@ after its first published distribution.
 
 ### Added
 
+- `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
+  another digest before anything in it is deserialised, as `load` does.
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.

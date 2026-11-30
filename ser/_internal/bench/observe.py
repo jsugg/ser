@@ -68,8 +68,11 @@ def refuse_reading_policy(manifest: ModelManifest) -> None:
         raise ModelCardError("model_reading_policy")
 
 
-def inspect_fast_model(settings: AppConfig) -> tuple[ModelManifest, Path]:
+def inspect_fast_model(settings: AppConfig, expected_sha256: str) -> tuple[ModelManifest, Path]:
     """The manifest and path of the installed ``fast`` model, located as ``load`` would.
+
+    A file whose bytes do not hash to ``expected_sha256`` is refused before anything in
+    it is deserialised.
 
     Raises:
         ModelCardError: ``comparator_invalid`` if the analyser cannot read or verify it.
@@ -79,7 +82,11 @@ def inspect_fast_model(settings: AppConfig) -> tuple[ModelManifest, Path]:
     path = settings.models.model_file
     try:
         manifest = UtteranceAnalyzer.inspect_model(
-            profile="fast", model_path=path, allow_legacy_baseline=True, settings=settings
+            profile="fast",
+            model_path=path,
+            allow_legacy_baseline=True,
+            settings=settings,
+            expected_sha256=expected_sha256,
         )
     except AnalysisError:
         raise ModelCardError("comparator_invalid") from None

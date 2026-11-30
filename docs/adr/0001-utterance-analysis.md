@@ -390,7 +390,9 @@ The safe format is the seam that brief P2-4 fills.
 
 `UtteranceAnalyzer.inspect_model(...)` returns the manifest without starting a backend. The caller checks
 the licences against its own allow-list. It then calls `load(expected_sha256=...)`, so that the bytes that
-load are the bytes it inspected. SER keeps no allow-list.
+load are the bytes it inspected. SER keeps no allow-list. A caller that already knows the digest passes
+`inspect_model(expected_sha256=...)` too: a file with another digest is refused, as by `load`, before anything
+in it is deserialised.
 
 **Rule: pickle**
 

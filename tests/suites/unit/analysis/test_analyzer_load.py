@@ -28,6 +28,7 @@ from tests.suites.unit.analysis._synthetic_artifacts import (
     write_booby_trapped_pickle,
 )
 
+import ser._internal.analysis.legacy as legacy_module
 import ser.config as config
 from ser.api import (
     AnalysisError,
@@ -196,6 +197,47 @@ def test_a_pickle_is_refused_before_it_is_unpickled(tmp_path: Path) -> None:
         UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
 
     assert TRAP["fired"] is False
+
+
+def test_inspection_checks_the_expected_digest_before_unpickling(
+    fast_model_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[bytes] = []
+    real = legacy_module.load_legacy
+
+    def spy(data: bytes) -> Any:
+        opened.append(data)
+        return real(data)
+
+    monkeypatch.setattr(legacy_module, "load_legacy", spy)
+    sha256 = _sha256(fast_model_path.read_bytes())
+    wrong = "0" * 64
+    with pytest.raises(AnalysisModelLoadError) as inspected:
+        UtteranceAnalyzer.inspect_model(
+            profile="fast",
+            model_path=fast_model_path,
+            allow_legacy_baseline=True,
+            expected_sha256=wrong,
+        )
+    with pytest.raises(AnalysisModelLoadError) as loaded:
+        UtteranceAnalyzer.load(
+            profile="fast",
+            model_path=fast_model_path,
+            allow_legacy_baseline=True,
+            expected_sha256=wrong,
+        )
+    assert type(inspected.value) is type(loaded.value)
+    assert opened == []
+
+    with pytest.warns(FutureWarning):
+        manifest = UtteranceAnalyzer.inspect_model(
+            profile="fast",
+            model_path=fast_model_path,
+            allow_legacy_baseline=True,
+            expected_sha256=sha256,
+        )
+    assert manifest.identity.model_sha256 == sha256
+    assert len(opened) == 1
 
 
 def test_legacy_pickle_loads_only_as_a_baseline_with_exact_ids(fast_model_path: Path) -> None:

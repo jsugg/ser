@@ -7,16 +7,19 @@ import json
 import math
 import platform
 import subprocess
+import warnings
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
+from tests.suites.unit.analysis._stand_ins import write_model as write_legacy_model
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
 import ser
+import ser._internal.analysis.legacy as legacy_module
 import ser.api
 from ser._internal.bench import run
 from ser._internal.bench.contracts import PredictionRow
@@ -156,6 +159,7 @@ def test_the_installed_legacy_artifact_becomes_the_comparator(
     loaded = default_comparator(settings)
     assert [s["model_path"] for s in seen] == [tmp_path / "fast.pkl"]
     assert seen[0]["settings"] is settings
+    assert seen[0]["expected_sha256"] == PINNED
     card = loaded.card
     validate("ser.bench.model-card/v1", card)
     assert card["artifact"] == {
@@ -198,6 +202,26 @@ def test_no_installed_fast_model_is_an_invalid_comparator(tmp_path: Path) -> Non
     with pytest.raises(ModelCardError) as caught:
         default_comparator(_settings(tmp_path))
     assert caught.value.code == "comparator_invalid"
+
+
+def test_another_valid_legacy_artifact_is_refused_before_it_is_unpickled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    write_legacy_model(tmp_path / "fast.pkl", feature_size=8)
+    with pytest.warns(FutureWarning):
+        manifest = ser.api.UtteranceAnalyzer.inspect_model(
+            profile="fast", model_path=tmp_path / "fast.pkl", allow_legacy_baseline=True
+        )
+    assert manifest.artifact_format == "legacy-pickle"
+    assert manifest.identity.model_sha256 != PINNED
+    opened: list[bytes] = []
+    monkeypatch.setattr(legacy_module, "load_legacy", lambda data: opened.append(data))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ModelCardError) as caught:
+            default_comparator(_settings(tmp_path))
+    assert caught.value.code == "comparator_invalid"
+    assert opened == []
 
 
 def test_the_pin_is_the_artifact_protocol_6_1_describes() -> None:
