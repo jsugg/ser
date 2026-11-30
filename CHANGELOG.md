@@ -3,10 +3,11 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This project will follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
-after its first published distribution.
+This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [1.1.0] - 2026-11-29
 
 ### Added
 
@@ -176,4 +177,5 @@ after its first published distribution.
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/HEAD...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0
