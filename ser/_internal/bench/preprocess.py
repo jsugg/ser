@@ -12,7 +12,7 @@ import json
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import IO, Any
+from typing import Any, BinaryIO
 
 import numpy as np
 from numpy.typing import NDArray
@@ -91,7 +91,7 @@ def check_environment(preprocessing: Preprocessing) -> None:
             raise EnvironmentMismatchError()
 
 
-def decode_mono(path: Path | IO[bytes], segment: Segment | None, decoder: Decoder) -> DecodedAudio:
+def decode_mono(path: Path | BinaryIO, segment: Segment | None, decoder: Decoder) -> DecodedAudio:
     """Steps 1 to 3: decode, cut ``[start, end)``, mean of channels, all in float64.
 
     ``path`` is a file or the bytes of one already read, as the run passes the bytes

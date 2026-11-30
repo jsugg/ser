@@ -172,7 +172,7 @@ def test_compare_and_select_refuse_a_missing_or_malformed_run_log(
 ) -> None:
     (tmp_path / "out").mkdir()
     absent = tmp_path / "absent"
-    argv: tuple[str | Path, ...] = {
+    commands: dict[str, tuple[str | Path, ...]] = {
         "compare": ("--bundle", absent, "--run-a", absent, "--run-b", absent, "--basis", "common"),
         "select": (
             "--bundle",
@@ -184,7 +184,8 @@ def test_compare_and_select_refuse_a_missing_or_malformed_run_log(
             "--run",
             absent,
         ),
-    }[command]
+    }
+    argv = commands[command]
     if run_log is not None:
         argv = (*argv, "--run-log", run_log)
     assert _call(command, *argv, "--out", tmp_path / "out") == (

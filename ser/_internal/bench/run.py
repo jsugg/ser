@@ -737,7 +737,11 @@ def _observe(
 ) -> dict[Configuration, bytes]:
     """Steps 11 and 12: the archive bytes of each configuration."""
     call = inputs.bundle.manifest["preprocessing"]["call"]
-    cards = {"model": inputs.model, "fast@16k": inputs.comparator, "fast@native": inputs.comparator}
+    cards: dict[Configuration, LoadedModelCard] = {
+        "model": inputs.model,
+        "fast@16k": inputs.comparator,
+        "fast@native": inputs.comparator,
+    }
     with ExitStack() as stack:
         observers = {
             c: stack.enter_context(observer_factory(cards[c], call, inputs.settings))
@@ -754,7 +758,9 @@ def _observe(
             fallback = inputs.native_archive
         elif inputs.native_archive is not None:
             raise BenchUsageError("--native-archive without a refused native rate")
-        observed = list(CONFIGURATIONS if fallback is None else CONFIGURATIONS[:2])
+        observed: list[Configuration] = list(
+            CONFIGURATIONS if fallback is None else CONFIGURATIONS[:2]
+        )
         rows: dict[Configuration, list[PredictionRow]] = {c: [] for c in observed}
         for entry, verified in _second_pass(inputs.bundle, entries):
             dataset, sample_id = entry["dataset"], entry["sample_id"]
@@ -767,7 +773,9 @@ def _observe(
                     samples, rate = at_16k, TARGET_SAMPLE_RATE_HZ
                 row = observers[configuration].observe(dataset, sample_id, samples, rate)
                 rows[configuration].append(row)
-    archives = {c: _archive(c, cards[c], inputs, rows[c]) for c in observed}
+    archives: dict[Configuration, bytes] = {
+        c: _archive(c, cards[c], inputs, rows[c]) for c in observed
+    }
     if fallback is not None:
         archives["fast@native"] = fallback
     return archives
