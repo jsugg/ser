@@ -37,6 +37,9 @@ _NOTICE = "Loading a legacy pickle analysis model is deprecated; use a safe mode
 _LOAD_FAILED = "ser analyze: analysis could not complete; check the model and settings.\n"
 
 
+_UNHURRIED_START = ("--worker-start-timeout", "600")
+
+
 def _run(*args: str | Path) -> int:
     return run_analyze_command(list(map(str, args)), settings=get_settings())
 
@@ -589,7 +592,8 @@ def test_batch_prints_the_legacy_notice_once_per_load(
     args = ("--manifest", manifest, "--model", fast_model_path, "--allow-legacy-baseline")
     with warnings.catch_warnings(record=True) as shown:
         warnings.simplefilter(action, FutureWarning)
-        assert _run(*args, "--out", manifest.parent / "out.jsonl") == 0
+        # A real worker starts here; a busy machine must not fail it for the start limit.
+        assert _run(*args, "--out", manifest.parent / "out.jsonl", *_UNHURRIED_START) == 0
     assert capsys.readouterr() == ("", f"ser analyze: {_NOTICE}\n")
     assert shown == []
     _assert_api_load_warns(fast_model_path)
