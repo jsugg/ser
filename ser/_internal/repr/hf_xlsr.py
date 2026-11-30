@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -35,6 +36,7 @@ from ser._internal.utils.torch_inference import (
 logger = get_logger(__name__)
 
 WEIGHTS_FILE: Final[str] = "model.safetensors"
+_FULL_COMMIT: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{40}")
 PINNED_WEIGHTS_SHA256: Final[dict[tuple[str, str], str]] = {
     (
         "facebook/wav2vec2-xls-r-300m",
@@ -194,6 +196,7 @@ class XLSRBackend:
         self._uses_injected_components = feature_extractor is not None and model is not None
         self._torch_runtime: TorchRuntime | None = None
         self._weights_revision: str | None = None
+        self._file_digests: dict[str, str] = {}
 
     @property
     def backend_id(self) -> str:
@@ -208,6 +211,16 @@ class XLSRBackend:
             return self._weights_revision
         revision = getattr(model.config, "_commit_hash", None)
         return revision.strip() if isinstance(revision, str) and revision.strip() else None
+
+    @property
+    def encoder_provenance(self) -> dict[str, object]:
+        """Returns the loaded encoder's repository, weights commit and file digests."""
+        _ = self.model_revision
+        return {
+            "model_id": self._model_id,
+            "revision": self.model_revision,
+            "files": dict(sorted(self._file_digests.items())),
+        }
 
     @property
     def feature_dim(self) -> int:
@@ -374,9 +387,15 @@ class XLSRBackend:
 
         self._ensure_dependencies_available()
         transformers_module = importlib.import_module("transformers")
+        revision = self._requested_revision
+        if revision is None or not _FULL_COMMIT.fullmatch(revision):
+            raise RuntimeError(
+                f"{self._model_id}@{revision or ''}: the encoder is not pinned to a commit; "
+                f"set it as {self._model_id}@<40-character commit hash>."
+            )
         if self._cache_dir is not None:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
-        weights, _, weights_revision = read_verified_weights(
+        weights, weights_digest, weights_revision = read_verified_weights(
             self._model_id, self._requested_revision, cache_dir=self._cache_dir
         )
         try:
@@ -400,6 +419,7 @@ class XLSRBackend:
         finally:
             del weights
         self._weights_revision = weights_revision
+        self._file_digests[WEIGHTS_FILE] = weights_digest
         model.eval()
         runtime = self._get_torch_runtime()
         if runtime is not None:
@@ -412,7 +432,9 @@ class XLSRBackend:
         path = _resolve_hub_file(
             self._model_id, filename, revision=revision, cache_dir=self._cache_dir
         )
-        data = json.loads(path.read_bytes())
+        raw = path.read_bytes()
+        self._file_digests[filename] = hashlib.sha256(raw).hexdigest()
+        data = json.loads(raw)
         if not isinstance(data, dict):
             raise TypeError(f"{filename} does not hold a JSON object.")
         return cast(dict[str, object], data)

@@ -67,6 +67,13 @@ after its first published distribution.
 
 ### Changed
 
+- A medium encoder set with `SER_MEDIUM_MODEL_ID` must name a full commit, as
+  `repository@<40-character commit hash>`; without one, loading is refused with a
+  line that says how to pin it. A local directory is no longer accepted. The
+  encoder loads only from its `model.safetensors`, and no other weight file is
+  tried. Medium models and training reports record under `encoder` in their
+  provenance the commit the weights came from and the SHA-256 of
+  `config.json`, `preprocessor_config.json` and `model.safetensors`.
 - The analysis worker now runs at nice 5 by default (`AnalysisConfig.worker_nice`), not 19.
   At the lowest priority a worker sharing one core with a single busy process could not start
   within the 60 s limit; at 5 it starts and answers, and the other process keeps most of the

@@ -508,3 +508,52 @@ def test_xlsr_backend_does_not_retry_a_failed_weights_load(
         "preprocessor_config.json",
     }
     assert json.loads(files["config.json"])["model_type"] == "wav2vec2"
+
+
+@pytest.mark.parametrize(
+    "model_id", [TINY_REPO, f"{TINY_REPO}@main", f"{TINY_REPO}@{TINY_COMMIT[:7]}"]
+)
+def test_xlsr_backend_refuses_an_encoder_id_without_a_full_commit(
+    hub: HubStandIn, model_id: str
+) -> None:
+    backend = XLSRBackend(model_id=model_id, device="cpu", dtype="float32")
+
+    with pytest.raises(RuntimeError, match=f"{TINY_REPO}@<") as raised:
+        backend.prepare_runtime()
+
+    assert "\n" not in str(raised.value)
+    assert hub.requests == []
+
+
+def test_xlsr_backend_records_the_digest_of_every_file_it_loads(hub: HubStandIn) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+
+    assert backend.encoder_provenance == {
+        "model_id": TINY_REPO,
+        "revision": TINY_COMMIT,
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    }
+
+
+def test_xlsr_backend_refuses_a_pinned_encoder_without_safetensors_weights(
+    hub: HubStandIn,
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(
+        TINY_REPO,
+        TINY_COMMIT,
+        {
+            "config.json": files["config.json"],
+            "preprocessor_config.json": files["preprocessor_config.json"],
+            "pytorch_model.bin": b"not loaded",
+        },
+    )
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        backend.prepare_runtime()
+
+    assert hub.requests == [(TINY_REPO, "model.safetensors", TINY_COMMIT)]
