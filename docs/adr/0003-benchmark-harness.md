@@ -732,7 +732,8 @@ scores. In order:
    Clean is checked on the files themselves, not by `git status` alone (`run.code_version`): the index equals
    `S`; every tracked file of the package, read without filters or line-ending conversion, hashes to its blob,
    with the same type and executable bit; no file is untracked, except where a `.gitignore` identical to the
-   one in `S` ignores it; no entry is marked assume-unchanged or skip-worktree. Two checkouts that Git itself
+   one in `S` ignores it, and an untracked `.gitignore` only inside a directory such a rule ignores (a virtual
+   environment's, for example); no entry is marked assume-unchanged or skip-worktree. Two checkouts that Git itself
    reports clean are therefore refused with `plan_uncommitted`: one whose files were rewritten on checkout
    (`core.autocrlf` or an `eol` attribute; clone again with `git -c core.autocrlf=false clone`), and one on a
    filesystem that does not keep Git's executable bit (use a filesystem that does).
