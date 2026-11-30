@@ -317,12 +317,11 @@ def _dataset(dataset: ReportDataset) -> list[str]:
 
 def _detail(result: DatasetResult) -> list[str]:
     blocks = []
-    if result["per_class"]:
-        rows = [
-            tuple(_text(c[key]) for key in ("label", "support", "recall", "precision", "f1"))
-            for c in result["per_class"]
-        ]
-        blocks.append(_table(("label", "support", "recall", "precision", "F1"), rows))
+    rows = [
+        tuple(_text(c[key]) for key in ("label", "support", "recall", "precision", "f1"))
+        for c in result["per_class"]
+    ]
+    blocks.append(_table(("label", "support", "recall", "precision", "F1"), rows))
     confusion = result["confusion"]
     if confusion is not None:
         header = ("true \\ predicted", *(_text(c) for c in confusion["columns"]))

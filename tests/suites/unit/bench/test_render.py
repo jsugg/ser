@@ -92,3 +92,15 @@ def test_a_backtick_in_a_report_string_renders_as_escaped_plain_text() -> None:
     ]
     assert expected != golden
     assert render_markdown(changed).split("\n") == expected
+
+
+def test_an_empty_per_class_list_keeps_its_table_header() -> None:
+    report = _report()
+    changed = copy.deepcopy(report)
+    result = changed["datasets"][0]["results"]["model"]
+    result["per_class"] = []
+    result["confusion"] = None
+    result["ece_bins"] = None
+    text = render_markdown(changed)
+    section = text.split("#### toy · model\n\n", 1)[1].split("\n\n", 1)[0]
+    assert section == "| label | support | recall | precision | F1 |\n|---|---|---|---|---|"
