@@ -97,6 +97,8 @@ def _argv(path: str, tmp_path: Path, model: Path) -> list[str]:
         "--model",
         str(model),
         "--allow-legacy-baseline",
+        "--worker-start-timeout",
+        "600",
     ]
 
 
