@@ -5,8 +5,8 @@ Status: Accepted.
 ## Decision
 
 Each fast model uses the handcrafted feature version it was trained with.
-Existing models keep version 1 and score as they did before this change in the
-same environment. Version 1 still depends on the NumPy major version. Moving a
+Existing models keep their feature version and score as before in the same
+environment. Version 1 still depends on the NumPy major version. Moving a
 version 1 model between NumPy majors changed 39 of 791 held-out window labels
 in the measured RAVDESS fit. Retrain to move to version 2.
 
@@ -50,6 +50,11 @@ Version 3 changes four parts of extraction:
   the double-precision waveform for harmonic separation.
 - Floor contrast magnitudes at 1e-5 times each frame's maximum before computing peaks and valleys.
 - Compute the seventh contrast slot over 3300 Hz up to, but excluding, 3600 Hz.
+
+Versions 1 and 2 use 6400–8000 Hz for that slot. Compare the seventh number
+only within the same feature version. The 3200–6400 Hz contrast number
+still differs between telephone-band (8 kHz) and wide-band audio in version 3
+because the telephone-band source lacks the part of that band above 4 kHz.
 
 Version 3 vectors agree within 1e-9 for the reference signals at 8, 16, 22.05,
 44.1 and 48 kHz on Linux x86_64 and Intel macOS. The largest measured

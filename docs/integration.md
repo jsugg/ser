@@ -66,6 +66,12 @@ export EXPECTED_MODEL_SHA256=<publisher-digest>
 Fast training writes feature version 2 by default. Use `ser --train --fast-feature-version 3`
 to opt in. Pass the same flag when preparing features and when reusing the prepared plan.
 Run `ser models show MODEL.ser` and read `manifest.features.version`.
+Existing version 1 and 2 models keep their feature calculations and scores in the same environment.
+
+The seventh spectral-contrast number covers 3300–3600 Hz in version 3 and 6400–8000 Hz in
+versions 1 and 2. Compare that number only within the same feature version. At version 3,
+telephone-band (8 kHz) audio still gives a different 3200–6400 Hz contrast number from
+wide-band audio because the telephone-band source lacks content above 4 kHz.
 
 The converter accepts a trusted fast handcrafted SER legacy envelope; it is not a generic pickle
 converter. Convert only if you can verify the actual feature and audio contract. The conversion takes

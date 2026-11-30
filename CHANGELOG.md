@@ -12,7 +12,12 @@ after its first published distribution.
 
 - Fast training can opt into feature version 3 with `ser --train --fast-feature-version 3`.
   Version 2 is the default. Version 3 reference vectors agree within 1e-9 per feature group
-  on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz.
+  on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz. Existing version 1 and 2
+  models keep their calculations and scores in the same environment. Version 3 uses 3300–3600 Hz
+  for the seventh spectral-contrast number, compared with 6400–8000 Hz in versions 1 and 2.
+  Compare that number only within the same feature version. For telephone-band (8 kHz) audio,
+  the 3200–6400 Hz contrast number still differs from wide-band audio in version 3 because
+  the source lacks frequencies above 4 kHz.
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.
@@ -154,7 +159,7 @@ after its first published distribution.
 
 - New fast models default to handcrafted feature version 2, with magnitude-based
   contrast and vectors that agree within 1e-9 across tested NumPy versions
-  and BLAS thread counts. Existing models retain version 1. Inspect a safe
+  and BLAS thread counts. Models trained before version 2 retain version 1. Inspect a safe
   model's version with `ser models show`. Between Linux x86_64 and Intel
   macOS the vectors are identical for 16 kHz audio; audio at other rates
   differs slightly through resampling (ADR 0007 gives the measured size).
