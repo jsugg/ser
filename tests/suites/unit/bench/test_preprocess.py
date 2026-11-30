@@ -281,3 +281,11 @@ def test_the_channel_mean_of_finite_samples_does_not_overflow(tmp_path: Path) ->
     soundfile.write(path, frames, synth.RATE, subtype="DOUBLE")
     mono = decode_mono(path, None, _decoder()).samples
     assert mono.tolist() == [0.0, big, frames[2].mean()]
+
+
+@pytest.mark.parametrize("bound", [True, False, "8000"], ids=repr)
+def test_a_boolean_or_non_numeric_bound_is_refused(tmp_path: Path, bound: object) -> None:
+    path = _wav(tmp_path, synth.wav_bytes([synth.noise(5, seconds=1.0)]))
+    segment: Any = {"start": bound, "end": 12000}
+    with pytest.raises(ValueError):
+        decode_mono(path, segment, _decoder())

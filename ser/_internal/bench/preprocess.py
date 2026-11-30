@@ -110,6 +110,8 @@ def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> Decode
         raise ValueError("the file does not decode") from None
     if segment is not None:
         start, end = segment["start"], segment["end"]
+        if any(type(bound) not in (int, float) for bound in (start, end)):
+            raise ValueError("a segment bound is not a number")
         if not 0 <= start < end <= len(frames):
             raise ValueError("the segment is outside the decoded frames")
         if start != int(start) or end != int(end):
