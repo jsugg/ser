@@ -6,6 +6,7 @@ import json
 import platform
 import warnings
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -284,3 +285,98 @@ def test_v2_minimum_applies_when_tonnetz_is_disabled() -> None:
             feature_version=2,
             feature_flags=FeatureFlags(tonnetz=False),
         )
+
+
+def test_v3_all_groups_use_the_double_waveform(monkeypatch: pytest.MonkeyPatch) -> None:
+    audio = _versioned_test_signal(0).astype(np.float64) + 2.0**-40
+    stft = dsp.librosa.stft
+    harmonic = dsp.librosa.effects.harmonic
+    mfcc = dsp.librosa.feature.mfcc
+    normalize = dsp.librosa.util.normalize
+    used_input = []
+
+    def observe_stft(y: NDArray[np.float64], **kwargs: Any) -> NDArray[np.complex128]:
+        spectrum = stft(y, **kwargs)
+        if y.shape == audio.shape:
+            used_input.append(y.dtype)
+            np.testing.assert_array_equal(y, audio)
+            assert spectrum.dtype == np.complex128
+        return spectrum
+
+    def observe_harmonic(y: NDArray[np.float64]) -> NDArray[np.float64]:
+        np.testing.assert_array_equal(y, audio)
+        assert y.dtype == np.float64
+        return harmonic(y)
+
+    def observe_mfcc(*, S: NDArray[np.float64], n_mfcc: int) -> NDArray[np.float64]:
+        assert S.dtype == np.float64
+        return mfcc(S=S, n_mfcc=n_mfcc)
+
+    def observe_normalize(values: NDArray[np.float64], **kwargs: Any) -> NDArray[np.float64]:
+        if values.shape[0] == 12:
+            assert values.dtype == np.float64
+        return normalize(values, **kwargs)
+
+    monkeypatch.setattr(dsp.librosa, "stft", observe_stft)
+    monkeypatch.setattr(dsp.librosa.effects, "harmonic", observe_harmonic)
+    monkeypatch.setattr(dsp.librosa.feature, "mfcc", observe_mfcc)
+    monkeypatch.setattr(dsp.librosa.util, "normalize", observe_normalize)
+    vector = dsp.extract_feature_from_signal(audio, 16_000, feature_version=3)
+    groups = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
+    start = 0
+    for name, size in groups.items():
+        flags = FeatureFlags(**{group: group == name for group in groups})
+        isolated = dsp.extract_feature_from_signal(
+            audio, 16_000, feature_flags=flags, feature_version=3
+        )
+        np.testing.assert_array_equal(isolated, vector[start : start + size])
+        start += size
+    assert used_input == [np.dtype(np.float64)] * 6
+
+
+def test_v3_contrast_matches_band_edges_and_frame_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Include clear peaks around both ends of slot seven and nonuniform tails.
+    rng = np.random.default_rng(3)
+    magnitude = rng.choice([0.0, 0.00002, 0.0001, 0.01, 0.1], size=(1025, 3))
+    magnitude[:, 2] = 0.0
+    magnitude[[25, 26, 49, 50, 51, 422, 423, 460, 461, 819, 820, 1024], :2] = np.asarray(
+        [5, 6, 7, 8, 9, 60, 1, 2, 70, 80, 90, 100]
+    )[:, None] * [1.0, 0.004]
+    # These ranges exclude the last nominal bin in each octave band.
+    ranges = [(0, 25), (25, 51), (51, 102), (102, 204), (204, 409), (409, 819), (423, 461)]
+    counts = [1, 1, 1, 2, 4, 8, 1]
+    expected_peaks = np.empty((7, 3))
+    expected_valleys = np.empty((7, 3))
+    for frame, floor in enumerate((0.001, 0.000004, 0.0)):
+        for band, ((first, stop), count) in enumerate(zip(ranges, counts, strict=True)):
+            ordered = sorted(max(floor, value) for value in magnitude[first:stop, frame])
+            expected_peaks[band, frame] = sum(ordered[-count:]) / count
+            expected_valleys[band, frame] = sum(ordered[:count]) / count
+
+    def db(values: NDArray[np.float64]) -> NDArray[np.float64]:
+        logged = 10 * np.log10(np.maximum(1e-10, values))
+        return np.asarray(np.maximum(logged, logged.max() - 80), dtype=np.float64)
+
+    expected = (db(expected_peaks) - db(expected_valleys)).mean(axis=1)
+    spectrum = magnitude.astype(np.complex128)
+    monkeypatch.setattr(dsp.librosa, "stft", lambda *_args, **_kwargs: spectrum)
+    flags = FeatureFlags(mfcc=False, chroma=False, mel=False, contrast=True, tonnetz=False)
+    actual = dsp.extract_feature_from_signal(
+        np.ones(2048), 16_000, feature_flags=flags, feature_version=3
+    )
+    np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
+    np.testing.assert_array_equal(spectrum.real, magnitude)
+    spectrum.fill(0)
+    silent = dsp.extract_feature_from_signal(
+        np.zeros(2048), 16_000, feature_flags=flags, feature_version=3
+    )
+    np.testing.assert_array_equal(silent, np.zeros(7))
+
+
+def test_v3_tonnetz_minimum_is_1536() -> None:
+    audio = _versioned_test_signal(1).astype(np.float64)
+    with pytest.raises(ValueError, match=r"too short for version 3\. Need 1536 samples"):
+        dsp.extract_feature_from_signal(audio[:1535], 16_000, feature_version=3)
+    assert np.isfinite(
+        dsp.extract_feature_from_signal(audio[:1536], 16_000, feature_version=3)
+    ).all()
