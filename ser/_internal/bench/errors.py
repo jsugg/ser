@@ -31,6 +31,7 @@ type BenchErrorCode = Literal[
     "model_card_required",
     "model_load_failed",
     "model_mismatch",
+    "model_reading_policy",
     "native_probe_inconclusive",
     "native_rate_unsupported",
     "output_exists",
