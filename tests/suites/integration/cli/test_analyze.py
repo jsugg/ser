@@ -652,10 +652,29 @@ def test_batch_manifest_language_overrides_option(tmp_path: Path, proven_batch_m
     manifest = _tone_manifest(tmp_path, [{"language": "en"}, {"language": "es"}])
     out = tmp_path / "output.jsonl"
     result = _run(
-        "--manifest", manifest, "--out", out, "--model", proven_batch_model, "--language", "es"
+        "--manifest",
+        manifest,
+        "--out",
+        out,
+        "--model",
+        proven_batch_model,
+        "--language",
+        "es",
+        "--progress",
+        "--summary",
     )
     assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    progress_first, progress_second, summary = result.stderr.splitlines()
+    assert (progress_first, progress_second) == ("Analyzed 1/2", "Analyzed 2/2")
+    assert json.loads(summary) == {
+        "read": 2,
+        "analyzed": 2,
+        "skipped": 0,
+        "statuses": {"ok": 1, "language_unproven": 1},
+    }
     first, second = _rows(out)
+    assert first.keys() == second.keys() == {"id", "record"}
     assert first["record"]["status"] == "ok"
     assert second["record"]["status"] == "language_unproven"
     assert second["record"]["unaccepted_model_output"]["language"] == "es"
