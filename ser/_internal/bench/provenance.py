@@ -501,7 +501,8 @@ def assess_provenance(
     }
     reached |= (named | stage_collections) - datasets.keys()
     evidence = trained_revisions or {}
-    bundle_names = frozenset().union(*collections.values(), *nodes.values())
+    aliased = (e["nodes"] for e in bundle.identity_ledger if e["kind"] == "alias")
+    bundle_names = frozenset().union(*collections.values(), *nodes.values(), *aliased)
     overlap_unverified: set[str] = set()
     for t in sorted(reached):
         unnamed = UNNAMED_SOURCE_IS_TRAINING_ONLY and t not in bundle_names
