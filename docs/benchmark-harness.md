@@ -1,0 +1,52 @@
+# Running the benchmark
+
+`ser bench` runs the benchmark of [the protocol](benchmark-protocol.md) on a bundle. The file
+formats and the reasons behind each rule are in [ADR 0003](adr/0003-benchmark-harness.md).
+
+```text
+ser bench audit  --bundle DIR
+ser bench run    --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH]
+                 [--own-recordings FILE] [--native-archive FILE] [--attempt ID] --out DIR
+ser bench replay --bundle DIR --run DIR --out DIR
+ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common}
+                  --run-log COMMIT:PATH --out DIR
+ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run-log COMMIT:PATH
+                 --run DIR [--run DIR ...] --out DIR
+```
+
+`--model` and `--comparator` take a model card (`ser.bench.model-card/v1`), never a model file.
+
+## The comparator
+
+Without `--comparator`, `run` derives the comparator from the installed `fast` model file, which
+must be the pinned legacy pickle (SHA-256 `90f925f1…68a0`). The default model file name is
+`ser_model.ser`, a safe model, which the comparator check refuses with `comparator_invalid`. Either
+put the pinned pickle in the models folder (`SER_MODELS_DIR`) and set
+`SER_MODEL_FILE_NAME=ser_model.pkl`, or write a card for it and pass `--comparator CARD`.
+
+## Output
+
+On success a command prints its result on stdout and exits 0. When the leakage audit fails,
+`audit` and `run` print the audit block and the offending ids on stdout and exit 2, writing
+nothing. Any other refusal exits 1 with nothing on stdout and one line on stderr:
+
+```text
+ser-bench: error: <code>
+```
+
+A malformed command line prints the usage before that line, with the code `usage`.
+
+## Troubleshooting
+
+| code | what it means | what to do |
+|---|---|---|
+| `usage` | A flag is unknown, missing, repeated or malformed, or `--native-archive` was given although the comparator took every native rate. | Correct the command line. `COMMIT:PATH` needs the full 40-digit commit id. |
+| `output_exists` | `--out` or `<out>.incomplete` exists. | Choose another `--out`, or delete the leftover staging directory of an interrupted run. |
+| `comparator_invalid` | The comparator is not the pinned legacy `fast` artifact, or its card does not have profile `fast` and `allow_legacy_baseline` true, or its label set is not the one the bundle names for those labels. | See [The comparator](#the-comparator). |
+| `model_card_required` | `--model` or `--comparator` names a model file instead of a card. | Pass the card. |
+| `model_reading_policy` | The model declares a confidence floor or a set of proven languages. | Benchmark the copy of the same weights without a reading policy. |
+| `environment_mismatch` | The installed `soundfile`, `libsndfile`, `librosa` or `soxr` is not the version the bundle pins. | Install the pinned versions. |
+| `audio_identity_mismatch` | A scored file does not decode to the audio the ledger records, or it changed during the run. | Check the bundle's audio files and the decoder versions. |
+| `plan_uncommitted` | The plan is not read from its designated commit, or the checkout is not clean at the scoring revision: uncommitted or untracked files, files rewritten by line-ending conversion (`core.autocrlf` or an `eol` attribute), or a filesystem that does not keep Git's executable bit. | Commit or remove the changes; clone again with `git -c core.autocrlf=false clone`; use a filesystem that keeps the executable bit. |
+| `native_probe_inconclusive` | The comparator failed the 16 kHz control probe, gave an answer that says nothing about the rate, or a scored file's rate is above 384 kHz, which is not probed. | Check that the comparator loads and analyses a 16 kHz tone; a rate above 384 kHz cannot be benchmarked at its native rate. |
+| `native_rate_unsupported` | The comparator refused a native rate and this version pins no revision to take a fallback archive from. | Report it: the harness needs a pinned fallback revision. |
