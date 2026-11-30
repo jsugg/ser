@@ -25,6 +25,8 @@ from ser._internal.bench.provenance import LoadedModelCard, load_model_card
 from ser._internal.bench.run import RunRequest, run_benchmark
 from ser.config import AppConfig
 
+LABEL_SET = "synth-alpha-4-v1"
+"""A bundle label set with the synthetic labels: a card must name its labels so (decision 3)."""
 USAGE_TEXT = (
     "usage: ser bench audit --bundle DIR\n"
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
@@ -163,7 +165,13 @@ def test_help_prints_the_usage_and_the_comparator_recovery_on_stdout(
 @pytest.mark.parametrize("command", ["compare", "select"])
 @pytest.mark.parametrize(
     "run_log",
-    [None, "HEAD:bench/run-log.jsonl", "0" * 39 + ":bench/run-log.jsonl", "0" * 40 + ":../log", "0" * 40 + ":bench/run-log.jsonl\n"],
+    [
+        None,
+        "HEAD:bench/run-log.jsonl",
+        "0" * 39 + ":bench/run-log.jsonl",
+        "0" * 40 + ":../log",
+        "0" * 40 + ":bench/run-log.jsonl\n",
+    ],
     ids=["missing", "ref-name", "short-commit", "parent-path", "trailing-newline"],
 )
 def test_compare_and_select_refuse_a_missing_or_malformed_run_log(
@@ -197,7 +205,9 @@ def test_compare_and_select_refuse_a_missing_or_malformed_run_log(
 @PENDING
 def test_run_refuses_a_bare_artifact_in_place_of_a_card(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
-    card = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    card = _runs.write_model(
+        tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
+    )
     status, out, err = _call(
         "run",
         "--bundle",
@@ -215,8 +225,10 @@ def test_run_refuses_a_bare_artifact_in_place_of_a_card(tmp_path: Path) -> None:
 @PENDING
 def test_run_refuses_an_existing_output(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
-    model = _runs.write_model(tmp_path / "models", "synth-candidate")
-    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
+    comparator = _runs.write_model(
+        tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
+    )
     (tmp_path / "out").mkdir()
     status, out, err = _call(
         "run",
@@ -251,8 +263,10 @@ def _full_run(tmp_path: Path, name: str, bundle: synth.WrittenBundle) -> Path:
     run_benchmark(
         RunRequest(
             bundle=bundle.root,
-            model=_runs.write_model(models, f"synth-{name}"),
-            comparator=_runs.write_model(models, "synth-fast", profile="fast"),
+            model=_runs.write_model(models, f"synth-{name}", label_set_id=LABEL_SET),
+            comparator=_runs.write_model(
+                models, "synth-fast", profile="fast", label_set_id=LABEL_SET
+            ),
             out=out,
             selection_plan=None,
             own_recordings=None,
@@ -270,8 +284,10 @@ def test_run_with_a_failed_audit_prints_the_block_exits_2_and_writes_nothing(
 ) -> None:
     spec = synth.shared_audio_spec()
     bundle = synth.write_bundle(spec, tmp_path / "bundle")
-    model = _runs.write_model(tmp_path / "models", "synth-candidate")
-    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
+    comparator = _runs.write_model(
+        tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
+    )
     status, out, err = _call(
         "run",
         "--bundle",
@@ -296,8 +312,10 @@ def test_run_with_a_failed_audit_prints_the_block_exits_2_and_writes_nothing(
 def test_run_refused_after_its_audit_passed_prints_nothing_on_stdout(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     (bundle.root / "audio/synth-beta/a/clip-1.wav").unlink()
-    model = _runs.write_model(tmp_path / "models", "synth-candidate")
-    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
+    comparator = _runs.write_model(
+        tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
+    )
     assert _call(
         "run",
         "--bundle",
@@ -440,8 +458,10 @@ def test_the_legacy_model_notice_never_reaches_the_streams(
     """With warnings as errors: a run that loads the legacy comparator prints only its
     block and digest, and a run refused after loading it only its one error line."""
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
-    model = _runs.write_model(tmp_path / "models", "synth-candidate")
-    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
+    comparator = _runs.write_model(
+        tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
+    )
     failing = None if outcome == "success" else ("returned", "timeout", None)
     factory = _noisy(_runs.RecordingFactory(failing=failing))
 
