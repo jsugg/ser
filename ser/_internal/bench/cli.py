@@ -241,7 +241,7 @@ def run_bench_command(
 
         with warnings.catch_warnings():
             warnings.filterwarnings(
-                "ignore", message=re.escape(LEGACY_MODEL_NOTICE), category=FutureWarning
+                "ignore", message=re.escape(LEGACY_MODEL_NOTICE) + r"\Z", category=FutureWarning
             )
             status = _execute(arguments, buffered, repository)
     except BenchUsageError:
