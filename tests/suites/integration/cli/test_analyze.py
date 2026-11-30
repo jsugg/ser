@@ -40,9 +40,14 @@ import sys
 from ser.__main__ import main
 
 output = sys.argv.pop(1)
+after_first = sys.argv[1] == "after-first"
+if after_first:
+    sys.argv.pop(1)
 
 def pause_before_publish(event, args):
     if event == "os.rename" and os.fspath(args[1]) == output:
+        if after_first and not os.path.exists(output):
+            return
         print("ready to rename", file=sys.stderr, flush=True)
         sys.stdin.buffer.read(1)
 
@@ -718,3 +723,78 @@ def test_batch_language_preserves_scores_without_proven_set(
     assert before["record"]["status"] == after["record"]["status"] == "ok"
     assert before["record"]["labels"] == after["record"]["labels"]
     assert before["record"]["frames"] == after["record"]["frames"]
+
+
+def _partial_language_batch(
+    tmp_path: Path, model: Path, *option: str, status: str
+) -> tuple[tuple[str | Path, ...], Path, bytes]:
+    manifest = _tone_manifest(tmp_path, [{}] * (_CHUNK_ROWS + 1))
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", model, "--threads", "1")
+    argv = [
+        sys.executable,
+        "-c",
+        _PAUSE_BEFORE_RENAME,
+        str(out),
+        "after-first",
+        "analyze",
+        *map(str, (*args, *option)),
+    ]
+    _kill_after_event(argv, b"ready to rename")
+    assert [row["record"]["status"] for row in _rows(out)] == [status] * _CHUNK_ROWS
+    return args, out, out.read_bytes()
+
+
+def _assert_language_resume_refused(
+    resume: subprocess.CompletedProcess[str], out: Path, checkpoint: bytes
+) -> None:
+    assert resume.returncode == 2, resume.stderr
+    assert resume.stdout == ""
+    assert (
+        resume.stderr
+        == "ser analyze: The existing output was written with another language hint.\n"
+    )
+    assert out.read_bytes() == checkpoint
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_refuses_adding_language_to_unproven_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, status="language_unproven"
+    )
+    _assert_language_resume_refused(_run(*args, "--language", "en"), out, checkpoint)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_refuses_removing_language_from_ok_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, "--language", "en", status="ok"
+    )
+    _assert_language_resume_refused(_run(*args), out, checkpoint)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_completes_with_same_language(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, "--language", "en", status="ok"
+    )
+    resume = _run(*args, "--language", "en")
+    assert resume.returncode == 0, resume.stderr
+    assert out.read_bytes().startswith(checkpoint)
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok"] * (_CHUNK_ROWS + 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_refuses_unproven_language_for_ok_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, "--language", "en", status="ok"
+    )
+    _assert_language_resume_refused(_run(*args, "--language", "es"), out, checkpoint)

@@ -45,6 +45,7 @@ _STAGING_NAME = re.compile(
 )
 _LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
+_LANGUAGE_MISMATCH = "The existing output was written with another language hint."
 
 
 class _InvalidBatch(ValueError):
@@ -80,6 +81,7 @@ class _InputRow:
 class _Checkpoint:
     statuses: Counter[str]
     model_sha256: str | None
+    ok_indices: list[int]
 
 
 def _positive_int(value: str) -> int:
@@ -216,6 +218,8 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
 
     digest: str | None = None
     counts: Counter[str] = Counter()
+    ok_indices: list[int] = []
+    language_mismatch = False
     with stream:
         for index, line in enumerate(stream):
             entry = _json_object(line) if line.endswith(b"\n") else None
@@ -246,9 +250,20 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
                 raise _InvalidBatch(
                     "The existing output contains an invalid status or model digest."
                 )
+            hint = rows[index].language
+            if status in _NO_READING_STATUSES:
+                withheld = _object(record["unaccepted_model_output"])
+                if withheld is None or "language" not in withheld or withheld["language"] != hint:
+                    language_mismatch = True
+            elif status == "ok":
+                ok_indices.append(index)
+                if record["proven_language_set_id"] is not None and hint is None:
+                    language_mismatch = True
             digest = sha256
             counts[status] += 1
-    return _Checkpoint(counts, digest)
+    if language_mismatch:
+        raise _InvalidBatch(_LANGUAGE_MISMATCH)
+    return _Checkpoint(counts, digest, ok_indices)
 
 
 @contextmanager
@@ -353,6 +368,15 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
             settings=settings,
         )
         with loaded as analyzer:
+            proven_languages = analyzer.model_manifest.proven_languages
+            if (
+                checkpoint is not None
+                and proven_languages is not None
+                and any(
+                    rows[index].language not in proven_languages for index in checkpoint.ok_indices
+                )
+            ):
+                raise _InvalidBatch(_LANGUAGE_MISMATCH)
             chunk: list[bytes] = []
             for index in range(skipped, len(rows)):
                 row = rows[index]
