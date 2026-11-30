@@ -401,27 +401,15 @@ def ensure_backend_access(
     return decision
 
 
-def _dependency_manifest_fingerprint() -> str:
-    """Builds deterministic fingerprint from dependency manifests when present."""
-    repo_root = Path(__file__).resolve().parents[1]
-    manifest_candidates = (
-        repo_root / "uv.lock",
-        repo_root / "pyproject.toml",
-        repo_root / "requirements.txt",
-    )
-    hasher = hashlib.sha256()
-    included = 0
-    for manifest in manifest_candidates:
-        if not manifest.is_file():
-            continue
-        hasher.update(manifest.name.encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(manifest.read_bytes())
-        hasher.update(b"\0")
-        included += 1
-    if included == 0:
-        return "unavailable"
-    return hasher.hexdigest()
+_DEPENDENCY_LOCK = Path(__file__).resolve().parents[2] / "uv.lock"
+
+
+def _dependency_manifest_fingerprint() -> str | None:
+    """SHA-256 of the project's uv.lock, or None when the installation has none."""
+    try:
+        return hashlib.sha256(_DEPENDENCY_LOCK.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def build_provenance_metadata(
@@ -439,9 +427,10 @@ def build_provenance_metadata(
         persisted_consents=access_context.persisted_consents,
     )
     code_revision = os.getenv("SER_CODE_REVISION", "").strip() or "unknown"
+    fingerprint = _dependency_manifest_fingerprint()
     provenance: dict[str, object] = {
         "code_revision": code_revision,
-        "dependency_manifest_fingerprint": _dependency_manifest_fingerprint(),
+        "dependency_manifest_fingerprint": fingerprint,
         "backend_id": backend_id,
         "backend_license_id": decision.policy.license_id,
         "profile": profile,
@@ -453,6 +442,10 @@ def build_provenance_metadata(
         "restricted_backend_policy_fingerprint": _policy_fingerprint(decision.policy),
         "license_source_url": decision.policy.source_url,
     }
+    if fingerprint is None:
+        provenance["dependency_manifest_fingerprint_reason"] = (
+            "uv.lock is not available in this installation."
+        )
     if decision.policy.restricted:
         provenance["restricted_backend_consent_source"] = (
             decision.consent_record.consent_source

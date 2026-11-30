@@ -142,7 +142,7 @@ def build_training_report(
     effective_samples = train_samples + test_samples
     label_distribution = dict(Counter(labels))
     if isinstance(artifacts, Path):
-        model_artifacts = {"safe": str(artifacts)}
+        model_artifacts = {"safe": artifacts.name}
     else:
         model_artifacts = {"pickle": str(artifacts.pickle_path)}
         if artifacts.secure_path is not None:
