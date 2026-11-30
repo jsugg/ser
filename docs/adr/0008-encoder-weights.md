@@ -27,10 +27,30 @@ else is tried:
 > facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979: model.safetensors has SHA-256 digest e13e…, not the pinned 683c….
 
 `config.json` and `preprocessor_config.json` are read once from the same commit
-and parsed as JSON. Medium models and training reports record under `encoder` in
-their provenance the repository, the commit the weights came from, and the
-SHA-256 of these three files. The prepared plan records the same commit as
-`model_revision`.
+and parsed as JSON. Only the wav2vec2 configuration, model and feature-extractor
+classes are built, by name; the model library's class registry and its
+`from_pretrained` are not used. `config.json` must declare `model_type`
+`wav2vec2` and `preprocessor_config.json` the `Wav2Vec2FeatureExtractor`, and a
+field outside the fields of the pinned files is refused with one line, so no
+field can name a backbone, checkpoint, repository or path. The model is built
+without initialising weights, and its tensors are views over the one verified
+buffer: the safetensors header is parsed with every offset and length checked
+against the buffer, and nothing is copied.
+
+For the default encoder all three files are checked against recorded digests
+(`PINNED_FILE_SHA256`). An encoder set with `SER_MEDIUM_MODEL_ID` has no recorded
+digests; it is trusted by whoever configured it, and its three digests are
+recorded like the default's.
+
+The model envelope and the training report of a medium model record under
+`encoder` in their provenance the repository, the commit the weights came from,
+and the SHA-256 of these three files. The optional `.skops` classifier export
+holds the fitted classifier only and does not carry this record. The prepared
+plan records the same commit as `model_revision`. Inference refuses a model whose
+recorded encoder (repository, commit or any of the three digests) is not the
+encoder it loaded, in process and in the isolated worker:
+
+> The medium model was trained with encoder revision '1a640f32…', but '13c621bf…' is loaded.
 
 The one loading path is `load_verified_encoder(repo_id, revision, *, cache_dir=None)`
 in `ser/_internal/repr/hf_xlsr.py`; it returns the model, its preprocessor, the
@@ -43,7 +63,8 @@ The default medium encoder is
 `facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979`, with
 `model.safetensors` of 1,269,615,400 bytes and SHA-256
 `683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b`
-(`PINNED_WEIGHTS_SHA256` in `ser/_internal/repr/hf_xlsr.py`).
+(`PINNED_FILE_SHA256` in `ser/_internal/repr/hf_xlsr.py`, with the digests of
+its `config.json`, `0bffa0d0…`, and `preprocessor_config.json`, `a2254a5b…`).
 
 - **Where it comes from.** The repository's `main` branch (commit
   `1a640f32ac3e39899438a2931f9924c02f080a54`, last changed 2022-08-10) publishes
@@ -67,7 +88,7 @@ The default medium encoder is
 - **If the hub drops the commit.** Loading fails with one line and nothing else
   is tried. Pin another of the conversion pull requests whose
   `model.safetensors` has the same digest: change the commit in
-  `ser/profile_defs.yaml` and in `PINNED_WEIGHTS_SHA256`; the digest stays. If
+  `ser/profile_defs.yaml` and in `PINNED_FILE_SHA256`; the digests stay. If
   none remains, convert the publisher's `pytorch_model.bin` once as a documented
   trusted-input step, host the result where the project controls it, and pin its
   digest. Its bytes may differ from `683ca455…` while holding the same tensors.
@@ -82,8 +103,11 @@ the model.
 Medium training, its readiness check and medium inference decode the file, cut
 the segment at the native rate, and convert it with
 `audio_utils.to_canonical_audio` to 16 kHz mono, as fast training and analysis
-do ([ADR 0001](0001-utterance-analysis.md), D7). The XLS-R encoder refuses any
-other rate. Medium audio is no longer peak-normalised; on one CREMA-D clip with
+do ([ADR 0001](0001-utterance-analysis.md), D7). Media the primary decoder
+cannot read and that are not WAV (for example AAC in M4A) are decoded through
+the model library's audio loader with ffmpeg, GStreamer or Core Audio, whichever
+is installed, keeping native channels and rate, then converted the same way; a
+damaged WAV stays refused. The XLS-R encoder refuses any other rate. Medium audio is no longer peak-normalised; on one CREMA-D clip with
 the real encoder this changed no embedding value by more than 1.13e-4 (largest
 value 1.24), because the preprocessor standardises each chunk.
 
@@ -105,6 +129,18 @@ windows; two runs, load excluded:
 | Resident memory after load | 0.83 GB | 0.83 GB |
 
 Those runs loaded the weights through the model library's memory-mapped path.
-Loading from the verified in-memory bytes, as this decision requires, peaked at
-3.06 GB during load and 3.22 GB after encoding one 1 s clip. The encoder file
-is 1.27 GB.
+
+Peak resident memory when the loader returns, fresh processes, CPU float32, two
+CPUs, the default encoder from a warm cache, two runs each, machine load about
+10 from other work:
+
+| Loader | Load time | Peak at return | Peak after one 10 s clip |
+|---|---|---|---|
+| Model library, memory-mapped file (before this decision) | 7.8 s | 0.90 GiB | 2.08 to 2.11 GiB |
+| Verified bytes, library decode (copy) | 12.7 to 16.5 s | 2.92 GiB | |
+| Verified bytes, views over the buffer (chosen) | 10.6 to 12.3 s | 1.89 GiB | 2.12 GiB |
+
+Importing the model library and touching its model classes takes 0.70 GiB, and
+the encoder's weights are 1.18 GiB once in memory, so a loader that holds every
+verified byte peaks at about 1.9 GiB. The memory-mapped loader's lower figure at
+return comes from pages not yet read; it reaches the same level while encoding.

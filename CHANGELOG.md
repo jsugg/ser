@@ -71,9 +71,15 @@ after its first published distribution.
   `repository@<40-character commit hash>`; without one, loading is refused with a
   line that says how to pin it. A local directory is no longer accepted. The
   encoder loads only from its `model.safetensors`, and no other weight file is
-  tried. Medium models and training reports record under `encoder` in their
-  provenance the commit the weights came from and the SHA-256 of
-  `config.json`, `preprocessor_config.json` and `model.safetensors`.
+  tried, and only the wav2vec2 classes are built, from the fields the pinned
+  files use; any other field is refused. The model envelope and the training
+  report of a medium model record under `encoder` in their provenance the commit
+  the weights came from and the SHA-256 of `config.json`,
+  `preprocessor_config.json` and `model.safetensors`; the optional `.skops`
+  classifier export does not. Medium inference refuses a model whose recorded
+  encoder differs from the one it loaded.
+- When training readiness fails, each blocking finding is printed on the
+  console, one line each, before the line that points to the readiness report.
 - The analysis worker now runs at nice 5 by default (`AnalysisConfig.worker_nice`), not 19.
   At the lowest priority a worker sharing one core with a single busy process could not start
   within the 60 s limit; at 5 it starts and answers, and the other process keeps most of the
@@ -159,11 +165,15 @@ after its first published distribution.
 - Medium training reads every clip as 16 kHz mono through the same conversion
   as fast training and analysis, so 48 kHz corpora such as RAVDESS and MESD
   train; before, the first 48 kHz clip stopped training. Medium inference reads
-  audio the same way, and the XLS-R encoder refuses any other rate. Medium audio
-  is no longer peak-normalised.
+  audio the same way, and the XLS-R encoder refuses any other rate. Media the
+  primary decoder cannot read, such as AAC in M4A, still decode through the
+  fallback decoder when ffmpeg is installed. Medium audio is no longer
+  peak-normalised.
 - The default medium encoder is pinned to the commit that publishes its
   `model.safetensors`, and the file's SHA-256 is checked before every load, so
   it loads offline from the cache and records the commit its weights came from.
+  The configuration and preprocessor files are checked against recorded digests
+  too.
   Medium models trained before this change record the wrong encoder commit and
   were trained on peak-normalised audio; they no longer load, so retrain them.
   Earlier embedding cache entries under
