@@ -5,6 +5,9 @@ from __future__ import annotations
 import functools
 import io
 import json
+import os
+import subprocess
+import sys
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -476,3 +479,62 @@ def test_the_legacy_model_notice_never_reaches_the_streams(
         assert out.splitlines()[-1] == f"report_sha256={digest}"
     else:
         assert (status, out, err) == (1, "", "ser-bench: error: native_probe_inconclusive\n")
+
+
+def _ser_bench(cwd: Path, *argv: str | Path) -> tuple[int, str, str]:
+    """``ser bench`` in a process of its own, as a user runs it."""
+    completed = subprocess.run(
+        [sys.executable, "-m", "ser", "bench", *map(str, argv)],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONWARNINGS": "error"},
+    )
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def test_replay_creates_the_missing_parents_of_its_output(tmp_path: Path) -> None:
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    _runs.write_run_dir(bundle, tmp_path / "run")
+    status, out, err = _ser_bench(
+        tmp_path, "replay", "--bundle", "bundle", "--run", "run", "--out", "new/parent/out"
+    )
+    assert (status, err) == (0, "")
+    digest = synth.sha256_hex((tmp_path / "new/parent/out/report.json").read_bytes())
+    assert out == f"report_sha256={digest}\n"
+
+
+def test_a_refusal_leaves_no_parent_it_created(tmp_path: Path) -> None:
+    assert _ser_bench(
+        tmp_path, "replay", "--bundle", "absent", "--run", "absent", "--out", "new/parent/out"
+    ) == (1, "", "ser-bench: error: bundle_unreadable\n")
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("command", "out"),
+    [
+        ("replay", "a-file/out"),
+        ("replay", "."),
+        ("run", "a-file/out"),
+        ("replay", "locked/out"),
+    ],
+    ids=["replay-below-a-file", "replay-nameless", "run-below-a-file", "permission-denied"],
+)
+def test_an_output_that_cannot_be_created_is_one_error_line(
+    tmp_path: Path, command: str, out: str
+) -> None:
+    (tmp_path / "a-file").write_bytes(b"not a directory\n")
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "locked").chmod(0o555)
+    argv = {
+        "replay": ("--bundle", "absent", "--run", "absent"),
+        "run": ("--bundle", "absent", "--model", "absent"),
+    }[command]
+    before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    try:
+        result = _ser_bench(tmp_path, command, *argv, "--out", out)
+    finally:
+        (tmp_path / "locked").chmod(0o755)
+    assert result == (1, "", "ser-bench: error: output_unwritable\n")
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before
