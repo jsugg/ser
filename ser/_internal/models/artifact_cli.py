@@ -24,6 +24,7 @@ from ser._internal.models.artifact_safe import (
     MAX_FILE_SIZE,
     ConversionProvenance,
     ReadingPolicy,
+    VerifiedArtifact,
     declare_reading_policy,
     encode_model,
     manifest_is_canonical,
@@ -70,38 +71,70 @@ def destination_taken(destination: Path) -> bool:
     return True
 
 
+class _Refused(Exception):
+    pass
+
+
 def _resolve(path: Path, refusal: str) -> Path:
     try:
         return path.resolve()
     except (OSError, RuntimeError):
-        raise ValueError(refusal) from None
+        raise _Refused(refusal) from None
+
+
+def _read(path: Path) -> bytes:
+    try:
+        return read_model_file(path)
+    except AnalysisError as err:
+        raise _Refused(str(err)) from None
+
+
+def _verify(data: bytes) -> VerifiedArtifact:
+    try:
+        return verify_artifact(data)
+    except ValueError as err:
+        raise _Refused(str(err)) from None
 
 
 def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
     if _resolve(source, "The model file could not be read.") == _resolve(
         destination, "The destination could not be resolved."
     ):
-        raise ValueError("The source and destination must be different files.")
-    if destination_taken(destination):
-        raise ValueError("The destination already exists.")
+        raise _Refused("The source and destination must be different files.")
+    try:
+        taken = destination_taken(destination)
+    except OSError as err:
+        raise _Refused(str(err)) from None
+    if taken:
+        raise _Refused("The destination already exists.")
     metadata = _read_provenance(provenance) if provenance is not None else ConversionProvenance()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as directory:
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = TemporaryDirectory(dir=destination.parent)
+    except OSError as err:
+        raise _Refused(str(err)) from None
+    with staging as directory:
+        encoded = _encode_legacy(_read(source), metadata)
         staged = Path(directory) / "model"
-        with staged.open("xb") as stream:
-            stream.write(_encode_legacy(read_model_file(source), metadata))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(staged, destination)
+        try:
+            with staged.open("xb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(staged, destination)
+        except OSError as err:
+            raise _Refused(str(err)) from None
 
 
 def _read_provenance(path: Path) -> ConversionProvenance:
     try:
-        return read_conversion_provenance(read_model_file(path))
+        data = read_model_file(path)
     except AnalysisError:
-        raise ValueError("The provenance file could not be read.") from None
+        raise _Refused("The provenance file could not be read.") from None
+    try:
+        return read_conversion_provenance(data)
     except ValueError as err:
-        raise ValueError(f"Invalid provenance file. {err}") from None
+        raise _Refused(f"Invalid provenance file. {err}") from None
 
 
 def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
@@ -112,10 +145,10 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     except MemoryError:
         raise
     except Exception as err:
-        raise ValueError("Could not read the trusted legacy model envelope.") from err
+        raise _Refused("Could not read the trusted legacy model envelope.") from err
     metadata = loaded.artifact_metadata
     if metadata is None or metadata["profile"] != "fast" or metadata["backend_id"] != "handcrafted":
-        raise ValueError("Only fast handcrafted legacy SER model envelopes can be converted.")
+        raise _Refused("Only fast handcrafted legacy SER model envelopes can be converted.")
     if version_mismatch:
         print(
             "Legacy model was saved with a different scikit-learn version; "
@@ -127,12 +160,16 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     split = metadata.get("split_ledger_digest")
     created = metadata.get("created_at_utc")
     if loaded.expected_feature_size != getattr(loaded.model, "n_features_in_", None):
-        raise ValueError("Legacy model feature dimensions disagree.")
+        raise _Refused("Legacy model feature dimensions disagree.")
+    try:
+        feature_version = feature_version_from_revision(revision)
+    except ValueError as err:
+        raise _Refused(str(err)) from None
     return encode_model(
         loaded.model,
         model_id=model_id,
         enabled_features=_enabled_features(loaded.expected_feature_size),
-        feature_version=feature_version_from_revision(revision),
+        feature_version=feature_version,
         frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
         frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
         pooling_strategy=cast(str, metadata["pooling_strategy"]),
@@ -374,24 +411,24 @@ def run_models_command(argv: Sequence[str]) -> int:
         print(json.dumps(digests, indent=2, sort_keys=True))
         return 0
     try:
-        if args.command == "show":
-            data = read_model_file(args.file)
-            verified = verify_artifact(data)
-            print(
-                json.dumps(
-                    {
-                        "verified": True,
-                        "model_sha256": hashlib.sha256(data).hexdigest(),
-                        "manifest": verified.manifest,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-            )
-        else:
+        if args.command == "convert":
             print(_TRUST_WARNING, file=sys.stderr)
             _convert(args.pickle, args.out, args.provenance)
-    except (AnalysisError, OSError, ValueError) as err:
+            return 0
+        data = _read(args.file)
+        verified = _verify(data)
+    except _Refused as err:
         print(f"ser models {args.command}: {err}", file=sys.stderr)
         return 2
+    print(
+        json.dumps(
+            {
+                "verified": True,
+                "model_sha256": hashlib.sha256(data).hexdigest(),
+                "manifest": verified.manifest,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0

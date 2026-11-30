@@ -9,12 +9,14 @@ import pickle
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
 import pytest
 from sklearn.neural_network import MLPClassifier
 
+from ser._internal.models import artifact_cli
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_safe import ReadingPolicy, encode_model, verify_artifact
 from ser.runtime.contracts import LanguageHint, LicenceRecord, TrainingAudioForm
@@ -127,6 +129,74 @@ def test_show_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) -> 
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
     assert result.stderr.splitlines() == ["ser models show: The model file could not be read."]
+
+
+def _main_exit_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *argv: str) -> object:
+    from ser.__main__ import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ser", *argv])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    return exited.value.code
+
+
+def _raise(error: Exception) -> object:
+    def fail(*args: object, **kwargs: object) -> object:
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize("error", [ValueError("injected"), OSError(5, "injected")])
+def test_show_reports_an_error_after_verification_as_internal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+) -> None:
+    model = tmp_path / "model.ser"
+    _trained_model(model)
+    monkeypatch.setattr(artifact_cli, "json", SimpleNamespace(dumps=_raise(error)))
+    assert _main_exit_code(monkeypatch, tmp_path, "models", "show", str(model)) == 1
+
+
+@pytest.mark.parametrize("error", [ValueError("injected"), OSError(5, "injected")])
+def test_convert_reports_an_encoder_error_after_accepted_provenance_as_internal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+) -> None:
+    legacy, out = _legacy(tmp_path / "legacy.pkl"), tmp_path / "out.ser"
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "datasets": [
+                    {
+                        "name": "fixture",
+                        "licence": "MIT",
+                        "source": "fixture",
+                        "licence_class": "open",
+                    }
+                ],
+                "training_audio": {
+                    "sample_rate_hz": 16000,
+                    "channels": 1,
+                    "canonical_conversion": True,
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(artifact_cli, "encode_model", _raise(error))
+    code = _main_exit_code(
+        monkeypatch,
+        tmp_path,
+        "models",
+        "convert",
+        "--trust-pickle",
+        "--provenance",
+        str(provenance),
+        str(legacy),
+        str(out),
+    )
+    assert code == 1
+    assert not out.exists()
 
 
 def test_show_prints_the_verified_licence_record(tmp_path: Path) -> None:
