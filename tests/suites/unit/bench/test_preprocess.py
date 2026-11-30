@@ -269,3 +269,14 @@ def test_a_bound_with_a_fraction_is_refused(tmp_path: Path) -> None:
     segment: Any = {"start": 8000.5, "end": 12000}
     with pytest.raises(ValueError):
         decode_mono(path, segment, _decoder())
+
+
+def test_the_channel_mean_of_finite_samples_does_not_overflow(tmp_path: Path) -> None:
+    path = tmp_path / "large.wav"
+    big = np.finfo(np.float64).max
+    frames = np.array(
+        [[1e308, 1e308, -1e308, -1e308], [big, big, big, big], [0.25, 0.5, -0.25, 0.1]]
+    )
+    soundfile.write(path, frames, synth.RATE, subtype="DOUBLE")
+    mono = decode_mono(path, None, _decoder()).samples
+    assert mono.tolist() == [0.0, big, frames[2].mean()]

@@ -119,7 +119,13 @@ def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> Decode
         raise ValueError("the audio has no frames")
     if not np.isfinite(frames).all():
         raise ValueError("the audio has a non-finite sample")
-    return DecodedAudio(frames.mean(axis=1), int(rate))
+    with np.errstate(over="ignore"):
+        mono = frames.mean(axis=1)
+    overflowed = ~np.isfinite(mono)
+    if overflowed.any():
+        scale = int(np.ceil(np.log2(frames.shape[1])))
+        mono[overflowed] = np.ldexp(np.ldexp(frames[overflowed], -scale).mean(axis=1), scale)
+    return DecodedAudio(mono, int(rate))
 
 
 def resample_16k(audio: DecodedAudio, resampler: Resampler) -> NDArray[np.float64]:
