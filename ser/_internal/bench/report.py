@@ -6,23 +6,102 @@ same bytes, so a replay of a run's ``inputs/`` and ``predictions/`` reproduces i
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
+from math import lcm
+from typing import Final, cast
 
-from ser._internal.bench.audit import AuditResult
-from ser._internal.bench.bundle import LoadedBundle
+import numpy as np
+from numpy.typing import NDArray
+
+from ser._internal.bench import canonical_json
+from ser._internal.bench.aggregate import (
+    dataset_flags,
+    language_interval_block,
+    mean_or_none,
+    reference_labels,
+    required_datasets,
+    resampling_unit,
+    resampling_units,
+)
+from ser._internal.bench.audit import AuditResult, render_audit
+from ser._internal.bench.baselines import chance_values, majority_label, majority_rows
+from ser._internal.bench.bootstrap import DESCRIPTIVE_LEVELS, draw_indices, linear_percentile
+from ser._internal.bench.bundle import LoadedBundle, row_for, scored_entries
 from ser._internal.bench.contracts import (
+    BENCHMARK_LANGUAGES,
+    BOOTSTRAP_RESAMPLES,
+    CONFIGURATIONS,
+    NO_PREDICTION,
+    PREDICTIONS_FILES,
+    REFERENCE_LABEL_SET_ID,
+    REFERENCE_LABELS,
+    SCHEMA_REPLAY_MANIFEST,
+    SCHEMA_REPORT,
+    SPLIT_SEED,
+    TARGET_SAMPLE_RATE_HZ,
+    AcceptanceLanguage,
+    BoundFile,
+    Codec,
     CodeVersion,
+    ComparatorDataset,
     Configuration,
+    DatasetResult,
+    Interval,
+    Intervals,
+    LanguageFlag,
+    LanguageResult,
+    ModelIdentityRef,
     OwnRecordings,
+    OwnRecordingsStatus,
+    PerClass,
     ReplayManifest,
     Report,
+    ReportConfiguration,
+    ReportDataset,
+    ReportLanguage,
+    ReportModel,
+    ResultFlag,
     SelectionPlan,
     SelectionPlanRef,
 )
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.decision import (
+    LanguageValues,
+    acceptance_language,
+    portuguese_recorded,
+    portuguese_status,
+)
 from ser._internal.bench.predictions import PredictionsArchive
 from ser._internal.bench.provenance import LoadedModelCard, ProvenanceAssessment
+from ser._internal.bench.scoring import (
+    DatasetMetrics,
+    PerClassValues,
+    RowScore,
+    Tally,
+    compute_metrics,
+    score_row,
+    scored_labels,
+    tally,
+)
+
+_LANGUAGE_RESULTS: Final = ("model", "fast@16k", "fast@native", "majority")
+_DESCRIPTIVE_MODEL_FLAGS: Final[frozenset[ResultFlag]] = frozenset(
+    {
+        "degenerate_label_set",
+        "overlap_unverified",
+        "provenance_unknown",
+        "separation_unverified",
+        "test_overlap",
+    }
+)
+"""The model flags of protocol sections 1 and 4.3: a result carrying one is descriptive."""
+_METRICS: Final = ("uar", "macro_f1", "ece")
+_BINS: Final = range(1, 11)
+
+type _Values = tuple[tuple[Fraction | None, ...], ...]
+"""Per metric of ``_METRICS``, its value on each bootstrap resample."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +121,384 @@ class ScoringInputs:
     selection_plan_ref: SelectionPlanRef | None
     """The designated plan commit and path the plan was read from (decision 10)."""
     own_recordings: OwnRecordings | None
+    own_recordings_sha256: str | None
+    """SHA-256 of ``inputs/own-recordings.json``, which ``replay.json`` binds."""
     code: CodeVersion
+
+
+@dataclass(frozen=True, slots=True)
+class _Scored:
+    """One result on one dataset: exact point values and the value of each resample."""
+
+    metrics: DatasetMetrics | None
+    values: _Values | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Dataset:
+    """What every result of one dataset shares: its rows, the model's ``K`` and the draws."""
+
+    id: str
+    truth: Mapping[str, str]
+    """True label of every scored test row, by ``sample_id``."""
+    scored: tuple[str, ...]
+    units: tuple[tuple[str, ...], ...]
+    weights: NDArray[np.int64] | None
+    """Multiplicity of each unit in each resample; ``None`` without units."""
+
+
+def model_identity(card: LoadedModelCard) -> ModelIdentityRef:
+    """The ``model`` of an archive header observed with ``card``."""
+    described = card.card
+    return {
+        "artifact_sha256": described["artifact"]["sha256"],
+        "model_id": described["model_id"],
+        "label_set_id": described["label_set"]["id"],
+        "public_label_set_id": described["label_set"]["public_id"],
+        "labels": list(described["label_set"]["labels"]),
+        "profile": described["artifact"]["profile"],
+    }
+
+
+def _decimal(value: Fraction | None) -> str | None:
+    return None if value is None else canonical_json.format_decimal(value)
+
+
+def _weights(dataset: str, n_units: int) -> NDArray[np.int64] | None:
+    if not n_units:
+        return None
+    indices = draw_indices(dataset, n_units, resamples=BOOTSTRAP_RESAMPLES)
+    offsets = indices + n_units * np.arange(len(indices), dtype=np.int64)[:, None]
+    counts = np.bincount(offsets.ravel(), minlength=len(indices) * n_units)
+    return counts.reshape(len(indices), n_units).astype(np.int64)
+
+
+def _resampled(
+    unit_tallies: Sequence[Tally], weights: NDArray[np.int64], scored: Sequence[str]
+) -> _Values:
+    """Protocol 8.3: each resample's tally summed once, then UAR, macro-F1 and ECE of it.
+
+    Counts are summed as integer matrices and each bin's confidences as integers over one
+    common denominator, so every value stays exact.
+    """
+    columns = (*scored, NO_PREDICTION)
+    pairs = [(a, b) for a in scored for b in columns]
+    counts = np.array(
+        [
+            [t.confusion.get(p, 0) for p in pairs]
+            + [t.bin_count.get(m, 0) for m in _BINS]
+            + [t.bin_correct.get(m, 0) for m in _BINS]
+            + [t.n_valid]
+            for t in unit_tallies
+        ],
+        dtype=np.int64,
+    )
+    summed = weights @ counts
+    denominators = [
+        lcm(*(t.bin_confidence.get(m, Fraction(0)).denominator for t in unit_tallies))
+        for m in _BINS
+    ]
+    numerators = [
+        [
+            int(t.bin_confidence.get(m, Fraction(0)) * d)
+            for m, d in zip(_BINS, denominators, strict=True)
+        ]
+        for t in unit_tallies
+    ]
+    largest = max((abs(n) for row in numerators for n in row), default=0)
+    confidence: NDArray[np.int64] | NDArray[np.object_]
+    if largest * len(unit_tallies) < 2**62:
+        confidence = weights @ np.array(numerators, dtype=np.int64)
+    else:
+        confidence = weights.astype(object) @ np.array(numerators, dtype=object)
+    size = len(pairs)
+    memo: dict[bytes, tuple[Fraction | None, Fraction | None, Fraction | None]] = {}
+    values = []
+    for draw, row, sums in zip(weights, summed, confidence, strict=True):
+        key = draw.tobytes()
+        if key not in memo:
+            resample = Tally(
+                confusion={p: int(row[i]) for i, p in enumerate(pairs) if row[i]},
+                bin_count={m: int(row[size + i]) for i, m in enumerate(_BINS)},
+                bin_correct={m: int(row[size + 10 + i]) for i, m in enumerate(_BINS)},
+                bin_confidence={
+                    m: Fraction(int(sums[i]), denominators[i]) for i, m in enumerate(_BINS)
+                },
+                out_of_set_mass=Fraction(0),
+                n_valid=int(row[-1]),
+            )
+            metrics = compute_metrics(resample, scored)
+            memo[key] = (
+                (None, None, None)
+                if metrics is None
+                else (metrics.uar, metrics.macro_f1, metrics.ece)
+            )
+        values.append(memo[key])
+    return tuple(tuple(v[i] for v in values) for i in range(len(_METRICS)))
+
+
+def _score(dataset: _Dataset, rows: Mapping[str, RowScore], scored: Sequence[str]) -> _Scored:
+    """Point values over ``rows`` and their bootstrap over the dataset's units."""
+    metrics = compute_metrics(tally(rows.values(), scored), scored)
+    if metrics is None or dataset.weights is None:
+        return _Scored(metrics, None)
+    unit_tallies = [tally((rows[s] for s in unit if s in rows), scored) for unit in dataset.units]
+    return _Scored(metrics, _resampled(unit_tallies, dataset.weights, scored))
+
+
+def _observed(
+    dataset: _Dataset, archive: PredictionsArchive, labels: Sequence[str], scored: Sequence[str]
+) -> _Scored:
+    """A configuration's archive on ``dataset``, scored on ``scored`` (protocol 4.3)."""
+    keep = set(scored)
+    rows = {
+        row["sample_id"]: score_row(dataset.truth[row["sample_id"]], row, labels, scored)
+        for row in archive.rows
+        if row["dataset"] == dataset.id and dataset.truth.get(row["sample_id"]) in keep
+    }
+    return _score(dataset, rows, scored) if keep else _Scored(None, None)
+
+
+def _majority(bundle: LoadedBundle, dataset: _Dataset) -> tuple[_Scored, bool]:
+    """Protocol 9: the label of ``K`` with most train rows, else with most test rows;
+    the second value says it came from the test rows (``majority_from_test``)."""
+    scored = dataset.scored
+    if not scored:
+        return _Scored(None, None), False
+    counts: dict[str, int] = {}
+    for entry in bundle.split_ledger:
+        label = entry["label"]
+        if entry["dataset"] == dataset.id and entry["split"] == "train" and label in scored:
+            counts[label] = counts.get(label, 0) + 1
+    from_test = not counts
+    if from_test:
+        for label in dataset.truth.values():
+            if label in scored:
+                counts[label] = counts.get(label, 0) + 1
+    label = majority_label(counts, scored)
+    rows = {
+        sample_id: majority_rows([true], label)[0]
+        for sample_id, true in dataset.truth.items()
+        if true in scored
+    }
+    return _score(dataset, rows, scored), from_test
+
+
+def _interval(values: Sequence[Fraction | None]) -> tuple[Fraction, Fraction] | None:
+    """``bootstrap.interval`` at ``DESCRIPTIVE_LEVELS``, sorting only the distinct values."""
+    counts = Counter(values)
+    if not values or None in counts:
+        return None
+    ordered = [v for v in sorted(cast(list[Fraction], list(counts))) for _ in range(counts[v])]
+    lower, upper = DESCRIPTIVE_LEVELS
+    return linear_percentile(ordered, lower), linear_percentile(ordered, upper)
+
+
+def _means(columns: Sequence[Sequence[Fraction | None]]) -> tuple[Fraction | None, ...]:
+    """Per resample, the mean of the datasets' values (protocol 8.4)."""
+    memo: dict[tuple[Fraction | None, ...], Fraction | None] = {}
+    means = []
+    for per_b in zip(*columns, strict=True):
+        if per_b not in memo:
+            memo[per_b] = mean_or_none(per_b)
+        means.append(memo[per_b])
+    return tuple(means)
+
+
+def _bounds(bounds: tuple[Fraction, Fraction]) -> Interval:
+    return {
+        "lower": canonical_json.format_decimal(bounds[0]),
+        "upper": canonical_json.format_decimal(bounds[1]),
+    }
+
+
+def _intervals(scored: _Scored) -> tuple[Intervals, bool]:
+    """The three intervals, and whether one whose point value exists is undefined."""
+    result: dict[str, Interval | None] = {}
+    undefined = False
+    metrics = scored.metrics
+    for i, name in enumerate(_METRICS):
+        point = None if metrics is None else getattr(metrics, name)
+        bounds = None
+        if point is not None and scored.values is not None:
+            bounds = _interval(scored.values[i])
+            undefined |= bounds is None
+        result[name] = None if bounds is None else _bounds(bounds)
+    return Intervals(uar=result["uar"], macro_f1=result["macro_f1"], ece=result["ece"]), undefined
+
+
+def _per_class(values: Sequence[PerClassValues]) -> list[PerClass]:
+    return [
+        {
+            "label": c.label,
+            "support": c.support,
+            "recall": canonical_json.format_decimal(c.recall),
+            "precision": canonical_json.format_decimal(c.precision),
+            "f1": canonical_json.format_decimal(c.f1),
+        }
+        for c in values
+    ]
+
+
+def _result(
+    dataset: _Dataset, scored: _Scored, flags: Sequence[ResultFlag], rows_not_in_model: int
+) -> DatasetResult:
+    intervals, undefined = _intervals(scored)
+    all_flags: set[ResultFlag] = set(flags)
+    if undefined:
+        all_flags.add("ci_undefined")
+    metrics = scored.metrics
+    labels = list(dataset.scored)
+    if metrics is None:
+        return {
+            "scored_labels": labels,
+            "rows_label_not_in_model": rows_not_in_model,
+            "n_rows": 0,
+            "n_failed": 0,
+            "coverage": None,
+            "mean_out_of_set_mass": None,
+            "uar": None,
+            "macro_f1": None,
+            "accuracy": None,
+            "ece": None,
+            "per_class": [],
+            "confusion": None,
+            "ece_bins": None,
+            "intervals": intervals,
+            "flags": sorted(all_flags),
+        }
+    return {
+        "scored_labels": labels,
+        "rows_label_not_in_model": rows_not_in_model,
+        "n_rows": metrics.n_rows,
+        "n_failed": metrics.n_failed,
+        "coverage": _decimal(metrics.coverage),
+        "mean_out_of_set_mass": _decimal(metrics.mean_out_of_set_mass),
+        "uar": _decimal(metrics.uar),
+        "macro_f1": _decimal(metrics.macro_f1),
+        "accuracy": _decimal(metrics.accuracy),
+        "ece": _decimal(metrics.ece),
+        "per_class": _per_class(metrics.per_class),
+        "confusion": {
+            "columns": [*labels, NO_PREDICTION],
+            "rows": [
+                {"label": label, "counts": list(counts)}
+                for label, counts in zip(labels, metrics.confusion, strict=True)
+            ],
+        },
+        "ece_bins": [
+            {
+                "bin": b.bin,
+                "lower": canonical_json.format_decimal(Fraction(b.bin - 1, 10)),
+                "upper": canonical_json.format_decimal(Fraction(b.bin, 10)),
+                "count": b.count,
+                "accuracy": _decimal(b.accuracy),
+                "confidence": _decimal(b.confidence),
+            }
+            for b in metrics.bins
+        ],
+        "intervals": intervals,
+        "flags": sorted(all_flags),
+    }
+
+
+def _chance(dataset: _Dataset, rows_not_in_model: int) -> DatasetResult:
+    supports = {label: 0 for label in dataset.scored}
+    for label in dataset.truth.values():
+        if label in supports:
+            supports[label] += 1
+    n_rows = sum(supports.values())
+    values = chance_values(supports, dataset.scored) if n_rows else None
+    return {
+        "scored_labels": list(dataset.scored),
+        "rows_label_not_in_model": rows_not_in_model,
+        "n_rows": n_rows,
+        "n_failed": None,
+        "coverage": None,
+        "mean_out_of_set_mass": None,
+        "uar": None if values is None else _decimal(values.uar),
+        "macro_f1": None if values is None else _decimal(values.macro_f1),
+        "accuracy": None if values is None else _decimal(values.accuracy),
+        "ece": None,
+        "per_class": [] if values is None else _per_class(values.per_class),
+        "confusion": None,
+        "ece_bins": None,
+        "intervals": {"uar": None, "macro_f1": None, "ece": None},
+        "flags": [],
+    }
+
+
+def _language_result(scored: Sequence[_Scored], block: Sequence[LanguageFlag]) -> LanguageResult:
+    """Protocol 8.4 over ``D_ℓ``: means of the dataset values, summed counts, and the
+    interval of the per-resample means; a ``block`` flag nulls every interval."""
+    metrics = [s.metrics for s in scored]
+    flags: set[LanguageFlag] = set(block)
+    points: dict[str, Fraction | None] = {}
+    intervals: dict[str, Interval | None] = {}
+    for i, name in enumerate(_METRICS):
+        point = mean_or_none([None if m is None else getattr(m, name) for m in metrics])
+        points[name] = point
+        bounds = None
+        if point is not None and not block:
+            columns = [s.values[i] for s in scored if s.values is not None]
+            if len(columns) == len(scored):
+                bounds = _interval(_means(columns))
+            if bounds is None:
+                flags.add("ci_undefined")
+        intervals[name] = None if bounds is None else _bounds(bounds)
+    known = [m for m in metrics if m is not None]
+    coverage = None
+    if metrics and len(known) == len(metrics):
+        valid = sum(m.n_rows - m.n_failed for m in known)
+        coverage = Fraction(valid, sum(m.n_rows for m in known))
+    return {
+        "uar": _decimal(points["uar"]),
+        "macro_f1": _decimal(points["macro_f1"]),
+        "ece": _decimal(points["ece"]),
+        "n_rows": sum(0 if m is None else m.n_rows for m in metrics) if metrics else None,
+        "n_failed": sum(0 if m is None else m.n_failed for m in metrics) if metrics else None,
+        "coverage": _decimal(coverage),
+        "intervals": Intervals(
+            uar=intervals["uar"], macro_f1=intervals["macro_f1"], ece=intervals["ece"]
+        ),
+        "flags": sorted(flags),
+    }
+
+
+def _report_model(card: LoadedModelCard, assessment: ProvenanceAssessment) -> ReportModel:
+    return {
+        **model_identity(card),
+        "provenance": assessment.level,
+        "distribution": card.card["distribution"],
+        "card_sha256": card.card_sha256,
+        "training_inventory_sha256": card.inventory_sha256,
+    }
+
+
+def _configuration(
+    inputs: ScoringInputs, configuration: Configuration, native_rates: list[int]
+) -> ReportConfiguration:
+    header = inputs.archives[configuration].header
+    native = configuration == "fast@native"
+    return {
+        "id": configuration,
+        "artifact_sha256": header["model"]["artifact_sha256"],
+        "input_rate": header["input_rate"],
+        "call": header["call"],
+        "timeout_seconds": header["timeout_seconds"],
+        "code_revision": header["code"]["commit"],
+        "sample_rates_fed_hz": native_rates if native else [TARGET_SAMPLE_RATE_HZ],
+        "predictions_sha256": inputs.archive_sha256[configuration],
+        "flags": ["confounded_code_revision"] if native and header["code"] != inputs.code else [],
+    }
+
+
+def _own_turns(own: OwnRecordings | None, language: str) -> int | None:
+    """Turns of the ``recorded`` own-recordings entry of ``language``, else ``None``."""
+    for entry in () if own is None else own["languages"]:
+        if entry["language"] == language and entry["status"] == "recorded":
+            return entry["turns"]
+    return None
 
 
 def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
@@ -58,22 +514,270 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     ``acceptance.accepted`` uses ``decision.portuguese_recorded``, never the ``pt``
     status or turn count.
 
+    Flags: ``model_assessment.result_flags`` go on ``model`` only and
+    ``comparator_assessment``'s on ``fast@16k`` and ``fast@native`` only;
+    ``degenerate_label_set`` on ``model`` when its ``K`` has at most one label;
+    ``majority_from_test`` on ``majority`` when the dataset has no train row in ``K``;
+    ``ci_undefined`` on a result whose point value exists and whose interval does not. A
+    language's ``ci_mixed_units`` or ``ci_unavailable_shared_groups`` is on the language
+    and on each of its results. ``model_flags_on_required`` holds the model's
+    descriptive-only flags (protocol 1, 4.3) on ``D_ℓ``. ``own_recordings_turns`` is the
+    turn count of a ``recorded`` entry only. With ``N = 0`` a result's ``n_failed`` is 0.
+
     Arrays are ordered as decision 5 fixes: flags by code point, ``configurations`` as
     ``CONFIGURATIONS``, languages as ``BENCHMARK_LANGUAGES``, datasets and
     ``comparator_datasets`` by id, ``sample_rates_fed_hz`` ascending without duplicates.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    bundle = inputs.bundle
+    manifest = bundle.manifest
+    model_labels = inputs.model.card["label_set"]["labels"]
+    comparator_labels = inputs.comparator.card["label_set"]["labels"]
+    flags = dataset_flags(bundle, inputs.audit.source_in_training)
+    native_rates: set[int] = set()
+
+    datasets: list[ReportDataset] = []
+    states: dict[str, _Dataset] = {}
+    scores: dict[str, dict[str, _Scored]] = {}
+    for entry in sorted(manifest["datasets"], key=lambda item: item["id"]):
+        if entry["role"] == "training_only":
+            continue
+        dataset_id = entry["id"]
+        label_set_id = cast(str, entry["label_set_id"])
+        dataset_labels = manifest["label_sets"][label_set_id]
+        truth = {
+            row["sample_id"]: cast(str, row["label"]) for row in scored_entries(bundle, dataset_id)
+        }
+        for sample_id in truth:
+            rate = row_for(bundle, dataset_id, sample_id)["native_sample_rate_hz"]
+            if rate is not None:
+                native_rates.add(rate)
+        units = resampling_units(bundle, dataset_id)
+        state = _Dataset(
+            id=dataset_id,
+            truth=truth,
+            scored=scored_labels(dataset_labels, model_labels, truth.values()),
+            units=units,
+            weights=_weights(dataset_id, len(units)),
+        )
+        states[dataset_id] = state
+        rows_not_in_model = sum(label not in state.scored for label in truth.values())
+        majority, from_test = _majority(bundle, state)
+        scored = {
+            "model": _observed(state, inputs.archives["model"], model_labels, state.scored),
+            "fast@16k": _observed(
+                state, inputs.archives["fast@16k"], comparator_labels, state.scored
+            ),
+            "fast@native": _observed(
+                state, inputs.archives["fast@native"], comparator_labels, state.scored
+            ),
+            "majority": majority,
+        }
+        scores[dataset_id] = scored
+        model_flags = list(inputs.model_assessment.result_flags(dataset_id))
+        if len(state.scored) <= 1:
+            model_flags.append("degenerate_label_set")
+        comparator_flags = inputs.comparator_assessment.result_flags(dataset_id)
+        unit = resampling_unit(bundle, dataset_id)
+        datasets.append(
+            {
+                "id": dataset_id,
+                "language": entry["language"],
+                "role": entry["role"],
+                "label_set_id": label_set_id,
+                "flags": list(flags[dataset_id]),
+                "resampling_unit": unit,
+                "n_units": len(units),
+                "n_speakers": len(units) if unit == "speaker_group" else None,
+                "reference_labels": list(reference_labels(bundle, dataset_id)),
+                "labels_without_test_rows": sorted(set(dataset_labels) - set(truth.values())),
+                "results": {
+                    "model": _result(state, scored["model"], model_flags, rows_not_in_model),
+                    "fast@16k": _result(
+                        state, scored["fast@16k"], comparator_flags, rows_not_in_model
+                    ),
+                    "fast@native": _result(
+                        state, scored["fast@native"], comparator_flags, rows_not_in_model
+                    ),
+                    "chance": _chance(state, rows_not_in_model),
+                    "majority": _result(
+                        state,
+                        majority,
+                        ["majority_from_test"] if from_test else [],
+                        rows_not_in_model,
+                    ),
+                },
+            }
+        )
+    by_id = {d["id"]: d for d in datasets}
+
+    languages: list[ReportLanguage] = []
+    accepted_languages: list[AcceptanceLanguage] = []
+    plan_present = inputs.selection_plan is not None
+    for language in BENCHMARK_LANGUAGES:
+        required = required_datasets(bundle, language, flags)
+        block = language_interval_block(bundle, required) if required else ()
+        language_results = {
+            key: _language_result([scores[d][key] for d in required], block)
+            for key in _LANGUAGE_RESULTS
+        }
+        chance = mean_or_none(
+            [Fraction(1, len(states[d].scored)) if states[d].scored else None for d in required]
+        )
+        languages.append(
+            {
+                "language": language,
+                "required_datasets": list(required),
+                "chance": _decimal(chance),
+                "flags": sorted(block),
+                "results": language_results,
+            }
+        )
+        comparator_datasets: list[ComparatorDataset] = []
+        comparator_values: list[Fraction | None] = []
+        for d in required:
+            reference = reference_labels(bundle, d)
+            rescored = _observed(
+                states[d], inputs.archives["fast@16k"], comparator_labels, reference
+            ).metrics
+            uar = None if rescored is None else rescored.uar
+            comparator_values.append(uar)
+            comparator_datasets.append(
+                {"dataset": d, "scored_labels": list(reference), "uar": _decimal(uar)}
+            )
+        model_metrics = [scores[d]["model"].metrics for d in required]
+        values = LanguageValues(
+            language=language,
+            uar=mean_or_none([None if m is None else m.uar for m in model_metrics]),
+            chance=chance,
+            comparator_uar=mean_or_none(comparator_values),
+            ece=mean_or_none([None if m is None else m.ece for m in model_metrics]),
+            n_failed=language_results["model"]["n_failed"],
+            own_recordings_turns=_own_turns(inputs.own_recordings, language),
+            model_flags_on_required=tuple(
+                flag
+                for d in required
+                for flag in by_id[d]["results"]["model"]["flags"]
+                if flag in _DESCRIPTIVE_MODEL_FLAGS
+            ),
+        )
+        accepted = acceptance_language(values, plan_present=plan_present)
+        accepted["comparator_datasets"] = comparator_datasets
+        accepted_languages.append(accepted)
+
+    label_set = inputs.model.card["label_set"]
+    label_set_is_reference = label_set["id"] == REFERENCE_LABEL_SET_ID and sorted(
+        label_set["labels"]
+    ) == list(REFERENCE_LABELS)
+    status, turns = portuguese_status(inputs.own_recordings)
+    return {
+        "schema": SCHEMA_REPORT,
+        "protocol": manifest["protocol"],
+        "bundle": {
+            "id": manifest["bundle_id"],
+            "manifest_sha256": bundle.manifest_sha256,
+            "split_ledger_sha256": bundle.split_ledger_sha256,
+            "identity_ledger_sha256": bundle.identity_ledger_sha256,
+            "contracts": manifest["contracts"],
+        },
+        "code": inputs.code,
+        "model": _report_model(inputs.model, inputs.model_assessment),
+        "comparator": _report_model(inputs.comparator, inputs.comparator_assessment),
+        "configurations": [
+            _configuration(inputs, configuration, sorted(native_rates))
+            for configuration in CONFIGURATIONS
+        ],
+        "audit": {"result": "PASS", "text": render_audit(inputs.audit)},
+        "datasets": datasets,
+        "languages": languages,
+        "acceptance": {
+            "selection_plan_sha256": inputs.selection_plan_sha256,
+            "comparator_frozen": plan_present,
+            "label_set_is_reference": label_set_is_reference,
+            "languages": accepted_languages,
+            "portuguese_own_recordings": cast(
+                OwnRecordingsStatus, {"status": status, "turns": turns}
+            ),
+            "accepted": label_set_is_reference
+            and plan_present
+            and all(all(a["conditions"].values()) for a in accepted_languages)
+            and portuguese_recorded(inputs.own_recordings),
+        },
+        "replay_manifest_sha256": replay_manifest_sha256,
+    }
 
 
-def build_replay_manifest(inputs: ScoringInputs) -> ReplayManifest:
+def _codec(codec: Codec) -> Codec:
+    return {"name": codec["name"], "version": codec["version"], "components": codec["components"]}
+
+
+def build_replay_manifest(
+    inputs: ScoringInputs, *, attempt: str | None, platform: str, scoring_code_sha256: str
+) -> ReplayManifest:
     """Binds every input file of ``inputs`` by name and SHA-256 (``replay.json``), with
-    ``selection_plan`` the plan reference ``inputs.selection_plan_ref``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    ``selection_plan`` the plan reference ``inputs.selection_plan_ref``.
+
+    ``attempt``, ``platform`` (``sys.platform + "-" + platform.machine()``) and
+    ``scoring_code_sha256`` (``replay.scoring_code_sha256()``) are the observing
+    process's, passed in so that this stays pure.
+    """
+    bundle = inputs.bundle
+    manifest = bundle.manifest
+    bound = {
+        "inputs/model-card.json": ("model_card", inputs.model.card_sha256),
+        "inputs/comparator-card.json": ("comparator_card", inputs.comparator.card_sha256),
+    }
+    for role, card in (("model", inputs.model), ("comparator", inputs.comparator)):
+        if card.inventory_sha256 is not None:
+            bound[f"inputs/{role}-inventory.jsonl"] = (f"{role}_inventory", card.inventory_sha256)
+    if inputs.selection_plan_sha256 is not None:
+        bound["inputs/selection-plan.json"] = ("selection_plan", inputs.selection_plan_sha256)
+    if inputs.own_recordings_sha256 is not None:
+        bound["inputs/own-recordings.json"] = ("own_recordings", inputs.own_recordings_sha256)
+    for configuration, name in PREDICTIONS_FILES.items():
+        bound[name] = ("predictions", inputs.archive_sha256[configuration])
+    files: list[BoundFile] = [
+        {"name": name, "role": role, "sha256": sha256}
+        for name, (role, sha256) in sorted(bound.items())
+    ]
+    preprocessing = manifest["preprocessing"]
+    plan = inputs.selection_plan_ref
+    return {
+        "schema": SCHEMA_REPLAY_MANIFEST,
+        "protocol": manifest["protocol"],
+        "bundle": {
+            "id": manifest["bundle_id"],
+            "manifest_sha256": bundle.manifest_sha256,
+            "rows_sha256": manifest["rows_sha256"],
+            "split_ledger_sha256": bundle.split_ledger_sha256,
+            "identity_ledger_sha256": bundle.identity_ledger_sha256,
+            "dataset_cards": dict(bundle.card_sha256),
+        },
+        "files": files,
+        "observation_code": inputs.code,
+        "environment": {
+            "decoder": _codec(preprocessing["decoder"]),
+            "resampler": _codec(preprocessing["resampler"]),
+            "platform": platform,
+        },
+        "split_seed": SPLIT_SEED,
+        "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+        "scoring_code_sha256": scoring_code_sha256,
+        "selection_plan": (
+            None if plan is None else {"commit": plan["commit"], "path": plan["path"]}
+        ),
+        "attempt": attempt,
+    }
 
 
 def serialise_report(report: Report) -> bytes:
     """``canonical_json.dumps_document(report)``."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    return canonical_json.dumps_document(report)
 
 
-__all__ = ["ScoringInputs", "build_replay_manifest", "build_report", "serialise_report"]
+__all__ = [
+    "ScoringInputs",
+    "build_replay_manifest",
+    "build_report",
+    "model_identity",
+    "serialise_report",
+]
