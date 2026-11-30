@@ -11,6 +11,7 @@ from typing import Protocol
 import numpy as np
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
+from threadpoolctl import threadpool_limits
 
 from ser import __version__
 from ser._internal.data import Utterance
@@ -41,6 +42,9 @@ from ser.config import AppConfig, FeatureFlags
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
+
+# The fit's matrix products sum in an order set by the native thread count.
+FIT_THREAD_LIMIT = 1
 
 
 def validate_fast_feature_contract(
@@ -290,10 +294,10 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     model = hooks.create_classifier()
     hooks.logger.info(msg="Dataset loaded successfully.")
 
-    model.fit(x_train, y_train)
-    hooks.logger.info(msg=f"Model trained with {len(x_train)} samples")
-
-    y_pred = [str(item) for item in model.predict(x_test)]
+    with threadpool_limits(limits=FIT_THREAD_LIMIT):
+        model.fit(x_train, y_train)
+        hooks.logger.info(msg=f"Model trained with {len(x_train)} samples")
+        y_pred = [str(item) for item in model.predict(x_test)]
     evaluation = hooks.evaluate_training_predictions(y_true=y_test, y_pred=y_pred)
     hooks.logger.info(msg=f"Accuracy: {evaluation.accuracy * 100:.2f}%")
     hooks.logger.info(msg=f"Macro F1 score: {evaluation.macro_f1:.4f}")
@@ -345,6 +349,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "speaker_overlap_count": 0,
             "clip_counts": {name: len(clips) for name, clips in partitions.items()},
             "evaluation_unit": "window",
+            "fit_thread_limit": FIT_THREAD_LIMIT,
         },
     )
     skipped_clips = len(state.quarantine_records)

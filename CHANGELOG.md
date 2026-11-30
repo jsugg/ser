@@ -43,6 +43,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fast training gave a different model for the same data and seed when the
+  number of native maths threads differed, and the report did not record it.
+  The fit and the held-out scoring now run on one thread, so on the same CPU
+  and libraries the model is the same at any thread count; the training report
+  records `data_controls.fit_thread_limit`. Another CPU or another build of
+  the maths library can still give a model that differs in the last bits.
 - Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
 
 ## [1.1.0] - 2026-11-29
