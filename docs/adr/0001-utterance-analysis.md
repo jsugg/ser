@@ -724,7 +724,9 @@ below the configured threshold. Exact equality is an acceptance item (below).
 - `isolation="worker"`;
 - `max_threads=2`;
 - `worker_nice=5`;
-- `worker_start_timeout_s=60.0`.
+- `worker_start_timeout_s=60.0`, above 0 and at most 86400 (one day, a wait every supported
+  platform accepts); `load` refuses any other value with `AnalysisUsageError`, as it refuses
+  the other invalid values of the configuration.
 
 **Rule: targets**
 

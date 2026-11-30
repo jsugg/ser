@@ -647,7 +647,8 @@ Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, a
 restarts and deploys. After a deploy or stack change, start the same worker with the same runtime and
 cache before admitting traffic; gate readiness on a successful `load` and representative input. Measure
 empty-cache latency on the deployment host and budget the startup probe and `worker_start_timeout_s`
-separately from the first `analyze` deadline. A warm cache reduces compilation but does not eliminate
+separately from the first `analyze` deadline. `worker_start_timeout_s` takes seconds above 0 and at
+most 86400 (one day); `load` raises `AnalysisUsageError` for any other value. A warm cache reduces compilation but does not eliminate
 startup time or guarantee that all input paths have been warmed.
 
 Why:
@@ -812,6 +813,18 @@ What you must know before you run it on your own backlog:
   a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of
   `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and
   `--summary` write to stderr; stdout stays empty.
+- **Worker start.** The worker gets `--worker-start-timeout SECONDS` to start, by default
+  `worker_start_timeout_s` of `AnalysisConfig` (60 s). A first start compiles the feature code (see
+  [Start-up, the compile cache, and worker versus in-process](#start-up-the-compile-cache-and-worker-versus-in-process)),
+  and on a busy machine it can take longer than that. If the first start does not finish in time,
+  the command exits 1 with
+  `ser analyze: the analysis worker did not start within 60 s; raise --worker-start-timeout.`
+  If the worker dies later in the run, it is restarted with the same limit. A restart that fails,
+  including one that runs out of time, logs the warning `Analysis worker restart failed.`; the row
+  waiting on it gets `model_error`, or `timeout` if its own deadline passed first. A row that arrives
+  while that restart is still running shares it, and its failure; a row that arrives after it has
+  failed tries one more start. The run exits 0 once every row is written. The option takes seconds above 0
+  and at most 86400 (one day); any other value exits 2.
 
 ## Versioning: what you can rely on
 
