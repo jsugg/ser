@@ -29,6 +29,7 @@ from ser._internal.bench.contracts import (
     Segment,
 )
 from ser._internal.bench.errors import EnvironmentMismatchError
+from ser._internal.utils.numerical import import_numerical
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,10 +47,10 @@ def installed_codecs() -> tuple[Codec, Codec]:
     from ``soundfile.__libsndfile_version__``. Resampler: ``librosa`` with
     ``librosa.__version__`` and component ``soxr`` from ``soxr.__version__``.
     """
-    import librosa
     import soundfile
     import soxr
 
+    librosa = import_numerical("librosa")
     return (
         {
             "name": DECODER_NAME,
@@ -58,7 +59,7 @@ def installed_codecs() -> tuple[Codec, Codec]:
         },
         {
             "name": RESAMPLER_NAME,
-            "version": librosa.__version__,  # type: ignore[attr-defined]
+            "version": librosa.__version__,
             "components": {"soxr": soxr.__version__},
         },
     )
@@ -123,8 +124,7 @@ def resample_16k(audio: DecodedAudio, resampler: Resampler) -> NDArray[np.float6
     """Step 4 with every pinned option; a 16 kHz input is returned unchanged."""
     if audio.sample_rate_hz == TARGET_SAMPLE_RATE_HZ:
         return audio.samples
-    import librosa
-
+    librosa = import_numerical("librosa")
     options: dict[str, Any] = dict(resampler["options"])
     resampled: NDArray[np.float64] = librosa.resample(
         audio.samples, orig_sr=audio.sample_rate_hz, target_sr=TARGET_SAMPLE_RATE_HZ, **options
