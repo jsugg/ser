@@ -175,11 +175,11 @@ def test_the_resampler_gets_float64_and_every_pinned_option(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[tuple[np.dtype[Any], dict[str, object]]] = []
-    real = librosa.resample
+    real: Any = librosa.resample
 
-    def spy(y: np.ndarray, **kwargs: object) -> np.ndarray:
+    def spy(y: np.ndarray, **kwargs: object) -> Any:
         seen.append((y.dtype, kwargs))
-        return real(y, **kwargs)  # type: ignore[arg-type]
+        return real(y, **kwargs)
 
     monkeypatch.setattr(librosa, "resample", spy)
     out = resample_16k(DecodedAudio(synth.noise(7, seconds=0.25), 44_100), _resampler())
