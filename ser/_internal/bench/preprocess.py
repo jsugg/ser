@@ -7,14 +7,30 @@ float64, a channel mean and no clipping until the hash.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 
-from ser._internal.bench.contracts import Codec, Decoder, Preprocessing, Resampler, Segment
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.contracts import (
+    DECODER_NAME,
+    DECODER_OPTIONS,
+    RESAMPLER_NAME,
+    RESAMPLER_OPTIONS,
+    TARGET_SAMPLE_RATE_HZ,
+    Codec,
+    Decoder,
+    Preprocessing,
+    Resampler,
+    Segment,
+)
+from ser._internal.bench.errors import EnvironmentMismatchError
+from ser._internal.utils.numerical import import_numerical
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +48,27 @@ def installed_codecs() -> tuple[Codec, Codec]:
     from ``soundfile.__libsndfile_version__``. Resampler: ``librosa`` with
     ``librosa.__version__`` and component ``soxr`` from ``soxr.__version__``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    import soundfile
+    import soxr
+
+    librosa = import_numerical("librosa")
+    return (
+        {
+            "name": DECODER_NAME,
+            "version": soundfile.__version__,
+            "components": {"libsndfile": soundfile.__libsndfile_version__},
+        },
+        {
+            "name": RESAMPLER_NAME,
+            "version": librosa.__version__,
+            "components": {"soxr": soxr.__version__},
+        },
+    )
+
+
+def _exact(value: object) -> str:
+    """Equality that tells ``true`` from ``1`` and ``1`` from ``1.0``."""
+    return json.dumps(value, sort_keys=True)
 
 
 def check_environment(preprocessing: Preprocessing) -> None:
@@ -45,7 +81,14 @@ def check_environment(preprocessing: Preprocessing) -> None:
     Raises:
         EnvironmentMismatchError: Any difference.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    decoder, resampler = installed_codecs()
+    for pinned, installed, options in (
+        (preprocessing["decoder"], decoder, DECODER_OPTIONS),
+        (preprocessing["resampler"], resampler, RESAMPLER_OPTIONS),
+    ):
+        stated = {key: value for key, value in pinned.items() if key != "options"}
+        if _exact(stated) != _exact(installed) or _exact(pinned["options"]) != _exact(options):
+            raise EnvironmentMismatchError()
 
 
 def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> DecodedAudio:
@@ -59,17 +102,50 @@ def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> Decode
             frames, or a non-finite sample (the bundle builder marks it
             ``decode_invalid``; the harness never sees such a scored row).
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    import soundfile
+
+    options: dict[str, Any] = dict(decoder["options"])
+    try:
+        frames, rate = soundfile.read(path, **options)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("the file does not decode") from None
+    if segment is not None:
+        start, end = segment["start"], segment["end"]
+        if any(type(bound) not in (int, float) for bound in (start, end)):
+            raise ValueError("a segment bound is not a number")
+        if not 0 <= start < end <= len(frames):
+            raise ValueError("the segment is outside the decoded frames")
+        if start != int(start) or end != int(end):
+            raise ValueError("a segment bound is not an integer")
+        frames = frames[int(start) : int(end)]
+    if len(frames) == 0:
+        raise ValueError("the audio has no frames")
+    if not np.isfinite(frames).all():
+        raise ValueError("the audio has a non-finite sample")
+    with np.errstate(over="ignore", invalid="ignore"):
+        mono = frames.mean(axis=1)
+    for row in np.flatnonzero(~np.isfinite(mono)):
+        exact = sum(map(Fraction, frames[row].tolist()), Fraction(0)) / frames.shape[1]
+        mono[row] = float(exact)
+    return DecodedAudio(mono, int(rate))
 
 
 def resample_16k(audio: DecodedAudio, resampler: Resampler) -> NDArray[np.float64]:
     """Step 4 with every pinned option; a 16 kHz input is returned unchanged."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if audio.sample_rate_hz == TARGET_SAMPLE_RATE_HZ:
+        return audio.samples
+    librosa = import_numerical("librosa")
+    options: dict[str, Any] = dict(resampler["options"])
+    resampled: NDArray[np.float64] = librosa.resample(
+        audio.samples, orig_sr=audio.sample_rate_hz, target_sr=TARGET_SAMPLE_RATE_HZ, **options
+    )
+    return resampled
 
 
 def pcm16k_sha256(samples_16k: NDArray[np.float64]) -> str:
     """Clip to [-1, 1], times 32767, round half to even, int16 little-endian, SHA-256."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    quantised = np.rint(np.clip(samples_16k, -1.0, 1.0) * 32767.0).astype("<i2")
+    return hashlib.sha256(quantised.tobytes()).hexdigest()
 
 
 __all__ = [

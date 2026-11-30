@@ -124,7 +124,9 @@ so two such models can share it. A converted model carries the revision its enve
 starting a worker; it is not the full CLI JSON. `manifest.provenance.datasets` is a tuple of
 `LicenceRecord(name, licence, licence_class, source)` values, where `licence_class` is one of `open`,
 `non-commercial`, `research-only`, `academic-only` or `share-alike`. Check every dataset record
-against your allow-list before `load`, as `open_analyzer` does below.
+against your allow-list before `load`, as `open_analyzer` does below. If you already know the file's
+SHA-256, pass it as `expected_sha256`: a file with another digest raises `AnalysisModelLoadError` before
+anything in it is deserialised.
 
 A `.ser` file contains no executable code, is at most 8 MiB, and states the extensions a reader must
 understand in a `required` list. A reader refuses a file that lists an extension it does not know

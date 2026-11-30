@@ -2,17 +2,44 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import platform
+import re
+import stat
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
+import numpy as np
+from numpy.typing import NDArray
+
+import ser
+from ser._internal.bench import canonical_json
 from ser._internal.bench.audit import AuditResult
-from ser._internal.bench.contracts import NATIVE_FALLBACK_REVISION, CallOptions, CodeVersion
-from ser._internal.bench.designation import GitRepository, PlanRef
-from ser._internal.bench.errors import NOT_IMPLEMENTED
-from ser._internal.bench.observe import Observer, open_observer
-from ser._internal.bench.provenance import LoadedModelCard
+from ser._internal.bench.contracts import (
+    NATIVE_FALLBACK_REVISION,
+    NATIVE_PROBE_AMPLITUDE,
+    NATIVE_PROBE_FREQUENCY_HZ,
+    NATIVE_PROBE_SECONDS,
+    REFERENCE_LABEL_SET_ID,
+    REFERENCE_LABELS,
+    TARGET_SAMPLE_RATE_HZ,
+    CallOptions,
+    CodeVersion,
+    PredictionRow,
+)
+from ser._internal.bench.designation import (
+    GitRepository,
+    PlanRef,
+    _run_git,
+    source_package_directory,
+)
+from ser._internal.bench.errors import NOT_IMPLEMENTED, BenchError, ModelCardError
+from ser._internal.bench.observe import Observer, inspect_fast_model, open_observer
+from ser._internal.bench.provenance import LoadedModelCard, derive_comparator_card
 from ser.config import AppConfig, reload_settings
 
 type ObserverFactory = Callable[
@@ -46,10 +73,110 @@ class RunOutcome:
     """``None`` when the audit failed and nothing was observed."""
 
 
+LEGACY_FAST_ARTIFACT_SHA256: Final = (
+    "90f925f16d33e6d6187de42ca3a00b296fac57089b6d74a845fe7a3fea2268a0"
+)
+"""The one legacy ``fast`` artifact ``default_comparator`` accepts (O-3): the pickle
+trained on RAVDESS alone, the only one of which ``legacy_fast_named`` is true. An
+explicit ``--comparator`` card states its own ``named``."""
+
+
+_OBJECT_ID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})\n")
+
+
+def _source_state(package: Path) -> tuple[str | None, bool]:
+    tracked = _run_git(package, "ls-files", "--error-unmatch", "--", "__init__.py")
+    if tracked.returncode != 0 or tracked.stdout != b"__init__.py\n":
+        return None, False
+    head = _run_git(package, "rev-parse", "--verify", "--quiet", "HEAD")
+    if head.returncode != 0 or _OBJECT_ID.fullmatch(head.stdout) is None:
+        return None, False
+    return os.fsdecode(head.stdout).strip(), _tree_is_clean(package)
+
+
+def _tree_is_clean(package: Path) -> bool:
+    """No change to tracked content and no untracked file, whatever the local Git setup.
+
+    Command-line options override ``status.showUntrackedFiles``, the submodule ignore
+    settings and the untracked cache; untracked files are listed against the committed
+    ``.gitignore`` files only, never ``core.excludesFile`` or ``info/exclude``; and an
+    entry marked assume-unchanged or skip-worktree, which ``status`` does not compare,
+    counts as a change.
+    """
+    status = _run_git(
+        package, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"
+    )
+    untracked = _run_git(
+        package, "ls-files", "--others", "--exclude-per-directory=.gitignore", "-z", "--", ":/"
+    )
+    flags = _run_git(package, "ls-files", "-v", "-z", "--", ":/")
+    return (
+        _package_matches_head(package)
+        and status.returncode == untracked.returncode == flags.returncode == 0
+        and status.stdout == b""
+        and untracked.stdout == b""
+        and not any(entry[:1].islower() or entry[:1] == b"S" for entry in flags.stdout.split(b"\0"))
+    )
+
+
+def _package_matches_head(package: Path) -> bool:
+    """Every tracked file of the package, read raw, is the blob HEAD records.
+
+    Git's own comparison runs clean filters and end-of-line conversion, so an edited
+    module can compare equal; here the index must equal HEAD and each working file's
+    unfiltered bytes must hash to its index entry, with the same type and executable bit.
+    """
+    object_format = _run_git(package, "rev-parse", "--show-object-format")
+    algorithm = {b"sha1\n": "sha1", b"sha256\n": "sha256"}.get(object_format.stdout)
+    staged = _run_git(
+        package, "diff-index", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--", "."
+    )
+    listing = _run_git(package, "ls-files", "--stage", "-z", "--", ".")
+    if algorithm is None or staged.returncode != 0 or listing.returncode != 0:
+        return False
+    entries = listing.stdout.split(b"\0")[:-1]
+    return bool(entries) and all(_entry_matches(package, entry, algorithm) for entry in entries)
+
+
+def _entry_matches(package: Path, entry: bytes, algorithm: str) -> bool:
+    meta, _, name = entry.partition(b"\t")
+    mode, object_id, stage = meta.split(b" ")
+    path = package / os.fsdecode(name)
+    try:
+        info = os.lstat(path)
+        if mode in (b"100644", b"100755"):
+            executable = bool(info.st_mode & stat.S_IXUSR)
+            if not stat.S_ISREG(info.st_mode) or executable != (mode == b"100755"):
+                return False
+            data = path.read_bytes()
+        elif mode == b"120000" and stat.S_ISLNK(info.st_mode):
+            data = os.fsencode(os.readlink(path))
+        else:
+            return False
+    except OSError:
+        return False
+    blob = hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest()
+    return stage == b"0" and blob.encode() == object_id
+
+
 def code_version() -> CodeVersion:
     """Commit and clean-tree state of the SER source if it is a git checkout, else
-    ``commit: null, clean_tree: false``; SER, numpy and Python versions."""
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    ``commit: null, clean_tree: false``; SER, numpy and Python versions.
+
+    The source is a checkout only when its repository tracks the package: an installed
+    copy inside some other repository has no commit. Clean means ``git status`` lists
+    nothing, untracked files included."""
+    try:
+        commit, clean = _source_state(source_package_directory())
+    except FileNotFoundError:
+        commit, clean = None, False
+    return {
+        "commit": commit,
+        "clean_tree": clean,
+        "ser_version": ser.__version__,
+        "numpy_version": np.__version__,
+        "python_version": platform.python_version(),
+    }
 
 
 def default_comparator(settings: AppConfig) -> LoadedModelCard:
@@ -60,9 +187,53 @@ def default_comparator(settings: AppConfig) -> LoadedModelCard:
 
     Raises:
         ModelCardError: ``comparator_invalid`` if no ``fast`` model is installed or its
-            manifest breaks the legacy pin.
+            manifest breaks the legacy pin, or it is not ``LEGACY_FAST_ARTIFACT_SHA256``.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    manifest, path = inspect_fast_model(settings, LEGACY_FAST_ARTIFACT_SHA256)
+    card = derive_comparator_card(manifest, path, {REFERENCE_LABEL_SET_ID: list(REFERENCE_LABELS)})
+    if card["artifact"]["sha256"] != LEGACY_FAST_ARTIFACT_SHA256:
+        raise ModelCardError("comparator_invalid")
+    card_bytes = canonical_json.dumps_document(card)
+    return LoadedModelCard(
+        card=card,
+        card_bytes=card_bytes,
+        card_sha256=hashlib.sha256(card_bytes).hexdigest(),
+        artifact_path=path,
+        inventory=None,
+        inventory_bytes=None,
+        inventory_sha256=None,
+    )
+
+
+NATIVE_PROBE_MAX_RATE_HZ: Final = 384_000
+# Allocation limit, about 12 bytes per Hz before any deadline; 384 kHz is the top common PCM rate.
+
+
+def _probe_tone(rate_hz: int) -> NDArray[np.float32]:
+    n = np.arange(NATIVE_PROBE_SECONDS * rate_hz, dtype=np.float64)
+    tone = NATIVE_PROBE_AMPLITUDE * np.sin(2 * np.pi * NATIVE_PROBE_FREQUENCY_HZ * n / rate_hz)
+    samples: NDArray[np.float32] = tone.astype(np.float32)
+    return samples
+
+
+def _accepted(row: PredictionRow, labels: Sequence[str]) -> bool:
+    probabilities = row["probabilities"]
+    return (
+        row["outcome"] == "returned"
+        and row["status"] == "ok"
+        and probabilities is not None
+        and sorted(probabilities) == sorted(labels)
+    )
+
+
+def _refused(row: PredictionRow) -> bool:
+    return (row["outcome"] == "raised" and row["error"] == "AnalysisUsageError") or (
+        row["outcome"] == "returned" and row["status"] == "unreadable"
+    )
+
+
+def _observe_probe(observer: Observer, rate_hz: int) -> PredictionRow:
+    return observer.observe("probe", f"probe!{rate_hz}", _probe_tone(rate_hz), rate_hz)
 
 
 def probe_native_rates(
@@ -93,6 +264,8 @@ def probe_native_rates(
       another raised class, ``timeout``, ``too_short``, ``too_long``, ``silent``,
       ``non_finite``, or ``ok`` with other keys.
 
+    A rate above ``NATIVE_PROBE_MAX_RATE_HZ`` is inconclusive and its tone is not built.
+
     The public call names no rate in any status, so these two answers under a passing
     control are the only evidence of a refused rate it can give (O14).
 
@@ -102,7 +275,20 @@ def probe_native_rates(
         BenchError: ``native_probe_inconclusive`` for a control that is not accepted, or
             for the first rate that is inconclusive.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if not rates_hz:
+        return ()
+    if not _accepted(_observe_probe(observer, TARGET_SAMPLE_RATE_HZ), model_labels):
+        raise BenchError("native_probe_inconclusive")
+    refused: list[int] = []
+    for rate in rates_hz:
+        if rate > NATIVE_PROBE_MAX_RATE_HZ:
+            raise BenchError("native_probe_inconclusive")
+        row = _observe_probe(observer, rate)
+        if _refused(row):
+            refused.append(rate)
+        elif not _accepted(row, model_labels):
+            raise BenchError("native_probe_inconclusive")
+    return tuple(sorted(refused))
 
 
 def run_benchmark(

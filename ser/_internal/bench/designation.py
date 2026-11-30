@@ -212,14 +212,22 @@ class GitRepository:
             raise PlanError("history_incomplete")
 
 
+def source_package_directory() -> Path:
+    """The directory Python imports SER's modules from.
+
+    The directory is resolved, never the initialiser file: a link on ``__init__.py``
+    into another checkout would name a tree Python does not import siblings from.
+    """
+    return Path(ser.__file__).parent.resolve()
+
+
 def source_repository() -> GitRepository:
     """The repository of the SER checkout that ``run.code_version`` reads.
 
     Raises:
         PlanError: ``plan_uncommitted`` if SER is not running from a Git checkout.
     """
-    package = Path(ser.__file__).resolve().parent
-    completed = _run_git(package, "rev-parse", "--show-toplevel")
+    completed = _run_git(source_package_directory(), "rev-parse", "--show-toplevel")
     if completed.returncode != 0:
         raise PlanError("plan_uncommitted")
     return GitRepository(Path(os.fsdecode(completed.stdout.removesuffix(b"\n"))))

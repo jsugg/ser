@@ -479,7 +479,6 @@ def test_a_manifest_reporting_another_label_set_is_a_mismatch(tmp_path: Path) ->
     assert caught.value.code == "model_mismatch"
 
 
-@PENDING
 def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
     card = derive_comparator_card(
         _legacy_manifest(),
@@ -511,6 +510,10 @@ def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
     }
 
 
+def test_the_legacy_fast_artifact_was_fitted_on_ravdess_alone() -> None:
+    assert legacy_fast_named() == ("ravdess",)
+
+
 def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
     with pytest.raises(ModelCardError) as caught:
         derive_comparator_card(
@@ -519,7 +522,6 @@ def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
     assert caught.value.code == "comparator_invalid"
 
 
-@PENDING
 def test_a_legacy_label_set_no_bundle_set_matches_gets_a_schema_valid_alias() -> None:
     card = derive_comparator_card(
         _legacy_manifest(), Path("fast.pkl"), {"ser-8-v1": list(synth.REFERENCE_LABELS)}

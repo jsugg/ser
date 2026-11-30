@@ -231,7 +231,12 @@ The card, the archive header (`model.public_label_set_id`) and the report (`mode
 Refusals (`ModelCardError`): not such a document, `model_card_required`; a schema violation, a rule of
 `load_model_card`, or a missing or changed inventory, `model_card_invalid`. `load_model_card` does not read the
 artifact; `observe.open_observer` loads it with `expected_sha256` and `check_against_manifest` compares SHA-256,
-profile, `model_id`, `public_id`, labels in order and `baseline` (`model_mismatch`).
+profile, `model_id`, `public_id`, labels in order and `baseline` (`model_mismatch`). A model whose manifest
+declares a confidence floor or a proven-language set is refused (`model_reading_policy`,
+`observe.refuse_reading_policy`): with `call.language = null` a proven-language set withholds every row
+(`language_unproven`) and a floor withholds the rows below it (`low_confidence`), so the score would measure the
+policy, not the classifier. The policy-free copy of the same weights is what is benchmarked; scoring a policy is a
+later protocol version.
 
 **Effective level (open question O2, decided).** A level is never `verified` from a card's claim, only from
 evidence the harness checks. `verified` needs the inventory's SHA-256 recorded in the artifact's own metadata, and
@@ -274,7 +279,13 @@ allow_legacy_baseline=True, settings=...)` of the installed model: it must be `l
 `fast` (`comparator_invalid` otherwise); its ids are the loader's; `label_set.id` is the bundle label set with the
 same labels in code-point order, else the `labels-<h>-<k>-v1` alias; provenance `unknown` with
 `named = provenance.legacy_fast_named()`, the datasets protocol 6.1 says the artifact was fitted on, so those results
-carry `test_overlap`. The derived card is written to `inputs/comparator-card.json` and replayed like any other. On
+carry `test_overlap`. That statement is true of one file only, so the derived path also requires the artifact
+`run.LEGACY_FAST_ARTIFACT_SHA256` (`90f925f1…`, the pickle trained on RAVDESS alone; `comparator_invalid`
+otherwise); an explicit card states its own `named`. The installed file is `settings.models.model_file`, where
+`load` looks, and since the default file name is `ser_model.ser`, a safe model, the derived path needs
+`SER_MODEL_FILE_NAME=ser_model.pkl` or `--comparator`. The resolver sees no bundle, so it derives `label_set.id`
+against `ser-8-v1`, which every bundle holds. The derived card is written to `inputs/comparator-card.json` and
+replayed like any other. On
 both paths the comparator card must have profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`), and
 the analyser verifies the artifact against it. Neither the installed file nor an explicit card is trusted for U11 by
 itself: the only trusted pin is a plan read from its designated commit (D10), whose comparator artifact and card
@@ -361,6 +372,9 @@ written archives exactly as `replay` does.
   `unreadable` (canonicalisation, the one step that converts the input rate, refusing content it took at 16 kHz). Any
   other answer, `model_error` and other raised classes included, says nothing about the rate and stops the run
   (`native_probe_inconclusive`, O14): a backend that fails on everything is not a call that cannot take a rate.
+  A rate above `run.NATIVE_PROBE_MAX_RATE_HZ` (384 000 Hz, inclusive ceiling) is not probed: the tone would be
+  allocated before the analyser's deadline starts, so the run stops there with `native_probe_inconclusive`. Such a
+  rate was never refused by the call, so it is no evidence for a fallback archive.
   If every rate is accepted,
   `fast@native` is observed at this revision and carries no flag. If one is refused, the run needs `--native-archive`,
   a `fast@native` archive made at `contracts.NATIVE_FALLBACK_REVISION`, the commit the harness pins as the last
@@ -369,7 +383,9 @@ written archives exactly as `replay` does.
   the call. It is copied as `predictions/fast-native.jsonl` and flagged `confounded_code_revision`, its
   `code_revision` that commit; an archive from any other commit is `run_invalid`. While the constant is `None` (this
   revision's public call takes any rate), a refused rate is `native_rate_unsupported`. `--native-archive` when no rate
-  is refused is a usage error.
+  is refused is a usage error. The backend takes the feature version from the artifact, and version 2 at rates
+  other than 16 kHz can differ between platforms by up to 2.9e-3 per score (ADR 0007), so a live run on another
+  platform may give other `fast@native` scores; replay from the archives is the byte-identity guarantee.
 - `chance` and `majority` are computed analytically from the ledger (protocol 9); they are never requested.
 
 A run directory:

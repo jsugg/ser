@@ -440,18 +440,21 @@ class UtteranceAnalyzer:
         model_path: str | os.PathLike[str] | None = None,
         allow_legacy_baseline: bool = False,
         settings: AppConfig | None = None,
+        expected_sha256: str | None = None,
     ) -> ModelManifest:
         """Verifies a model file and returns its manifest without loading the model.
 
         A caller applies its licence allow-list to the result, then passes
         ``manifest.identity.model_sha256`` as ``expected_sha256`` to ``load``.
+        A caller that already knows the digest passes it here too: a file with
+        another digest is refused before anything in it is deserialised.
         Raises like ``load``.
         """
         _loader(profile)
         manifest, _ = _open_model(
             profile=profile,
             model_path=model_path,
-            expected_sha256=None,
+            expected_sha256=expected_sha256,
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
         )
