@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata as md
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -13,6 +14,14 @@ from generate_core_install_reference import ROOT, check_locked_environment
 OUTPUT = ROOT / "tests/suites/unit/utils/handcrafted_vectors_v3.json"
 CANDIDATE = "F 1e-5"
 ORACLE_TOLERANCE = 2.3e-13
+VERIFY_TOLERANCE = 1e-9
+GROUPS = {
+    "mfcc": slice(0, 40),
+    "chroma": slice(40, 52),
+    "mel": slice(52, 180),
+    "contrast": slice(180, 187),
+    "tonnetz": slice(187, 193),
+}
 DEPENDENCIES = (
     "librosa",
     "llvmlite",
@@ -84,6 +93,32 @@ def build(versions: dict[str, str], oracle_path: Path | None) -> bytes:
     return (json.dumps(result, indent=2, allow_nan=False) + "\n").encode()
 
 
+def verify(data: bytes) -> None:
+    actual = json.loads(data)
+    expected = json.loads(OUTPUT.read_bytes())
+    rows = actual["signals"]
+    saved = expected["signals"]
+    if actual["candidate"] != expected["candidate"] or rows.keys() != saved.keys():
+        sys.exit("Fixture candidate or signal names differ.")
+
+    maxima = dict.fromkeys(GROUPS, 0.0)
+    for key, row in rows.items():
+        reference = saved[key]
+        if any(row[field] != reference[field] for field in ("rate", "seed", "pcm_sha256")):
+            sys.exit(f"Fixture input metadata differs for {key}.")
+        vector = row["features"]
+        golden = reference["features"]
+        if len(vector) != 193 or len(golden) != 193 or not all(map(math.isfinite, golden)):
+            sys.exit(f"Expected 193 finite features for {key}.")
+        differences = [abs(value - want) for value, want in zip(vector, golden, strict=True)]
+        for name, bounds in GROUPS.items():
+            maxima[name] = max(maxima[name], max(differences[bounds]))
+    for name, difference in maxima.items():
+        print(f"{name}: {difference:.17g}")
+    if max(maxima.values()) > VERIFY_TOLERANCE:
+        sys.exit(f"Fixture difference exceeds {VERIFY_TOLERANCE:g}.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -93,17 +128,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.write != (args.oracle is not None):
         parser.error("--write requires --oracle PATH.")
-    check_locked_environment()
+    if args.write:
+        check_locked_environment()
     data = build(numerical_versions(), args.oracle)
     if args.write:
         from ser._internal.models.artifact_persistence import atomic_write_bytes
 
         atomic_write_bytes(OUTPUT, data)
         print(f"Wrote {OUTPUT.name} against oracle {CANDIDATE}.")
-    elif data != OUTPUT.read_bytes():
-        sys.exit(f"Could not reproduce {OUTPUT.name} byte for byte.")
     else:
-        print(f"Reproduced {OUTPUT.name} byte for byte.")
+        verify(data)
 
 
 if __name__ == "__main__":

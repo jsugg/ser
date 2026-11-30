@@ -58,8 +58,9 @@ because the telephone-band source lacks the part of that band above 4 kHz.
 
 Version 3 vectors agree within 1e-9 for the reference signals at 8, 16, 22.05,
 44.1 and 48 kHz on Linux x86_64 and Intel macOS. The largest measured
-difference was 2.3e-13. The fixture test uses an absolute tolerance of
-1e-9 for every group on every platform.
+difference was 2.3e-13. The fixture test and `--verify` use an absolute tolerance
+of 1e-9 per group. Verification prints the largest difference for each group.
+Writing the fixture requires the pinned platform and dependency set.
 
 Use `ser --train --fast-feature-version 3` to opt in. Specify the same version
 when preparing and reusing a training plan. The opened artifact selects
