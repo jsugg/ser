@@ -87,7 +87,8 @@ def test_a_safe_model_is_observed_at_16k_and_at_a_native_rate(tmp_path: Path) ->
     with open_observer(card, CALL, reload_settings()) as observer:
         row = observer.observe("synth-alpha", "synth-alpha:a.wav", tone, 16_000)
         refused = probe_native_rates(observer, (22_050, 48_000), card.card["label_set"]["labels"])
-        bad = observer.observe("synth-alpha", "synth-alpha:b.wav", tone.astype(np.float64), 16_000)
+        float64: Any = tone.astype(np.float64)
+        bad = observer.observe("synth-alpha", "synth-alpha:b.wav", float64, 16_000)
     assert (row["outcome"], row["status"]) == ("returned", "ok")
     assert sorted(row["probabilities"] or {}) == sorted(card.card["label_set"]["labels"])
     assert refused == ()

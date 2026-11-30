@@ -102,8 +102,9 @@ def decode_mono(path: Path, segment: Segment | None, decoder: Decoder) -> Decode
     """
     import soundfile
 
+    options: dict[str, Any] = dict(decoder["options"])
     try:
-        frames, rate = soundfile.read(path, **decoder["options"])
+        frames, rate = soundfile.read(path, **options)
     except (OSError, RuntimeError, ValueError):
         raise ValueError("the file does not decode") from None
     if segment is not None:
