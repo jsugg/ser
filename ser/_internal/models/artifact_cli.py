@@ -384,5 +384,5 @@ def run_models_command(argv: Sequence[str]) -> int:
             _convert(args.pickle, args.out, args.provenance)
     except (AnalysisError, OSError, ValueError) as err:
         print(f"ser models {args.command}: {err}", file=sys.stderr)
-        return 1
+        return 2
     return 0

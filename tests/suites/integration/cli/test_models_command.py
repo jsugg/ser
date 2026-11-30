@@ -45,10 +45,15 @@ def test_convert_and_show_a_legacy_model(tmp_path: Path) -> None:
     assert converted.returncode == 0, converted.stderr
     assert "Only convert files you trust" in converted.stderr
     data = safe.read_bytes()
-    assert _models("convert", "--trust-pickle", str(legacy), str(safe)).returncode == 1
+    taken = _models("convert", "--trust-pickle", str(legacy), str(safe))
+    assert taken.returncode == 2
+    assert taken.stderr.splitlines() == [
+        "Conversion unpickles and can execute code. Only convert files you trust.",
+        "ser models convert: The destination already exists.",
+    ]
     assert safe.read_bytes() == data
     invalid = _models("convert", "--trust-pickle", str(safe), str(tmp_path / "invalid.ser"))
-    assert invalid.returncode == 1 and "ser models convert:" in invalid.stderr
+    assert invalid.returncode == 2 and "ser models convert:" in invalid.stderr
     probe = np.random.default_rng(42).normal(size=(18, 3))
     restored = verify_artifact(data).classifier
     expected_labels = model.predict(probe)
@@ -66,7 +71,16 @@ def test_convert_and_show_a_legacy_model(tmp_path: Path) -> None:
 
     safe.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     failed = _models("show", str(safe))
-    assert failed.returncode != 0 and "digest" in failed.stderr
+    assert failed.returncode == 2 and "digest" in failed.stderr
+    assert len(failed.stderr.splitlines()) == 1
+
+
+def test_show_refuses_a_missing_file_with_exit_code_2(tmp_path: Path) -> None:
+    missing = _models("show", str(tmp_path / "absent.ser"))
+    assert missing.returncode == 2
+    assert missing.stdout == ""
+    assert len(missing.stderr.splitlines()) == 1
+    assert missing.stderr.startswith("ser models show: ")
 
 
 def test_show_prints_the_verified_licence_record(tmp_path: Path) -> None:

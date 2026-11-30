@@ -7,6 +7,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `ser models show` and `ser models convert` exit with code 2, not 1, when they refuse
+  their input (a missing, unreadable or invalid model, invalid provenance, or an output
+  that cannot be written), as `ser models set-policy` does. The messages are unchanged.
+
 ## [1.1.0] - 2026-11-29
 
 ### Added
