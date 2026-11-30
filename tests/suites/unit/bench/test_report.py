@@ -9,13 +9,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
-import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench import _toy as toy
 
 from ser._internal.bench import report as report_module
-from ser._internal.bench.audit import AuditResult, PairCounts
+from ser._internal.bench.audit import AuditResult, PairCounts, render_audit
 from ser._internal.bench.bootstrap import draw_indices, linear_percentile, resample_values
 from ser._internal.bench.bundle import LoadedBundle, load_bundle
 from ser._internal.bench.canonical_json import format_decimal
@@ -49,14 +48,8 @@ from ser._internal.bench.schemas import validate
 from ser._internal.bench.scoring import RowScore, Tally, compute_metrics, score_row, tally
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
-AUDIT_TEXT = "ser-bench leakage-audit protocol=1 bundle=toy-v1\nresult=PASS\n"
 NATIVE_RATE = 48_000
 DECLARED = ProvenanceAssessment("declared", frozenset(), frozenset(), frozenset())
-
-
-@pytest.fixture(autouse=True)
-def _audit_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(report_module, "render_audit", lambda result: AUDIT_TEXT)
 
 
 def _ledger(language: str) -> tuple[SplitLedgerEntry, ...]:
@@ -606,7 +599,7 @@ def test_configurations_record_their_archives_rates_and_revisions() -> None:
     }
     assert report["code"] == _runs.CODE
     assert (report["audit"], report["replay_manifest_sha256"]) == (
-        {"result": "PASS", "text": AUDIT_TEXT},
+        {"result": "PASS", "text": render_audit(_audit())},
         "6" * 64,
     )
 

@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.bench.decision import required_contrast_count
 from ser._internal.bench.designation import PlanRef
@@ -47,7 +46,6 @@ def _dataset(report: dict[str, Any], dataset: str) -> dict[str, Any]:
     return next(d for d in report["datasets"] if d["id"] == dataset)
 
 
-@PENDING
 def test_two_replays_write_identical_bytes(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     first = replay_run(bundle.root, run_dir, tmp_path / "a")
@@ -61,7 +59,6 @@ def test_two_replays_write_identical_bytes(tmp_path: Path) -> None:
     validate("ser.bench.report/v1", json.loads(a["report.json"]))
 
 
-@PENDING
 def test_outputs_hold_no_time_host_user_or_path(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     replay_run(bundle.root, run_dir, tmp_path / "out")
@@ -97,7 +94,6 @@ def test_an_existing_output_is_refused(tmp_path: Path) -> None:
         replay_run(bundle.root, run_dir, tmp_path / "out")
 
 
-@PENDING
 def test_a_dataset_without_speaker_identity_reports_row_units_and_nulls(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.no_speaker_spec())
     replay_run(bundle.root, run_dir, tmp_path / "out")
@@ -128,7 +124,6 @@ def test_a_dataset_without_speaker_identity_reports_row_units_and_nulls(tmp_path
     assert chance["intervals"] == {"uar": None, "macro_f1": None, "ece": None}
 
 
-@PENDING
 def test_replay_reads_inventories_from_the_run_not_from_the_card_paths(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec(), inventories=True)
     assert not (tmp_path / "synth-candidate.inventory.jsonl").exists()
@@ -139,7 +134,6 @@ def test_replay_reads_inventories_from_the_run_not_from_the_card_paths(tmp_path:
     assert (tmp_path / "out" / "replay.json").read_bytes() == (run_dir / "replay.json").read_bytes()
 
 
-@PENDING
 def test_a_consistently_rehashed_archive_missing_a_row_is_refused(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     archive = run_dir / "predictions" / "model.jsonl"
@@ -210,7 +204,6 @@ def _logged(tmp_path: Path, runs: list[Path]) -> tuple[_runs.PlanRepository, Pla
     return repo, repo.commit_log([_runs.run_log_line(r) for r in runs], parent=repo.scoring)
 
 
-@PENDING
 def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     runs = {side: _reported_run(tmp_path, bundle, side) for side in ("a", "b")}
@@ -314,7 +307,6 @@ def _planned_runs(
     return repo, runs
 
 
-@PENDING
 def test_a_comparison_reads_the_log_it_is_given(tmp_path: Path) -> None:
     """The same two planned runs against three logs: one without ``b``'s line, one that
     logged both before the designation, and one that logged both after it."""
@@ -352,7 +344,6 @@ def test_a_comparison_reads_the_log_it_is_given(tmp_path: Path) -> None:
         assert all(("late_designation" in e["flags"]) is late for e in entries), name
 
 
-@PENDING
 def test_a_comparison_of_a_run_whose_report_was_edited_is_refused(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_a, run_b = (_reported_run(tmp_path, bundle, side) for side in ("a", "b"))
@@ -373,7 +364,6 @@ def test_a_comparison_of_a_run_whose_report_was_edited_is_refused(tmp_path: Path
     assert not (tmp_path / "cmp").exists()
 
 
-@PENDING
 def test_a_changed_and_rebound_prediction_changes_exactly_its_cell(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     replay_run(bundle.root, run_dir, tmp_path / "before")
@@ -408,7 +398,6 @@ def test_a_changed_and_rebound_prediction_changes_exactly_its_cell(tmp_path: Pat
     assert changes == {(truth, old_top): -1, (truth, new_top): 1}
 
 
-@PENDING
 def test_a_dataset_with_every_row_excluded_has_the_n_0_null_shape(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.too_few_groups_spec())
     replay_run(bundle.root, run_dir, tmp_path / "out")
@@ -430,7 +419,6 @@ def test_a_dataset_with_every_row_excluded_has_the_n_0_null_shape(tmp_path: Path
     assert model["intervals"] == {"uar": None, "macro_f1": None, "ece": None}
 
 
-@PENDING
 def test_a_model_with_one_scored_label_is_descriptive_only(tmp_path: Path) -> None:
     bundle, run_dir = _archived(
         tmp_path, synth.clean_spec(), model_labels=["angry"], model_label_set_id="synth-1-v1"
@@ -446,7 +434,6 @@ def test_a_model_with_one_scored_label_is_descriptive_only(tmp_path: Path) -> No
     assert en["required_datasets"] == ["synth-alpha"]
 
 
-@PENDING
 def test_majority_comes_from_train_rows_where_the_dataset_has_them(tmp_path: Path) -> None:
     bundle, run_dir = _archived(tmp_path, synth.clean_spec())
     replay_run(bundle.root, run_dir, tmp_path / "out")
