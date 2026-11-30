@@ -17,6 +17,7 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 from ser._internal.bench.decision import required_contrast_count
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import (
+    AuditFailedError,
     EnvironmentMismatchError,
     OutputExistsError,
     PlanError,
@@ -442,3 +443,28 @@ def test_majority_comes_from_train_rows_where_the_dataset_has_them(tmp_path: Pat
         "majority_from_test" not in _dataset(report, "synth-alpha")["results"]["majority"]["flags"]
     )
     assert _dataset(report, "synth-beta")["results"]["majority"]["flags"] == ["majority_from_test"]
+
+
+def test_a_run_whose_audit_fails_is_refused_by_replay_and_comparison(tmp_path: Path) -> None:
+    """Shared audio across splits fails A4 and A5 (protocol 6): nothing is scored."""
+    bundle = synth.write_bundle(synth.shared_audio_spec(), tmp_path / "bundle")
+    runs = []
+    for side in ("a", "b"):
+        _runs.write_run_dir(bundle, tmp_path / side)
+        runs.append(tmp_path / side)
+    with pytest.raises(AuditFailedError) as caught:
+        replay_run(bundle.root, runs[0], tmp_path / "out")
+    assert caught.value.code == "audit_failed"
+    assert not (tmp_path / "out").exists()
+    repo, log = _logged(tmp_path, runs)
+    with pytest.raises(AuditFailedError):
+        compare_runs(
+            bundle.root,
+            runs[0],
+            runs[1],
+            "reference",
+            tmp_path / "cmp",
+            run_log=log,
+            repository=repo.repository,
+        )
+    assert not (tmp_path / "cmp").exists()

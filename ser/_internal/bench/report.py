@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from math import lcm
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -73,6 +73,7 @@ from ser._internal.bench.decision import (
     portuguese_recorded,
     portuguese_status,
 )
+from ser._internal.bench.errors import AuditFailedError
 from ser._internal.bench.predictions import PredictionsArchive
 from ser._internal.bench.provenance import LoadedModelCard, ProvenanceAssessment
 from ser._internal.bench.scoring import (
@@ -612,7 +613,13 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     Arrays are ordered as decision 5 fixes: flags by code point, ``configurations`` as
     ``CONFIGURATIONS``, languages as ``BENCHMARK_LANGUAGES``, datasets and
     ``comparator_datasets`` by id, ``sample_rates_fed_hz`` ascending without duplicates.
+
+    Raises:
+        AuditFailedError: ``inputs.audit`` did not pass (protocol 6); nothing is scored.
     """
+    audit_result: Literal["PASS", "FAIL"] = "PASS" if inputs.audit.passed else "FAIL"
+    if audit_result != "PASS":
+        raise AuditFailedError(inputs.audit)
     bundle = inputs.bundle
     manifest = bundle.manifest
     model_labels = inputs.model.card["label_set"]["labels"]
@@ -766,7 +773,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
             _configuration(inputs, configuration, sorted(native_rates))
             for configuration in CONFIGURATIONS
         ],
-        "audit": {"result": "PASS", "text": render_audit(inputs.audit)},
+        "audit": {"result": audit_result, "text": render_audit(inputs.audit)},
         "datasets": datasets,
         "languages": languages,
         "acceptance": {

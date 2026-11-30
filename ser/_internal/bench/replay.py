@@ -73,6 +73,7 @@ from ser._internal.bench.designation import (
     source_repository,
 )
 from ser._internal.bench.errors import (
+    AuditFailedError,
     BundleError,
     EnvironmentMismatchError,
     ModelCardError,
@@ -341,6 +342,8 @@ def _load_run(
     model, comparator = cards["model"], cards["comparator"]
     model_assessment = assess_provenance(model, bundle)
     audit = run_audit(bundle, model_assessment)
+    if not audit.passed:
+        raise AuditFailedError(audit)
 
     plan: SelectionPlan | None = None
     if designation is not None:
@@ -478,6 +481,8 @@ def replay_run(
             ``plan_mismatch`` (check 7).
         BundleError: The bundle is not the one the run bound (check 5).
         EnvironmentMismatchError: Check 8.
+        AuditFailedError: The bundle fails the leakage audit (protocol 6), checked
+            after check 6 and before any score.
     """
     with staged_output(out) as staging:
         run = _load_run(bundle_root, run_dir, repository, native_fallback_revision)
@@ -602,7 +607,7 @@ def compare_runs(
     Refuses an existing ``out`` or ``out.incomplete`` before reading anything, and
     leaves nothing on failure. Then ``runlog.read_run_log(repository, run_log)``
     (``run_log_invalid``; ``history_incomplete`` without complete parent history). Each
-    run then passes ``replay_run``'s checks 2 to 8, its ``runlog.line_of_run`` is a line
+    run then passes ``replay_run``'s checks 2 to 8 and its audit, its ``runlog.line_of_run`` is a line
     of the log and the other run's ``attempt`` is not its own (``run_not_logged``), and
     its ``report.json`` must equal, byte for byte, the report regenerated from its
     archives (``run_invalid``); the comparison reads the regenerated values only. When a run has
@@ -805,7 +810,7 @@ def select_candidates(
     ``runlog.is_late(repository, run_log, lines, plan, <the plan>)`` false
     (``late_designation``: a line of the cohort, descriptive or not, was added in a
     commit without ``plan.commit`` as a proper ancestor); then for each run:
-    ``replay_run``'s checks 2 to 8, so the observation identities of the model and of
+    ``replay_run``'s checks 2 to 8 and its audit, so the observation identities of the model and of
     ``fast@16k`` in the bound archive headers are the plan's (check 7) and the native
     archive's revision is checked on its own (check 6); its ``runlog.line_of_run`` is a
     line of the log and no other run of ``runs`` has its ``attempt``
