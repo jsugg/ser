@@ -162,6 +162,19 @@ def test_without_a_git_executable_there_is_no_commit(
     assert code["ser_version"] == ser.__version__
 
 
+def test_a_git_that_answers_nothing_gives_no_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "repo").mkdir()
+    _committed(monkeypatch, tmp_path / "repo")
+    stand_in = tmp_path / "bin" / "git"
+    stand_in.parent.mkdir()
+    stand_in.write_text("#!/bin/sh\nexit 0\n")
+    stand_in.chmod(0o755)
+    monkeypatch.setenv("PATH", str(stand_in.parent))
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (None, False)
+
+
 def test_a_copy_the_enclosing_repository_does_not_track_has_no_commit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

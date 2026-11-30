@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -74,11 +75,15 @@ trained on RAVDESS alone, the only one of which ``legacy_fast_named`` is true. A
 explicit ``--comparator`` card states its own ``named``."""
 
 
+_OBJECT_ID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})\n")
+
+
 def _source_state(package: Path) -> tuple[str | None, bool]:
-    if _run_git(package, "ls-files", "--error-unmatch", "--", "__init__.py").returncode != 0:
+    tracked = _run_git(package, "ls-files", "--error-unmatch", "--", "__init__.py")
+    if tracked.returncode != 0 or tracked.stdout != b"__init__.py\n":
         return None, False
     head = _run_git(package, "rev-parse", "--verify", "--quiet", "HEAD")
-    if head.returncode != 0:
+    if head.returncode != 0 or _OBJECT_ID.fullmatch(head.stdout) is None:
         return None, False
     return os.fsdecode(head.stdout).strip(), _tree_is_clean(package)
 
