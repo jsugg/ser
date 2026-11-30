@@ -1,11 +1,19 @@
 name: Publish Python Package
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated tag to publish, for example v1.2.0
+        required: true
+        type: string
+      confirm:
+        description: The same tag, typed again
+        required: true
+        type: string
 
 concurrency:
-  group: pypi-publish-${{ github.event.release.tag_name || github.ref }}
+  group: pypi-publish-${{ inputs.tag }}
   cancel-in-progress: false
 
 permissions:
@@ -13,7 +21,6 @@ permissions:
 
 jobs:
   verify-ci:
-    if: ${{ github.event.release.prerelease == false }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -23,10 +30,49 @@ jobs:
       head_sha: ${{ steps.sha.outputs.head_sha }}
 
     steps:
+      - name: Check requested tag
+        env:
+          TAG: ${{ inputs.tag }}
+          CONFIRM: ${{ inputs.confirm }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${CONFIRM}" != "${TAG}" ]]; then
+            echo "::error::confirm does not match tag" >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || ! git check-ref-format "refs/tags/${TAG}"; then
+            echo "::error::not a valid tag name: ${TAG}" >&2
+            exit 1
+          fi
+          if ! object_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.type 2>/dev/null)"; then
+            echo "::error::tag ${TAG} does not exist in ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+          if [[ "${object_type}" != "tag" ]]; then
+            echo "::error::tag ${TAG} is not an annotated tag" >&2
+            exit 1
+          fi
       - name: Checkout release tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+      - name: Check tag commit is on main
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}" "+refs/heads/main:refs/remotes/origin/main"
+          tag_commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [[ "$(git cat-file -t "refs/tags/${TAG}")" != "tag" || "$(git rev-parse HEAD)" != "${tag_commit}" ]]; then
+            echo "::error::checked-out commit is not annotated tag ${TAG}" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${tag_commit}" refs/remotes/origin/main; then
+            echo "::error::tag ${TAG} points to ${tag_commit}, which is not reachable from main" >&2
+            exit 1
+          fi
       - name: Resolve release commit SHA
         id: sha
         run: echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -119,7 +165,7 @@ jobs:
       - darwin-validation
       - macos-mps-validation
       - build-distributions
-    if: ${{ always() && github.event.release.prerelease == false }}
+    if: ${{ always() }}
 
     steps:
       - name: Evaluate required release gates
@@ -174,9 +220,9 @@ jobs:
           path: dist/
       - name: Write release evidence bundle
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_TAG: ${{ inputs.tag }}
           RUN_ID: ${{ github.run_id }}
+          STARTED_BY: ${{ github.actor }}
           HEAD_SHA: ${{ needs.verify-ci.outputs.head_sha }}
           REQUIRED_RESULT: ${{ needs.release-required.result }}
           BUILD_RESULT: ${{ needs.build-distributions.result }}
@@ -192,8 +238,9 @@ jobs:
           payload = {
               "target": "pypi",
               "release_tag": os.environ["RELEASE_TAG"],
-              "release_id": os.environ["RELEASE_ID"],
               "run_id": os.environ["RUN_ID"],
+              "trigger": "workflow_dispatch",
+              "started_by": os.environ["STARTED_BY"],
               "head_sha": os.environ["HEAD_SHA"],
               "required_result": os.environ["REQUIRED_RESULT"],
               "build_result": os.environ["BUILD_RESULT"],
@@ -227,7 +274,7 @@ jobs:
     needs:
       - release-required
       - release-evidence
-    if: ${{ github.event.release.prerelease == false && vars.SER_ALLOW_PYPI_PUBLISH == 'true' }}
+    if: ${{ vars.SER_ALLOW_PYPI_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
 
     environment:
