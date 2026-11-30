@@ -38,6 +38,7 @@ from ser._internal.analysis.pipeline import (
     run_pipeline,
 )
 from ser._internal.runtime.worker_lifecycle import terminate_worker_process
+from ser._internal.utils.numerical import silence_fnv_hashing_warning
 from ser.runtime.contracts import AnalysisConfig
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ def _worker_main(
     settings: WorkerSettings,
     start_deadline: float,
 ) -> None:
+    silence_fnv_hashing_warning()
     sys.dont_write_bytecode = True
     try:
         parent = mp.parent_process()

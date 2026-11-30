@@ -476,8 +476,9 @@ def compile_cache(environ: MutableMapping[str, str]) -> CompileCache:
     """
     from ser._internal.config.schema import _platform_cache_base_dir
 
-    import_module("numba.core.caching")
-    problem = numerical.interface_problem(modules=numerical.INTERFACE_MODULES)
+    with numerical.fnv_hashing_warning_ignored():
+        import_module("numba.core.caching")
+        problem = numerical.interface_problem(modules=numerical.INTERFACE_MODULES)
     if problem is not None:
         raise UnsupportedCompiler(problem)
 
@@ -491,7 +492,8 @@ def _rebind(policy: CompileCache) -> list[tuple[Any, str, Any]]:
 
     Returns what it changed; on failure it puts back what it had changed.
     """
-    from numba.core import caching
+    with numerical.fnv_hashing_warning_ignored():
+        from numba.core import caching
 
     candidates: list[Any] = []
     for module_name, attribute in (
@@ -542,9 +544,10 @@ def install(policy: CompileCache) -> Callable[[], None]:
     Every numba name relied on is checked first; if one is missing nothing is changed and
     ``UnsupportedCompiler`` is raised. A failure midway undoes what was done.
     """
-    from numba.core import caching
+    with numerical.fnv_hashing_warning_ignored():
+        from numba.core import caching
 
-    problem = numerical.interface_problem(modules=numerical.INTERFACE_MODULES)
+        problem = numerical.interface_problem(modules=numerical.INTERFACE_MODULES)
     if problem is not None:
         raise UnsupportedCompiler(problem)
     undo_constructor = numerical.ensure_constructor(caching)
