@@ -781,3 +781,10 @@ def test_a_configuration_records_only_the_rates_its_rows_were_fed() -> None:
     }
     report = _report(replace(inputs, archives=cast(Any, empty)))
     assert [c["sample_rates_fed_hz"] for c in report["configurations"]] == [[], [], []]
+
+
+def test_the_report_example_holds_the_toys_reference_labels() -> None:
+    example = json.loads((EXAMPLES / "report.valid.json").read_bytes())
+    [toy_entry] = example["datasets"]
+    [built] = _report(_inputs())["datasets"]
+    assert toy_entry["reference_labels"] == built["reference_labels"] == list(toy.LABELS)

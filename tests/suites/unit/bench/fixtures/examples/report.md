@@ -79,7 +79,7 @@ result=PASS
 
 - language und, role test_only, label set toy-3-v1
 - resampling unit speaker_group, units 4, speakers 4
-- reference labels: —
+- reference labels: angry, happy, neutral
 - reference labels without test rows: —
 - flags: underpowered
 
