@@ -173,20 +173,71 @@ def _weights(dataset: str, n_units: int) -> NDArray[np.int64] | None:
     return counts.reshape(len(indices), n_units).astype(np.int64)
 
 
-def _resampled(
-    unit_tallies: Sequence[Tally], weights: NDArray[np.int64], scored: Sequence[str]
-) -> _Values:
-    """Protocol 8.3: each resample's tally summed once, then UAR, macro-F1 and ECE of it.
+def _confidence_sums(
+    unit_tallies: Sequence[Tally], weights: NDArray[np.int64], denominator: int
+) -> list[Sequence[int]]:
+    """Per bin, each resample's confidence sum times ``denominator``, an exact integer.
 
-    Counts are summed as integer matrices and each bin's confidences as integers over one
-    common denominator, so every value stays exact.
+    Real archives give every row its own denominator (``p / Σ_K q``), so the common one is
+    large; only the units with confidence in a bin enter that bin's sum."""
+    sums: list[Sequence[int]] = []
+    for m in _BINS:
+        numerators = [int(t.bin_confidence.get(m, Fraction(0)) * denominator) for t in unit_tallies]
+        units = [s for s, n in enumerate(numerators) if n]
+        if not units:
+            sums.append([0] * len(weights))
+            continue
+        largest = max(numerators[s] for s in units)
+        selected = weights[:, units]
+        if largest * len(unit_tallies) < 2**62:
+            sums.append(
+                (selected @ np.array([numerators[s] for s in units], dtype=np.int64)).tolist()
+            )
+        else:
+            column = np.array([numerators[s] for s in units], dtype=object)
+            sums.append(list(selected.astype(object) @ column))
+    return sums
+
+
+def _rates(confusion: Sequence[Sequence[int]]) -> tuple[Fraction, Fraction] | None:
+    """UAR and macro-F1 of 8.1 from a confusion matrix (``no_prediction`` last), each as
+    one exact fraction; labels without a row are left out, as ``compute_metrics`` does."""
+    recalls: list[tuple[int, int]] = []
+    f1s: list[tuple[int, int]] = []
+    for i, counts in enumerate(confusion):
+        support = sum(counts)
+        if support:
+            predicted = sum(r[i] for r in confusion)
+            recalls.append((counts[i], support))
+            f1s.append((2 * counts[i], support + predicted))
+    if not recalls:
+        return None
+    k = len(recalls)
+    recall_base = lcm(*(d for _, d in recalls))
+    f1_base = lcm(*(d for _, d in f1s))
+    uar = Fraction(sum(n * (recall_base // d) for n, d in recalls), recall_base * k)
+    macro_f1 = Fraction(sum(n * (f1_base // d) for n, d in f1s), f1_base * k)
+    return uar, macro_f1
+
+
+def _resampled(
+    unit_tallies: Sequence[Tally],
+    weights: NDArray[np.int64],
+    scored: Sequence[str],
+    *,
+    calibration: bool,
+) -> _Values:
+    """Protocol 8.3: each resample's units summed once, then UAR, macro-F1 and, with
+    ``calibration``, ECE of the sum (``None`` for ECE otherwise).
+
+    Counts are summed as integer matrices. ECE is ``Σ_m |correct_m − Σc_m| / N'`` with
+    each bin's confidence sum an integer over one common denominator, so it stays exact.
     """
     columns = (*scored, NO_PREDICTION)
     pairs = [(a, b) for a in scored for b in columns]
     counts = np.array(
         [
             [t.confusion.get(p, 0) for p in pairs]
-            + [t.bin_count.get(m, 0) for m in _BINS]
             + [t.bin_correct.get(m, 0) for m in _BINS]
             + [t.n_valid]
             for t in unit_tallies
@@ -194,60 +245,58 @@ def _resampled(
         dtype=np.int64,
     )
     summed = weights @ counts
-    denominators = [
-        lcm(*(t.bin_confidence.get(m, Fraction(0)).denominator for t in unit_tallies))
-        for m in _BINS
-    ]
-    numerators = [
-        [
-            int(t.bin_confidence.get(m, Fraction(0)) * d)
-            for m, d in zip(_BINS, denominators, strict=True)
-        ]
-        for t in unit_tallies
-    ]
-    largest = max((abs(n) for row in numerators for n in row), default=0)
-    confidence: NDArray[np.int64] | NDArray[np.object_]
-    if largest * len(unit_tallies) < 2**62:
-        confidence = weights @ np.array(numerators, dtype=np.int64)
-    else:
-        confidence = weights.astype(object) @ np.array(numerators, dtype=object)
+    denominator = lcm(*(c.denominator for t in unit_tallies for c in t.bin_confidence.values()))
+    confidence = _confidence_sums(unit_tallies, weights, denominator) if calibration else []
     size = len(pairs)
+    width = len(columns)
     memo: dict[bytes, tuple[Fraction | None, Fraction | None, Fraction | None]] = {}
     values = []
-    for draw, row, sums in zip(weights, summed, confidence, strict=True):
+    for b, (draw, row) in enumerate(zip(weights, summed, strict=True)):
         key = draw.tobytes()
         if key not in memo:
-            resample = Tally(
-                confusion={p: int(row[i]) for i, p in enumerate(pairs) if row[i]},
-                bin_count={m: int(row[size + i]) for i, m in enumerate(_BINS)},
-                bin_correct={m: int(row[size + 10 + i]) for i, m in enumerate(_BINS)},
-                bin_confidence={
-                    m: Fraction(int(sums[i]), denominators[i]) for i, m in enumerate(_BINS)
-                },
-                out_of_set_mass=Fraction(0),
-                n_valid=int(row[-1]),
-            )
-            metrics = compute_metrics(resample, scored)
-            memo[key] = (
-                (None, None, None)
-                if metrics is None
-                else (metrics.uar, metrics.macro_f1, metrics.ece)
-            )
+            confusion = [
+                [int(c) for c in row[i * width : (i + 1) * width]] for i in range(len(scored))
+            ]
+            rates = _rates(confusion)
+            n_valid = int(row[-1])
+            ece = None
+            if rates is not None and calibration and n_valid:
+                gap = sum(
+                    abs(int(row[size + i]) * denominator - confidence[i][b])
+                    for i in range(len(_BINS))
+                )
+                ece = Fraction(gap, n_valid * denominator)
+            memo[key] = (None, None, None) if rates is None else (*rates, ece)
         values.append(memo[key])
     return tuple(tuple(v[i] for v in values) for i in range(len(_METRICS)))
 
 
-def _score(dataset: _Dataset, rows: Mapping[str, RowScore], scored: Sequence[str]) -> _Scored:
-    """Point values over ``rows`` and their bootstrap over the dataset's units."""
+def _score(
+    dataset: _Dataset,
+    rows: Mapping[str, RowScore],
+    scored: Sequence[str],
+    *,
+    resample: bool = True,
+    calibration: bool = True,
+) -> _Scored:
+    """Point values over ``rows`` and, with ``resample``, their bootstrap over the
+    dataset's units (ECE's only with ``calibration``)."""
     metrics = compute_metrics(tally(rows.values(), scored), scored)
-    if metrics is None or dataset.weights is None:
+    if metrics is None or dataset.weights is None or not resample:
         return _Scored(metrics, None)
     unit_tallies = [tally((rows[s] for s in unit if s in rows), scored) for unit in dataset.units]
-    return _Scored(metrics, _resampled(unit_tallies, dataset.weights, scored))
+    values = _resampled(unit_tallies, dataset.weights, scored, calibration=calibration)
+    return _Scored(metrics, values)
 
 
 def _observed(
-    dataset: _Dataset, archive: PredictionsArchive, labels: Sequence[str], scored: Sequence[str]
+    dataset: _Dataset,
+    archive: PredictionsArchive,
+    labels: Sequence[str],
+    scored: Sequence[str],
+    *,
+    resample: bool = True,
+    calibration: bool = True,
 ) -> _Scored:
     """A configuration's archive on ``dataset``, scored on ``scored`` (protocol 4.3)."""
     keep = set(scored)
@@ -256,7 +305,9 @@ def _observed(
         for row in archive.rows
         if row["dataset"] == dataset.id and dataset.truth.get(row["sample_id"]) in keep
     }
-    return _score(dataset, rows, scored) if keep else _Scored(None, None)
+    if not keep:
+        return _Scored(None, None)
+    return _score(dataset, rows, scored, resample=resample, calibration=calibration)
 
 
 def _state(
@@ -280,7 +331,7 @@ def uar_resamples(
     """UAR of ``archive`` (observed with ``labels``) on ``dataset_id`` scored on
     ``scored``, and its value on each resample of protocol 8.3; ``None`` when ``N = 0``."""
     state = _state(bundle, dataset_id, _truth(bundle, dataset_id), scored)
-    result = _observed(state, archive, labels, scored)
+    result = _observed(state, archive, labels, scored, calibration=False)
     if result.metrics is None:
         return None, None
     return result.metrics.uar, None if result.values is None else result.values[0]
@@ -314,11 +365,13 @@ def _majority(bundle: LoadedBundle, dataset: _Dataset) -> tuple[_Scored, bool]:
 def percentile_interval(
     values: Sequence[Fraction | None], levels: tuple[Fraction, Fraction] = DESCRIPTIVE_LEVELS
 ) -> tuple[Fraction, Fraction] | None:
-    """``bootstrap.interval``, sorting only the distinct values."""
+    """``bootstrap.interval``, sorting only the distinct values, each by its correctly
+    rounded ``float`` first and exactly only where two floats tie."""
     counts = Counter(values)
     if not values or None in counts:
         return None
-    ordered = [v for v in sorted(cast(list[Fraction], list(counts))) for _ in range(counts[v])]
+    distinct = sorted(cast(list[Fraction], list(counts)), key=lambda v: (float(v), v))
+    ordered = [v for v in distinct for _ in range(counts[v])]
     return linear_percentile(ordered, levels[0]), linear_percentile(ordered, levels[1])
 
 
@@ -659,7 +712,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
         for d in required:
             reference = reference_labels(bundle, d)
             rescored = _observed(
-                states[d], inputs.archives["fast@16k"], comparator_labels, reference
+                states[d], inputs.archives["fast@16k"], comparator_labels, reference, resample=False
             ).metrics
             uar = None if rescored is None else rescored.uar
             comparator_values.append(uar)

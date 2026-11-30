@@ -16,7 +16,7 @@ from tests.suites.unit.bench import _toy as toy
 
 from ser._internal.bench import report as report_module
 from ser._internal.bench.audit import AuditResult, PairCounts
-from ser._internal.bench.bootstrap import linear_percentile
+from ser._internal.bench.bootstrap import draw_indices, linear_percentile, resample_values
 from ser._internal.bench.bundle import LoadedBundle, load_bundle
 from ser._internal.bench.canonical_json import format_decimal
 from ser._internal.bench.contracts import (
@@ -46,6 +46,7 @@ from ser._internal.bench.report import (
     serialise_report,
 )
 from ser._internal.bench.schemas import validate
+from ser._internal.bench.scoring import RowScore, Tally, compute_metrics, score_row, tally
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
 AUDIT_TEXT = "ser-bench leakage-audit protocol=1 bundle=toy-v1\nresult=PASS\n"
@@ -677,3 +678,50 @@ def test_a_scored_dataset_reports_every_label_without_a_test_row(tmp_path: Path)
         missing = sorted(set(synth.SYNTH_LABELS) - set(present))
         assert dataset["labels_without_test_rows"] == missing, dataset["id"]
         assert dataset["results"]["model"]["scored_labels"] == present, dataset["id"]
+
+
+def test_resampled_values_equal_the_reference_definition() -> None:
+    """``report._resampled`` against ``bootstrap.resample_values`` with ``compute_metrics``
+    on units whose confidences have unrelated large denominators, as real archives do."""
+    rng = np.random.default_rng(3)
+    labels = ("angry", "happy", "neutral")
+    units = []
+    for _ in range(7):
+        rows = []
+        for _ in range(int(rng.integers(1, 4))):
+            true = labels[int(rng.integers(0, 3))]
+            if rng.random() < 0.2:
+                rows.append(RowScore(true, None, None, None))
+                continue
+            vector = {
+                k: repr(float(v)) for k, v in zip(labels, rng.dirichlet([1, 1, 1]), strict=True)
+            }
+            rows.append(score_row(true, _scored_row(vector), labels, labels))
+        units.append(tally(rows, labels))
+    indices = draw_indices("synth-resampled", len(units), resamples=300)
+    weights = np.zeros((len(indices), len(units)), dtype=np.int64)
+    for b, draw in enumerate(indices):
+        for i in draw:
+            weights[b, i] += 1
+    uar, macro_f1, ece = report_module._resampled(units, weights, labels, calibration=True)
+
+    def reference(name: str) -> tuple[Fraction | None, ...]:
+        def statistic(counts: Tally) -> Fraction | None:
+            metrics = compute_metrics(counts, labels)
+            return None if metrics is None else cast(Fraction | None, getattr(metrics, name))
+
+        return resample_values(units, indices, statistic)
+
+    assert (uar, macro_f1, ece) == (reference("uar"), reference("macro_f1"), reference("ece"))
+    assert any(v is not None and v.denominator > 2**64 for v in ece)
+
+
+def _scored_row(probabilities: dict[str, str]) -> PredictionRow:
+    return PredictionRow(
+        dataset="synth-resampled",
+        sample_id="synth-resampled:x.wav",
+        outcome="returned",
+        status="ok",
+        error=None,
+        probabilities=probabilities,
+    )
