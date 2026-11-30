@@ -14,10 +14,9 @@ from typing import Any
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
 from ser._internal.analysis.artifact import LEGACY_MODEL_NOTICE
-from ser._internal.bench import cli
+from ser._internal.bench import run as run_module
 from ser._internal.bench.cli import USAGE, run_bench_command
 from ser._internal.bench.contracts import CallOptions
 from ser._internal.bench.designation import GitRepository
@@ -48,7 +47,6 @@ def _call(*argv: str | Path, repository: GitRepository | None = None) -> tuple[i
     return status, stdout.getvalue(), stderr.getvalue()
 
 
-@PENDING
 def test_audit_of_a_clean_bundle_prints_the_block_and_exits_0(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     status, out, err = _call("audit", "--bundle", bundle.root)
@@ -60,7 +58,6 @@ def test_audit_of_a_clean_bundle_prints_the_block_and_exits_0(tmp_path: Path) ->
     assert lines[8] == "model_provenance=not_checked test_overlap_datasets=null"
 
 
-@PENDING
 def test_audit_of_a_leaking_bundle_exits_2_and_lists_the_offending_hash(tmp_path: Path) -> None:
     spec = synth.shared_audio_spec()
     bundle = synth.write_bundle(spec, tmp_path / "bundle")
@@ -72,7 +69,6 @@ def test_audit_of_a_leaking_bundle_exits_2_and_lists_the_offending_hash(tmp_path
     assert shared in lines[10:]
 
 
-@PENDING
 def test_a_missing_bundle_is_one_error_line_and_exit_1(tmp_path: Path) -> None:
     assert _call("audit", "--bundle", tmp_path / "absent") == (
         1,
@@ -85,7 +81,6 @@ def test_the_usage_text_is_pinned() -> None:
     assert USAGE == USAGE_TEXT
 
 
-@PENDING
 @pytest.mark.parametrize(
     "argv",
     [
@@ -153,7 +148,6 @@ HELP_TEXT = USAGE_TEXT + (
 )
 
 
-@PENDING
 @pytest.mark.parametrize("argv", [("--help",), ("run", "--bundle", "b", "--help")])
 def test_help_prints_the_usage_and_the_comparator_recovery_on_stdout(
     argv: tuple[str, ...],
@@ -161,7 +155,6 @@ def test_help_prints_the_usage_and_the_comparator_recovery_on_stdout(
     assert _call(*argv) == (0, HELP_TEXT, "")
 
 
-@PENDING
 @pytest.mark.parametrize("command", ["compare", "select"])
 @pytest.mark.parametrize(
     "run_log",
@@ -202,7 +195,6 @@ def test_compare_and_select_refuse_a_missing_or_malformed_run_log(
     assert list((tmp_path / "out").iterdir()) == []
 
 
-@PENDING
 def test_run_refuses_a_bare_artifact_in_place_of_a_card(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     card = _runs.write_model(
@@ -222,7 +214,6 @@ def test_run_refuses_a_bare_artifact_in_place_of_a_card(tmp_path: Path) -> None:
     assert (status, out, err) == (1, "", "ser-bench: error: model_card_required\n")
 
 
-@PENDING
 def test_run_refuses_an_existing_output(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
@@ -244,7 +235,6 @@ def test_run_refuses_an_existing_output(tmp_path: Path) -> None:
     assert (status, out, err) == (1, "", "ser-bench: error: output_exists\n")
 
 
-@PENDING
 def test_replay_prints_the_report_digest(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_dir = tmp_path / "run"
@@ -278,7 +268,6 @@ def _full_run(tmp_path: Path, name: str, bundle: synth.WrittenBundle) -> Path:
     return out
 
 
-@PENDING
 def test_run_with_a_failed_audit_prints_the_block_exits_2_and_writes_nothing(
     tmp_path: Path,
 ) -> None:
@@ -308,7 +297,6 @@ def test_run_with_a_failed_audit_prints_the_block_exits_2_and_writes_nothing(
     assert not (tmp_path / "out.incomplete").exists()
 
 
-@PENDING
 def test_run_refused_after_its_audit_passed_prints_nothing_on_stdout(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     (bundle.root / "audio/synth-beta/a/clip-1.wav").unlink()
@@ -330,7 +318,6 @@ def test_run_refused_after_its_audit_passed_prints_nothing_on_stdout(tmp_path: P
     assert not (tmp_path / "out").exists()
 
 
-@PENDING
 @pytest.mark.parametrize("command", ["replay", "compare", "select"])
 def test_every_writing_command_refuses_an_existing_output_first(
     tmp_path: Path, command: str
@@ -373,7 +360,6 @@ def test_every_writing_command_refuses_an_existing_output_first(
     assert list((tmp_path / "out").iterdir()) == []
 
 
-@PENDING
 def test_compare_prints_the_comparison_digest(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_a = _full_run(tmp_path, "a", bundle)
@@ -402,7 +388,6 @@ def test_compare_prints_the_comparison_digest(tmp_path: Path) -> None:
     assert out == f"comparison_sha256={digest}\n"
 
 
-@PENDING
 def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     run_a = _full_run(tmp_path, "a", bundle)
@@ -450,7 +435,6 @@ def _noisy(factory: Any) -> Any:
     return opened
 
 
-@PENDING
 @pytest.mark.parametrize("outcome", ["success", "refused-after-loading"])
 def test_the_legacy_model_notice_never_reaches_the_streams(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
@@ -470,7 +454,7 @@ def test_the_legacy_model_notice_never_reaches_the_streams(
         return load_model_card(comparator)
 
     monkeypatch.setattr(
-        cli,
+        run_module,
         "run_benchmark",
         functools.partial(
             run_benchmark,
