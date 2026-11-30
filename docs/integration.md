@@ -553,12 +553,13 @@ at most about 1.8e-8 per score, and no winner changed. Within one thread setting
 the same audio and model gave an identical record apart from `timing_ms` (D14). Identity across
 dependency builds or machines is not promised ([ADR 0004](adr/0004-model-artifact-format.md), parity).
 
-Across platforms the difference is larger than this tolerance for audio that is not at 16 kHz, so
-re-check a stored reading on the platform that produced it. Between Linux x86_64 and Intel macOS,
-16 kHz audio gave identical scores. Audio at other rates is resampled by a single-precision step that
-rounds differently on the two platforms: on 60 held-out speech clips recorded at 48 kHz, a fast model
-with feature version 2 gave the same status and top label on both, and per-label scores that differed
-by 5.9e-5 at the median and 2.9e-3 at most ([ADR 0007](adr/0007-feature-versions.md)).
+For feature version 2, re-check a stored reading on the platform that produced it when the input
+rate differs from 16 kHz. Between Linux x86_64 and Intel macOS, 16 kHz audio gave identical scores.
+Single-precision resampling rounds differently on the two platforms. On 60 held-out speech clips
+at 48 kHz, a version 2 fast model gave the same status and top label on both, and per-label scores
+that differed by 5.9e-5 at the median and 2.9e-3 at most. Version 3 reference feature vectors agree
+within 1e-9 on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz.
+See [ADR 0007](adr/0007-feature-versions.md).
 
 This program re-analyses every stored `ok` row and reports any that disagree. It reuses `service.py`
 from above, and loads the analyser with the thread setting the rows were stored with:

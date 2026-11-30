@@ -11,8 +11,8 @@ after its first published distribution.
 ### Added
 
 - Fast training can opt into feature version 3 with `ser --train --fast-feature-version 3`.
-  Version 2 is the default. Version 3 reference vectors cover 8, 16, 22.05, 44.1 and 48 kHz
-  with a 1e-9 absolute tolerance per feature group.
+  Version 2 is the default. Version 3 reference vectors agree within 1e-9 per feature group
+  on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz.
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.

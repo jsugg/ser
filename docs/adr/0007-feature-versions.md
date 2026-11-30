@@ -51,9 +51,10 @@ Version 3 changes four parts of extraction:
 - Floor contrast magnitudes at 1e-5 times each frame's maximum before computing peaks and valleys.
 - Compute the seventh contrast slot over 3300 Hz up to, but excluding, 3600 Hz.
 
-The reference signals cover 8, 16, 22.05, 44.1 and 48 kHz. The measured
-Linux x86_64 and Intel macOS vectors differed by at most 2.3e-13. The fixture
-test uses an absolute tolerance of 1e-9 for every group on every platform.
+Version 3 vectors agree within 1e-9 for the reference signals at 8, 16, 22.05,
+44.1 and 48 kHz on Linux x86_64 and Intel macOS. The largest measured
+difference was 2.3e-13. The fixture test uses an absolute tolerance of
+1e-9 for every group on every platform.
 
 Use `ser --train --fast-feature-version 3` to opt in. Specify the same version
 when preparing and reusing a training plan. The opened artifact selects

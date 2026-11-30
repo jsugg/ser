@@ -166,7 +166,7 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
         choices=(CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION),
         help=(
             "Handcrafted feature version of the new fast model (default: 2; "
-            "3 gives identical numbers on every supported platform at any input sample rate)"
+            "3 agrees within 1e-9 across the tested platforms at any input sample rate)"
         ),
     )
     training_mode = parser.add_mutually_exclusive_group()

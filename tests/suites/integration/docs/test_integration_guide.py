@@ -543,7 +543,7 @@ def test_fast_feature_version_opt_in_matches_training_help(tmp_path: Path) -> No
     assert "--fast-feature-version {2,3}" in help_text
     assert (
         "Handcrafted feature version of the new fast model (default: 2; "
-        "3 gives identical numbers on every supported platform at any input sample rate)"
+        "3 agrees within 1e-9 across the tested platforms at any input sample rate)"
     ) in help_text
 
     model = contrast_model(tmp_path / "portable.ser", 3)
