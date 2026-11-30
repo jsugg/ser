@@ -24,7 +24,12 @@ from ser._internal.bench.errors import (
     RunIntegrityError,
 )
 from ser._internal.bench.render import render_markdown
-from ser._internal.bench.replay import compare_runs, replay_run, scoring_code_sha256
+from ser._internal.bench.replay import (
+    compare_runs,
+    replay_run,
+    scoring_code_sha256,
+    select_candidates,
+)
 from ser._internal.bench.schemas import validate
 
 TIMESTAMP = re.compile(rb"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
@@ -234,7 +239,12 @@ def test_a_comparison_binds_every_file_it_reads(tmp_path: Path) -> None:
     assert {f["name"]: f["sha256"] for f in comparison["files"]} == expected
 
 
-def _plan(bundle: synth.WrittenBundle, run_dir: Path, repo: _runs.PlanRepository) -> bytes:
+def _plan(
+    bundle: synth.WrittenBundle,
+    run_dir: Path,
+    repo: _runs.PlanRepository,
+    cost_evidence_sha256: str = "0" * 64,
+) -> bytes:
     """A plan whose one candidate and comparator are the cards of ``run_dir``."""
     cards = {
         role: json.loads((run_dir / f"inputs/{role}-card.json").read_bytes())
@@ -266,7 +276,7 @@ def _plan(bundle: synth.WrittenBundle, run_dir: Path, repo: _runs.PlanRepository
             "code_revision": repo.scoring,
             "timeout_seconds": 120,
         },
-        "cost_evidence_sha256": "0" * 64,
+        "cost_evidence_sha256": cost_evidence_sha256,
         "familywise": {"candidate_pairs": 0, "m": 0, "required_contrasts": contrasts},
         "languages": languages,
         "protocol": synth.PROTOCOL,
@@ -279,7 +289,7 @@ def _plan(bundle: synth.WrittenBundle, run_dir: Path, repo: _runs.PlanRepository
 
 
 def _planned_runs(
-    tmp_path: Path, bundle: synth.WrittenBundle
+    tmp_path: Path, bundle: synth.WrittenBundle, cost_evidence_sha256: str = "0" * 64
 ) -> tuple[_runs.PlanRepository, list[Path]]:
     """Two reported runs of one reference-label candidate, observed at the scoring
     revision and made under one designated plan."""
@@ -291,7 +301,7 @@ def _planned_runs(
             bundle, run_dir, model_labels=synth.REFERENCE_LABELS, model_label_set_id="ser-8-v1"
         )
         runs.append(run_dir)
-    data = _plan(bundle, runs[0], repo)
+    data = _plan(bundle, runs[0], repo, cost_evidence_sha256)
     ref = repo.commit_plan(data)
     for run_dir in runs:
         (run_dir / "inputs/selection-plan.json").write_bytes(data)
@@ -489,3 +499,55 @@ def test_the_recorded_platform_is_not_compared(tmp_path: Path) -> None:
     (run_dir / "replay.json").write_bytes(synth.dumps_document(replay))
     replay_run(bundle.root, run_dir, tmp_path / "out")
     assert (tmp_path / "out" / "replay.json").read_bytes() == (run_dir / "replay.json").read_bytes()
+
+
+def test_a_one_candidate_selection_writes_no_tail_level_and_is_schema_valid(
+    tmp_path: Path,
+) -> None:
+    """``M = 0``: no pair is compared, so no familywise level exists (protocol 10.2)."""
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    _runs.write_run_dir(
+        bundle,
+        tmp_path / "probe",
+        model_labels=synth.REFERENCE_LABELS,
+        model_label_set_id="ser-8-v1",
+    )
+    artifact = json.loads((tmp_path / "probe/inputs/model-card.json").read_bytes())["artifact"]
+    cost = tmp_path / "cost.json"
+    cost.write_bytes(
+        synth.dumps_document(
+            {
+                "candidates": [
+                    {
+                        "artifact_sha256": artifact["sha256"],
+                        "model_file_bytes": 1000,
+                        "p95_seconds_per_audio_second": "0.041000",
+                        "peak_memory_bytes": 100,
+                    }
+                ],
+                "machine_class": "x86_64-2-threads",
+                "schema": "ser.bench.cost-evidence/v1",
+            }
+        )
+    )
+    repo, runs = _planned_runs(tmp_path, bundle, synth.sha256_hex(cost.read_bytes()))
+    designation = json.loads((runs[0] / "replay.json").read_bytes())["selection_plan"]
+    plan = PlanRef(designation["commit"], designation["path"])
+    log = repo.commit_log([_runs.run_log_line(runs[0])], parent=plan.commit)
+    select_candidates(
+        bundle.root, plan, cost, runs[:1], tmp_path / "sel", run_log=log, repository=repo.repository
+    )
+    selection = json.loads((tmp_path / "sel" / "selection.json").read_bytes())
+    assert (selection["tail_levels"], selection["comparisons"]) == ([], [])
+    validate("ser.bench.selection/v1", selection)
+
+
+def test_tail_levels_are_required_exactly_when_pairs_are_compared() -> None:
+    examples = Path(__file__).parent / "fixtures" / "examples"
+    selection = json.loads((examples / "selection.valid.json").read_bytes())
+    assert selection["comparisons"] and len(selection["tail_levels"]) == 2
+    validate("ser.bench.selection/v1", selection)
+    for levels in ([], ["1/80"]):
+        with pytest.raises(ValueError):
+            validate("ser.bench.selection/v1", {**selection, "tail_levels": levels})
+    validate("ser.bench.selection/v1", {**selection, "comparisons": [], "tail_levels": []})
