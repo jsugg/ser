@@ -44,6 +44,7 @@ from ser._internal.bench.report import (
     build_replay_manifest,
     build_report,
     serialise_report,
+    uar_resamples,
 )
 from ser._internal.bench.schemas import validate
 from ser._internal.bench.scoring import RowScore, Tally, compute_metrics, score_row, tally
@@ -395,7 +396,7 @@ def _speaker_counts() -> dict[str, dict[str, tuple[int, int]]]:
 
 def test_the_toy_uar_interval_is_drawn_from_the_toy_seed() -> None:
     """An independent 8.3: the generator seeded with ``s_toy``, speaker units in group
-    order, the UAR of each multiset of speakers, and the linear percentile."""
+    order, the UAR of each resample in draw order, and the linear percentile."""
     counts = _speaker_counts()
     draws = np.random.Generator(np.random.PCG64(toy.SEED)).integers(
         0, 4, size=(10_000, 4), dtype=np.int64
@@ -413,12 +414,17 @@ def test_the_toy_uar_interval_is_drawn_from_the_toy_seed() -> None:
                     recalls.append(Fraction(correct, total))
             memo[drawn] = sum(recalls, Fraction(0)) / len(recalls)
         values.append(memo[drawn])
+    inputs = _inputs()
+    _, resampled = uar_resamples(
+        inputs.bundle, "toy", inputs.archives["model"], list(toy.LABELS), list(toy.LABELS)
+    )
+    assert resampled == tuple(values)
     values.sort()
     expected = {
         "lower": format_decimal(linear_percentile(values, Fraction(1, 40))),
         "upper": format_decimal(linear_percentile(values, Fraction(39, 40))),
     }
-    report = _report(_inputs())
+    report = _report(inputs)
     for key in ("model", "fast@16k", "fast@native"):
         assert _toy_result(report, key)["intervals"]["uar"] == expected, key
     assert _toy_result(report, "majority")["intervals"]["uar"] == {
