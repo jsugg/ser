@@ -33,6 +33,7 @@ from ser.api import (
     UtteranceStatus,
 )
 from ser.config import AppConfig
+from ser.runtime.contracts import LanguageHint
 from ser.runtime.schema import _NO_READING_STATUSES
 
 _CHUNK_ROWS = 32
@@ -42,6 +43,7 @@ _STAGING_LENGTH = 8
 _STAGING_NAME = re.compile(
     rf"\.(.+){re.escape(_STAGING_MARKER)}[{_STAGING_ALPHABET}]{{{_STAGING_LENGTH}}}", re.DOTALL
 )
+_LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
 
 
@@ -60,6 +62,7 @@ class _BatchArgs(argparse.Namespace):
     directory: Path | None
     out: Path
     model: Path | None
+    language: LanguageHint | None
     allow_legacy_baseline: bool
     threads: int
     progress: bool
@@ -98,6 +101,11 @@ def _parser() -> _BatchParser:
     source.add_argument("--dir", dest="directory", type=Path, help="Directory of WAV recordings")
     parser.add_argument(
         "--out", type=Path, required=True, help="Output JSONL path in a separate directory"
+    )
+    parser.add_argument(
+        "--language",
+        choices=_LANGUAGES,
+        help="Language hint for every recording without its own (en, es or pt)",
     )
     parser.add_argument("--model", type=Path, help="Override the configured fast model")
     parser.add_argument(

@@ -561,3 +561,25 @@ def test_batch_sigkill_resume_keeps_every_row_once(tmp_path: Path, batch_model: 
         "skipped": len(rows),
         "statuses": {"ok": total},
     }
+
+
+def test_batch_help_lists_language() -> None:
+    result = _run("--help")
+    assert result.returncode == 0, result.stderr
+    assert "--language {en,es,pt}" in result.stdout
+    assert "Language hint for every recording without its own (en, es or pt)" in " ".join(
+        result.stdout.split()
+    )
+
+
+def test_batch_rejects_invalid_language_option(tmp_path: Path) -> None:
+    manifest = tmp_path / "input.jsonl"
+    manifest.touch()
+    out = tmp_path / "output.jsonl"
+    result = _run("--manifest", manifest, "--out", out, "--language", "fr")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--language {en,es,pt}" in result.stderr
+    assert result.stderr.endswith("ser analyze: error: invalid arguments (see ser analyze --help)\n")
+    assert not out.exists()
+
