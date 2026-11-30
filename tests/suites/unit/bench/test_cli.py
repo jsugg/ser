@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import json
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.analysis.artifact import LEGACY_MODEL_NOTICE
+from ser._internal.bench import cli
 from ser._internal.bench.cli import USAGE, run_bench_command
+from ser._internal.bench.contracts import CallOptions
 from ser._internal.bench.designation import GitRepository
+from ser._internal.bench.provenance import LoadedModelCard, load_model_card
 from ser._internal.bench.run import RunRequest, run_benchmark
+from ser.config import AppConfig
 
 USAGE_TEXT = (
     "usage: ser bench audit --bundle DIR\n"
@@ -103,6 +113,8 @@ def test_the_usage_text_is_pinned() -> None:
             "HEAD:plan.json",
             "--cost-evidence",
             "c",
+            "--run-log",
+            f"{'0' * 40}:bench/run-log.jsonl",
             "--run",
             "r",
             "--out",
@@ -129,10 +141,57 @@ def test_a_usage_error_prints_the_usage_then_one_error_line(argv: tuple[str, ...
     assert _call(*argv) == (1, "", USAGE_TEXT + "ser-bench: error: usage\n")
 
 
+HELP_TEXT = USAGE_TEXT + (
+    "\n"
+    "Without --comparator, run derives the comparator from the installed fast model, which\n"
+    "must be the pinned legacy artifact. The default model file, ser_model.ser, is refused\n"
+    "(comparator_invalid): put that artifact in the models folder and set\n"
+    "SER_MODEL_FILE_NAME=ser_model.pkl, or pass --comparator CARD.\n"
+    "A refusal is one line, ser-bench: error: <code>; docs/benchmark-harness.md lists the codes.\n"
+)
+
+
 @PENDING
 @pytest.mark.parametrize("argv", [("--help",), ("run", "--bundle", "b", "--help")])
-def test_help_prints_the_usage_on_stdout(argv: tuple[str, ...]) -> None:
-    assert _call(*argv) == (0, USAGE_TEXT, "")
+def test_help_prints_the_usage_and_the_comparator_recovery_on_stdout(
+    argv: tuple[str, ...],
+) -> None:
+    assert _call(*argv) == (0, HELP_TEXT, "")
+
+
+@PENDING
+@pytest.mark.parametrize("command", ["compare", "select"])
+@pytest.mark.parametrize(
+    "run_log",
+    [None, "HEAD:bench/run-log.jsonl", "0" * 39 + ":bench/run-log.jsonl", "0" * 40 + ":../log", "0" * 40 + ":bench/run-log.jsonl\n"],
+    ids=["missing", "ref-name", "short-commit", "parent-path", "trailing-newline"],
+)
+def test_compare_and_select_refuse_a_missing_or_malformed_run_log(
+    tmp_path: Path, command: str, run_log: str | None
+) -> None:
+    (tmp_path / "out").mkdir()
+    absent = tmp_path / "absent"
+    argv: tuple[str | Path, ...] = {
+        "compare": ("--bundle", absent, "--run-a", absent, "--run-b", absent, "--basis", "common"),
+        "select": (
+            "--bundle",
+            absent,
+            "--plan",
+            f"{'0' * 40}:plan.json",
+            "--cost-evidence",
+            absent,
+            "--run",
+            absent,
+        ),
+    }[command]
+    if run_log is not None:
+        argv = (*argv, "--run-log", run_log)
+    assert _call(command, *argv, "--out", tmp_path / "out") == (
+        1,
+        "",
+        USAGE_TEXT + "ser-bench: error: usage\n",
+    )
+    assert list((tmp_path / "out").iterdir()) == []
 
 
 @PENDING
@@ -358,3 +417,56 @@ def test_select_without_a_plan_bound_run_is_refused(tmp_path: Path) -> None:
         repository=repo.repository,
     ) == (1, "", "ser-bench: error: plan_mismatch\n")
     assert not (tmp_path / "sel").exists()
+
+
+def _noisy(factory: Any) -> Any:
+    """``factory``, with the analyser's legacy-model notice raised on every open, as
+    loading the pinned legacy comparator raises it."""
+
+    @contextmanager
+    def opened(card: LoadedModelCard, call: CallOptions, settings: AppConfig) -> Iterator[Any]:
+        warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=2)
+        with factory(card, call, settings) as observer:
+            yield observer
+
+    return opened
+
+
+@PENDING
+@pytest.mark.parametrize("outcome", ["success", "refused-after-loading"])
+def test_the_legacy_model_notice_never_reaches_the_streams(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
+) -> None:
+    """With warnings as errors: a run that loads the legacy comparator prints only its
+    block and digest, and a run refused after loading it only its one error line."""
+    bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    model = _runs.write_model(tmp_path / "models", "synth-candidate")
+    comparator = _runs.write_model(tmp_path / "models", "synth-fast", profile="fast")
+    failing = None if outcome == "success" else ("returned", "timeout", None)
+    factory = _noisy(_runs.RecordingFactory(failing=failing))
+
+    def resolver(settings: AppConfig) -> LoadedModelCard:
+        warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=2)
+        return load_model_card(comparator)
+
+    monkeypatch.setattr(
+        cli,
+        "run_benchmark",
+        functools.partial(
+            run_benchmark,
+            observer_factory=factory,
+            comparator_resolver=resolver,
+            code_version_provider=lambda: _runs.CODE,
+        ),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        status, out, err = _call(
+            "run", "--bundle", bundle.root, "--model", model, "--out", tmp_path / "out"
+        )
+    if outcome == "success":
+        assert (status, err) == (0, "")
+        digest = synth.sha256_hex((tmp_path / "out" / "report.json").read_bytes())
+        assert out.splitlines()[-1] == f"report_sha256={digest}"
+    else:
+        assert (status, out, err) == (1, "", "ser-bench: error: native_probe_inconclusive\n")

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,18 +16,23 @@ from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 from tests.suites.unit.bench._pending import PENDING
 
+import ser.api
+from ser._internal.bench.contracts import CallOptions
 from ser._internal.bench.designation import PlanRef
 from ser._internal.bench.errors import (
     AudioIdentityError,
     BenchError,
     EnvironmentMismatchError,
+    ModelCardError,
     OutputExistsError,
     PlanError,
 )
-from ser._internal.bench.provenance import load_model_card
+from ser._internal.bench.observe import Observer
+from ser._internal.bench.provenance import LoadedModelCard, load_model_card
 from ser._internal.bench.replay import replay_run
-from ser._internal.bench.run import RunRequest, run_benchmark
-from ser.config import FeatureFlags, reload_settings
+from ser._internal.bench.run import LEGACY_FAST_ARTIFACT_SHA256, RunRequest, run_benchmark
+from ser.config import AppConfig, FeatureFlags, reload_settings
+from ser.runtime.contracts import ModelIdentity, ModelManifest
 
 RUN_FILES = [
     "inputs/comparator-card.json",
@@ -607,5 +614,93 @@ def test_a_decoded_rate_other_than_the_recorded_one_is_refused(
         _run(request, factory, native_fallback_revision="f" * 40)
     assert caught.value.code == "audio_identity_mismatch"
     assert all(c.sample_rate_hz != 44_100 for c in factory.calls)
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+def test_audio_swapped_between_passes_is_refused(tmp_path: Path) -> None:
+    """A WAV replaced after every row was verified, when the first observer opens: the
+    second pass reads it again and refuses it before it is observed."""
+    request = _request(tmp_path, synth.clean_spec())
+    swapped = "synth-beta:b/clip-1.wav"
+    target = request.bundle / "audio/synth-beta/b/clip-1.wav"
+    inner = _runs.RecordingFactory()
+
+    @contextmanager
+    def factory(card: LoadedModelCard, call: CallOptions, settings: AppConfig) -> Iterator[Observer]:
+        if not inner.opened:
+            target.write_bytes(synth.wav_bytes([synth.tone(3000.0)]))
+        with inner(card, call, settings) as observer:
+            yield observer
+
+    with pytest.raises(AudioIdentityError) as caught:
+        _run(request, factory)
+    assert caught.value.code == "audio_identity_mismatch"
+    observed = [c.sample_id for c in inner.calls if c.dataset != "probe"]
+    assert observed
+    assert swapped not in observed
+    _nothing_written(tmp_path, request)
+
+
+@PENDING
+@pytest.mark.parametrize("planned", [False, True], ids=["descriptive", "planned"])
+def test_settings_and_the_code_version_are_read_once_per_run(tmp_path: Path, planned: bool) -> None:
+    request = _request(tmp_path, synth.clean_spec())
+    code = _runs.CODE
+    options: dict[str, Any] = {}
+    if planned:
+        request, repo, _, _ = _planned(tmp_path / "planned")
+        code = repo.code()
+        options["repository"] = repo.repository
+    reads: list[str] = []
+    settings = reload_settings()
+
+    def code_version() -> Any:
+        reads.append("code")
+        return code
+
+    def read_settings() -> AppConfig:
+        reads.append("settings")
+        return settings
+
+    run_benchmark(
+        request,
+        observer_factory=_runs.RecordingFactory(),
+        code_version_provider=code_version,
+        settings_provider=read_settings,
+        **options,
+    )
+    assert sorted(reads) == ["code", "settings"]
+
+
+@PENDING
+def test_a_derived_comparator_whose_labels_the_bundle_names_otherwise_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The resolver sees no bundle and names an installed artifact's labels against
+    ``ser-8-v1`` only; labels that are another bundle label set are refused as a comparator."""
+    labels = tuple(synth.SYNTH_LABELS)
+    public = "labels:" + synth.sha256_hex(json.dumps(sorted(labels), separators=(",", ":")).encode())
+    pin = LEGACY_FAST_ARTIFACT_SHA256
+    manifest = ModelManifest(
+        identity=ModelIdentity("fast", f"baseline:fast-handcrafted@{pin}", pin, public, labels),
+        artifact_format="legacy-pickle",
+        training_audio=None,
+        provenance=None,
+        baseline=True,
+    )
+
+    class Inspecting:
+        @staticmethod
+        def inspect_model(**kwargs: Any) -> ModelManifest:
+            return manifest
+
+    monkeypatch.setattr(ser.api, "UtteranceAnalyzer", Inspecting)
+    request = replace(_request(tmp_path, synth.clean_spec()), comparator=None)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(ModelCardError) as caught:
+        _run(request, factory)
+    assert caught.value.code == "comparator_invalid"
     assert factory.opened == []
     _nothing_written(tmp_path, request)

@@ -446,3 +446,50 @@ assert \"torch\" not in sys.modules
         text=True,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+_CLI = """
+import contextlib
+import io
+import sys
+
+import ser.api
+from ser.__main__ import main
+
+sys.argv = ["ser", *sys.argv[1:]]
+stdout = io.StringIO()
+with contextlib.redirect_stdout(stdout):
+    try:
+        main()
+    except SystemExit as exit:
+        assert exit.code in (0, None), exit.code
+print(stdout.getvalue(), end="")
+print("\\0" + " ".join(sorted(m for m in sys.modules if m.startswith("ser._internal.bench"))))
+print("\\0" + " ".join(sorted(m for m in ("torch", "librosa", "soundfile", "sklearn") if m in sys.modules)))
+"""
+
+
+@pytest.mark.parametrize(
+    ("argv", "bench_modules"),
+    [(("--help",), ""), (("bench", "--help"), "ser._internal.bench.cli")],
+    ids=["ser-help", "ser-bench-help"],
+)
+def test_public_imports_and_help_load_no_benchmark_code_beyond_its_parser(
+    repo_root: Path, argv: tuple[str, ...], bench_modules: str
+) -> None:
+    """``import ser.api`` and ``ser --help`` load no ``ser._internal.bench`` module;
+    ``ser bench --help`` prints its usage with the command-line module alone."""
+    completed = subprocess.run(
+        [sys.executable, "-c", _CLI, *argv],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == ""
+    shown, loaded, heavy = completed.stdout.split("\0")
+    expected = {"ser._internal.bench", *bench_modules.split()} - {""} if bench_modules else set()
+    assert set(loaded.split()) == expected
+    assert heavy.split() == []
+    if argv[0] == "bench":
+        assert shown.startswith("usage: ser bench audit --bundle DIR\n")

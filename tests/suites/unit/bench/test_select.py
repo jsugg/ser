@@ -17,6 +17,7 @@ from ser._internal.bench.errors import BenchError, PlanError, RunIntegrityError
 from ser._internal.bench.provenance import load_model_card
 from ser._internal.bench.replay import compare_runs, replay_run, select_candidates
 from ser._internal.bench.run import RunRequest, run_benchmark
+from ser._internal.bench.runlog import adding_commits, read_run_log
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "examples"
 
@@ -46,6 +47,8 @@ class Cohort:
     comparator: Path
     log: PlanRef
     descriptive: dict[str, Path]
+    side: str | None = None
+    """With ``history="merged"``, the side-branch commit that added the cohort line."""
 
 
 def _run_candidate(
@@ -102,6 +105,20 @@ def _line(cohort: Cohort, model_id: str, plan: PlanRef | None) -> dict[str, Any]
 CANDIDATES = ("synth-cand-a", "synth-cand-b")
 
 
+def _commit_plan_with_line(
+    repo: _runs.PlanRepository, plan: bytes, parent: str, line: dict[str, Any]
+) -> PlanRef:
+    """The plan and one more log line, committed together on ``parent``."""
+    _runs.git(repo.root, "switch", "-q", "--detach", parent)
+    (repo.root / _runs.PLAN_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (repo.root / _runs.PLAN_PATH).write_bytes(plan)
+    log = repo.root / _runs.LOG_PATH
+    log.write_bytes(log.read_bytes() + synth.dumps_line(line))
+    _runs.git(repo.root, "add", _runs.PLAN_PATH, _runs.LOG_PATH)
+    _runs.git(repo.root, "commit", "-q", "--no-verify", "-m", "plan and a line")
+    return PlanRef(_runs.git(repo.root, "rev-parse", "HEAD"), _runs.PLAN_PATH)
+
+
 def _setup(
     tmp_path: Path,
     pt: dict[str, Any] | None = OWN_PT,
@@ -109,12 +126,15 @@ def _setup(
     descriptive: bool = False,
     logged: tuple[str, ...] = CANDIDATES,
     lost: bool = False,
+    history: str = "linear",
 ) -> Cohort:
     """The workflow of decision 10 on a real repository: the run log on ``S`` holds a run
     of another bundle; with ``descriptive``, both candidates are logged and run with no
     plan; the plan is committed on that log; the ``logged`` candidates are logged on
     the plan commit; then both candidates run under the plan. With ``lost``, ``S`` is a
-    commit that removed a line its parent logged."""
+    commit that removed a line its parent logged. ``history`` adds a descriptive line of
+    the first candidate: ``in-plan`` in the plan commit itself; ``merged`` on a branch
+    from the plan's parent, merged into the plan commit before the planned lines."""
     written = synth.write_bundle(synth.three_dataset_spec(), tmp_path / "bundle")
     repo = _runs.PlanRepository.create(tmp_path / "repo")
     models = tmp_path / "models"
@@ -230,11 +250,23 @@ def _setup(
             out = tmp_path / "descriptive" / model_id
             run = _run_candidate(cohort, model_id, None, out, line["attempt"])
             cohort.descriptive[sha_of[model_id]] = run
-    ref = repo.commit_plan(plan_bytes, parent=base.commit)
+    if history == "in-plan":
+        ref = _commit_plan_with_line(repo, plan_bytes, base.commit, _line(cohort, CANDIDATES[0], None))
+    else:
+        ref = repo.commit_plan(plan_bytes, parent=base.commit)
     cohort = replace(cohort, plan=ref)
+    tip = ref.commit
+    if history == "merged":
+        side = repo.commit_log(
+            [_line(cohort, CANDIDATES[0], None)], parent=base.commit, message="side branch"
+        )
+        _runs.git(repo.root, "switch", "-q", "--detach", ref.commit)
+        _runs.git(repo.root, "merge", "-q", "--no-ff", "-m", "merge the side branch", side.commit)
+        tip = _runs.git(repo.root, "rev-parse", "HEAD")
+        cohort = replace(cohort, side=side.commit)
     planned = {model_id: _line(cohort, model_id, ref) for model_id in CANDIDATES}
     lines = [planned[model_id] for model_id in logged]
-    cohort = replace(cohort, log=repo.commit_log(lines, parent=ref.commit, message="planned runs"))
+    cohort = replace(cohort, log=repo.commit_log(lines, parent=tip, message="planned runs"))
     for model_id, line in planned.items():
         out = tmp_path / "runs" / model_id
         cohort.runs[sha_of[model_id]] = _run_candidate(cohort, model_id, ref, out, line["attempt"])
@@ -592,4 +624,35 @@ def test_a_clone_without_complete_history_is_refused(tmp_path: Path, clone: str,
             repository=repository,
         )
     assert caught.value.code == code
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_a_line_added_in_the_designation_commit_is_late(tmp_path: Path) -> None:
+    """A cohort line committed together with the plan in ``P``: ``P`` is not its own
+    proper ancestor, so the line is not shown to follow the designation."""
+    cohort = _setup(tmp_path, history="in-plan")
+    a, b = sorted(cohort.runs)
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel")
+    assert caught.value.code == "late_designation"
+    assert not (tmp_path / "sel").exists()
+
+
+@PENDING
+def test_a_line_merged_from_a_branch_without_the_designation_is_late(tmp_path: Path) -> None:
+    """A cohort line first added on a branch that never had ``P``, merged after ``P``:
+    the commit that added it is the branch's, not the merge."""
+    cohort = _setup(tmp_path, history="merged")
+    lines = read_run_log(cohort.repo.repository, cohort.log)
+    index = next(
+        i
+        for i, line in enumerate(lines)
+        if line["selection_plan"] is None and line["bundle"]["id"] == cohort.written.manifest["bundle_id"]
+    )
+    assert adding_commits(cohort.repo.repository, cohort.log, index) == frozenset({cohort.side})
+    a, b = sorted(cohort.runs)
+    with pytest.raises(PlanError) as caught:
+        _select(cohort, [cohort.runs[a], cohort.runs[b]], tmp_path / "sel")
+    assert caught.value.code == "late_designation"
     assert not (tmp_path / "sel").exists()
