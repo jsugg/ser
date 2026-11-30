@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+import ser
 from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
 from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
@@ -155,7 +157,14 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
     assert manifest["provenance"]["ser_version"]
     report = json.loads((path.parent / "training_report.json").read_text())
     assert manifest["provenance"]["split_ledger_digest"] == report["data_controls"]["split_digest"]
-    assert report["model_artifacts"] == {"safe": str(path)}
+    assert report["model_artifacts"] == {"safe": "ser_model.ser"}
+    assert "dataset_glob_pattern" not in report
+    assert "dataset_glob_pattern" not in report["provenance"]
+    assert report["provenance"]["dataset_ids"] == ["generated"]
+    lock = Path(ser.__file__).resolve().parents[1] / "uv.lock"
+    assert report["provenance"]["dependency_manifest_fingerprint"] == (
+        hashlib.sha256(lock.read_bytes()).hexdigest()
+    )
     assert manifest["features"]["training_audio"] == {
         "sample_rate_hz": 16_000,
         "channels": 1,

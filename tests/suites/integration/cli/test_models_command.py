@@ -9,12 +9,14 @@ import pickle
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
 import pytest
 from sklearn.neural_network import MLPClassifier
 
+from ser._internal.models import artifact_cli
 from ser._internal.models.artifact_envelope import build_model_artifact
 from ser._internal.models.artifact_safe import ReadingPolicy, encode_model, verify_artifact
 from ser.runtime.contracts import LanguageHint, LicenceRecord, TrainingAudioForm
@@ -45,10 +47,15 @@ def test_convert_and_show_a_legacy_model(tmp_path: Path) -> None:
     assert converted.returncode == 0, converted.stderr
     assert "Only convert files you trust" in converted.stderr
     data = safe.read_bytes()
-    assert _models("convert", "--trust-pickle", str(legacy), str(safe)).returncode == 1
+    taken = _models("convert", "--trust-pickle", str(legacy), str(safe))
+    assert taken.returncode == 2
+    assert taken.stderr.splitlines() == [
+        "Conversion unpickles and can execute code. Only convert files you trust.",
+        "ser models convert: The destination already exists.",
+    ]
     assert safe.read_bytes() == data
     invalid = _models("convert", "--trust-pickle", str(safe), str(tmp_path / "invalid.ser"))
-    assert invalid.returncode == 1 and "ser models convert:" in invalid.stderr
+    assert invalid.returncode == 2 and "ser models convert:" in invalid.stderr
     probe = np.random.default_rng(42).normal(size=(18, 3))
     restored = verify_artifact(data).classifier
     expected_labels = model.predict(probe)
@@ -66,7 +73,130 @@ def test_convert_and_show_a_legacy_model(tmp_path: Path) -> None:
 
     safe.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     failed = _models("show", str(safe))
-    assert failed.returncode != 0 and "digest" in failed.stderr
+    assert failed.returncode == 2 and "digest" in failed.stderr
+    assert len(failed.stderr.splitlines()) == 1
+
+
+def test_show_refuses_a_missing_file_with_exit_code_2(tmp_path: Path) -> None:
+    missing = _models("show", str(tmp_path / "absent.ser"))
+    assert missing.returncode == 2
+    assert missing.stdout == ""
+    assert len(missing.stderr.splitlines()) == 1
+    assert missing.stderr.startswith("ser models show: ")
+
+
+_TRUST_WARNING = "Conversion unpickles and can execute code. Only convert files you trust."
+
+
+def _legacy(path: Path) -> Path:
+    x = np.random.default_rng(20).normal(size=(24, 3))
+    labels = ["calm", "happy"] * 12
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=20).fit(x, labels)
+    path.write_bytes(pickle.dumps(build_model_artifact(model, 3, len(x), labels)))
+    return path
+
+
+def test_convert_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
+    loop, out = tmp_path / "input-loop", tmp_path / "out.ser"
+    loop.symlink_to(loop)
+    result = _models("convert", "--trust-pickle", str(loop), str(out))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        _TRUST_WARNING,
+        "ser models convert: The model file could not be read.",
+    ]
+    assert not out.exists()
+
+
+def test_convert_refuses_an_output_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
+    legacy, loop = _legacy(tmp_path / "legacy.pkl"), tmp_path / "output-loop"
+    loop.symlink_to(loop)
+    result = _models("convert", "--trust-pickle", str(legacy), str(loop))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        _TRUST_WARNING,
+        "ser models convert: The destination could not be resolved.",
+    ]
+    assert loop.is_symlink()
+
+
+def test_show_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
+    loop = tmp_path / "input-loop"
+    loop.symlink_to(loop)
+    result = _models("show", str(loop))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == ["ser models show: The model file could not be read."]
+
+
+def _main_exit_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *argv: str) -> object:
+    from ser.__main__ import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ser", *argv])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    return exited.value.code
+
+
+def _raise(error: Exception) -> object:
+    def fail(*args: object, **kwargs: object) -> object:
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize("error", [ValueError("injected"), OSError(5, "injected")])
+def test_show_reports_an_error_after_verification_as_internal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+) -> None:
+    model = tmp_path / "model.ser"
+    _trained_model(model)
+    monkeypatch.setattr(artifact_cli, "json", SimpleNamespace(dumps=_raise(error)))
+    assert _main_exit_code(monkeypatch, tmp_path, "models", "show", str(model)) == 1
+
+
+@pytest.mark.parametrize("error", [ValueError("injected"), OSError(5, "injected")])
+def test_convert_reports_an_encoder_error_after_accepted_provenance_as_internal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+) -> None:
+    legacy, out = _legacy(tmp_path / "legacy.pkl"), tmp_path / "out.ser"
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "datasets": [
+                    {
+                        "name": "fixture",
+                        "licence": "MIT",
+                        "source": "fixture",
+                        "licence_class": "open",
+                    }
+                ],
+                "training_audio": {
+                    "sample_rate_hz": 16000,
+                    "channels": 1,
+                    "canonical_conversion": True,
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(artifact_cli, "encode_model", _raise(error))
+    code = _main_exit_code(
+        monkeypatch,
+        tmp_path,
+        "models",
+        "convert",
+        "--trust-pickle",
+        "--provenance",
+        str(provenance),
+        str(legacy),
+        str(out),
+    )
+    assert code == 1
+    assert not out.exists()
 
 
 def test_show_prints_the_verified_licence_record(tmp_path: Path) -> None:

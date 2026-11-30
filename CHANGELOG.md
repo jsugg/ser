@@ -3,8 +3,7 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This project will follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
-after its first published distribution.
+This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
@@ -18,6 +17,35 @@ after its first published distribution.
   Compare that number only within the same feature version. For telephone-band (8 kHz) audio,
   the 3200–6400 Hz contrast number still differs from wide-band audio in version 3 because
   the source lacks frequencies above 4 kHz.
+
+### Changed
+
+- `ser models show` and `ser models convert` exit with code 2, not 1, when they refuse
+  their input (a missing, unreadable or invalid model, invalid provenance, a path that
+  cannot be resolved, such as a symbolic-link loop, or an output that cannot be written),
+  as `ser models set-policy` does. The messages are unchanged; a path that cannot be
+  resolved, which used to fail with a logged error and exit 1, now gets one line.
+- A fast `training_report.json` records the model's file name in `model_artifacts`, not
+  its absolute path. It no longer records `dataset_glob_pattern`, at the top level or in
+  `provenance`, which named the RAVDESS pattern whatever datasets were used;
+  `provenance.dataset_ids` lists the datasets the training read.
+- `provenance.dependency_manifest_fingerprint`, in training reports and in the metadata of
+  `medium` and `accurate` models, is the SHA-256 of `uv.lock`. It looked for the lock in the
+  package directory, never found it and recorded `"unavailable"`. Without a lock, a
+  training report records it as `null`, with `dependency_manifest_fingerprint_reason`
+  beside it; model metadata omits both.
+- The integration guide and ADR 0004 state that two models written by `fast` training with
+  the same feature layout share a `model_id`, that a converted model carries the revision
+  its envelope declared, and that only `model_sha256` identifies a model file.
+
+### Fixed
+
+- Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
+
+## [1.1.0] - 2026-11-29
+
+### Added
+
 - Public API stability policy for tier-1 modules.
 - README Python API example coverage through a contract test.
 - Changelog discipline before first publish.
@@ -157,10 +185,9 @@ after its first published distribution.
 
 ### Fixed
 
-- Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
-- New fast models default to handcrafted feature version 2, with magnitude-based
+- New fast models use handcrafted feature version 2, with magnitude-based
   contrast and vectors that agree within 1e-9 across tested NumPy versions
-  and BLAS thread counts. Models trained before version 2 retain version 1. Inspect a safe
+  and BLAS thread counts. Existing models retain version 1. Inspect a safe
   model's version with `ser models show`. Between Linux x86_64 and Intel
   macOS the vectors are identical for 16 kHz audio; audio at other rates
   differs slightly through resampling (ADR 0007 gives the measured size).
@@ -185,4 +212,5 @@ after its first published distribution.
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/HEAD...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0

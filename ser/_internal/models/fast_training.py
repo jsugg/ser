@@ -324,7 +324,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     report_provenance = {
         **provenance,
         "training_robustness": build_training_robustness_provenance(),
+        "dataset_ids": sorted({item.corpus for item in inventory}),
     }
+    report_provenance.pop("dataset_glob_pattern", None)
     report = hooks.build_training_report(
         accuracy=evaluation.accuracy,
         macro_f1=evaluation.macro_f1,
@@ -346,6 +348,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         },
     )
     skipped_clips = len(state.quarantine_records)
+    report.pop("dataset_glob_pattern", None)
     report.update(
         dataset_corpus_samples=len(inventory) + skipped_clips,
         dataset_effective_samples=len(inventory),
