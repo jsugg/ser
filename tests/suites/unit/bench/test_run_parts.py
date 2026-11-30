@@ -1,0 +1,337 @@
+"""``run.code_version``, ``run.default_comparator`` and ``run.probe_native_rates``."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+import platform
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+from tests.suites.unit.bench import _runs
+from tests.suites.unit.bench import _synthetic_bundle as synth
+
+import ser
+import ser.api
+from ser._internal.bench import run
+from ser._internal.bench.contracts import PredictionRow
+from ser._internal.bench.errors import BenchError, ModelCardError
+from ser._internal.bench.provenance import load_model_card
+from ser._internal.bench.run import code_version, default_comparator, probe_native_rates
+from ser._internal.bench.schemas import validate
+from ser.config import AppConfig, reload_settings
+from ser.runtime.contracts import ModelIdentity, ModelManifest
+
+PINNED = "90f925f16d33e6d6187de42ca3a00b296fac57089b6d74a845fe7a3fea2268a0"
+OTHER_LEGACY = "b7fb0787de3a6e67181991b163f3c9e9f983809a5e0c44c099b72d674fd66f23"
+LABELS = ("neutral", "calm", "happy", "sad", "angry", "fearful", "disgust", "surprised")
+LABEL_SET = "labels:" + synth.sha256_hex(json.dumps(sorted(LABELS), separators=(",", ":")).encode())
+
+
+def _git(root: Path, *args: str) -> str:
+    return _runs.git(root, *args)
+
+
+def _fake_package(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
+    package = root / "ser"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    monkeypatch.setattr(ser, "__file__", str(package / "__init__.py"))
+    return package
+
+
+def test_the_versions_are_the_running_ones() -> None:
+    code = code_version()
+    assert (code["ser_version"], code["numpy_version"], code["python_version"]) == (
+        ser.__version__,
+        np.__version__,
+        platform.python_version(),
+    )
+
+
+def test_a_committed_checkout_is_clean_until_a_file_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    package = _fake_package(monkeypatch, tmp_path)
+    (tmp_path / ".gitignore").write_text("ignored/\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "source")
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    (tmp_path / "ignored").mkdir()
+    (tmp_path / "ignored" / "cache").write_text("x")
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (head, True)
+    (tmp_path / "notes.txt").write_text("untracked")
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (head, False)
+    (tmp_path / "notes.txt").unlink()
+    (package / "__init__.py").write_text("changed = True\n")
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (head, False)
+
+
+def test_outside_a_git_checkout_there_is_no_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_package(monkeypatch, tmp_path)
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (None, False)
+
+
+def test_a_copy_the_enclosing_repository_does_not_track_has_no_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "README").write_text("x")
+    (tmp_path / ".gitignore").write_text("venv/\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "unrelated")
+    _fake_package(monkeypatch, tmp_path / "venv" / "site-packages")
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (None, False)
+
+
+def test_a_repository_without_commits_has_no_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    _fake_package(monkeypatch, tmp_path)
+    _git(tmp_path, "add", "-A")
+    assert (code_version()["commit"], code_version()["clean_tree"]) == (None, False)
+
+
+def test_this_checkout_reports_its_head() -> None:
+    root = Path(ser.__file__).resolve().parent.parent
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False
+    )
+    if head.returncode != 0:
+        pytest.skip("SER is not running from a Git checkout")
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=True
+    )
+    code = code_version()
+    assert code["commit"] == head.stdout.strip()
+    assert code["clean_tree"] is (status.stdout == "")
+
+
+def _legacy(sha256: str = PINNED, **changes: Any) -> ModelManifest:
+    manifest = ModelManifest(
+        identity=ModelIdentity(
+            "fast", f"baseline:fast-handcrafted@{sha256}", sha256, LABEL_SET, LABELS
+        ),
+        artifact_format="legacy-pickle",
+        training_audio=None,
+        provenance=None,
+        baseline=True,
+    )
+    return dataclasses.replace(manifest, **changes)
+
+
+def _installed(monkeypatch: pytest.MonkeyPatch, manifest: ModelManifest) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+
+    class Inspecting:
+        @staticmethod
+        def inspect_model(**kwargs: Any) -> ModelManifest:
+            seen.append(kwargs)
+            return manifest
+
+    monkeypatch.setattr(ser.api, "UtteranceAnalyzer", Inspecting)
+    return seen
+
+
+def _settings(tmp_path: Path) -> AppConfig:
+    settings = reload_settings()
+    models = dataclasses.replace(settings.models, folder=tmp_path, model_file_name="fast.pkl")
+    return dataclasses.replace(settings, models=models)
+
+
+def test_the_installed_legacy_artifact_becomes_the_comparator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen = _installed(monkeypatch, _legacy())
+    settings = _settings(tmp_path)
+    loaded = default_comparator(settings)
+    assert [s["model_path"] for s in seen] == [tmp_path / "fast.pkl"]
+    assert seen[0]["settings"] is settings
+    card = loaded.card
+    validate("ser.bench.model-card/v1", card)
+    assert card["artifact"] == {
+        "allow_legacy_baseline": True,
+        "path": "fast.pkl",
+        "profile": "fast",
+        "sha256": PINNED,
+    }
+    assert card["label_set"] == {"id": "ser-8-v1", "labels": list(LABELS), "public_id": LABEL_SET}
+    assert card["provenance"]["named"] == ["ravdess"]
+    assert loaded.card_bytes == synth.dumps_document(card)
+    assert loaded.card_sha256 == synth.sha256_hex(loaded.card_bytes)
+    assert loaded.artifact_path == tmp_path / "fast.pkl"
+    assert (loaded.inventory, loaded.inventory_bytes, loaded.inventory_sha256) == (None, None, None)
+    copy = tmp_path / "inputs" / "comparator-card.json"
+    copy.parent.mkdir()
+    copy.write_bytes(loaded.card_bytes)
+    assert load_model_card(copy).card == card
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        _legacy(OTHER_LEGACY),
+        _legacy(artifact_format="safe", baseline=False),
+        _legacy(baseline=False),
+    ],
+    ids=["another-legacy-artifact", "safe", "not-baseline"],
+)
+def test_an_installed_model_other_than_the_pinned_legacy_artifact_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: ModelManifest
+) -> None:
+    _installed(monkeypatch, manifest)
+    with pytest.raises(ModelCardError) as caught:
+        default_comparator(_settings(tmp_path))
+    assert caught.value.code == "comparator_invalid"
+
+
+def test_no_installed_fast_model_is_an_invalid_comparator(tmp_path: Path) -> None:
+    with pytest.raises(ModelCardError) as caught:
+        default_comparator(_settings(tmp_path))
+    assert caught.value.code == "comparator_invalid"
+
+
+def test_the_pin_is_the_artifact_protocol_6_1_describes() -> None:
+    assert run.LEGACY_FAST_ARTIFACT_SHA256 == PINNED
+
+
+type Reply = tuple[str, str | None, str | None, list[str] | None]
+"""``(outcome, status, error, probability keys)``."""
+
+OK: Reply = ("returned", "ok", None, list(synth.SYNTH_LABELS))
+
+
+class Probed:
+    """Answers ``replies[rate]`` (``OK`` by default) and records every call."""
+
+    def __init__(self, replies: dict[int, Reply] | None = None) -> None:
+        self.replies = replies or {}
+        self.calls: list[tuple[str, str, NDArray[np.float32], int]] = []
+
+    def observe(
+        self, dataset: str, sample_id: str, samples: NDArray[np.float32], sample_rate_hz: int
+    ) -> PredictionRow:
+        self.calls.append((dataset, sample_id, samples, sample_rate_hz))
+        outcome, status, error, keys = self.replies.get(sample_rate_hz, OK)
+        return {
+            "dataset": dataset,
+            "sample_id": sample_id,
+            "outcome": outcome,  # type: ignore[typeddict-item]
+            "status": status,  # type: ignore[typeddict-item]
+            "error": error,
+            "probabilities": None if keys is None else {k: "0.25" for k in keys},
+        }
+
+    @property
+    def ids(self) -> list[str]:
+        return [c[1] for c in self.calls]
+
+
+def _probe(rates: tuple[int, ...], observer: Probed) -> tuple[int, ...]:
+    return probe_native_rates(observer, rates, synth.SYNTH_LABELS)
+
+
+def test_no_native_rate_observes_nothing() -> None:
+    observer = Probed({16_000: ("returned", "unreadable", None, None)})
+    assert _probe((), observer) == ()
+    assert observer.calls == []
+
+
+def test_the_control_comes_first_then_each_rate_ascending() -> None:
+    observer = Probed()
+    assert _probe((8_000, 22_050, 48_000), observer) == ()
+    assert observer.ids == ["probe!16000", "probe!8000", "probe!22050", "probe!48000"]
+    for dataset, sample_id, samples, rate in observer.calls:
+        assert (dataset, sample_id) == ("probe", f"probe!{rate}")
+        assert samples.dtype == np.float32
+        expected = [0.5 * math.sin(2 * math.pi * 440 * n / rate) for n in range(rate)]
+        assert np.array_equal(samples, np.array(expected, dtype=np.float32))
+
+
+def test_keys_in_another_order_are_accepted() -> None:
+    keys = list(reversed(synth.SYNTH_LABELS))
+    assert _probe((48_000,), Probed({48_000: ("returned", "ok", None, keys)})) == ()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [("returned", "unreadable", None, None), ("raised", None, "AnalysisUsageError", None)],
+    ids=["unreadable", "usage-error"],
+)
+def test_a_rate_failure_under_a_passing_control_is_a_refused_rate(refusal: Reply) -> None:
+    observer = Probed({22_050: refusal, 48_000: refusal})
+    assert _probe((8_000, 22_050, 44_100, 48_000), observer) == (22_050, 48_000)
+    assert observer.ids == [
+        "probe!16000",
+        "probe!8000",
+        "probe!22050",
+        "probe!44100",
+        "probe!48000",
+    ]
+
+
+INCONCLUSIVE: list[Reply] = [
+    ("returned", "model_error", None, None),
+    ("raised", None, "AnalysisModelError", None),
+    ("raised", None, "AnalysisClosedError", None),
+    ("returned", "timeout", None, None),
+    ("returned", "too_short", None, None),
+    ("returned", "too_long", None, None),
+    ("returned", "silent", None, None),
+    ("returned", "low_confidence", None, None),
+    ("returned", "language_unproven", None, None),
+    ("non_finite", "ok", None, None),
+    ("returned", "ok", None, list(synth.SYNTH_LABELS[:3])),
+    ("returned", "ok", None, [*synth.SYNTH_LABELS, "calm"]),
+    ("returned", "ok", None, None),
+]
+INCONCLUSIVE_IDS = [
+    "model_error",
+    "raised-model-error",
+    "raised-closed",
+    "timeout",
+    "too_short",
+    "too_long",
+    "silent",
+    "low_confidence",
+    "language_unproven",
+    "non_finite",
+    "missing-key",
+    "extra-key",
+    "ok-without-vector",
+]
+
+
+@pytest.mark.parametrize("answer", INCONCLUSIVE, ids=INCONCLUSIVE_IDS)
+def test_an_answer_that_says_nothing_about_the_rate_stops_at_that_rate(answer: Reply) -> None:
+    observer = Probed({22_050: answer})
+    with pytest.raises(BenchError) as caught:
+        _probe((8_000, 22_050, 48_000), observer)
+    assert caught.value.code == "native_probe_inconclusive"
+    assert observer.ids == ["probe!16000", "probe!8000", "probe!22050"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ("returned", "unreadable", None, None),
+        ("raised", None, "AnalysisUsageError", None),
+        *INCONCLUSIVE,
+    ],
+    ids=["unreadable", "usage-error", *INCONCLUSIVE_IDS],
+)
+def test_a_control_that_is_not_accepted_stops_before_any_native_rate(answer: Reply) -> None:
+    observer = Probed({16_000: answer})
+    with pytest.raises(BenchError) as caught:
+        _probe((22_050, 48_000), observer)
+    assert caught.value.code == "native_probe_inconclusive"
+    assert observer.ids == ["probe!16000"]
