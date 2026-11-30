@@ -850,7 +850,9 @@ def select_candidates(
     ``model_flags_on_required`` is not empty) or ``acceptance`` (not ``accepted``);
     ``wins`` counts the eligible candidates it beats, 0 for an ineligible one. A
     language contrast whose ``D_ℓ`` is empty or holds shared speaker groups (8.4) is
-    null. ``b`` beats ``a`` on the negated contrasts.
+    null. A pair with a candidate ineligible for ``model_flags`` keeps its contrasts with
+    null bounds and nobody beats anybody: a flagged result never enters 10.2 (protocol
+    1); ``familywise.m`` and ``tail_levels`` stay the plan's. ``b`` beats ``a`` on the negated contrasts.
 
     Raises:
         PlanError: ``plan_uncommitted`` for a plan reference that is not a blob,
@@ -903,9 +905,11 @@ def select_candidates(
         }
         comparisons: list[PairComparison] = []
         beaten: dict[str, set[str]] = {sha: set() for sha in shas}
+        reasons = {sha: _ineligible(by_candidate[sha][1].report) for sha in shas}
         for a, b in combinations(shas, 2):
             contrasts: list[Contrast] = []
             bounds: list[tuple[Fraction, Fraction] | None] = []
+            flagged = "model_flags" in reasons[a] or "model_flags" in reasons[b]
             if levels is not None:
                 for entry in designated["languages"]:
                     cohort = entry["required_datasets"]
@@ -913,10 +917,10 @@ def select_candidates(
                     deltas = {d: _delta(uar[a][d], uar[b][d]) for d in cohort}
                     if "ci_mixed_units" in block:
                         for d in sorted(cohort):
-                            bounds.append(_interval(deltas[d], levels))
+                            bounds.append(None if flagged else _interval(deltas[d], levels))
                             contrasts.append(_contrast("dataset", d, bounds[-1]))
                     else:
-                        shared = bool(block) or not cohort
+                        shared = flagged or bool(block) or not cohort
                         language = (
                             None
                             if shared
@@ -941,7 +945,6 @@ def select_candidates(
                 }
             )
 
-        reasons = {sha: _ineligible(by_candidate[sha][1].report) for sha in shas}
         eligible = [sha for sha in shas if not reasons[sha]]
         wins = {sha: len(beaten[sha] & set(eligible)) if sha in eligible else 0 for sha in shas}
         costs = {c["artifact_sha256"]: c for c in evidence["candidates"]}

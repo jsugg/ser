@@ -551,3 +551,160 @@ def test_tail_levels_are_required_exactly_when_pairs_are_compared() -> None:
         with pytest.raises(ValueError):
             validate("ser.bench.selection/v1", {**selection, "tail_levels": levels})
     validate("ser.bench.selection/v1", {**selection, "comparisons": [], "tail_levels": []})
+
+
+def _candidate(tmp_path: Path, bundle: synth.WrittenBundle, model_id: str, flagged: bool) -> Path:
+    """An archived run of ``model_id`` that predicts every reference label perfectly, with a
+    comparator that always raises; ``flagged`` names a test dataset (``test_overlap``)."""
+    run = tmp_path / model_id
+    _runs.write_run_dir(
+        bundle,
+        run,
+        model_labels=synth.REFERENCE_LABELS,
+        model_label_set_id="ser-8-v1",
+        inventories=True,
+    )
+    inventory = run / "inputs/model-inventory.jsonl"
+    external = {
+        "audio_sha256": synth.sha256_hex(b"external audio"),
+        "sample_id": None,
+        "stage": "fit",
+    }
+    inventory.write_bytes(synth.dumps_line(external))
+    card = json.loads((run / "inputs/model-card.json").read_bytes())
+    card["model_id"] = model_id
+    card["artifact"]["sha256"] = synth.sha256_hex(_runs.artifact_bytes(model_id))
+    card["provenance"]["inventory"]["sha256"] = synth.sha256_hex(inventory.read_bytes())
+    card["provenance"]["named"] = ["synth-alpha"] if flagged else []
+    (run / "inputs/model-card.json").write_bytes(synth.dumps_document(card))
+    truth = {r.sample_id: r.label for r in _runs.scored_rows(bundle)}
+    for configuration, name in _runs.CONFIGURATION_FILES.items():
+        header, *lines = (json.loads(line) for line in (run / name).read_bytes().splitlines())
+        for row in lines:
+            if configuration == "model":
+                row.update(outcome="returned", status="ok", error=None)
+                row["probabilities"] = {
+                    k: "1.0" if k == truth[row["sample_id"]] else "0.0"
+                    for k in synth.REFERENCE_LABELS
+                }
+            else:
+                row.update(outcome="raised", status=None, error="AnalysisModelError")
+                row["probabilities"] = None
+        if configuration == "model":
+            header["model"].update(model_id=model_id, artifact_sha256=card["artifact"]["sha256"])
+        (run / name).write_bytes(b"".join(synth.dumps_line(x) for x in (header, *lines)))
+    own = {
+        "languages": [
+            {"language": x, "status": "recorded", "turns": 100} for x in ("en", "es", "pt")
+        ],
+        "schema": "ser.bench.own-recordings/v1",
+    }
+    (run / "inputs/own-recordings.json").write_bytes(synth.dumps_document(own))
+    return run
+
+
+def _cohort(tmp_path: Path, flagged: dict[str, bool]) -> tuple[Any, ...]:
+    """Candidates ``flagged`` designated by one plan, run, logged after it and replayed."""
+    bundle = synth.write_bundle(synth.three_dataset_spec(), tmp_path / "bundle")
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    runs = [_candidate(tmp_path, bundle, model_id, f) for model_id, f in flagged.items()]
+    cards = sorted(
+        (json.loads(data)["artifact"]["sha256"], synth.sha256_hex(data))
+        for data in ((r / "inputs/model-card.json").read_bytes() for r in runs)
+    )
+    cost = tmp_path / "cost.json"
+    cost.write_bytes(
+        synth.dumps_document(
+            {
+                "candidates": [
+                    {
+                        "artifact_sha256": sha,
+                        "model_file_bytes": 1000,
+                        "p95_seconds_per_audio_second": "0.041000",
+                        "peak_memory_bytes": 100,
+                    }
+                    for sha, _ in cards
+                ],
+                "machine_class": "x86_64-2-threads",
+                "schema": "ser.bench.cost-evidence/v1",
+            }
+        )
+    )
+    plan = json.loads(_plan(bundle, runs[0], repo, synth.sha256_hex(cost.read_bytes())))
+    contrasts = required_contrast_count(
+        {x["language"]: x["required_datasets"] for x in plan["languages"]}, frozenset({"es"})
+    )
+    pairs = len(cards) * (len(cards) - 1) // 2
+    plan["familywise"] = {
+        "candidate_pairs": pairs,
+        "m": pairs * contrasts,
+        "required_contrasts": contrasts,
+    }
+    plan["candidates"] = [
+        {
+            "artifact_sha256": a,
+            "card_sha256": c,
+            "label_set_id": "ser-8-v1",
+            "provenance": "declared",
+        }
+        for a, c in cards
+    ]
+    data = synth.dumps_document(plan)
+    ref = repo.commit_plan(data)
+    for run in runs:
+        (run / "inputs/selection-plan.json").write_bytes(data)
+        _runs.observed_at(run, list(_runs.CONFIGURATION_FILES.values()), repo.scoring)
+        _runs.rebind(
+            run,
+            observation_code=repo.code(),
+            selection_plan={"commit": ref.commit, "path": ref.path},
+        )
+        replay_run(bundle.root, run, tmp_path / f"{run.name}-replayed", repository=repo.repository)
+        (run / "report.json").write_bytes(
+            (tmp_path / f"{run.name}-replayed/report.json").read_bytes()
+        )
+    log = repo.commit_log([_runs.run_log_line(r) for r in runs], parent=ref.commit)
+    return bundle, repo, runs, ref, cost, log
+
+
+@pytest.mark.parametrize("flagged", [False, True], ids=["clean", "named-overlap"])
+def test_acceptance_and_selection_agree_on_a_disqualifying_flag(
+    tmp_path: Path, flagged: bool
+) -> None:
+    """Protocol 1: a result with a model flag never enters 10.2 to 10.5; it is reported."""
+    bundle, repo, [run], ref, cost, log = _cohort(tmp_path, {"synth-cand-a": flagged})
+    report = _report(run)
+    alpha = _dataset(report, "synth-alpha")["results"]["model"]
+    assert alpha["uar"] == "1.000000"
+    assert ("test_overlap" in alpha["flags"]) is flagged
+    assert report["acceptance"]["accepted"] is not flagged
+    select_candidates(
+        bundle.root, ref, cost, [run], tmp_path / "sel", run_log=log, repository=repo.repository
+    )
+    [candidate] = json.loads((tmp_path / "sel" / "selection.json").read_bytes())["candidates"]
+    assert candidate["eligible"] is not flagged
+    assert candidate["ineligible_because"] == (["acceptance", "model_flags"] if flagged else [])
+
+
+def test_a_flagged_candidate_enters_no_confirmatory_contrast(tmp_path: Path) -> None:
+    bundle, repo, runs, ref, cost, log = _cohort(
+        tmp_path, {"synth-cand-a": False, "synth-cand-b": True}
+    )
+    select_candidates(
+        bundle.root, ref, cost, runs, tmp_path / "sel", run_log=log, repository=repo.repository
+    )
+    selection = json.loads((tmp_path / "sel" / "selection.json").read_bytes())
+    validate("ser.bench.selection/v1", selection)
+    assert selection["tail_levels"] == ["1/120", "119/120"]
+    [pair] = selection["comparisons"]
+    assert [(c["basis"], c["id"]) for c in pair["contrasts"]] == [
+        ("language", "en"),
+        ("dataset", "synth-beta"),
+        ("dataset", "synth-gamma"),
+    ]
+    assert all(c["lower"] is None and c["upper"] is None for c in pair["contrasts"])
+    assert (pair["a_beats_b"], pair["b_beats_a"]) == (False, False)
+    eligible = [c["eligible"] for c in selection["candidates"]]
+    assert sorted(eligible) == [False, True]
+    clean = next(c for c in selection["candidates"] if c["eligible"])
+    assert selection["selected"] == clean["artifact_sha256"]

@@ -610,7 +610,8 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
     language's ``ci_mixed_units`` or ``ci_unavailable_shared_groups`` is on the language
     and on each of its results. ``model_flags_on_required`` holds the model's
     descriptive-only flags (protocol 1, 4.3) on ``D_ℓ``, and ``provenance_declared`` too
-    when ``DECLARED_PROVENANCE_IS_A_MODEL_FLAG``. ``own_recordings_turns`` is the
+    when ``DECLARED_PROVENANCE_IS_A_MODEL_FLAG``; any of them makes ``accepted`` false,
+    since such a result never enters 10.4. ``own_recordings_turns`` is the
     turn count of a ``recorded`` entry only. With ``N = 0`` a result's ``n_failed`` is 0.
 
     Arrays are ordered as decision 5 fixes: flags by code point, ``configurations`` as
@@ -790,6 +791,7 @@ def build_report(inputs: ScoringInputs, replay_manifest_sha256: str) -> Report:
             "accepted": label_set_is_reference
             and plan_present
             and all(all(a["conditions"].values()) for a in accepted_languages)
+            and not any(a["model_flags_on_required"] for a in accepted_languages)
             and portuguese_recorded(inputs.own_recordings),
         },
         "replay_manifest_sha256": replay_manifest_sha256,
