@@ -6,6 +6,7 @@ import hashlib
 import os
 import platform
 import re
+import stat
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -105,11 +106,52 @@ def _tree_is_clean(package: Path) -> bool:
     )
     flags = _run_git(package, "ls-files", "-v", "-z", "--", ":/")
     return (
-        status.returncode == untracked.returncode == flags.returncode == 0
+        _package_matches_head(package)
+        and status.returncode == untracked.returncode == flags.returncode == 0
         and status.stdout == b""
         and untracked.stdout == b""
         and not any(entry[:1].islower() or entry[:1] == b"S" for entry in flags.stdout.split(b"\0"))
     )
+
+
+def _package_matches_head(package: Path) -> bool:
+    """Every tracked file of the package, read raw, is the blob HEAD records.
+
+    Git's own comparison runs clean filters and end-of-line conversion, so an edited
+    module can compare equal; here the index must equal HEAD and each working file's
+    unfiltered bytes must hash to its index entry, with the same type and executable bit.
+    """
+    object_format = _run_git(package, "rev-parse", "--show-object-format")
+    algorithm = {b"sha1\n": "sha1", b"sha256\n": "sha256"}.get(object_format.stdout)
+    staged = _run_git(
+        package, "diff-index", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--", "."
+    )
+    listing = _run_git(package, "ls-files", "--stage", "-z", "--", ".")
+    if algorithm is None or staged.returncode != 0 or listing.returncode != 0:
+        return False
+    entries = listing.stdout.split(b"\0")[:-1]
+    return bool(entries) and all(_entry_matches(package, entry, algorithm) for entry in entries)
+
+
+def _entry_matches(package: Path, entry: bytes, algorithm: str) -> bool:
+    meta, _, name = entry.partition(b"\t")
+    mode, object_id, stage = meta.split(b" ")
+    path = package / os.fsdecode(name)
+    try:
+        info = os.lstat(path)
+        if mode in (b"100644", b"100755"):
+            executable = bool(info.st_mode & stat.S_IXUSR)
+            if not stat.S_ISREG(info.st_mode) or executable != (mode == b"100755"):
+                return False
+            data = path.read_bytes()
+        elif mode == b"120000" and stat.S_ISLNK(info.st_mode):
+            data = os.fsencode(os.readlink(path))
+        else:
+            return False
+    except OSError:
+        return False
+    blob = hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest()
+    return stage == b"0" and blob.encode() == object_id
 
 
 def code_version() -> CodeVersion:

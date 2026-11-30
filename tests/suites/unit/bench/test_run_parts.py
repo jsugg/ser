@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import platform
 import subprocess
 import tracemalloc
@@ -142,6 +143,49 @@ def test_a_submodule_setting_does_not_hide_a_dirty_submodule(
     _git(root, "config", "status.ignoreSubmodules", "all")
     _git(root, "config", "diff.ignoreSubmodules", "all")
     (root / "sub" / "a.txt").write_text("changed")
+    assert code_version()["clean_tree"] is False
+
+
+def test_a_clean_filter_does_not_hide_an_edited_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    package = _fake_package(monkeypatch, tmp_path)
+    (package / "foo.py").write_text("flag = 1\n")
+    (tmp_path / ".gitattributes").write_text("ser/foo.py filter=fixture\n")
+    _git(tmp_path, "config", "filter.fixture.clean", "sed s/2/1/")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "source")
+    assert code_version()["clean_tree"] is True
+    (package / "foo.py").write_text("flag = 2\n")
+    os.utime(package / "foo.py", (1, 1))
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is False
+
+
+@pytest.mark.parametrize("change", ["symbolic-link", "directory", "staged", "executable-bit"])
+def test_a_tracked_module_changed_in_type_index_or_mode_reads_unclean(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str
+) -> None:
+    package = _committed(monkeypatch, tmp_path)
+    module = package / "tracked.py"
+    if change == "symbolic-link":
+        (tmp_path / "elsewhere.py").write_text("x = 1\n")
+        _git(tmp_path, "add", "elsewhere.py")
+        _git(tmp_path, "commit", "-qm", "elsewhere")
+        module.unlink()
+        module.symlink_to(tmp_path / "elsewhere.py")
+    elif change == "directory":
+        module.unlink()
+        module.mkdir()
+        (module / "__init__.py").write_text("x = 1\n")
+    elif change == "staged":
+        module.write_text("x = 2\n")
+        _git(tmp_path, "add", "ser/tracked.py")
+    else:
+        _git(tmp_path, "config", "core.fileMode", "false")
+        module.chmod(0o755)
+        assert _git(tmp_path, "status", "--porcelain") == ""
     assert code_version()["clean_tree"] is False
 
 
