@@ -17,7 +17,9 @@ import importlib.machinery
 import os
 import sys
 import threading
-from collections.abc import Callable, Sequence
+import warnings
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from types import ModuleType
 from typing import Any
@@ -30,10 +32,12 @@ __all__ = [
     "TESTED_NUMBA",
     "deferred_class",
     "ensure_constructor",
+    "fnv_hashing_warning_ignored",
     "import_numerical",
     "interface_problem",
     "owned",
     "register_policy",
+    "silence_fnv_hashing_warning",
 ]
 
 # The packages whose compiled functions the analyser's policy governs; SER imports each
@@ -70,10 +74,24 @@ INTERFACE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 # The modules of INTERFACE that importing numba's caching module does not promise to load.
 INTERFACE_MODULES: tuple[str, ...] = ("numba.core.dispatcher", "numba.np.ufunc.ufuncbuilder")
 TESTED_NUMBA = ("0.63.1",)
+_FNV_HASHING_WARNING_PATTERN = r"^FNV hashing is not implemented in Numba"
 
 LOCK = threading.RLock()
 _policies: list[object] = []
 _constructor: dict[str, Any] = {}
+
+
+def silence_fnv_hashing_warning() -> None:
+    """Install the FNV hashing warning filter in a process SER owns."""
+    warnings.filterwarnings("ignore", message=_FNV_HASHING_WARNING_PATTERN, category=UserWarning)
+
+
+@contextmanager
+def fnv_hashing_warning_ignored() -> Iterator[None]:
+    """Ignore the FNV hashing warning for the duration of a SER operation."""
+    with warnings.catch_warnings():
+        silence_fnv_hashing_warning()
+        yield
 
 
 def _numba_version() -> str:
@@ -238,21 +256,24 @@ def import_numerical(name: str) -> ModuleType:
     if caching is None and os.environ.get("EAGER_IMPORT"):
         # An eager import compiles at once: numba is imported and checked first, so an
         # unknown interface refuses the import before anything compiles.
-        caching = importlib.import_module("numba.core.caching")
-        for module_name in INTERFACE_MODULES:
-            importlib.import_module(module_name)
+        with fnv_hashing_warning_ignored():
+            caching = importlib.import_module("numba.core.caching")
+            for module_name in INTERFACE_MODULES:
+                importlib.import_module(module_name)
     if caching is not None:
         problem = _prepare(caching)
         if problem is not None and os.environ.get("EAGER_IMPORT"):
             raise ImportError(problem)
-        return _initialised(name, importlib.import_module(name))
+        with fnv_hashing_warning_ignored():
+            return _initialised(name, importlib.import_module(name))
     # Otherwise nothing should compile while the package is imported; should numba be
     # imported meanwhile after all, its caching module is prepared as soon as it has run.
     finder = _AfterCaching()
     with LOCK:
         sys.meta_path.insert(0, finder)
     try:
-        return _initialised(name, importlib.import_module(name))
+        with fnv_hashing_warning_ignored():
+            return _initialised(name, importlib.import_module(name))
     finally:
         with LOCK:
             sys.meta_path.remove(finder)

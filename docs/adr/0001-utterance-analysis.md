@@ -766,6 +766,9 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   The tests observe writes made through Python (an audit hook in the caller and in the worker) and
   list their own directories afterwards. They cannot see a native write outside those
   directories, the shared-memory semaphore, or pages a library maps.
+  SER suppresses Numba's `FNV hashing is not implemented in Numba` warning for the lifetime of
+  its CLI and analysis worker processes, and only during SER's own imports and feature extraction
+  in a host process. A host's own use of Numba retains its warning behavior.
 - **Logging (decision D-g).**
   - Analysis logs under `ser._internal.analysis`. SER sets no level and adds no handler, so the default
     effective level is WARNING.

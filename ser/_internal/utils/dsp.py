@@ -13,7 +13,7 @@ from numpy.typing import NDArray
 
 from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
 from ser._internal.utils.logger import get_logger
-from ser._internal.utils.numerical import import_numerical
+from ser._internal.utils.numerical import fnv_hashing_warning_ignored, import_numerical
 from ser.config import FeatureFlags
 
 if TYPE_CHECKING:
@@ -68,8 +68,8 @@ def configure_feature_extraction_warning_filters() -> None:
 
 @contextmanager
 def _scoped_feature_extraction_warning_filters() -> Iterator[None]:
-    """Suppresses known non-actionable `librosa` warnings for one extraction scope."""
-    with warnings.catch_warnings():
+    """Suppresses known warnings for one feature extraction."""
+    with fnv_hashing_warning_ignored():
         configure_feature_extraction_warning_filters()
         yield
 
