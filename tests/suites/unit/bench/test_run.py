@@ -769,3 +769,109 @@ def test_samples_beyond_float32_are_cast_and_their_answer_archived_as_a_failed_r
     report = json.loads((request.out / "report.json").read_bytes())
     beta = next(d for d in report["datasets"] if d["id"] == "synth-beta")
     assert beta["results"]["model"]["n_failed"] == 2
+
+
+def _rewritten_header(archive: Path, **fields: Any) -> Path:
+    lines = archive.read_bytes().splitlines(keepends=True)
+    header = {**json.loads(lines[0]), **fields}
+    archive.write_bytes(synth.dumps_line(header) + b"".join(lines[1:]))
+    return archive
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"timeout_seconds": 119},
+        {"manifest_sha256": "0" * 64},
+        {"input_rate": "16k"},
+        {"code": {**_runs.CODE, "commit": "f" * 40, "clean_tree": False}},
+    ],
+    ids=["timeout", "manifest", "input-rate", "dirty-tree"],
+)
+def test_a_fallback_archive_bound_to_anything_else_is_refused_before_any_row_is_observed(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    archive = _fallback_archive(tmp_path, _request(tmp_path, synth.clean_spec(), out="earlier"))
+    request = replace(
+        _request(tmp_path, synth.clean_spec()), native_archive=_rewritten_header(archive, **change)
+    )
+    factory = _runs.RecordingFactory(refuse_rates=frozenset({48_000}))
+    with pytest.raises(BenchError) as caught:
+        _run(request, factory, native_fallback_revision="f" * 40)
+    assert caught.value.code == "run_invalid"
+    assert [c for c in factory.calls if c.dataset != "probe"] == []
+    _nothing_written(tmp_path, request)
+
+
+@pytest.mark.parametrize("content", [None, b"not an archive\n"], ids=["missing", "malformed"])
+def test_a_missing_or_malformed_fallback_archive_is_refused(
+    tmp_path: Path, content: bytes | None
+) -> None:
+    archive = tmp_path / "fast-native.jsonl"
+    if content is not None:
+        archive.write_bytes(content)
+    request = replace(_request(tmp_path, synth.clean_spec()), native_archive=archive)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(BenchError) as caught:
+        _run(request, factory, native_fallback_revision="f" * 40)
+    assert caught.value.code == "run_invalid"
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, b"not json\n", b'{"schema": "ser.bench.own-recordings/v1"}\n'],
+    ids=["missing", "not-json", "schema"],
+)
+def test_missing_or_malformed_own_recordings_are_refused(
+    tmp_path: Path, content: bytes | None
+) -> None:
+    own = tmp_path / "own.json"
+    if content is not None:
+        own.write_bytes(content)
+    request = replace(_request(tmp_path, synth.clean_spec()), own_recordings=own)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(BenchError) as caught:
+        _run(request, factory)
+    assert caught.value.code == "own_recordings_invalid"
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+@pytest.mark.parametrize("data", [b"not json\n", b"{}\n"], ids=["not-json", "schema"])
+def test_a_designated_plan_that_is_not_a_valid_plan_is_refused(tmp_path: Path, data: bytes) -> None:
+    request, written = _reference_request(tmp_path)
+    repo = _runs.PlanRepository.create(tmp_path / "repo")
+    request = replace(request, selection_plan=repo.commit_plan(data))
+    factory = _runs.RecordingFactory()
+    with pytest.raises(PlanError) as caught:
+        _run_planned(request, repo, factory)
+    assert caught.value.code == "plan_invalid"
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
+
+
+def test_a_source_with_its_recorded_digest_that_does_not_decode_is_refused(tmp_path: Path) -> None:
+    spec = synth.clean_spec()
+    target = "audio/synth-beta/b/clip-2.wav"
+    garbage = b"RIFF but not a wave file\n"
+
+    def corrupt(files: dict[str, bytes]) -> None:
+        files[target] = garbage
+        lines = [json.loads(line) for line in files["manifest-rows.jsonl"].splitlines()]
+        for row in lines:
+            if row["sample_id"] == "synth-beta:b/clip-2.wav":
+                row["source_sha256"] = synth.sha256_hex(garbage)
+        files["manifest-rows.jsonl"] = b"".join(synth.dumps_line(r) for r in lines)
+        manifest = json.loads(files["manifest.json"])
+        manifest["rows_sha256"] = synth.sha256_hex(files["manifest-rows.jsonl"])
+        files["manifest.json"] = synth.dumps_document(manifest)
+
+    spec.tamper.append(corrupt)
+    request = _request(tmp_path, spec)
+    factory = _runs.RecordingFactory()
+    with pytest.raises(AudioIdentityError):
+        _run(request, factory)
+    assert factory.opened == []
+    _nothing_written(tmp_path, request)
