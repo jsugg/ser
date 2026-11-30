@@ -206,7 +206,7 @@ def default_comparator(settings: AppConfig) -> LoadedModelCard:
 
 
 NATIVE_PROBE_MAX_RATE_HZ: Final = 384_000
-# 384 kHz is the highest rate common PCM formats record; a tone above it is not built.
+# Allocation limit, about 12 bytes per Hz before any deadline; 384 kHz is the top common PCM rate.
 
 
 def _probe_tone(rate_hz: int) -> NDArray[np.float32]:

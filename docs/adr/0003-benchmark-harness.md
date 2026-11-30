@@ -372,6 +372,9 @@ written archives exactly as `replay` does.
   `unreadable` (canonicalisation, the one step that converts the input rate, refusing content it took at 16 kHz). Any
   other answer, `model_error` and other raised classes included, says nothing about the rate and stops the run
   (`native_probe_inconclusive`, O14): a backend that fails on everything is not a call that cannot take a rate.
+  A rate above `run.NATIVE_PROBE_MAX_RATE_HZ` (384 000 Hz, inclusive ceiling) is not probed: the tone would be
+  allocated before the analyser's deadline starts, so the run stops there with `native_probe_inconclusive`. Such a
+  rate was never refused by the call, so it is no evidence for a fallback archive.
   If every rate is accepted,
   `fast@native` is observed at this revision and carries no flag. If one is refused, the run needs `--native-archive`,
   a `fast@native` archive made at `contracts.NATIVE_FALLBACK_REVISION`, the commit the harness pins as the last
