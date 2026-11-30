@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import socket
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -359,9 +360,17 @@ def tiny_encoder_files() -> dict[str, bytes]:
     )
     model = transformers.Wav2Vec2Model(config)
     extractor = transformers.Wav2Vec2FeatureExtractor(sampling_rate=16_000)
+    config_fields = {
+        key: value for key, value in config.to_dict().items() if key in hf_xlsr_module.CONFIG_FIELDS
+    }
+    extractor_fields = {
+        key: value
+        for key, value in extractor.to_dict().items()
+        if key in hf_xlsr_module.PREPROCESSOR_FIELDS
+    }
     return {
-        "config.json": config.to_json_string().encode(),
-        "preprocessor_config.json": extractor.to_json_string().encode(),
+        "config.json": json.dumps(config_fields).encode(),
+        "preprocessor_config.json": json.dumps(extractor_fields).encode(),
         "model.safetensors": safetensors_torch.save(
             {name: tensor.contiguous() for name, tensor in model.state_dict().items()}
         ),
@@ -417,13 +426,68 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[HubStandIn]
 
 
 def _pin(monkeypatch: pytest.MonkeyPatch, repo_id: str, commit: str, digest: str) -> None:
-    monkeypatch.setitem(hf_xlsr_module.PINNED_WEIGHTS_SHA256, (repo_id, commit), digest)
+    monkeypatch.setitem(
+        hf_xlsr_module.PINNED_FILE_SHA256, (repo_id, commit), {"model.safetensors": digest}
+    )
+
+
+def _pin_all(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
+    monkeypatch.setitem(
+        hf_xlsr_module.PINNED_FILE_SHA256,
+        (TINY_REPO, TINY_COMMIT),
+        {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    )
+
+
+@dataclass
+class LoaderSpies:
+    """Records class construction and any pickle-based load during one encoder load."""
+
+    constructed: list[str] = field(default_factory=list)
+    pickle_calls: list[str] = field(default_factory=list)
+
+
+@pytest.fixture
+def spies(monkeypatch: pytest.MonkeyPatch) -> LoaderSpies:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    import pickle
+
+    recorded = LoaderSpies()
+    for owner in (transformers.PretrainedConfig, transformers.PreTrainedModel):
+        original = owner.__init__
+
+        def recording_init(
+            self: object, *args: object, _original: object = original, **kwargs: object
+        ) -> None:
+            recorded.constructed.append(type(self).__name__)
+            _original(self, *args, **kwargs)  # type: ignore[operator]
+
+        monkeypatch.setattr(owner, "__init__", recording_init)
+
+    def refuse(name: str) -> object:
+        def call(*args: object, **kwargs: object) -> object:
+            recorded.pickle_calls.append(name)
+            raise AssertionError(f"{name} must not be called")
+
+        return call
+
+    monkeypatch.setattr(torch, "load", refuse("torch.load"))
+    for name in ("load", "loads", "Unpickler"):
+        monkeypatch.setattr(pickle, name, refuse(f"pickle.{name}"))
+    return recorded
 
 
 def test_medium_default_encoder_weights_digest_is_recorded() -> None:
-    assert hf_xlsr_module.PINNED_WEIGHTS_SHA256[
+    assert hf_xlsr_module.PINNED_FILE_SHA256[
         ("facebook/wav2vec2-xls-r-300m", "13c621bf60edceade45b15915ef17bfbe73e4979")
-    ] == ("683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b")
+    ] == {
+        "config.json": "0bffa0d0e98153e883b828d86491f3c6062cb563dc9d7a9cfd1790da30c286ac",
+        "preprocessor_config.json": (
+            "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"
+        ),
+        "model.safetensors": "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+    }
 
 
 def test_xlsr_backend_loads_weights_with_the_recorded_digest(
@@ -633,3 +697,82 @@ def test_load_verified_encoder_reads_an_offline_cache_without_the_network(
     with pytest.raises(RuntimeError, match=f"{TINY_REPO}@{other}: model.safetensors"):
         hf_xlsr_module.load_verified_encoder(TINY_REPO, other, cache_dir=tmp_path)
     assert connections == []
+
+
+def _with_json(files: dict[str, bytes], name: str, **changes: object) -> dict[str, bytes]:
+    data = json.loads(files[name])
+    data.update(changes)
+    return {**files, name: json.dumps(data).encode()}
+
+
+def test_load_verified_encoder_builds_only_the_xls_r_classes_without_pickle(
+    hub: HubStandIn, spies: LoaderSpies
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, tiny_encoder_files())
+    spies.constructed.clear()
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert type(encoder.model).__name__ == "Wav2Vec2Model"
+    assert type(encoder.feature_extractor).__name__ == "Wav2Vec2FeatureExtractor"
+    assert set(spies.constructed) == {"Wav2Vec2Config", "Wav2Vec2Model"}
+    assert spies.pickle_calls == []
+
+
+def test_load_verified_encoder_refuses_a_config_for_another_model_type(
+    hub: HubStandIn, spies: LoaderSpies
+) -> None:
+    hub.publish(
+        TINY_REPO, TINY_COMMIT, _with_json(tiny_encoder_files(), "config.json", model_type="detr")
+    )
+    spies.constructed.clear()
+
+    with pytest.raises(RuntimeError, match="model_type") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+    assert spies.constructed == []
+    assert spies.pickle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "changes"),
+    [
+        ("config.json", {"backbone": "org/backbone", "use_pretrained_backbone": True}),
+        ("config.json", {"backbone_config": {"model_type": "resnet"}}),
+        ("preprocessor_config.json", {"feature_extractor_type": "WhisperFeatureExtractor"}),
+        ("preprocessor_config.json", {"processor_class": "Wav2Vec2Processor"}),
+    ],
+)
+def test_load_verified_encoder_refuses_fields_outside_the_allow_list(
+    hub: HubStandIn, spies: LoaderSpies, name: str, changes: dict[str, object]
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, _with_json(tiny_encoder_files(), name, **changes))
+    spies.constructed.clear()
+
+    with pytest.raises(RuntimeError, match=name) as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+    assert spies.constructed == []
+    assert spies.pickle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "changes"),
+    [
+        ("config.json", {"layer_norm_eps": 0.002}),
+        ("preprocessor_config.json", {"do_normalize": False}),
+    ],
+)
+def test_pinned_encoder_refuses_a_changed_config_file(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch, name: str, changes: dict[str, object]
+) -> None:
+    files = tiny_encoder_files()
+    _pin_all(monkeypatch, files)
+    hub.publish(TINY_REPO, TINY_COMMIT, _with_json(files, name, **changes))
+
+    with pytest.raises(RuntimeError, match=f"{name} has SHA-256 digest") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)

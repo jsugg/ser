@@ -13,11 +13,11 @@ import soundfile as sf
 import ser.config as config
 from ser._internal.models.feature_runtime_encoding import read_canonical_audio
 from ser._internal.repr import XLSRBackend
-from ser._internal.repr.hf_xlsr import PINNED_WEIGHTS_SHA256, WEIGHTS_FILE
+from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256, WEIGHTS_FILE
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("reset_ambient_settings")]
 
-_REPOSITORY, _COMMIT = next(iter(PINNED_WEIGHTS_SHA256))
+_REPOSITORY, _COMMIT = next(iter(PINNED_FILE_SHA256))
 
 
 def _cached_weights(cache_root: Path) -> bool:
@@ -64,7 +64,7 @@ def test_pinned_medium_encoder_loads_offline_and_encodes_a_48khz_file(
     files = backend.encoder_provenance["files"]
     assert isinstance(files, dict)
     assert set(files) == {"config.json", "preprocessor_config.json", WEIGHTS_FILE}
-    assert files[WEIGHTS_FILE] == PINNED_WEIGHTS_SHA256[(_REPOSITORY, _COMMIT)]
+    assert files == PINNED_FILE_SHA256[(_REPOSITORY, _COMMIT)]
     assert encoded.embeddings.shape == (49, 1024)
     assert np.all(np.isfinite(encoded.embeddings))
     assert encoded.frame_end_seconds[-1] == pytest.approx(1.0)
