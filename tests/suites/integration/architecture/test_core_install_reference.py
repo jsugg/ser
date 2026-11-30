@@ -241,7 +241,7 @@ def v3_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
     from ser.api import AnalysisConfig, UtteranceAnalyzer
 
-    reference = tmp_path_factory.mktemp("portable-reference")
+    reference: Path = tmp_path_factory.mktemp("portable-reference")
     model = contrast_model(reference / "model.ser", 3)
     clips: dict[str, dict[str, object]] = {}
     with UtteranceAnalyzer.load(
