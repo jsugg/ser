@@ -27,6 +27,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the same feature layout share a `model_id`, that a converted model carries the revision
   its envelope declared, and that only `model_sha256` identifies a model file.
 
+### Fixed
+
+- Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
+
 ## [1.1.0] - 2026-11-29
 
 ### Added
