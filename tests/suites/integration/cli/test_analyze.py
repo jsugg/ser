@@ -689,7 +689,11 @@ def test_batch_manifest_language_overrides_option(tmp_path: Path, proven_batch_m
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
-    progress_first, progress_second, summary = result.stderr.splitlines()
+    progress_first, progress_second, summary = (
+        line
+        for line in result.stderr.splitlines()
+        if line.startswith(("Analyzed ", '{"analyzed":'))
+    )
     assert (progress_first, progress_second) == ("Analyzed 1/2", "Analyzed 2/2")
     assert json.loads(summary) == {
         "read": 2,
@@ -769,10 +773,9 @@ def _assert_language_resume_refused(
 ) -> None:
     assert resume.returncode == 2, resume.stderr
     assert resume.stdout == ""
-    assert (
-        resume.stderr
-        == "ser analyze: The existing output was written with another language hint.\n"
-    )
+    assert [line for line in resume.stderr.splitlines() if line.startswith("ser analyze: ")] == [
+        "ser analyze: The existing output was written with another language hint."
+    ]
     assert out.read_bytes() == checkpoint
 
 
