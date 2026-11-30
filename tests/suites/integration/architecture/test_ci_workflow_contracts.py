@@ -413,3 +413,120 @@ def test_attribution_guard_is_a_standalone_metadata_gate(repo_root: Path) -> Non
     ci_jobs = _jobs(_workflow(repo_root, "ci.yml"))
     assert "attribution-guard" not in ci_jobs
     assert "attribution-guard" not in _needs(_job(_workflow(repo_root, "ci.yml"), "required-ci"))
+
+
+_PUBLISH_WORKFLOWS = {
+    "python-publish.yml": ("publish-to-pypi", "SER_ALLOW_PYPI_PUBLISH", "pypi"),
+    "python-publish-testpypi.yml": (
+        "publish-to-testpypi",
+        "SER_ALLOW_TESTPYPI_PUBLISH",
+        "testpypi",
+    ),
+}
+
+
+def test_no_workflow_starts_on_a_release_event(repo_root: Path) -> None:
+    """Publishing a GitHub Release must not start any workflow."""
+    offenders = [
+        workflow_path.name
+        for workflow_path in _workflow_paths(repo_root)
+        if "release" in _event_names(_workflow(repo_root, workflow_path.name))
+    ]
+
+    assert offenders == []
+
+
+@pytest.mark.parametrize("workflow_name", sorted(_PUBLISH_WORKFLOWS))
+def test_publish_workflows_start_only_by_hand_with_a_confirmed_tag(
+    repo_root: Path, workflow_name: str
+) -> None:
+    """A package upload starts only from a manual run naming the tag twice."""
+    workflow = _workflow(repo_root, workflow_name)
+    triggers = _as_mapping(workflow["on"], context=f"{workflow_name} triggers")
+    assert set(triggers) == {"workflow_dispatch"}
+
+    dispatch = _as_mapping(triggers["workflow_dispatch"], context="workflow_dispatch")
+    inputs = _as_mapping(dispatch["inputs"], context="workflow_dispatch inputs")
+    assert set(inputs) == {"tag", "confirm"}
+    for input_name in ("tag", "confirm"):
+        spec = _as_mapping(inputs[input_name], context=f"input {input_name}")
+        assert spec["required"] == "true"
+        assert spec["type"] == "string"
+
+    concurrency = _as_mapping(workflow["concurrency"], context="concurrency")
+    assert str(concurrency["group"]).endswith("-${{ inputs.tag }}")
+
+
+@pytest.mark.parametrize("workflow_name", sorted(_PUBLISH_WORKFLOWS))
+def test_publish_workflows_do_not_read_the_release_event(
+    repo_root: Path, workflow_name: str
+) -> None:
+    """Nothing in a publish workflow depends on a GitHub Release payload."""
+    text = (repo_root / ".github" / "workflows" / workflow_name).read_text(encoding="utf-8")
+
+    assert "github.event.release" not in text
+
+
+@pytest.mark.parametrize("workflow_name", sorted(_PUBLISH_WORKFLOWS))
+def test_publish_workflow_scripts_take_caller_input_only_through_env(
+    repo_root: Path, workflow_name: str
+) -> None:
+    """Caller input reaches shell steps as environment variables, never as script text."""
+    interpolation = re.compile(r"\$\{\{\s*(?:inputs|github\.event)\.")
+    offenders: list[str] = []
+    for job_id, raw_job in _jobs(_workflow(repo_root, workflow_name)).items():
+        job = _as_mapping(raw_job, context=f"{workflow_name}:{job_id}")
+        for step in _steps(job) if "steps" in job else []:
+            if "run" in step and interpolation.search(str(step["run"])):
+                offenders.append(f"{job_id}:{step.get('name')}")
+
+    assert offenders == []
+
+
+@pytest.mark.parametrize("workflow_name", sorted(_PUBLISH_WORKFLOWS))
+def test_publish_workflows_check_the_tag_before_anything_else(
+    repo_root: Path, workflow_name: str
+) -> None:
+    """The first job checks the typed tag, then checks out that tag and nothing else."""
+    workflow = _workflow(repo_root, workflow_name)
+    verify_ci = _job(workflow, "verify-ci")
+    assert "if" not in verify_ci
+    steps = _steps(verify_ci)
+
+    first_env = _as_mapping(steps[0].get("env", {}), context="first step env")
+    assert first_env["TAG"] == "${{ inputs.tag }}"
+    assert first_env["CONFIRM"] == "${{ inputs.confirm }}"
+    assert "uses" not in steps[0]
+
+    checkouts: list[tuple[str, dict[str, object]]] = []
+    for job_id, raw_job in _jobs(workflow).items():
+        job = _as_mapping(raw_job, context=job_id)
+        for step in _steps(job) if "steps" in job else []:
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                checkouts.append((job_id, step))
+    refs = {
+        job_id: _as_mapping(step["with"], context=f"{job_id} checkout")["ref"]
+        for job_id, step in checkouts
+    }
+    assert refs == {
+        "verify-ci": "refs/tags/${{ inputs.tag }}",
+        "build-distributions": "${{ needs.verify-ci.outputs.head_sha }}",
+    }
+    checks = _run_commands(verify_ci)
+    assert "git merge-base --is-ancestor" in checks
+    assert "refs/remotes/origin/main" in checks
+
+
+@pytest.mark.parametrize("workflow_name", sorted(_PUBLISH_WORKFLOWS))
+def test_publish_upload_jobs_keep_their_variable_and_environment(
+    repo_root: Path, workflow_name: str
+) -> None:
+    """Uploads still need the repository variable, the environment and the release gates."""
+    job_id, variable, environment = _PUBLISH_WORKFLOWS[workflow_name]
+    workflow = _workflow(repo_root, workflow_name)
+    upload = _job(workflow, job_id)
+
+    assert upload["if"] == f"${{{{ vars.{variable} == 'true' }}}}"
+    assert _as_mapping(upload["environment"], context="environment")["name"] == environment
+    assert _needs(upload) == {"release-required", "release-evidence"}
+    assert _job(workflow, "release-required")["if"] == "${{ always() }}"
