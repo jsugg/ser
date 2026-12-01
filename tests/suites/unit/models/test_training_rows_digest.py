@@ -237,12 +237,27 @@ def test_a_failed_model_publication_keeps_the_previous_inventory(
 
 def test_a_prepared_plan_fits_only_its_included_train_windows() -> None:
     ledger = [
-        {"window_id": "train:0", "sample_id": "a:1.wav", "partition": "train",
-         "class": "calm", "disposition": "included"},
-        {"window_id": "train:1", "sample_id": "a:2.wav", "partition": "train",
-         "class": "sad", "disposition": "dropped"},
-        {"window_id": "dev:0", "sample_id": "a:3.wav", "partition": "dev",
-         "class": "calm", "disposition": "included"},
+        {
+            "window_id": "train:0",
+            "sample_id": "a:1.wav",
+            "partition": "train",
+            "class": "calm",
+            "disposition": "included",
+        },
+        {
+            "window_id": "train:1",
+            "sample_id": "a:2.wav",
+            "partition": "train",
+            "class": "sad",
+            "disposition": "dropped",
+        },
+        {
+            "window_id": "dev:0",
+            "sample_id": "a:3.wav",
+            "partition": "dev",
+            "class": "calm",
+            "disposition": "included",
+        },
     ]
     assert fast_training.prepared_train_ids(ledger) == ["a:1.wav"]
 

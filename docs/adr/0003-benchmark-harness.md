@@ -243,9 +243,11 @@ later protocol version.
 **Effective level (open question O2, closed).** A level is never `verified` from a card's claim, only from
 evidence the harness checks. A fast model trained with `SER_TRAINING_INVENTORY_FILE` records
 `provenance.training_rows_sha256`, the SHA-256 of the inventory its training wrote (ADR 0004). For a card that claims
-`verified` and has an inventory, `run` reads that digest through `UtteranceAnalyzer.inspect_model` with the card's
-`artifact.sha256` (`observe.bind_training_rows`), so it is the digest of the file the card pins, and writes it into
-the model archive header; replay takes it from there and never opens the artifact. `provenance.effective_level(card,
+`verified` and has an inventory, model or explicit comparator alike, `run` reads that digest through
+`UtteranceAnalyzer.inspect_model` with the card's `artifact.sha256` (`observe.bind_training_rows`), so it is the digest
+of the file the card pins, and writes it into that card's archive headers; replay takes it from there (the comparator's
+from `fast@16k`) and never opens the artifact. A `fast@native` fallback archive from the pinned revision carries no
+digest. `provenance.effective_level(card,
 bundle)` is `verified` when the card claims it, every inventory entry is a `sample_id` present in the identity ledger
 (an external entry keeps the model at `declared`, protocol 6.1), and `inventory_rows_sha256` of the inventory (each
 entry's `canonical_json.dumps_line`, in the listed order) equals that digest. Order counts: the same rows in another

@@ -94,6 +94,7 @@ from ser._internal.bench.report import (
     archive_model,
     build_report,
     mean_per_resample,
+    model_identity,
     percentile_interval,
     serialise_report,
     uar_resamples,
@@ -231,8 +232,8 @@ def _card(run_dir: Path, files: Mapping[str, bytes], role: str) -> LoadedModelCa
 
 
 def _recorded_rows(card: LoadedModelCard, archive: bytes) -> LoadedModelCard:
-    """The model card with the ``training_rows_sha256`` its archive header records; the
-    run writes one only for a card that claims ``verified`` and has an inventory."""
+    """The card with the ``training_rows_sha256`` its archive header records; the run
+    writes one only for a card that claims ``verified`` and has an inventory."""
     recorded = parse_predictions(archive).header["model"].get("training_rows_sha256")
     if recorded is None:
         return card
@@ -301,12 +302,17 @@ def _archives(
         archive = parse_predictions(files[name])
         header = archive.header
         card = cards["model" if configuration == "model" else "comparator"]
+        identity = archive_model(card)
+        if configuration == "fast@native" and not schemas.json_equal(
+            dict(header["code"]), dict(observation)
+        ):
+            identity = model_identity(card)
         if not (
             header["configuration"] == configuration
             and header["bundle_id"] == manifest["bundle_id"]
             and header["manifest_sha256"] == bundle.manifest_sha256
             and header["split_ledger_sha256"] == bundle.split_ledger_sha256
-            and schemas.json_equal(dict(header["model"]), dict(archive_model(card)))
+            and schemas.json_equal(dict(header["model"]), dict(identity))
             and header["input_rate"] == ("native" if configuration == "fast@native" else "16k")
             and schemas.json_equal(dict(header["call"]), dict(preprocessing["call"]))
             and schemas.json_equal(header["timeout_seconds"], preprocessing["timeout_seconds"])
@@ -354,6 +360,7 @@ def _load_run(
 
     cards = {role: _card(run_dir, files, role) for role in ("model", "comparator")}
     cards["model"] = _recorded_rows(cards["model"], files[PREDICTIONS_FILES["model"]])
+    cards["comparator"] = _recorded_rows(cards["comparator"], files[PREDICTIONS_FILES["fast@16k"]])
     bundle = load_bundle(bundle_root)
     _check_bundle(bundle, replay)
     archives = _archives(bundle, files, cards, observation, native_fallback_revision)

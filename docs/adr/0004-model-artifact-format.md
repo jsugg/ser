@@ -130,12 +130,24 @@ line on stderr.
 
 ## Training rows
 
-With `SER_TRAINING_INVENTORY_FILE=PATH`, fast training writes the inventory of the rows it fitted to `PATH`, then
-publishes the model with that file's SHA-256 as `provenance.training_rows_sha256`. The inventory holds one line per
+With `SER_TRAINING_INVENTORY_FILE=PATH`, fast training records the SHA-256 of the inventory of the rows it fitted as
+`provenance.training_rows_sha256` and writes that inventory to `PATH`. The rows are the included `train` windows that
+entered the fit, never a dropped window of a prepared plan; training refuses to publish when their count differs from
+the fitted windows or when they name a sample outside the fitted train partition. The inventory holds one line per
 distinct `sample_id`, in code-point order: the UTF-8 bytes of `json.dumps({"audio_sha256": None, "sample_id": ID,
 "stage": "fit"}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF on every platform. That
 is a `ser.bench.training-inventory/v1` file, which a model card can name to reach the `verified` level (ADR 0003,
 decision 3). Without the variable, or with it blank, the key is absent and nothing else changes.
+
+`PATH`, with its parent directory resolved, may not be the model file or the training report; training refuses
+before it reads any data. The inventory is staged beside `PATH`, the model is published, and only then does the
+inventory replace `PATH`. If publishing the model fails, the staged file is removed and an existing inventory at
+`PATH` is left as it was.
+
+The digest binds the model to the list of `sample_id`s fitted from its training manifest, and to nothing else.
+Training does not read a benchmark bundle: a manifest row's audio file and segment are trusted to be what its
+`sample_id` says. Making a manifest's audio and segment bounds match a bundle's rows is the job of whatever produces
+the manifest from the bundle.
 
 The key records what the model was fitted on, not how it reads audio, so it takes no `required` entry and the format
 version stays 1. Every reader ignores `provenance` keys it does not read, so older readers load these files; a reader

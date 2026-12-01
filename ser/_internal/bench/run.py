@@ -584,7 +584,9 @@ def _inputs(
     model = load_model_card(request.model)
     check_against_bundle(model, bundle)
     model = bind_training_rows(model, settings)
-    comparator = _comparator(request, comparator_resolver, settings, bundle)
+    comparator = bind_training_rows(
+        _comparator(request, comparator_resolver, settings, bundle), settings
+    )
 
     plan: SelectionPlan | None = None
     plan_bytes: bytes | None = None
