@@ -1,7 +1,9 @@
 # ADR 0003: Benchmark harness
 
-- Status: proposed. Contracts, schemas, stubs and tests only; the implementation is brief E3-2b, in the three
-  changes of decision 9.
+- Status: implemented. All three changes of decision 9 have landed: every module of `ser/_internal/bench/`,
+  `ser bench` registered in `ser/__main__.py`, and every test of `tests/suites/unit/bench/` runs without an
+  expected-failure marker. Open: `NATIVE_FALLBACK_REVISION` is `None` (O13), training revisions on the model card
+  (owed to a later wave) and the protocol corrections listed at the end.
 - Contract source: `docs/benchmark-protocol.md`, protocol `ser-bench-protocol` version 1. Section numbers below
   ("protocol 6.2") are that document's. The harness pins its SHA-256 in
   `ser._internal.bench.contracts.PROTOCOL_DOCUMENT_SHA256` (rule for a changed protocol: O8).
@@ -231,7 +233,12 @@ The card, the archive header (`model.public_label_set_id`) and the report (`mode
 Refusals (`ModelCardError`): not such a document, `model_card_required`; a schema violation, a rule of
 `load_model_card`, or a missing or changed inventory, `model_card_invalid`. `load_model_card` does not read the
 artifact; `observe.open_observer` loads it with `expected_sha256` and `check_against_manifest` compares SHA-256,
-profile, `model_id`, `public_id`, labels in order and `baseline` (`model_mismatch`).
+profile, `model_id`, `public_id`, labels in order and `baseline` (`model_mismatch`). A model whose manifest
+declares a confidence floor or a proven-language set is refused (`model_reading_policy`,
+`observe.refuse_reading_policy`): with `call.language = null` a proven-language set withholds every row
+(`language_unproven`) and a floor withholds the rows below it (`low_confidence`), so the score would measure the
+policy, not the classifier. The policy-free copy of the same weights is what is benchmarked; scoring a policy is a
+later protocol version.
 
 **Effective level (open question O2, decided).** A level is never `verified` from a card's claim, only from
 evidence the harness checks. `verified` needs the inventory's SHA-256 recorded in the artifact's own metadata, and
@@ -274,7 +281,15 @@ allow_legacy_baseline=True, settings=...)` of the installed model: it must be `l
 `fast` (`comparator_invalid` otherwise); its ids are the loader's; `label_set.id` is the bundle label set with the
 same labels in code-point order, else the `labels-<h>-<k>-v1` alias; provenance `unknown` with
 `named = provenance.legacy_fast_named()`, the datasets protocol 6.1 says the artifact was fitted on, so those results
-carry `test_overlap`. The derived card is written to `inputs/comparator-card.json` and replayed like any other. On
+carry `test_overlap`. That statement is true of one file only, so the derived path also requires the artifact
+`run.LEGACY_FAST_ARTIFACT_SHA256` (`90f925f1…`, the pickle trained on RAVDESS alone; `comparator_invalid`
+otherwise); an explicit card states its own `named`. The installed file is `settings.models.model_file`, where
+`load` looks, and since the default file name is `ser_model.ser`, a safe model, the derived path needs
+`SER_MODEL_FILE_NAME=ser_model.pkl` or `--comparator`. The resolver sees no bundle, so it derives `label_set.id`
+against `ser-8-v1`, which every bundle holds. `run` checks either comparator card against the bundle
+(`check_against_bundle`) and refuses a failure as `comparator_invalid`: a derived card whose labels are not
+`ser-8-v1`'s but are another bundle label set's carries their alias, which that check refuses. The derived card is written to `inputs/comparator-card.json` and
+replayed like any other. On
 both paths the comparator card must have profile `fast` and `allow_legacy_baseline` true (`comparator_invalid`), and
 the analyser verifies the artifact against it. Neither the installed file nor an explicit card is trusted for U11 by
 itself: the only trusted pin is a plan read from its designated commit (D10), whose comparator artifact and card
@@ -323,12 +338,22 @@ Every line ends with LF. Exit status and streams:
   after a passing audit prints no block.
 - A usage error (unknown, missing or repeated flag, stray argument, unknown command, no command, or a `COMMIT:PATH`
   that is not a full commit id and a relative path, D10) is status 1 with
-  `USAGE` then `ser-bench: error: usage` on stderr. `--help` anywhere prints `USAGE` on stdout with status 0 and
-  reads nothing.
+  `USAGE` then `ser-bench: error: usage` on stderr. `--help` anywhere prints `cli.HELP` on stdout with status 0 and
+  reads nothing: `USAGE`, then how to name the comparator when the default model file is the safe
+  `ser_model.ser` (D3), and where the refusal codes are explained (`docs/benchmark-harness.md`).
 
-Nothing else is printed: no progress, no warnings, no timing. Every writing command first refuses an existing
+Nothing else is printed: no progress, no warnings, no timing. Loading the legacy comparator makes the analyser
+raise its legacy-pickle `FutureWarning` (once on `inspect_model`, once on `load`); `run_bench_command` filters
+that one notice out for the whole command, whether it succeeds or is refused, since the comparator is that
+pickle by design and its card records it (pinned under warnings as errors by
+`test_cli.py::test_the_legacy_model_notice_never_reaches_the_streams`). Other warnings keep Python's filters: one
+the harness does not expect is a defect to see. Every writing command first refuses an existing
 `--out` or `<out>.incomplete` (`output_exists`, nothing read or touched), then stages into `<out>.incomplete` and
-renames it to `<out>` on success; on any failure the staging directory is removed.
+renames it to `<out>` on success; on any failure the staging directory is removed. Once both names are free it creates the missing parents of
+`--out`, which a failure removes again. An `--out` without a name of its own (`.`, `..`, a root) and any
+filesystem refusal while creating, writing or renaming the output (a parent that is a file, permission, a
+read-only or full filesystem) is `output_unwritable` (`files.staged_output`, `files.write_files`), one error
+line like every other refusal; `output_exists` stays the code of an existing name.
 
 `run` follows the thirteen steps of `run.run_benchmark`'s docstring; in short: output check; bundle (L1 to L8);
 settings and code version read once; both cards; the plan from its designated commit (`plan_uncommitted`, D10),
@@ -361,6 +386,9 @@ written archives exactly as `replay` does.
   `unreadable` (canonicalisation, the one step that converts the input rate, refusing content it took at 16 kHz). Any
   other answer, `model_error` and other raised classes included, says nothing about the rate and stops the run
   (`native_probe_inconclusive`, O14): a backend that fails on everything is not a call that cannot take a rate.
+  A rate above `run.NATIVE_PROBE_MAX_RATE_HZ` (384 000 Hz, inclusive ceiling) is not probed: the tone would be
+  allocated before the analyser's deadline starts, so the run stops there with `native_probe_inconclusive`. Such a
+  rate was never refused by the call, so it is no evidence for a fallback archive.
   If every rate is accepted,
   `fast@native` is observed at this revision and carries no flag. If one is refused, the run needs `--native-archive`,
   a `fast@native` archive made at `contracts.NATIVE_FALLBACK_REVISION`, the commit the harness pins as the last
@@ -369,7 +397,9 @@ written archives exactly as `replay` does.
   the call. It is copied as `predictions/fast-native.jsonl` and flagged `confounded_code_revision`, its
   `code_revision` that commit; an archive from any other commit is `run_invalid`. While the constant is `None` (this
   revision's public call takes any rate), a refused rate is `native_rate_unsupported`. `--native-archive` when no rate
-  is refused is a usage error.
+  is refused is a usage error. The backend takes the feature version from the artifact, and version 2 at rates
+  other than 16 kHz can differ between platforms by up to 2.9e-3 per score (ADR 0007), so a live run on another
+  platform may give other `fast@native` scores; replay from the archives is the byte-identity guarantee.
 - `chance` and `majority` are computed analytically from the ledger (protocol 9); they are never requested.
 
 A run directory:
@@ -383,7 +413,18 @@ A run directory:
   replay.json  report.json  report.md
 ```
 
-The CLI is **not** registered in `ser/__main__.py` by this change; E3-2b change (c) registers it.
+`ser/__main__.py` dispatches `ser bench` right after `load_dotenv`, before its pre-parser (which would take
+`--log-level` from any position) and outside its generic exception handler (which would add a log line), and
+exits with `run_bench_command`'s status; `run` reads the settings and the code version once each.
+`import ser.api` and `ser --help` load no `ser._internal.bench` module and `ser bench --help` loads only the
+parser (`tests/suites/integration/architecture/test_api_import_boundary.py`).
+
+Each scored row is read with `bundle.audio_bytes` and decoded from those bytes in both passes (steps 10 and
+12), so the samples observed are the samples whose rate and 16 kHz hash were just checked; a failure to read,
+decode or match a scored row in either pass is `audio_identity_mismatch`. The float32 cast of protocol 2.2 is
+`run.call_samples` for every configuration: a finite sample beyond float32's range becomes an infinity
+without a warning, the call answers `unreadable` (its conversion refuses non-finite samples), and that answer
+is archived, a failed row (2.2, second paragraph; protocol 7).
 
 **Reason**
 
@@ -672,8 +713,8 @@ Pure scoring is testable on the toy example without audio or a model. One seam k
 
 ### D9. Three implementation changes
 
-Each removes `@PENDING` from the tests of its modules and turns them green; each is mergeable on its own. After
-(c), `_pending.py` is deleted.
+Each removed `@PENDING` from the tests of its modules and turned them green. All three have landed and
+`_pending.py` is deleted.
 
 | change | implements | tests turned green |
 |---|---|---|
@@ -684,7 +725,7 @@ Each removes `@PENDING` from the tests of its modules and turns them green; each
 `test_audit.py` builds its `ProvenanceAssessment` directly, so (a) needs nothing of `provenance`.
 `test_aggregate.py` and every later file read bundles through (a). `test_select.py` and `test_cli.py`'s
 `compare`/`select` cases make their runs with `run_benchmark`, hence (c). `test_cli.py::test_the_usage_text_is_pinned`
-already passes: `USAGE` is a constant.
+passed before any change: `USAGE` is a constant.
 
 ### D10. The frozen plan, the designated commit and the run log (protocol 9, lines 506 to 509; 10.5, lines 562 to 565)
 
@@ -713,6 +754,14 @@ scores. In order:
 
 1. **Scoring revision.** The cohort is the plan's candidates and its comparator on the plan's bundle. Its scoring
    revision `S` is one SER commit: every run of the cohort observes and scores there, with a clean tree.
+   Clean is checked on the files themselves, not by `git status` alone (`run.code_version`): the index equals
+   `S`; every tracked file of the package, read without filters or line-ending conversion, hashes to its blob,
+   with the same type and executable bit; no file is untracked, except where a `.gitignore` identical to the
+   one in `S` ignores it, and an untracked `.gitignore` only inside a directory such a rule ignores (a virtual
+   environment's, for example); no entry is marked assume-unchanged or skip-worktree. Two checkouts that Git itself
+   reports clean are therefore refused with `plan_uncommitted`: one whose files were rewritten on checkout
+   (`core.autocrlf` or an `eol` attribute; clone again with `git -c core.autocrlf=false clone`), and one on a
+   filesystem that does not keep Git's executable bit (use a filesystem that does).
 2. **Results branch and run log.** Results are kept in the repository the harness reads plans from
    (`designation.GitRepository`; by default the SER repository), on one branch published to the shared remote, the
    results branch (for example `bench/results`). The run log is one file on it, `bench/run-log.jsonl`.
@@ -899,11 +948,12 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
 - **O6** `docs/adr/README.md` indexes this record; that line is the only part of the file this change owns.
 - **O7** `docs/adr` is listed in `.gitignore`; this record is force-added as ADR 0001 was. Narrowing that ignore is
   a separate change.
-- **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of the protocol at commit a68c260 (`6dd31b88…b797`). If the
-  protocol bytes that merge differ, the change that merges this record updates the constant and every copy of the
-  digest (`_synthetic_bundle.PROTOCOL`, and the `bundle`, `replay-manifest`, `report`, `selection-plan` examples
-  and `report.md`) in one commit; a difference that changes a rule also needs a new protocol version (protocol 1,
-  first paragraph) and a revision of this record.
+- **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of `docs/benchmark-protocol.md` as committed
+  (`1fbb1d1b…e0e3`, the document since 0fd3cf6, whose only change after 39d3e83 is the wording of one licence
+  cell), and `test_protocol_document.py` hashes the file against it. When the protocol bytes change, that change
+  updates the constant and every copy of the digest (`_synthetic_bundle.PROTOCOL`, and the `bundle`,
+  `replay-manifest`, `report`, `selection-plan` examples and `report.md`) in one commit; a difference that changes
+  a rule also needs a new protocol version (protocol 1, first paragraph) and a revision of this record.
 - **O9** (10.4, line 556: "the E3-4 check on the owner's Portuguese recordings is recorded (status and turn count
   only)"). Decided by the lead: a presence condition. `accepted` needs a `pt` entry in the own-recordings file; its
   status and turn count are reported and never compared, so `not_recorded` with zero or null turns passes and a
@@ -979,11 +1029,15 @@ writes the test named, which decides it.
   `NATIVE_FALLBACK_REVISION`, the run binds deterministic evidence of the refused probe and replay requires it, so a
   fallback archive cannot be rebound onto a run whose rates all passed.
   `test_select.py::test_a_fallback_archive_rebound_onto_an_all_pass_run_is_refused`: an all-pass run's native
-  archive replaced by an otherwise valid, rehashed archive at the pin is refused.
+  archive replaced by an otherwise valid, rehashed archive at the pin is refused. Not written yet: while the
+  constant is `None`, `run` and `replay` accept no fallback archive at all (`native_rate_unsupported`,
+  `run_invalid`), so there is nothing to rebind, and the evidence the test checks does not exist until the change
+  that pins the revision defines it. That change writes the test.
 - **Second audio read** (D4, `run.run_benchmark` step 12; protocol 2.2, 11): the second read verifies the rate
   again on the bytes it observes, or reuses the verified bytes.
   `test_run.py::test_audio_swapped_between_passes_is_refused`: a WAV swapped when an observer opens gives
-  `audio_identity_mismatch` before the changed row is observed.
+  `audio_identity_mismatch` before the changed row is observed. Settled by reading the bytes again in step 12
+  and decoding those bytes (D4).
 
 **Implementer follow-ups** (fifth review). Not fixed by this record; the implementing change settles each, and
 writes the tests named, which decide it.
@@ -1033,3 +1087,10 @@ writes the test named, which decides it.
   naming the revisions a model trained on, and `run.py` passes no `trained_revisions`, so a real run flags every
   test dataset `overlap_unverified` once a training-only dataset is reached. Making the flag selective needs that
   field, or supplied-card loading (protocol 3).
+
+**Protocol corrections for its next revision** (second implementation wave). The protocol document is pinned and
+stays as it is until then.
+
+- **Toy sample ids** (12, lines 698 to 703; 2.1): the toy's ids (`toy-s1-01` …) break the grammar of 2.1, which
+  every bench schema enforces, so they cannot appear in an archive. `test_predictions.py` writes them as
+  `toy:<speaker>/<take>.wav`; the next revision should give section 12 ids of that form.

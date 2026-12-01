@@ -8,11 +8,15 @@ audit block on stdout, nothing on stderr). argparse's own exit status 2 is never
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
-from typing import Final, TextIO
+import io
+import re
+import warnings
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Final, NoReturn, TextIO
 
-from ser._internal.bench.designation import GitRepository
-from ser._internal.bench.errors import NOT_IMPLEMENTED
+from ser._internal.bench.designation import GitRepository, PlanRef, parse_plan_ref
+from ser._internal.bench.errors import BenchError, BenchUsageError
 
 USAGE: Final = (
     "usage: ser bench audit --bundle DIR\n"
@@ -25,7 +29,95 @@ USAGE: Final = (
     "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
     " --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR\n"
 )
-"""Printed to stdout by ``--help`` (exit 0) and to stderr before a usage error line."""
+"""Printed to stderr before a usage error line, and first by ``--help``."""
+
+HELP: Final = USAGE + (
+    "\n"
+    "Without --comparator, run derives the comparator from the installed fast model, which\n"
+    "must be the pinned legacy artifact. The default model file, ser_model.ser, is refused\n"
+    "(comparator_invalid): put that artifact in the models folder and set\n"
+    "SER_MODEL_FILE_NAME=ser_model.pkl, or pass --comparator CARD.\n"
+    "A refusal is one line, ser-bench: error: <code>; docs/benchmark-harness.md lists the codes.\n"
+)
+"""Printed to stdout by ``--help`` (exit 0): the usage, then how to name the comparator."""
+
+_ATTEMPT = re.compile(r"[0-9a-f]{32}")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise BenchUsageError(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
+        raise BenchUsageError(message or "")
+
+
+class _Once(argparse.Action):
+    """A flag that may be given once."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest) is not None:
+            raise BenchUsageError(f"{option_string} given twice")
+        setattr(namespace, self.dest, values)
+
+
+def _plan_ref(text: str) -> PlanRef:
+    try:
+        return parse_plan_ref(text)
+    except ValueError:
+        raise BenchUsageError("a COMMIT:PATH reference is malformed") from None
+
+
+def _attempt(text: str) -> str:
+    if _ATTEMPT.fullmatch(text) is None:
+        raise BenchUsageError("an attempt id is 32 lowercase hexadecimal digits")
+    return text
+
+
+def _basis(text: str) -> str:
+    if text not in ("reference", "common"):
+        raise BenchUsageError("--basis is reference or common")
+    return text
+
+
+type _Flag = tuple[str, bool, Callable[[str], object]]
+
+_COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
+    "audit": (("--bundle", True, Path),),
+    "run": (
+        ("--bundle", True, Path),
+        ("--model", True, Path),
+        ("--comparator", False, Path),
+        ("--selection-plan", False, _plan_ref),
+        ("--own-recordings", False, Path),
+        ("--native-archive", False, Path),
+        ("--attempt", False, _attempt),
+        ("--out", True, Path),
+    ),
+    "replay": (("--bundle", True, Path), ("--run", True, Path), ("--out", True, Path)),
+    "compare": (
+        ("--bundle", True, Path),
+        ("--run-a", True, Path),
+        ("--run-b", True, Path),
+        ("--basis", True, _basis),
+        ("--run-log", True, _plan_ref),
+        ("--out", True, Path),
+    ),
+    "select": (
+        ("--bundle", True, Path),
+        ("--plan", True, _plan_ref),
+        ("--cost-evidence", True, Path),
+        ("--run-log", True, _plan_ref),
+        ("--run", True, Path),
+        ("--out", True, Path),
+    ),
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,7 +131,83 @@ def build_parser() -> argparse.ArgumentParser:
     ``--attempt`` other than exactly 32 lowercase hexadecimal digits (checked with
     ``re.fullmatch``, never a ``$`` anchor, so a trailing newline is refused).
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    parser = _Parser(prog="ser bench", add_help=False, allow_abbrev=False, exit_on_error=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    for name, flags in _COMMANDS.items():
+        sub = commands.add_parser(name, add_help=False, allow_abbrev=False, exit_on_error=False)
+        for flag, required, kind in flags:
+            if name == "select" and flag == "--run":
+                sub.add_argument(flag, dest="runs", action="append", required=True, type=kind)
+            else:
+                sub.add_argument(flag, action=_Once, required=required, type=kind, default=None)
+    return parser
+
+
+def _parse(argv: Sequence[str]) -> argparse.Namespace:
+    try:
+        return build_parser().parse_args(list(argv))
+    except argparse.ArgumentError as error:
+        raise BenchUsageError(str(error)) from None
+
+
+def _execute(
+    arguments: argparse.Namespace, out: io.StringIO, repository: GitRepository | None
+) -> int:
+    """The subcommand; what it prints goes to ``out``, kept only on status 0 or 2."""
+    from ser._internal.bench import replay, run
+    from ser._internal.bench.audit import render_audit, run_audit
+    from ser._internal.bench.bundle import load_bundle
+
+    if arguments.command == "audit":
+        audit = run_audit(load_bundle(arguments.bundle), None)
+        out.write(render_audit(audit))
+        return 0 if audit.passed else 2
+    if arguments.command == "run":
+        request = run.RunRequest(
+            bundle=arguments.bundle,
+            model=arguments.model,
+            comparator=arguments.comparator,
+            out=arguments.out,
+            selection_plan=arguments.selection_plan,
+            own_recordings=arguments.own_recordings,
+            native_archive=arguments.native_archive,
+            attempt=arguments.attempt,
+        )
+        outcome = run.run_benchmark(request, repository=repository)
+        out.write(render_audit(outcome.audit))
+        if outcome.report_sha256 is None:
+            return 2
+        out.write(f"report_sha256={outcome.report_sha256}\n")
+        return 0
+    if arguments.command == "replay":
+        replayed = replay.replay_run(
+            arguments.bundle, arguments.run, arguments.out, repository=repository
+        )
+        out.write(f"report_sha256={replayed.report_sha256}\n")
+        return 0
+    if arguments.command == "compare":
+        digest = replay.compare_runs(
+            arguments.bundle,
+            arguments.run_a,
+            arguments.run_b,
+            arguments.basis,
+            arguments.out,
+            run_log=arguments.run_log,
+            repository=repository,
+        )
+        out.write(f"comparison_sha256={digest}\n")
+        return 0
+    digest = replay.select_candidates(
+        arguments.bundle,
+        arguments.plan,
+        arguments.cost_evidence,
+        arguments.runs,
+        arguments.out,
+        run_log=arguments.run_log,
+        repository=repository,
+    )
+    out.write(f"selection_sha256={digest}\n")
+    return 0
 
 
 def run_bench_command(
@@ -51,15 +219,39 @@ def run_bench_command(
 ) -> int:
     """Runs one ``ser bench`` subcommand; ``argv`` excludes ``ser bench`` itself.
 
-    ``--help`` anywhere: ``USAGE`` on ``stdout``, status 0, nothing else read. A usage
+    ``--help`` anywhere: ``HELP`` on ``stdout``, status 0, nothing else read. A usage
     error: ``USAGE`` then ``ser-bench: error: usage`` on ``stderr``, status 1. Any other
-    ``BenchError``: only ``ser-bench: error: <code>`` on ``stderr``, status 1. ``run``
-    writes its audit block and summary to a buffer copied to ``stdout`` only on status
-    0 or 2, so a refused run leaves ``stdout`` empty. Refusal precedence is
-    ``run_benchmark``'s, with ``usage`` first. ``repository`` is passed to the command
-    that reads a plan or a run log (decision 10).
+    ``BenchError``: only ``ser-bench: error: <code>`` on ``stderr``, status 1. Every
+    command writes to a buffer copied to ``stdout`` only on status 0 or 2, so a refused
+    run leaves ``stdout`` empty. Refusal precedence is ``run_benchmark``'s, with
+    ``usage`` first. ``repository`` is passed to the command that reads a plan or a run
+    log (decision 10).
+
+    The analyser's notice that a legacy pickle model is deprecated is not printed: the
+    comparator is that pickle by design (decision 3) and its card says so. Any other
+    warning is left to Python's warning filters.
     """
-    raise NotImplementedError(NOT_IMPLEMENTED)
+    if "--help" in argv:
+        stdout.write(HELP)
+        return 0
+    buffered = io.StringIO()
+    try:
+        arguments = _parse(argv)
+        from ser._internal.analysis.artifact import LEGACY_MODEL_NOTICE
+
+        with warnings.catch_warnings():
+            # The filter's pattern is compiled ignoring case; the group restores it.
+            exact = f"(?-i:{re.escape(LEGACY_MODEL_NOTICE)})" + r"\Z"
+            warnings.filterwarnings("ignore", message=exact, category=FutureWarning)
+            status = _execute(arguments, buffered, repository)
+    except BenchUsageError:
+        stderr.write(USAGE + "ser-bench: error: usage\n")
+        return 1
+    except BenchError as error:
+        stderr.write(f"ser-bench: error: {error.code}\n")
+        return 1
+    stdout.write(buffered.getvalue())
+    return status
 
 
-__all__ = ["USAGE", "build_parser", "run_bench_command"]
+__all__ = ["HELP", "USAGE", "build_parser", "run_bench_command"]
