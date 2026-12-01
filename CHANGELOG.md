@@ -7,6 +7,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Fast training fits temperature scaling by default on eligible held-out dev utterances.
+  Set `SER_FAST_CALIBRATE=false` to disable it. Safe fast models apply the saved temperature
+  when scoring, and `ser models show` displays the temperature and dev calibration metrics.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

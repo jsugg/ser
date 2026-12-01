@@ -64,6 +64,7 @@ class ArtifactMetadata:
     confidence_floor: float | None = None
     proven_language_set_id: str | None = None
     proven_languages: tuple[LanguageHint, ...] | None = None
+    temperature: float | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,9 @@ class SafeModelFormat:
                 confidence_floor=verified.reading_policy.confidence_floor,
                 proven_language_set_id=verified.reading_policy.proven_language_set_id,
                 proven_languages=verified.reading_policy.proven_languages,
+                temperature=(
+                    verified.calibration.temperature if verified.calibration is not None else None
+                ),
                 provenance=ModelProvenance(
                     payload_sha256=hashlib.sha256(verified.payload).hexdigest(),
                     encoder="none",
