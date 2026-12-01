@@ -55,6 +55,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The cold-start timing tool reports a child failure in one line with the exit status and
   the final stderr line, with private paths and user names removed.
+- Bound per-call analysis timeout settings, reject out-of-range timeouts when loading a
+  benchmark bundle, and let the own-recordings evaluation set `--worker-start-timeout`.
 - Medium training reads every clip as 16 kHz mono through the same conversion
   as fast training and analysis, so 48 kHz corpora such as RAVDESS and MESD
   train; before, the first 48 kHz clip stopped training. Medium inference reads

@@ -39,10 +39,11 @@ from ser._internal.analysis.pipeline import (
 )
 from ser._internal.runtime.worker_lifecycle import terminate_worker_process
 from ser._internal.utils.numerical import silence_fnv_hashing_warning
-from ser.runtime.contracts import AnalysisConfig
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S, AnalysisConfig
 
 _LOGGER = logging.getLogger(__name__)
 _JOB_ALARM_GRACE_S = 1
+_MAX_JOB_ALARM_S = 2**31 - 1  # signal.alarm takes a signed C int.
 
 type WorkerState = Literal["starting", "ready", "busy", "restarting", "failed", "closing", "closed"]
 
@@ -195,7 +196,8 @@ def _run_work(
     def arm_alarm() -> None:
         if alarm is not None:
             remaining = max(0.0, deadline - time.monotonic())
-            alarm(math.ceil(remaining) + _JOB_ALARM_GRACE_S)
+            seconds = math.ceil(remaining) + _JOB_ALARM_GRACE_S
+            alarm(seconds if seconds <= _MAX_JOB_ALARM_S else 0)
 
     def report_source(duration: float, rate: int) -> None:
         nonlocal deadline
@@ -542,7 +544,8 @@ class WorkerSupervisor:
                         self._queued.remove(pending)
                     self._condition.notify_all()
                     return pending.result
-                self._condition.wait(timeout=remaining)
+                # Long jobs can exceed a native wait. Recheck the same deadline on wake.
+                self._condition.wait(timeout=min(remaining, MAX_WORKER_START_TIMEOUT_S))
 
     def _drain_events(self) -> None:
         pending = self._active
@@ -619,7 +622,9 @@ class WorkerSupervisor:
                         elif dead:
                             pending.result = pending.interrupted("model_error", self._clock_ns())
                         else:
-                            self._condition.wait(timeout=pending.work.deadline - now)
+                            self._condition.wait(
+                                timeout=min(pending.work.deadline - now, MAX_WORKER_START_TIMEOUT_S)
+                            )
                             continue
                     self._active = None
                     self._condition.notify_all()

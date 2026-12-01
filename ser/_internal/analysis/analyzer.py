@@ -34,6 +34,8 @@ from ser._internal.analysis.pipeline import (
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
+    MAX_TIMEOUT_FLOOR_S,
+    MAX_TIMEOUT_PER_AUDIO_SECOND,
     MAX_WORKER_START_TIMEOUT_S,
     AnalysisConfig,
     AnalysisTargets,
@@ -57,12 +59,16 @@ def _finite_number(value: object) -> bool:
 def _validate_config(config: AnalysisConfig) -> None:
     if not isinstance(config, AnalysisConfig) or not isinstance(config.targets, AnalysisTargets):
         raise AnalysisUsageError("Invalid analysis configuration.") from None
+    for field, value, limit in (
+        ("timeout_floor_s", config.timeout_floor_s, MAX_TIMEOUT_FLOOR_S),
+        ("timeout_per_audio_second", config.timeout_per_audio_second, MAX_TIMEOUT_PER_AUDIO_SECOND),
+    ):
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value <= limit:
+            raise AnalysisUsageError(f"{field} must be above 0 and at most {limit:g}.") from None
     targets = config.targets
     positive = (
         config.min_duration_s,
         config.max_duration_s,
-        config.timeout_floor_s,
-        config.timeout_per_audio_second,
         config.worker_start_timeout_s,
         targets.p95_real_time_factor,
         targets.cold_start_s,
