@@ -48,9 +48,7 @@ def main() -> int:
         return 2
     try:
         policy = load_source_policy(args.source_policy)
-        result = build_bundle(
-            hash_sources(sources), args.out, args.bundle_id, policy, args.workers
-        )
+        result = build_bundle(hash_sources(sources), args.out, args.bundle_id, policy, args.workers)
     except BuildError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
