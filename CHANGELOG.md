@@ -7,6 +7,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Fast data-only workers skip unused audio kernels at startup and use the same harmonic
+  filters without importing the general decomposition module.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
