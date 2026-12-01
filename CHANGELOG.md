@@ -22,6 +22,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   start (default: `AnalysisConfig.worker_start_timeout_s`, 60 s; at most 86400). A first
   start that runs out of time now prints a message naming the option instead of
   `analysis could not complete; check the model and settings.`
+- `python -B -m perf.cold_start` times the analyser from `load` to the return of its first
+  `analyze` call in fresh processes pinned to four CPUs, split into the parent's part of
+  `load`, the worker's start and the first call, with an empty or a prepared compile cache.
 
 ### Fixed
 
