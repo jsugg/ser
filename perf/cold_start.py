@@ -17,6 +17,7 @@ system's file cache stays warm across runs either way.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import statistics
@@ -89,9 +90,16 @@ def _run(model: Path, cpus: str, cache_home: Path) -> dict[str, float]:
     for key in [k for k in env if k.endswith("_NUM_THREADS") or k == "NUMBA_CACHE_DIR"]:
         del env[key]
     command = ["taskset", "-c", cpus, sys.executable, "-B", "-m", "perf.cold_start"]
-    out = subprocess.run(
-        [*command, "--once", str(model)], env=env, check=True, capture_output=True, text=True
-    )
+    try:
+        out = subprocess.run(
+            [*command, "--once", str(model)], env=env, check=True, capture_output=True, text=True
+        )
+    except subprocess.CalledProcessError as error:
+        lines = (error.stderr or "").strip().splitlines()
+        detail = lines[-1] if lines else "no stderr"
+        detail = detail.replace(str(Path.home()), "~").replace(getpass.getuser(), "<user>")
+        print(f"cold start child exited {error.returncode}: {detail}", file=sys.stderr)
+        raise SystemExit(1) from None
     result: dict[str, float] = json.loads(out.stdout.strip().splitlines()[-1])
     return result
 

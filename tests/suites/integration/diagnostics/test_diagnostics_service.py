@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import compileall
+import importlib.util
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -246,14 +247,16 @@ def test_run_doctor_diagnostics_includes_dataset_registry_health_issues(
 
 
 def _doctor_with_bytecode_packages(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, compiled: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, missing_cache: str | None = None
 ) -> DiagnosticReport:
     package = tmp_path / "site" / "bytecode_probe_pkg"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text("")
+    (package / "tests").mkdir(parents=True)
+    (package / "__init__.py").write_text("raise AssertionError('doctor imported the package')\n")
     (package / "core.py").write_text("VALUE = 1\n")
-    if compiled:
-        assert compileall.compile_dir(str(package), quiet=1)
+    (package / "tests" / "__init__.py").write_text("")
+    assert compileall.compile_dir(str(package), quiet=1)
+    if missing_cache is not None:
+        Path(importlib.util.cache_from_source(str(package / missing_cache))).unlink()
     monkeypatch.syspath_prepend(str(tmp_path / "site"))
     monkeypatch.setattr(diagnostics_service, "_BYTECODE_PACKAGES", ("bytecode_probe_pkg",))
     monkeypatch.setattr(
@@ -274,7 +277,7 @@ def _doctor_with_bytecode_packages(
 def test_doctor_says_the_start_is_slower_when_installed_modules_have_no_bytecode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    report = _doctor_with_bytecode_packages(monkeypatch, tmp_path, compiled=False)
+    report = _doctor_with_bytecode_packages(monkeypatch, tmp_path, missing_cache="core.py")
 
     found = [f for f in report.findings if f.code == "environment_bytecode_missing"]
     assert [(f.severity, f.blocking) for f in found] == [("warning", False)]
@@ -284,6 +287,16 @@ def test_doctor_says_the_start_is_slower_when_installed_modules_have_no_bytecode
 def test_doctor_says_nothing_about_bytecode_when_it_is_compiled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    report = _doctor_with_bytecode_packages(monkeypatch, tmp_path, compiled=True)
+    report = _doctor_with_bytecode_packages(monkeypatch, tmp_path)
+
+    assert [f for f in report.findings if f.code == "environment_bytecode_missing"] == []
+
+
+def test_doctor_ignores_missing_bytecode_in_a_library_tests_subpackage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    report = _doctor_with_bytecode_packages(
+        monkeypatch, tmp_path, missing_cache="tests/__init__.py"
+    )
 
     assert [f for f in report.findings if f.code == "environment_bytecode_missing"] == []

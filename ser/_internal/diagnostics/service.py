@@ -154,7 +154,7 @@ def _has_current_bytecode(source: Path) -> bool:
 
 
 def _check_installed_bytecode() -> tuple[DiagnosticFinding, ...]:
-    """Finds installed numerical packages whose modules have no current bytecode."""
+    """Checks bytecode for the top-level files of installed numerical packages."""
     missing: list[str] = []
     for name in _BYTECODE_PACKAGES:
         spec = importlib.util.find_spec(name)
@@ -163,7 +163,8 @@ def _check_installed_bytecode() -> tuple[DiagnosticFinding, ...]:
         sources = [
             source
             for location in spec.submodule_search_locations
-            for source in Path(location).rglob("*.py")
+            for source in Path(location).glob("*.py")
+            if source.is_file()
         ]
         if any(not _has_current_bytecode(source) for source in sources):
             missing.append(name)

@@ -1,18 +1,15 @@
-"""U7: the release run's environment holds bytecode for every installed module the worker starts with.
+"""U7 checks for source compilation in the worker before it reports ready.
 
-The worker never writes bytecode (ADR 0001, D14), so an environment installed without it
-(``uv sync`` without ``--compile-bytecode``) compiles every installed module from source on
-each start: measured on one 8-core Linux machine, 5.6 s instead of 2.6 s with a prepared
-compile cache. The release numbers would then depend on how the environment was made.
+The worker never writes bytecode (ADR 0001, D14). The check excludes the project's own
+package by path because an editable checkout has no installer-made bytecode for it.
 """
 
 from __future__ import annotations
 
-import importlib.util
+import getpass
 import os
 import subprocess
 import sys
-import sysconfig
 from pathlib import Path
 
 import pytest
@@ -24,15 +21,26 @@ import os
 import sys
 
 if "--multiprocessing-fork" in sys.orig_argv:
+    compiled = set()
+    checkout = os.path.realpath(os.environ["SER_TEST_WORKER_CHECKOUT"]) + os.sep
+
+    def _record_compilation(event, args):
+        if event == "compile":
+            _, name = args
+            if isinstance(name, str) and name.endswith(".py") and os.path.isfile(name):
+                if not os.path.realpath(name).startswith(checkout):
+                    compiled.add(os.path.abspath(name))
+
+    sys.addaudithook(_record_compilation)
+
     from multiprocessing import connection
 
     _send = connection.Connection.send
 
     def _recording_send(self, obj):
         if getattr(obj, "kind", None) == "ready":
-            files = (getattr(module, "__file__", None) for module in list(sys.modules.values()))
             with open(os.environ["SER_TEST_WORKER_FILES"], "w", encoding="utf-8") as sink:
-                sink.write("\\n".join(sorted({f for f in files if isinstance(f, str)})))
+                sink.write("\\n".join(sorted(compiled)))
         return _send(self, obj)
 
     connection.Connection.send = _recording_send
@@ -47,29 +55,7 @@ with UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1]):
 """
 
 
-def _without_current_bytecode(source: Path) -> bool:
-    """Whether the interpreter would have to compile ``source`` instead of reading its cache."""
-    try:
-        header = Path(importlib.util.cache_from_source(str(source))).read_bytes()[:16]
-    except OSError:
-        return True
-    if len(header) < 16 or header[:4] != importlib.util.MAGIC_NUMBER:
-        return True
-    if int.from_bytes(header[4:8], "little") & 1:
-        return header[8:16] != importlib.util.source_hash(source.read_bytes())
-    info = source.stat()
-    return (
-        int.from_bytes(header[8:12], "little") != int(info.st_mtime) & 0xFFFFFFFF
-        or int.from_bytes(header[12:16], "little") != info.st_size & 0xFFFFFFFF
-    )
-
-
-@pytest.mark.release_pending
-def test_the_installed_modules_the_worker_starts_with_have_current_bytecode(
-    request: pytest.FixtureRequest, tmp_path: Path
-) -> None:
-    if not in_release_gate(request.config):
-        pytest.skip("a property of the release environment; runs only in make test-release-gate")
+def _check_worker_start_compilation(tmp_path: Path) -> None:
     recorder = tmp_path / "recorder"
     recorder.mkdir()
     (recorder / "sitecustomize.py").write_text(_RECORDER, encoding="utf-8")
@@ -83,23 +69,29 @@ def test_the_installed_modules_the_worker_starts_with_have_current_bytecode(
             **os.environ,
             "PYTHONPATH": os.pathsep.join([str(recorder), str(root)]),
             "SER_TEST_WORKER_FILES": str(files),
+            "SER_TEST_WORKER_CHECKOUT": str(root / "ser"),
         },
         capture_output=True,
         text=True,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
 
-    installed = {Path(sysconfig.get_paths()[name]).resolve() for name in ("purelib", "platlib")}
-    sources = [
-        Path(name).resolve()
-        for name in files.read_text(encoding="utf-8").split("\n")
-        if name.endswith(".py")
-    ]
-    third_party = [s for s in sources if any(s.is_relative_to(base) for base in installed)]
-    print(f"U7 worker start: {len(third_party)} installed modules")
-    assert any(s.parts[-3:-1] == ("librosa", "core") for s in third_party)
-    missing = [str(s) for s in third_party if _without_current_bytecode(s)]
-    assert missing == [], (
-        f"{len(missing)} of {len(third_party)} installed modules have no current bytecode;"
-        " install with `uv sync --frozen --extra dev --compile-bytecode`. First: " + missing[0]
-    )
+    assert files.is_file(), "worker reached ready without recording source compilations"
+    compiled = files.read_text(encoding="utf-8").splitlines()
+    summary = f"U7 worker start: {len(compiled)} source files compiled outside the checkout"
+    if compiled:
+        user = getpass.getuser()
+        examples = [
+            os.path.relpath(name, sys.prefix).replace(user, "<user>") for name in compiled[:20]
+        ]
+        pytest.fail("\n".join([summary, *examples]), pytrace=False)
+    print(summary)
+
+
+@pytest.mark.release_pending
+def test_the_installed_modules_the_worker_starts_with_have_current_bytecode(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    if not in_release_gate(request.config):
+        pytest.skip("a property of the release environment; runs only in make test-release-gate")
+    _check_worker_start_compilation(tmp_path)

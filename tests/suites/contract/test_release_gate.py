@@ -227,6 +227,7 @@ def test_the_suite_pins_its_release_checks_and_a_collection_alone_fails_the_gate
 # for the pinned release checks. ``uv`` is a shim that runs this interpreter, so no
 # environment is synced.
 _UV_SHIM = """#!/bin/sh
+[ "$1" != sync ] || exit 0
 while [ "$#" -gt 0 ] && [ "$1" != python ]; do shift; done
 shift
 exec "{python}" "$@"
