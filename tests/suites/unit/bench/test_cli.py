@@ -514,7 +514,9 @@ def test_a_refusal_leaves_no_parent_it_created(tmp_path: Path) -> None:
 def test_a_refusal_keeps_an_empty_directory_that_was_already_there(tmp_path: Path) -> None:
     (tmp_path / "already-here").mkdir()
     out = "missing/../already-here/out"
-    assert _ser_bench(tmp_path, "replay", "--bundle", "absent", "--run", "absent", "--out", out) == (
+    assert _ser_bench(
+        tmp_path, "replay", "--bundle", "absent", "--run", "absent", "--out", out
+    ) == (
         1,
         "",
         "ser-bench: error: run_invalid\n",
