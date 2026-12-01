@@ -6,7 +6,7 @@ analyser (`ser.api`); the stand-in model builder is the one use of SER internals
 ## Run
 
 ```bash
-uv sync --frozen --extra dev
+uv sync --frozen --extra dev --compile-bytecode
 # tiny generated model: checks the harness, numbers mean nothing for any real model
 uv run --frozen --extra dev python -B -m perf.run --stand-in
 # a real model file
@@ -18,6 +18,8 @@ uv run --frozen --extra dev python -B -m perf.run --release-check u7 --model-pat
 uv run --frozen --extra dev python -B -m perf.run --release-check u8 --model-path MODEL --model-sha256 DIGEST
 # Contention: choose two allowed logical CPUs on distinct physical cores
 taskset -c 2,3 uv run --frozen --extra dev python -B -m perf.run --stand-in --contention
+# load to first result, 7 fresh processes on CPUs 0-3 (--cache empty: the worker compiles)
+uv run --frozen --extra dev python -B -m perf.cold_start --runs 7 [--cache empty]
 # print the Markdown table of an existing result
 uv run --frozen --extra dev python -B -m perf.run --render /path/to/RESULT.json
 ```

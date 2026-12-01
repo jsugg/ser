@@ -39,9 +39,19 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   start (default: `AnalysisConfig.worker_start_timeout_s`, 60 s; at most 86400). A first
   start that runs out of time now prints a message naming the option instead of
   `analysis could not complete; check the model and settings.`
+- `python -B -m perf.cold_start` times the analyser from `load` to the return of its first
+  `analyze` call in fresh processes pinned to four CPUs, split into the parent's part of
+  `load`, the worker's start and the first call, with an empty or a prepared compile cache.
+- `ser doctor` warns `slower start: install with compiled bytecode` when a top-level librosa or
+  numba source file has no current bytecode.
+- `make test-release-gate` checks whether the analysis worker compiles any source files outside
+  the editable package before reporting ready.
 
 ### Changed
 
+- `make test-release-gate` syncs with `--compile-bytecode` before pytest and clears inherited
+  `UV_NO_SYNC`. `scripts/setup_compatible_env.sh` (`make setup`) also installs with
+  `--compile-bytecode`.
 - Fast training writes feature version 3 by default. `ser --train --fast-feature-version 2`
   still trains version 2. Existing models keep the feature version they were trained with,
   and analysis takes it from the model.
@@ -68,6 +78,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The cold-start timing tool reports a child failure in one line with the exit status and
+  the final stderr line, with private paths and user names removed.
 - Bound per-call analysis timeout settings, reject out-of-range timeouts when loading a
   benchmark bundle, and let the own-recordings evaluation set `--worker-start-timeout`.
 - Medium training reads every clip as 16 kHz mono through the same conversion

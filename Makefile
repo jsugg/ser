@@ -61,7 +61,7 @@ test:
 test-contract:
 	uv run --frozen --extra dev pytest -q -s -m contract --durations=5 tests/suites/contract
 
-# The release target owns its pytest run: inherited PYTEST_*, PYTHON* and COVERAGE_*
+# The release target owns its pytest run: inherited PYTEST_*, PYTHON*, COVERAGE_* and UV_NO_SYNC
 # variables are dropped, the options are fixed here, and it passes only if a separate process reads
 # this run's result file and finds every release check and every test passed
 # (tests/suites/contract/_release_gate.py). Make's -n, -t, -q and -i cannot pass it.
@@ -85,19 +85,21 @@ test-release-gate:
 		-e 's/^\(PYTEST_[A-Za-z0-9_]*\)=.*/-u \1/p' \
 		-e 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/-u \1/p' \
 		-e 's/^\(COVERAGE_[A-Za-z0-9_]*\)=.*/-u \1/p' \
-		-e 's/^\(GIT_[A-Za-z0-9_]*\)=.*/-u \1/p'); \
+		-e 's/^\(GIT_[A-Za-z0-9_]*\)=.*/-u \1/p' \
+		-e 's/^\(UV_NO_SYNC\)=.*/-u \1/p'); \
+	cd "$$root" || exit 1; \
+	env $$clean uv sync --frozen --extra dev --compile-bytecode || exit 1; \
 	dir=$$(mktemp -d) || exit 1; result="$$dir/result.json"; rm -f "$$result"; \
 	rm -rf "$$artefacts" && mkdir -p "$$artefacts" || exit 1; \
 	nonce=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); \
-	cd "$$root" || exit 1; \
 	env $$clean SER_RELEASE_GATE_RESULT="$$result" SER_RELEASE_GATE_NONCE="$$nonce" \
 		SER_RELEASE_RECORD="$$SER_RELEASE_RECORD" SER_RELEASE_RECORD_DIR="$$invocation_dir" \
 		SER_RELEASE_ARTEFACTS="$$artefacts" \
-		uv run --frozen --extra dev python -m pytest -c "$$root/pyproject.toml" \
+		uv run --frozen --extra dev --compile-bytecode python -m pytest -c "$$root/pyproject.toml" \
 		--rootdir="$$root" -p no:cacheprovider -p tests.suites.contract._release_gate \
 		-q -s "$$suite"; \
 	status=$$?; \
-	env $$clean uv run --frozen --extra dev python "$$suite/_release_gate.py" \
+	env $$clean uv run --frozen --extra dev --compile-bytecode python "$$suite/_release_gate.py" \
 		"$$result" "$$nonce" "$$status" "$$suite"; \
 	verdict=$$?; rm -rf "$$dir"; echo "release gate: verdicts and logs in $$artefacts"; \
 	exit $$verdict

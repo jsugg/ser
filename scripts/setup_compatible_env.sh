@@ -151,7 +151,7 @@ if [[ ${#extras[@]} -eq 0 ]]; then
   extras=(full)
 fi
 
-sync_args=(--python "$python_version")
+sync_args=(--python "$python_version" --compile-bytecode)
 if [[ "$frozen_sync" == "true" ]]; then
   sync_args+=(--frozen)
 fi

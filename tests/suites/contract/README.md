@@ -49,6 +49,7 @@ these release checks:
 | `test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser` | `scripts/workflows/check_core_install.sh 3.12` and `--reference 3.12` both exit 0 |
 | `test_u07_latency.py::test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_cores` | the suite's first call returns within 20 s |
 | `test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length` | `perf.run --release-check u7` on the release model gives an accepted verdict |
+| `test_u07_start_environment.py::test_the_installed_modules_the_worker_starts_with_have_current_bytecode` | every installed module the worker imports before ready has current bytecode |
 | `test_u08_memory.py::test_the_release_default_model_peaks_within_one_gigabyte` | `perf.run --release-check u8` on the release model gives an accepted verdict |
 
 ### Release record

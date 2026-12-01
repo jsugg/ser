@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import shutil
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal, cast
 
 from ser._internal.config.bootstrap import resolve_profile_transcription_config
@@ -38,6 +40,9 @@ from ser.profiles import ProfileName, get_profile_catalog, resolve_profile_name
 
 logger: logging.Logger = get_logger(__name__)
 _SUPPORTED_PREFLIGHT_MODES: frozenset[str] = frozenset({"off", "warn", "strict"})
+# The analysis worker compiles these at every start unless the installer wrote their bytecode,
+# because it writes none itself (ADR 0001, D14).
+_BYTECODE_PACKAGES: tuple[str, ...] = ("librosa", "numba")
 
 
 def parse_preflight_mode(raw_mode: str) -> PreflightMode:
@@ -126,9 +131,58 @@ def run_doctor_diagnostics(
         include_lane_info=True,
         include_dataset_registry_checks=True,
     )
+    findings.extend(_check_installed_bytecode())
     if include_training_readiness:
         findings.extend(_check_complete_training_readiness(settings=settings))
     return DiagnosticReport(findings=tuple(findings))
+
+
+def _has_current_bytecode(source: Path) -> bool:
+    try:
+        header = Path(importlib.util.cache_from_source(str(source))).read_bytes()[:16]
+        if len(header) < 16 or header[:4] != importlib.util.MAGIC_NUMBER:
+            return False
+        if int.from_bytes(header[4:8], "little") & 1:
+            return header[8:16] == importlib.util.source_hash(source.read_bytes())
+        info = source.stat()
+    except OSError:
+        return False
+    return (
+        int.from_bytes(header[8:12], "little") == int(info.st_mtime) & 0xFFFFFFFF
+        and int.from_bytes(header[12:16], "little") == info.st_size & 0xFFFFFFFF
+    )
+
+
+def _check_installed_bytecode() -> tuple[DiagnosticFinding, ...]:
+    """Checks bytecode for the top-level files of installed numerical packages."""
+    missing: list[str] = []
+    for name in _BYTECODE_PACKAGES:
+        spec = importlib.util.find_spec(name)
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        sources = [
+            source
+            for location in spec.submodule_search_locations
+            for source in Path(location).glob("*.py")
+            if source.is_file()
+        ]
+        if any(not _has_current_bytecode(source) for source in sources):
+            missing.append(name)
+    if not missing:
+        return ()
+    return (
+        DiagnosticFinding(
+            code="environment_bytecode_missing",
+            severity="warning",
+            message=(
+                "slower start: install with compiled bytecode; the analysis worker compiles"
+                f" {', '.join(missing)} from source at every start."
+            ),
+            remediation=(
+                "Reinstall with `pip install`, or with uv's `--compile-bytecode` option.",
+            ),
+        ),
+    )
 
 
 def _check_complete_training_readiness(*, settings: AppConfig) -> tuple[DiagnosticFinding, ...]:
