@@ -19,7 +19,6 @@ from ser._internal.bench.contracts import (
     BundleRow,
     DatasetCard,
     IdentityLedgerEntry,
-    IdentityRowEntry,
     SplitLedgerEntry,
 )
 from ser._internal.bench.errors import BundleError
@@ -146,11 +145,11 @@ def listing_sample_id(dataset: str, record: ListingRecord) -> str | None:
     return f"{dataset}:{path}#{match.group(1).decode()}-{match.group(2).decode()}"
 
 
-def speaker_groups(entries: Iterable[IdentityLedgerEntry]) -> dict[RowKey, str | None]:
-    """Group id of every ``row`` entry: the smallest node of its connected component.
+def node_groups(entries: Iterable[IdentityLedgerEntry]) -> dict[str, str]:
+    """Group id of every identity node: the smallest node of its connected component.
 
     Edges join each row to its nodes and each ``alias`` pair of nodes (protocol 5.2).
-    Excluded rows contribute edges like any other. A row with no node maps to ``None``.
+    Excluded rows contribute edges like any other.
     """
     parent: dict[str, str] = {}
 
@@ -166,21 +165,28 @@ def speaker_groups(entries: Iterable[IdentityLedgerEntry]) -> dict[RowKey, str |
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
 
-    rows: list[IdentityRowEntry] = []
     for entry in entries:
-        if entry["kind"] == "row":
-            rows.append(entry)
-            nodes = entry["nodes"]
-        elif entry["kind"] == "alias":
-            nodes = entry["nodes"]
-        else:
+        if entry["kind"] not in ("row", "alias"):
             continue
+        nodes = entry["nodes"]
         for node in nodes:
             find(node)
         for a, b in zip(nodes, nodes[1:], strict=False):
             union(a, b)
+    return {node: find(node) for node in list(parent)}
+
+
+def speaker_groups(entries: Iterable[IdentityLedgerEntry]) -> dict[RowKey, str | None]:
+    """Group id of every ``row`` entry: that of its nodes (``node_groups``).
+
+    A row with no node maps to ``None``.
+    """
+    entries = tuple(entries)
+    groups = node_groups(entries)
     return {
-        (r["dataset"], r["sample_id"]): find(r["nodes"][0]) if r["nodes"] else None for r in rows
+        (r["dataset"], r["sample_id"]): groups[r["nodes"][0]] if r["nodes"] else None
+        for r in entries
+        if r["kind"] == "row"
     }
 
 
@@ -405,6 +411,7 @@ __all__ = [
     "generated_split_order",
     "groups_by_split",
     "listing_sample_id",
+    "node_groups",
     "parse_listing",
     "parse_sample_id",
     "serialise_identity_ledger",

@@ -1010,7 +1010,11 @@ O16 is decided by the lead.
   `test_overlap` wherever the card names a dataset, so a model trained by the rules could never be selected on the
   dataset it truthfully names. Decided by the lead: one sentence in 6.1 exempts the dataset id and its source
   collections at `verified` when every listed row of that dataset is a train or dev row; the row conditions and
-  named speakers and recordings still set the flag, and `declared` and `unknown` are unchanged.
+  named speakers and recordings still set the flag, by any name an alias record of the identity ledger gives them,
+  and `declared` and `unknown` are unchanged. The protocol stays at version 1 although its section 1 and O8 ask
+  for a new version on a rule change: no real bundle or run existed when this was amended, and the document digest
+  every bundle and run pins already keeps the two drafts apart. From the first real run on, a rule change is a new
+  version.
 
 **Implementer follow-ups** (third review). The implementing change settles these; each has the test that decides it.
 
