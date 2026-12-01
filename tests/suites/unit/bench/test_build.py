@@ -828,9 +828,6 @@ def test_non_finite_resampled_audio_is_decode_invalid(tmp_path: Path, policy: So
     assert run_audit(load_bundle(out), None).passed
 
 
-# Fix round 3.
-
-
 def _ravdess_tree(root: Path) -> list[str]:
     paths = []
     for actor in (1, 2):
@@ -852,17 +849,23 @@ def _pin_ravdess_release(monkeypatch: pytest.MonkeyPatch, root: Path, paths: Seq
 def test_a_root_given_with_a_tilde_lists_its_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from ser._internal.data.adapters import crema_d as adapter
+    from ser._internal.data.curation_ledger import git_lfs_pointer_sha1, git_tree_sha1
+
     monkeypatch.setenv("HOME", str(tmp_path))
-    paths = _ravdess_tree(tmp_path / "src")
-    _pin_ravdess_release(monkeypatch, tmp_path / "src", paths)
-    inventory = hash_sources([ravdess(Path("~/src"))])
-    assert sorted(r.path for r in inventory.rows) == sorted(paths)
-    synthetic = _source(Path("~/syn"), revision="sha256:" + "0" * 64)
-    _five_speakers(tmp_path / "syn")
-    synthetic = replace(
-        synthetic, revision=content_revision(tmp_path / "syn", _wav_paths(tmp_path / "syn"))
-    )
-    assert len(hash_sources([synthetic]).rows) == 20
+    root = tmp_path / "src"
+    name = "1001_DFA_ANG_XX.wav"
+    relative = f"AudioWAV/{name}"
+    _write(root, relative, _tone(440.0))
+    tree = git_tree_sha1({name: git_lfs_pointer_sha1(root / relative)})
+    monkeypatch.setattr(adapter, "CREMA_D_AUDIO_TREE_SHA1", tree)
+
+    inventory = hash_sources([crema_d(Path("~/src"))])
+
+    assert inventory.datasets[0].root == root
+    assert [(row.path, row.source_sha256) for row in inventory.rows] == [
+        (relative, _sha256(root / relative))
+    ]
 
 
 def test_a_release_pin_is_checked_against_the_captured_listing(
@@ -899,13 +902,30 @@ def test_a_mesd_listing_short_of_the_release_inventory_is_refused(
     with pytest.raises(BuildError, match="release"):
         hash_sources([replace(source, files=lambda _: listed[1:])])
 
+    def capture_before_another_row_appears(directory: Path) -> Sequence[str]:
+        paths = source.files(directory)
+        _write(directory, f"{HUMAN}/Anger_F_A_new.wav", _tone(1400.0))
+        return paths
+
+    inventory = hash_sources([replace(source, files=capture_before_another_row_appears)])
+    assert sorted(row.path for row in inventory.rows) == listed
+
 
 def test_a_valid_path_holding_an_exclamation_mark_is_read(
     tmp_path: Path, policy: SourcePolicy
 ) -> None:
     src = tmp_path / "src"
     _five_speakers(src)
-    _write(src, "s1/s1_ANG_!7.wav", _tone(1900.0))
-    entry = _ledger(_build(tmp_path, policy, _source(src)))["synth-alpha:s1/s1_ANG_!7.wav"]
+    (src / "s1/s1_ANG_0.wav").rename(src / "!7.wav")
+    source = _source(src)
+    source_with_bang = replace(
+        source,
+        raw_category=lambda path: "ANG" if path == "!7.wav" else source.raw_category(path),
+        speaker=lambda path: "s1" if path == "!7.wav" else source.speaker(path),
+    )
+
+    out = _build(tmp_path, policy, source_with_bang)
+    entry = _ledger(out)["synth-alpha:!7.wav"]
     assert entry["reason"] == "assigned"
     assert entry["audio_sha256"] is not None
+    assert run_audit(load_bundle(out), None).passed

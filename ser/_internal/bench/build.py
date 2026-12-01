@@ -440,37 +440,37 @@ def _release_checks() -> dict[str, _ReleaseCheck]:
             ).digest()
         return git_tree_sha1(blobs) == crema_d_adapter.CREMA_D_AUDIO_TREE_SHA1
 
+    def mesd_recording(path: str) -> bool:
+        parent, _, name = path.rpartition("/")
+        return parent == MESD_HUMAN_RECORDINGS and name.endswith(".wav")
+
     def mesd_inventory(captured: Mapping[str, _Digests], listed: Sequence[str]) -> bool:
-        human = {
-            p
-            for p in captured
-            if p.startswith(f"{MESD_HUMAN_RECORDINGS}/")
-            and "/" not in p[len(MESD_HUMAN_RECORDINGS) + 1 :]
-            and p.endswith(".wav")
-        }
+        if not all(mesd_recording(path) for path in listed):
+            return False
         lines = "".join(f"{captured[p].sha256}  {p}\n" for p in sorted(captured, key=PurePosixPath))
-        return set(listed) == human and (
+        return (
             sha256_hex(lines.encode("utf-8", errors="surrogateescape"))
             == public_datasets.MESD_SOURCE_INVENTORY_SHA256
         )
 
-    def mesd_release_files(root: Path) -> Sequence[str]:
+    def mesd_support_files(root: Path) -> Sequence[str]:
         marker = (
             f".extract-ok-{public_datasets.MESD_MENDELEY_DATASET_ID}"
             f"-{public_datasets.MESD_DEFAULT_VERSION}.zip.json"
         )
-        return [
-            path.relative_to(root).as_posix()
-            for path in root.rglob("*")
-            if path.is_file() and path.relative_to(root).as_posix() != marker
-        ]
+        extras: list[str] = []
+        for path in root.rglob("*"):
+            relative = path.relative_to(root).as_posix()
+            if relative != marker and not mesd_recording(relative) and path.is_file():
+                extras.append(relative)
+        return extras
 
     def none(_: Path) -> Sequence[str]:
         return ()
 
     return {
         crema_d_adapter.CREMA_D_DATASET_REVISION: _ReleaseCheck(crema_d_tree, none),
-        public_datasets.MESD_DATASET_REVISION: _ReleaseCheck(mesd_inventory, mesd_release_files),
+        public_datasets.MESD_DATASET_REVISION: _ReleaseCheck(mesd_inventory, mesd_support_files),
         ravdess_adapter.RAVDESS_DATASET_REVISION: _ReleaseCheck(ravdess_tree, none),
     }
 
