@@ -628,7 +628,10 @@ def test_a_call_the_analyser_would_refuse_is_refused_at_load(
 def test_a_call_at_the_analysers_inclusive_bounds_loads(tmp_path: Path) -> None:
     def change(manifest: dict[str, Any]) -> None:
         manifest["preprocessing"]["call"]["analysis_config"].update(
-            max_threads=1, silence_rms_dbfs=0, worker_nice=0
+            max_threads=1,
+            silence_rms_dbfs=0,
+            worker_nice=0,
+            worker_start_timeout_s=86_400.0,
         )
 
     load_bundle(_write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root)
@@ -694,6 +697,39 @@ def _raw_manifest(*replacements: tuple[bytes, bytes]) -> Callable[[dict[str, byt
 
 
 _WORKER_START = b'"worker_start_timeout_s": 60.0'
+_TIMEOUT_FLOOR = b'"timeout_floor_s": 120.0'
+_TIMEOUT_RATE = b'"timeout_per_audio_second": 1.0'
+
+
+@pytest.mark.parametrize(
+    ("field", "token"),
+    [
+        ("timeout_floor_s", _TIMEOUT_FLOOR),
+        ("timeout_per_audio_second", _TIMEOUT_RATE),
+        ("worker_start_timeout_s", _WORKER_START),
+    ],
+)
+def test_call_time_limits_above_the_api_maximum_are_refused(
+    tmp_path: Path, field: str, token: bytes
+) -> None:
+    above = repr(math.nextafter(86_400.0, math.inf)).encode()
+    replacement = token.split(b": ", 1)[0] + b": " + above
+    written = _write(tmp_path, synth.clean_spec(), _raw_manifest((token, replacement)))
+    with pytest.raises(
+        BundleError, match=rf"{field} is above the analyser's bound of 86400"
+    ) as caught:
+        load_bundle(written.root)
+    assert (caught.value.code, caught.value.check) == ("bundle_invalid", "L2")
+
+
+@pytest.mark.parametrize("token", [_WORKER_START, _TIMEOUT_FLOOR, _TIMEOUT_RATE])
+@pytest.mark.parametrize("nonfinite", [b"1e999", b"Infinity", b"NaN"])
+def test_nonfinite_call_time_limits_are_refused(
+    tmp_path: Path, token: bytes, nonfinite: bytes
+) -> None:
+    replacement = token.split(b": ", 1)[0] + b": " + nonfinite
+    written = _write(tmp_path, synth.clean_spec(), _raw_manifest((token, replacement)))
+    _expect("bundle_unreadable", written.root, "files")
 
 
 @pytest.mark.parametrize(

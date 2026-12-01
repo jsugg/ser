@@ -58,6 +58,7 @@ PLEASANTNESS_VALUES: Final[frozenset[str]] = frozenset({"pleasant", "unpleasant"
 MIN_SCORED_FOR_CONCLUSION: Final[int] = 30
 DEFAULT_SEED: Final[int] = 0
 DEFAULT_BOOTSTRAP_SAMPLES: Final[int] = 2000
+_MAX_WORKER_START_TIMEOUT_S: Final = 86_400.0
 STATUS_SCHEMA: Final[str] = "ser.bench.own-recordings/v1"
 
 # Visible mapping from SER's 8 labels to the two coarse axes.
@@ -481,6 +482,19 @@ def _build_status_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _worker_start_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+        if 0 < seconds <= _MAX_WORKER_START_TIMEOUT_S:
+            return seconds
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(
+        "--worker-start-timeout takes seconds above 0 and at most"
+        f" {_MAX_WORKER_START_TIMEOUT_S:g}"
+    )
+
+
 def _build_parser(status_parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="own_recordings_eval.py",
@@ -525,6 +539,17 @@ def _build_parser(status_parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         choices=("worker", "inline"),
         default="worker",
         help="Analysis isolation mode (default: worker).",
+    )
+    parser.add_argument(
+        "--worker-start-timeout",
+        type=_worker_start_timeout,
+        default=AnalysisConfig().worker_start_timeout_s,
+        metavar="SECONDS",
+        help=(
+            "Time the analysis worker may take to start; a first start compiles the feature"
+            " code and can take longer on a busy machine (default: %(default)s;"
+            f" at most {_MAX_WORKER_START_TIMEOUT_S:g})"
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -592,7 +617,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     profile: ProfileName = args.profile
     isolation: AnalysisIsolation = args.isolation
-    config = AnalysisConfig(isolation=isolation)
+    config = AnalysisConfig(isolation=isolation, worker_start_timeout_s=args.worker_start_timeout)
 
     try:
         analyzer = UtteranceAnalyzer.load(
