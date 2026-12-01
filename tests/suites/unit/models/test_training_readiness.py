@@ -919,6 +919,22 @@ def test_prepared_plan_is_deterministic_atomic_and_digest_verified(tmp_path: Pat
         load_prepared_plan(path)
 
 
+def test_prepared_plan_from_v2_preparation_is_refused(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    payload = tmp_path / "features.npz"
+    payload.write_bytes(b"safe-features")
+    raw = _build_test_plan(settings, payload).to_dict()
+    raw["code_version"] = "ser-training-preparation-v2"
+    unsigned = dict(raw)
+    unsigned.pop("overall_digest")
+    raw["overall_digest"] = digest_payload(unsigned)
+    path = tmp_path / "v2-plan.json"
+    atomic_write_json(path, raw)
+
+    with pytest.raises(PreparedPlanError, match="stale"):
+        load_prepared_plan(path)
+
+
 @pytest.mark.parametrize(
     ("field", "invalid"),
     [

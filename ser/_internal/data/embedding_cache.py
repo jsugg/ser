@@ -55,6 +55,7 @@ class EmbeddingCache:
         frame_stride_seconds: float,
         start_seconds: float | None = None,
         duration_seconds: float | None = None,
+        audio_form: str | None = None,
         compute: EncodeSequenceCallable,
     ) -> EmbeddingCacheEntry:
         """Returns cached encoded sequence or computes and stores it.
@@ -65,6 +66,7 @@ class EmbeddingCache:
             model_id: Model identifier/revision string.
             frame_size_seconds: Framing size used by caller.
             frame_stride_seconds: Framing stride used by caller.
+            audio_form: How the audio was read before encoding; part of the key when given.
             compute: Callback used to compute encoded sequence on cache miss.
 
         Returns:
@@ -100,6 +102,7 @@ class EmbeddingCache:
             frame_stride_seconds=frame_stride_seconds,
             start_seconds=start_seconds,
             duration_seconds=duration_seconds,
+            audio_form=audio_form,
         )
         cache_path: Path = self._cache_path(
             cache_key=cache_key, backend_id=backend_id, model_id=model_id
@@ -160,6 +163,7 @@ class EmbeddingCache:
         frame_stride_seconds: float,
         start_seconds: float | None,
         duration_seconds: float | None,
+        audio_form: str | None,
     ) -> str:
         """Builds deterministic key from source hash + backend/model/frame config."""
         payload: dict[str, Any] = {
@@ -173,6 +177,8 @@ class EmbeddingCache:
             payload["segment_start_seconds"] = round(float(start_seconds), 6)
         if duration_seconds is not None:
             payload["segment_duration_seconds"] = round(float(duration_seconds), 6)
+        if audio_form is not None:
+            payload["audio_form"] = audio_form
         serialized: str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 

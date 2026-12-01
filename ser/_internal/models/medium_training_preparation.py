@@ -156,6 +156,7 @@ def run_medium_profile_training_from_prepared(
     persist_training_report: Callable[[dict[str, object], Path], None],
 ) -> dict[str, object]:
     """Runs medium-profile training from a prepared payload."""
+    encoder = getattr(current_training_state().checked_backend, "encoder_provenance", None)
     return run_medium_profile_training(
         prepared=prepared,
         utterances=utterances,
@@ -172,7 +173,11 @@ def run_medium_profile_training_from_prepared(
         build_model_artifact=build_model_artifact,
         extract_artifact_metadata=extract_artifact_metadata,
         persist_model_artifacts=persist_model_artifacts,
-        build_provenance_metadata=build_provenance_metadata,
+        build_provenance_metadata=lambda **kwargs: (
+            build_provenance_metadata(**kwargs)
+            if encoder is None
+            else {**build_provenance_metadata(**kwargs), "encoder": encoder}
+        ),
         build_dataset_controls=build_dataset_controls,
         build_medium_noise_controls=build_medium_noise_controls,
         build_grouped_evaluation_controls=build_grouped_evaluation_controls,
