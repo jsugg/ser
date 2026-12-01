@@ -17,8 +17,8 @@ import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
 from typing import Any, Final, cast
 
 import numpy as np
@@ -313,15 +313,18 @@ def _admitted(source: DatasetSource, inventory: SourceInventory) -> bytes | None
 def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
     """Lists each dataset's source rows and hashes every file (the pinned listing, 2.1).
 
-    Each dataset's tree is then checked against its ``revision`` (``_verify_revision``),
-    after its files are hashed, so a file changed after the check fails the build when
-    it is read again (``SourceChangedError``).
+    A root given with ``~`` is expanded once and used for every read. Each file is read
+    once here; the dataset's ``revision`` is checked on those digests of exactly the
+    listed files (``_verify_revision``), never on a second walk of the tree, and a file
+    changed afterwards fails the build when it is read again (``SourceChangedError``).
 
     Raises:
         BuildError: Two datasets share an id, two rows a ``sample_id``, or a tree is not
             its revision.
     """
-    ordered = tuple(sorted(datasets, key=lambda d: d.id))
+    ordered = tuple(
+        sorted((replace(d, root=d.root.expanduser()) for d in datasets), key=lambda d: d.id)
+    )
     if len({d.id for d in ordered}) != len(ordered):
         raise BuildError("two datasets share an id")
     rows: list[SourceRow] = []
@@ -331,6 +334,12 @@ def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
             (os.fsencode(p).hex().encode() + f"\t{LISTING_WHOLE_FILE}\n".encode(), p)
             for p in dataset.files(dataset.root)
         )
+        release = _release_checks().get(dataset.revision)
+        extra = release.extra_paths(dataset.root) if release is not None else ()
+        captured = {
+            path: _digests(dataset.root / path)
+            for path in sorted({p for _, p in lines} | set(extra))
+        }
         listings[dataset.id] = b"".join(line for line, _ in lines)
         own: list[SourceRow] = []
         for index, (_, path) in enumerate(lines):
@@ -340,10 +349,10 @@ def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
                     dataset.id,
                     sample_id or f"{dataset.id}!{index}",
                     path,
-                    _file_sha256(dataset.root / path),
+                    captured[path].sha256,
                 )
             )
-        _verify_revision(dataset, own)
+        _verify_revision(dataset, own, captured, release)
         rows.extend(own)
     keys = [(r.dataset, r.sample_id) for r in rows]
     if len(set(keys)) != len(keys):
@@ -351,6 +360,21 @@ def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
     return SourceInventory(
         ordered, tuple(sorted(rows, key=lambda r: (r.dataset, r.sample_id))), listings
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Digests:
+    """The digests of one read of a file that the revision checks need."""
+
+    sha256: str
+    git_blob_sha1: bytes
+    size: int
+
+
+def _digests(path: Path) -> _Digests:
+    data = path.read_bytes()
+    blob = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).digest()
+    return _Digests(sha256_hex(data), blob, len(data))
 
 
 def _content_digest(lines: Iterable[tuple[bytes, str]]) -> str:
@@ -361,15 +385,31 @@ def _content_digest(lines: Iterable[tuple[bytes, str]]) -> str:
 def content_revision(root: Path, paths: Iterable[str]) -> str:
     """``sha256:`` of the lines ``<sha256>  <path>`` LF of ``paths`` under ``root``, in
     the byte order of the paths: the revision of a tree that has no release pin."""
+    root = root.expanduser()
     return _content_digest((os.fsencode(p), _file_sha256(root / p)) for p in paths)
 
 
-def _verify_revision(dataset: DatasetSource, rows: Sequence[SourceRow]) -> None:
-    """Refuses a tree that is not ``dataset.revision``: a release revision is checked
-    with the release's own pin, any other must be the tree's ``content_revision``."""
-    verify = _release_verifiers().get(dataset.revision)
-    if verify is not None:
-        if not verify(dataset.root):
+@dataclass(frozen=True, slots=True)
+class _ReleaseCheck:
+    """How a release revision is checked on captured digests."""
+
+    matches: Callable[[Mapping[str, _Digests], Sequence[str]], bool]
+    """Given the digests of every captured path and the listed paths."""
+    extra_paths: Callable[[Path], Sequence[str]]
+    """Release files outside the listing that the release's pin covers."""
+
+
+def _verify_revision(
+    dataset: DatasetSource,
+    rows: Sequence[SourceRow],
+    captured: Mapping[str, _Digests],
+    release: _ReleaseCheck | None,
+) -> None:
+    """Refuses a listing that is not ``dataset.revision``: a release revision is checked
+    with the release's own pin on the captured digests, any other must be the listing's
+    ``content_revision``."""
+    if release is not None:
+        if not release.matches(captured, [r.path for r in rows]):
             raise BuildError(f"the {dataset.id} tree is not the pinned release {dataset.revision}")
         return
     actual = _content_digest((os.fsencode(r.path), r.source_sha256) for r in rows)
@@ -377,49 +417,62 @@ def _verify_revision(dataset: DatasetSource, rows: Sequence[SourceRow]) -> None:
         raise BuildError(f"the {dataset.id} tree is not its revision {dataset.revision}")
 
 
-def _release_verifiers() -> dict[str, Callable[[Path], bool]]:
-    from ser._internal.data.adapters.crema_d import (
-        CREMA_D_DATASET_REVISION,
-        _verified_crema_d_revision,
-    )
-    from ser._internal.data.adapters.ravdess import (
-        RAVDESS_DATASET_REVISION,
-        _verified_ravdess_revision,
-    )
-    from ser._internal.data.catalog.public_datasets import MESD_DATASET_REVISION
+def _release_checks() -> dict[str, _ReleaseCheck]:
+    from ser._internal.data.adapters import crema_d as crema_d_adapter
+    from ser._internal.data.adapters import ravdess as ravdess_adapter
+    from ser._internal.data.catalog import public_datasets
+    from ser._internal.data.curation_ledger import _LFS_POINTER_TEMPLATE, git_tree_sha1
 
-    def ravdess_tree(root: Path) -> bool:
-        pattern = str(root / "Actor_*" / "*.wav")
-        return _verified_ravdess_revision(root, pattern, required=False) is not None
+    def ravdess_tree(captured: Mapping[str, _Digests], listed: Sequence[str]) -> bool:
+        tree = git_tree_sha1({p: captured[p].git_blob_sha1 for p in listed})
+        return tree == ravdess_adapter.RAVDESS_AUDIO_TREE_SHA1
 
-    def crema_d_tree(root: Path) -> bool:
-        return _verified_crema_d_revision(root, "AudioWAV/*.wav", required=False) is not None
+    def crema_d_tree(captured: Mapping[str, _Digests], listed: Sequence[str]) -> bool:
+        prefix = "AudioWAV/"
+        if not all(p.startswith(prefix) for p in listed):
+            return False
+        blobs = {}
+        for path in listed:
+            digest = captured[path]
+            pointer = _LFS_POINTER_TEMPLATE.format(oid=digest.sha256, size=digest.size).encode()
+            blobs[path[len(prefix) :]] = hashlib.sha1(
+                f"blob {len(pointer)}\0".encode("ascii") + pointer
+            ).digest()
+        return git_tree_sha1(blobs) == crema_d_adapter.CREMA_D_AUDIO_TREE_SHA1
+
+    def mesd_inventory(captured: Mapping[str, _Digests], listed: Sequence[str]) -> bool:
+        human = {
+            p
+            for p in captured
+            if p.startswith(f"{MESD_HUMAN_RECORDINGS}/")
+            and "/" not in p[len(MESD_HUMAN_RECORDINGS) + 1 :]
+            and p.endswith(".wav")
+        }
+        lines = "".join(f"{captured[p].sha256}  {p}\n" for p in sorted(captured, key=PurePosixPath))
+        return set(listed) == human and (
+            sha256_hex(lines.encode("utf-8", errors="surrogateescape"))
+            == public_datasets.MESD_SOURCE_INVENTORY_SHA256
+        )
+
+    def mesd_release_files(root: Path) -> Sequence[str]:
+        marker = (
+            f".extract-ok-{public_datasets.MESD_MENDELEY_DATASET_ID}"
+            f"-{public_datasets.MESD_DEFAULT_VERSION}.zip.json"
+        )
+        return [
+            path.relative_to(root).as_posix()
+            for path in root.rglob("*")
+            if path.is_file() and path.relative_to(root).as_posix() != marker
+        ]
+
+    def none(_: Path) -> Sequence[str]:
+        return ()
 
     return {
-        CREMA_D_DATASET_REVISION: crema_d_tree,
-        MESD_DATASET_REVISION: _mesd_release_tree,
-        RAVDESS_DATASET_REVISION: ravdess_tree,
+        crema_d_adapter.CREMA_D_DATASET_REVISION: _ReleaseCheck(crema_d_tree, none),
+        public_datasets.MESD_DATASET_REVISION: _ReleaseCheck(mesd_inventory, mesd_release_files),
+        ravdess_adapter.RAVDESS_DATASET_REVISION: _ReleaseCheck(ravdess_tree, none),
     }
-
-
-def _mesd_release_tree(root: Path) -> bool:
-    """The extracted release's files hash to ``MESD_SOURCE_INVENTORY_SHA256``, computed as
-    the MESD adapter computes it (``mesd-SHA256SUMS`` lines, extraction marker left out)."""
-    from ser._internal.data.catalog.public_datasets import (
-        MESD_DEFAULT_VERSION,
-        MESD_MENDELEY_DATASET_ID,
-        MESD_SOURCE_INVENTORY_SHA256,
-    )
-
-    marker = root / f".extract-ok-{MESD_MENDELEY_DATASET_ID}-{MESD_DEFAULT_VERSION}.zip.json"
-    lines = "".join(
-        f"{_file_sha256(path)}  {path.relative_to(root).as_posix()}\n"
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and path != marker
-    )
-    return (
-        sha256_hex(lines.encode("utf-8", errors="surrogateescape")) == MESD_SOURCE_INVENTORY_SHA256
-    )
 
 
 def _file_sha256(path: Path) -> str:
@@ -680,7 +733,11 @@ def build_bundle(
         (
             sources[r.dataset].root / r.path,
             r.source_sha256,
-            None if "!" in r.sample_id else out / AUDIO_DIR / r.dataset / r.path,
+            (
+                None
+                if r.sample_id.startswith(f"{r.dataset}!")
+                else out / AUDIO_DIR / r.dataset / r.path
+            ),
             preprocessing["decoder"],
             preprocessing["resampler"],
         )

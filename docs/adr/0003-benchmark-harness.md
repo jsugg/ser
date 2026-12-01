@@ -187,8 +187,10 @@ protocol 5.4); otherwise the candidate is absent from the bundle and the build r
 record check, since the record is in the bundle.
 
 **The source tree is its revision.** The builder writes a dataset's `source_revision` only for a tree it has checked
-against it, after hashing every file: a release revision against the release's own pin (the RAVDESS and CREMA-D audio
-tree hashes of the curation adapters, the MESD release inventory `MESD_SOURCE_INVENTORY_SHA256`); any other revision
+against it, on the digests of the one read of each file that also gives the rows their `source_sha256`, never on a
+second walk of the tree (a root given with `~` is expanded once): a release revision against the release's own pin (the
+RAVDESS and CREMA-D audio tree hashes the curation adapters pin, computed over exactly the listed files; for MESD the
+release inventory `MESD_SOURCE_INVENTORY_SHA256`, with the listing exactly the release's human recordings); any other revision
 must be the tree's content revision, `sha256:` of the lines `<sha256>  <path>` LF of its listed files in path-byte
 order, which is what generated test trees carry. A tree that is not its revision fails the build. A build that admits
 no dataset is refused before anything is written.

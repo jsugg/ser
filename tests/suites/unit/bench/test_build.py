@@ -826,3 +826,86 @@ def test_non_finite_resampled_audio_is_decode_invalid(tmp_path: Path, policy: So
     entry = _ledger(out)["synth-alpha:s1/s1_SAD_big.wav"]
     assert (entry["reason"], entry["audio_sha256"]) == ("decode_invalid", None)
     assert run_audit(load_bundle(out), None).passed
+
+
+# Fix round 3.
+
+
+def _ravdess_tree(root: Path) -> list[str]:
+    paths = []
+    for actor in (1, 2):
+        for k in (1, 2):
+            relative = f"Actor_{actor:02d}/03-01-0{k}-01-01-01-{actor:02d}.wav"
+            _write(root, relative, _tone(300.0 + 40.0 * actor + 7.0 * k))
+            paths.append(relative)
+    return paths
+
+
+def _pin_ravdess_release(monkeypatch: pytest.MonkeyPatch, root: Path, paths: Sequence[str]) -> None:
+    from ser._internal.data.adapters import ravdess as adapter
+    from ser._internal.data.curation_ledger import git_blob_sha1, git_tree_sha1
+
+    tree = git_tree_sha1({p: git_blob_sha1(root / p) for p in paths})
+    monkeypatch.setattr(adapter, "RAVDESS_AUDIO_TREE_SHA1", tree)
+
+
+def test_a_root_given_with_a_tilde_lists_its_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = _ravdess_tree(tmp_path / "src")
+    _pin_ravdess_release(monkeypatch, tmp_path / "src", paths)
+    inventory = hash_sources([ravdess(Path("~/src"))])
+    assert sorted(r.path for r in inventory.rows) == sorted(paths)
+    synthetic = _source(Path("~/syn"), revision="sha256:" + "0" * 64)
+    _five_speakers(tmp_path / "syn")
+    synthetic = replace(
+        synthetic, revision=content_revision(tmp_path / "syn", _wav_paths(tmp_path / "syn"))
+    )
+    assert len(hash_sources([synthetic]).rows) == 20
+
+
+def test_a_release_pin_is_checked_against_the_captured_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "src"
+    paths = _ravdess_tree(root)
+    _pin_ravdess_release(monkeypatch, root, paths)
+    assert len(hash_sources([ravdess(root)]).rows) == 4
+    short = replace(ravdess(root), files=lambda _: paths[1:])
+    with pytest.raises(BuildError, match="release"):
+        hash_sources([short])
+
+
+def test_a_mesd_listing_short_of_the_release_inventory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.data.catalog import public_datasets
+
+    root = tmp_path / "mesd"
+    _fake_mesd(root)
+    (root / ".extract-ok-cy34mh68j9-5.zip.json").write_bytes(b"{}\n")
+    lines = "".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}\n"
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and p.name != ".extract-ok-cy34mh68j9-5.zip.json"
+    )
+    monkeypatch.setattr(
+        public_datasets, "MESD_SOURCE_INVENTORY_SHA256", hashlib.sha256(lines.encode()).hexdigest()
+    )
+    source = mesd(root, MESD_RECORD)
+    assert len(hash_sources([source]).rows) == 7
+    listed = sorted(source.files(root))
+    with pytest.raises(BuildError, match="release"):
+        hash_sources([replace(source, files=lambda _: listed[1:])])
+
+
+def test_a_valid_path_holding_an_exclamation_mark_is_read(
+    tmp_path: Path, policy: SourcePolicy
+) -> None:
+    src = tmp_path / "src"
+    _five_speakers(src)
+    _write(src, "s1/s1_ANG_!7.wav", _tone(1900.0))
+    entry = _ledger(_build(tmp_path, policy, _source(src)))["synth-alpha:s1/s1_ANG_!7.wav"]
+    assert entry["reason"] == "assigned"
+    assert entry["audio_sha256"] is not None
