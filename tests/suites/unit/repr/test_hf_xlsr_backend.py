@@ -1012,3 +1012,15 @@ def test_read_once_refuses_a_file_whose_size_changes_while_it_is_read(
 
     with pytest.raises(OSError, match=message):
         hf_xlsr_module._read_once(path)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_safetensors_parser_refuses_a_header_above_the_reference_limit() -> None:
+    pytest.importorskip("torch")
+    header_size = 100_000_001
+    buffer = bytearray(8 + header_size)
+    buffer[:8] = header_size.to_bytes(8, "little")
+    buffer[8:10] = b"{}"
+    buffer[10:] = b" " * (header_size - 2)
+
+    with pytest.raises(ValueError, match="header"):
+        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]

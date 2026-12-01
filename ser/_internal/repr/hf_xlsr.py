@@ -202,6 +202,10 @@ _SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
 }
 
 
+# The reference reader (safetensors 0.7.0) refuses a header longer than 100,000,000 bytes.
+_MAX_HEADER_SIZE: Final[int] = 100_000_000
+
+
 def _object_without_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -217,6 +221,8 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
     if len(buffer) < 8:
         raise ValueError("model.safetensors is shorter than its header length.")
     header_size = int.from_bytes(buffer[:8], "little")
+    if header_size > _MAX_HEADER_SIZE:
+        raise ValueError("model.safetensors header is larger than the format allows.")
     base = 8 + header_size
     if base > len(buffer):
         raise ValueError("model.safetensors header runs past the end of the file.")
