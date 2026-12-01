@@ -75,7 +75,12 @@ from ser._internal.bench.errors import (
     RunIntegrityError,
 )
 from ser._internal.bench.files import staged_output, write_files
-from ser._internal.bench.observe import Observer, inspect_fast_model, open_observer
+from ser._internal.bench.observe import (
+    Observer,
+    bind_training_rows,
+    inspect_fast_model,
+    open_observer,
+)
 from ser._internal.bench.predictions import (
     PredictionsArchive,
     parse_predictions,
@@ -99,7 +104,12 @@ from ser._internal.bench.provenance import (
 )
 from ser._internal.bench.render import render_markdown
 from ser._internal.bench.replay import _load_run, _required, scoring_code_sha256
-from ser._internal.bench.report import ScoringInputs, build_replay_manifest, model_identity
+from ser._internal.bench.report import (
+    ScoringInputs,
+    archive_model,
+    build_replay_manifest,
+    model_identity,
+)
 from ser.config import AppConfig, FeatureFlags, reload_settings
 
 type ObserverFactory = Callable[
@@ -573,7 +583,10 @@ def _inputs(
     code = code_version_provider()
     model = load_model_card(request.model)
     check_against_bundle(model, bundle)
-    comparator = _comparator(request, comparator_resolver, settings, bundle)
+    model = bind_training_rows(model, settings)
+    comparator = bind_training_rows(
+        _comparator(request, comparator_resolver, settings, bundle), settings
+    )
 
     plan: SelectionPlan | None = None
     plan_bytes: bytes | None = None
@@ -643,7 +656,7 @@ def _check_plan(inputs: _Inputs, audit: AuditResult) -> None:
             model_artifact_sha256=model.card["artifact"]["sha256"],
             model_card_sha256=model.card_sha256,
             model_label_set_id=model.card["label_set"]["id"],
-            model_provenance=effective_level(model.card),
+            model_provenance=effective_level(model, bundle),
             comparator_artifact_sha256=comparator.card["artifact"]["sha256"],
             comparator_card_sha256=comparator.card_sha256,
             call=preprocessing["call"],
@@ -740,7 +753,7 @@ def _archive(
         "bundle_id": manifest["bundle_id"],
         "manifest_sha256": inputs.bundle.manifest_sha256,
         "split_ledger_sha256": inputs.bundle.split_ledger_sha256,
-        "model": model_identity(card),
+        "model": archive_model(card),
         "input_rate": "native" if configuration == "fast@native" else "16k",
         "call": manifest["preprocessing"]["call"],
         "timeout_seconds": manifest["preprocessing"]["timeout_seconds"],

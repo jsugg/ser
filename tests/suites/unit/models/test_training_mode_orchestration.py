@@ -918,7 +918,10 @@ def test_prepared_plan_matches_full_fresh_partition_and_noise_provenance(
     assert any(message.startswith("PREPARED_PUBLISH_DONE") for message in messages)
 
 
-def test_prepared_payload_validation_rejects_semantic_shape_tampering(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tampering", ["shape", "partition", "partition_order", "window_id"])
+def test_prepared_payload_validation_rejects_semantic_tampering(
+    tmp_path: Path, tampering: str
+) -> None:
     settings = AppConfig(
         emotions={"01": "calm", "02": "happy"},
         tmp_folder=tmp_path / "tmp",
@@ -969,23 +972,46 @@ def test_prepared_payload_validation_rejects_semantic_shape_tampering(tmp_path: 
             noise_statistics={},
         )
         payload_path = Path(plan.payload_path)
-        with payload_path.open("wb") as handle:
-            np.savez_compressed(
-                handle,
-                x_train=np.ones((2, 4), dtype=np.float64),
-                x_dev=np.ones((2, 4), dtype=np.float64),
-                x_test=np.ones((2, 4), dtype=np.float64),
-                y_train=np.asarray(["calm", "happy"]),
-                y_dev=np.asarray(["calm", "happy"]),
-                y_test=np.asarray(["calm", "happy"]),
-                metadata_json=np.asarray("{}"),
+        payload = orchestration.read_prepared_feature_payload(plan)
+        metadata = payload.metadata
+        ledger = list(plan.window_ledger)
+        x_train = payload.x_train
+        match = "window ledger"
+        if tampering == "shape":
+            x_train = np.ones((2, 4), dtype=np.float64)
+            match = "planned shape"
+        elif tampering == "window_id":
+            ledger[0] = {**ledger[0], "window_id": "train:99"}
+        else:
+            test_index = next(
+                i
+                for i, row in enumerate(ledger)
+                if row["partition"] == "test" and row["class"] == ledger[0]["class"]
             )
-        tampered = replace(plan, payload_digest=orchestration.hash_file(payload_path))
+            if tampering == "partition":
+                ledger[0] = {**ledger[0], "partition": "test"}
+                ledger[test_index] = {**ledger[test_index], "partition": "train"}
+            else:
+                ledger[0], ledger[test_index] = ledger[test_index], ledger[0]
+        orchestration.write_prepared_feature_payload(
+            settings=settings,
+            x_train=x_train,
+            x_dev=payload.x_dev,
+            x_test=payload.x_test,
+            y_train=payload.y_train,
+            y_dev=payload.y_dev,
+            y_test=payload.y_test,
+            metadata={**metadata, "window_ledger": ledger},
+            path=payload_path,
+        )
+        tampered = replace(
+            plan, payload_digest=orchestration.hash_file(payload_path), window_ledger=tuple(ledger)
+        )
         tampered = replace(
             tampered,
             overall_digest=orchestration.digest_payload(tampered.unsigned_dict()),
         )
-        with pytest.raises(PreparedPlanError, match="planned shape"):
+        with pytest.raises(PreparedPlanError, match=match):
             orchestration.read_prepared_feature_payload(tampered)
 
 

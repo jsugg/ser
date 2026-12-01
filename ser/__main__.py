@@ -372,6 +372,14 @@ def _run_preflight_gate(
     """Runs startup preflight gate when a concrete config is available."""
     if not isinstance(active_settings, AppConfig):
         return None
+    if args.train and resolve_profile_name(active_settings) == "fast":
+        from ser._internal.models.fast_training import training_inventory_destination
+
+        try:
+            training_inventory_destination(settings=active_settings)
+        except ValueError as error:
+            logger.error("%s", error)
+            return 2
     preflight_logs, preflight_exit_code = run_startup_preflight_cli_gate(
         settings=active_settings,
         mode=preflight_mode,

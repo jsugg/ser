@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import combinations
 from pathlib import Path
@@ -91,6 +91,7 @@ from ser._internal.bench.provenance import (
 from ser._internal.bench.render import render_markdown
 from ser._internal.bench.report import (
     ScoringInputs,
+    archive_model,
     build_report,
     mean_per_resample,
     model_identity,
@@ -230,6 +231,17 @@ def _card(run_dir: Path, files: Mapping[str, bytes], role: str) -> LoadedModelCa
     return card
 
 
+def _recorded_rows(card: LoadedModelCard, archive: bytes) -> LoadedModelCard:
+    """The card with the ``training_rows_sha256`` its archive header records; the run
+    writes one only for a card that claims ``verified`` and has an inventory."""
+    recorded = parse_predictions(archive).header["model"].get("training_rows_sha256")
+    if recorded is None:
+        return card
+    if card.card["provenance"]["level"] != "verified" or card.inventory is None:
+        raise RunIntegrityError
+    return replace(card, artifact_training_rows_sha256=recorded)
+
+
 def _check_bundle(bundle: LoadedBundle, replay: ReplayManifest) -> None:
     """Check 5: the bundle's recomputed digests are the ones the run bound, and the
     recorded decoder and resampler are the bundle's pins (the platform is not compared)."""
@@ -290,12 +302,17 @@ def _archives(
         archive = parse_predictions(files[name])
         header = archive.header
         card = cards["model" if configuration == "model" else "comparator"]
+        identity = archive_model(card)
+        if configuration == "fast@native" and not schemas.json_equal(
+            dict(header["code"]), dict(observation)
+        ):
+            identity = model_identity(card)
         if not (
             header["configuration"] == configuration
             and header["bundle_id"] == manifest["bundle_id"]
             and header["manifest_sha256"] == bundle.manifest_sha256
             and header["split_ledger_sha256"] == bundle.split_ledger_sha256
-            and schemas.json_equal(dict(header["model"]), dict(model_identity(card)))
+            and schemas.json_equal(dict(header["model"]), dict(identity))
             and header["input_rate"] == ("native" if configuration == "fast@native" else "16k")
             and schemas.json_equal(dict(header["call"]), dict(preprocessing["call"]))
             and schemas.json_equal(header["timeout_seconds"], preprocessing["timeout_seconds"])
@@ -342,6 +359,8 @@ def _load_run(
             raise PlanError("plan_uncommitted")
 
     cards = {role: _card(run_dir, files, role) for role in ("model", "comparator")}
+    cards["model"] = _recorded_rows(cards["model"], files[PREDICTIONS_FILES["model"]])
+    cards["comparator"] = _recorded_rows(cards["comparator"], files[PREDICTIONS_FILES["fast@16k"]])
     bundle = load_bundle(bundle_root)
     _check_bundle(bundle, replay)
     archives = _archives(bundle, files, cards, observation, native_fallback_revision)
@@ -375,7 +394,7 @@ def _load_run(
                 model_artifact_sha256=model.card["artifact"]["sha256"],
                 model_card_sha256=model.card_sha256,
                 model_label_set_id=model.card["label_set"]["id"],
-                model_provenance=effective_level(model.card),
+                model_provenance=effective_level(model, bundle),
                 comparator_artifact_sha256=comparator.card["artifact"]["sha256"],
                 comparator_card_sha256=comparator.card_sha256,
                 call=header["call"],
