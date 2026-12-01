@@ -25,6 +25,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `python -B -m perf.cold_start` times the analyser from `load` to the return of its first
   `analyze` call in fresh processes pinned to four CPUs, split into the parent's part of
   `load`, the worker's start and the first call, with an empty or a prepared compile cache.
+- `ser doctor` warns `slower start: install with compiled bytecode` when installed librosa or
+  numba modules have no current bytecode: the analysis worker writes none, so it then compiles
+  them from source at every start.
+- A release check: `make test-release-gate` fails unless every installed module the analysis
+  worker imports before it is ready has current bytecode.
+
+### Changed
+
+- `make test-release-gate` and `scripts/setup_compatible_env.sh` (`make setup`) install with
+  uv's `--compile-bytecode`.
 
 ### Fixed
 
