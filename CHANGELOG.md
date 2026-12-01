@@ -16,6 +16,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refusal exits 1 with one `ser-bench: error: <code>` line, and the troubleshooting table
   of `docs/benchmark-harness.md` says what to do about the common codes. The harness takes
   model cards, not model files, and refuses a model that declares a reading policy.
+- `scripts/build_bench_bundle.py` builds a benchmark bundle from the RAVDESS, CREMA-D and
+  MESD roots: canonical audio hashes, the exclusions and the speaker split of the protocol,
+  both ledgers, the dataset cards and listings. The same sources give the same bytes. It
+  refuses a source file whose bytes change between listing and reading.
 - `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
   another digest before anything in it is deserialised, as `load` does.
 - `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to
