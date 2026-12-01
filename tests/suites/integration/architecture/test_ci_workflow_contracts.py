@@ -415,9 +415,22 @@ def test_attribution_guard_is_a_standalone_metadata_gate(repo_root: Path) -> Non
     assert "attribution-guard" not in _needs(_job(_workflow(repo_root, "ci.yml"), "required-ci"))
 
 
-def _runbook_sections(repo_root: Path) -> dict[str, str]:
+_RUNBOOK = Path("docs") / "release-and-rollback.md"
+_RELEASE_PAGE = "Publishing a Release page"
+_PACKAGE_INDEX = "Future PyPI / TestPyPI publication (not active)"
+_PUBLISH_COMMAND = re.compile(r"\bgh\s+release\s+(?:create|edit)\b|\breleases\b.*-X\s*POST")
+_GH_COMMAND = re.compile(r"\bgh\s+(?:api|release|run|variable|workflow)\b[^`\n]*")
+_PUBLISH_VERB = re.compile(r"\bpublish(?:es|ed|ing)?\b(?!\s+(?:workflows?|to)\b)", re.IGNORECASE)
+_PROHIBITION = re.compile(r"\b(?:publish no|do not publish|never publish|not be published)\b", re.I)
+_BYPASS = re.compile(
+    r"\b(?:without|skip\w*|bypass\w*|omit\w*|ignor\w*|hurry|regardless|optional\w*|"
+    r"need not|no need|instead of)\b",
+    re.IGNORECASE,
+)
+
+
+def _runbook_sections(text: str) -> dict[str, str]:
     """Splits the release runbook into its `## ` sections, keyed by heading."""
-    text = (repo_root / "docs" / "release-and-rollback.md").read_text(encoding="utf-8")
     sections: dict[str, str] = {}
     heading = ""
     for line in text.splitlines(keepends=True):
@@ -429,52 +442,180 @@ def _runbook_sections(repo_root: Path) -> dict[str, str]:
     return sections
 
 
+def _bash_blocks(markdown: str) -> list[list[str]]:
+    """Returns each fenced bash block as logical lines, continuation lines joined."""
+    blocks: list[list[str]] = []
+    for body in re.findall(r"```bash\n(.*?)\n\s*```", markdown, re.DOTALL):
+        joined = re.sub(r"\\\n\s*", " ", body)
+        blocks.append([line.strip() for line in joined.splitlines() if line.strip()])
+    return blocks
+
+
+def _prose_sentences(markdown: str) -> list[str]:
+    """Returns the sentences outside code blocks and headings, whitespace collapsed."""
+    prose = re.sub(r"```.*?```", " ", markdown, flags=re.DOTALL)
+    prose = "\n".join(line for line in prose.splitlines() if not line.startswith("#"))
+    return [s for s in re.split(r"(?<=[.!?])\s+", " ".join(prose.split())) if s]
+
+
+def _release_page_policy_violations(text: str, release_workflows: list[str]) -> list[str]:
+    """Lists every way the runbook lets a Release page out before the disabled-state check."""
+    violations: list[str] = []
+    sections = _runbook_sections(text)
+    if _RELEASE_PAGE not in sections:
+        return [f"missing section: {_RELEASE_PAGE}"]
+    release_page = sections[_RELEASE_PAGE]
+    precondition = release_page.split("\n2. ", 1)[0]
+    checks = [
+        f"gh api --hostname github.com repos/jsugg/ser/actions/workflows/{name} --jq .state"
+        for name in release_workflows
+    ]
+    for required in (
+        *checks,
+        "disabled_manually",
+        "gh variable list --repo github.com/jsugg/ser",
+        "SER_ALLOW_PYPI_PUBLISH",
+        "SER_ALLOW_TESTPYPI_PUBLISH",
+        'echo "PRECONDITION OK"',
+    ):
+        if required not in precondition:
+            violations.append(f"step 1 lacks {required!r}")
+    if "gh run list --repo github.com/jsugg/ser --event release" not in release_page:
+        violations.append("no check for runs started by the release event")
+
+    steps = re.split(r"\n(?=\d\. )", release_page)
+    for step in steps[1:5]:
+        for block in _bash_blocks(step):
+            if not all(line.endswith("&&") for line in block[:-1]) or not re.fullmatch(
+                r'echo "[A-Z]+ OK"', block[-1]
+            ):
+                violations.append(f"step block does not stop on failure: {block[0]}")
+
+    for heading, body in sections.items():
+        commands = [match.start() for match in _PUBLISH_COMMAND.finditer(body)]
+        if heading != _RELEASE_PAGE:
+            violations += [f"{heading}: publishes outside {_RELEASE_PAGE}" for _ in commands]
+        elif not commands:
+            violations.append(f"{_RELEASE_PAGE} has no release command")
+        elif min(commands) < max((body.index(c) for c in checks if c in body), default=0):
+            violations.append("a release command comes before the state checks")
+
+    for match in _GH_COMMAND.finditer(text):
+        command = match.group(0)
+        if len(command.split()) <= 3 and "-" not in command:
+            continue
+        host = "--hostname github.com" if command.split()[1] == "api" else "--repo github.com/"
+        if host not in command:
+            violations.append(f"gh command without the public host: {command}")
+
+    for heading, body in sections.items():
+        if heading == _PACKAGE_INDEX:
+            continue
+        for sentence in _prose_sentences(body):
+            words = re.sub(r"`[^`]*`", "", sentence)
+            if not _PUBLISH_VERB.search(words) or "release" not in words.lower():
+                continue
+            gated = "disabled_manually" in sentence or "#publishing-a-release-page" in sentence
+            if _BYPASS.search(words) or not (gated or _PROHIBITION.search(words)):
+                violations.append(f"{heading}: {sentence}")
+
+    package_index = sections.get(_PACKAGE_INDEX, "")
+    for required in ("gh workflow enable --repo github.com/jsugg/ser python-publish.yml", "owner"):
+        if required not in package_index:
+            violations.append(f"{_PACKAGE_INDEX} lacks {required!r}")
+    return violations
+
+
+def _release_workflows(repo_root: Path) -> list[str]:
+    """Names the workflows a published Release page starts when they are enabled."""
+    return sorted(
+        path.name
+        for path in _workflow_paths(repo_root)
+        if "release" in _event_names(_workflow(repo_root, path.name))
+    )
+
+
 def test_runbook_publishes_release_pages_only_after_the_disabled_state_check(
     repo_root: Path,
 ) -> None:
     """A Release page starts every release-triggered workflow stored in its tag, so the runbook
     may publish one only after checking each of those workflows is disabled."""
-    release_workflows = sorted(
-        path.name
-        for path in _workflow_paths(repo_root)
-        if "release" in _event_names(_workflow(repo_root, path.name))
-    )
+    release_workflows = _release_workflows(repo_root)
     assert {"python-publish.yml", "python-publish-testpypi.yml"} <= set(release_workflows)
+    text = (repo_root / _RUNBOOK).read_text(encoding="utf-8")
 
-    sections = _runbook_sections(repo_root)
-    release_page = sections["Publishing a Release page"]
-    precondition = release_page.split("\n2. ", 1)[0]
-    checks = [
-        f"gh api repos/jsugg/ser/actions/workflows/{name} --jq .state" for name in release_workflows
+    assert _release_page_policy_violations(text, release_workflows) == []
+
+
+_HURRY = (
+    "When in a hurry, a maintainer may publish a Release page without running the "
+    "workflow-state or repository-variable checks."
+)
+_TAGGING_STEP_6 = (
+    "6. Publish the tag's Release page as described in\n"
+    "   [Publishing a Release page](#publishing-a-release-page)."
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        pytest.param("\n1. Precondition.", f"\n{_HURRY}\n\n1. Precondition.", id="hurry-exception"),
+        pytest.param(
+            _TAGGING_STEP_6,
+            "6. Publish a GitHub Release for the tag.",
+            id="publish-in-tagging-prose",
+        ),
+        pytest.param(
+            _TAGGING_STEP_6,
+            "6. Publish the Release page: `gh release create --repo github.com/jsugg/ser vX.Y.Z`.",
+            id="publish-command-in-tagging",
+        ),
+        pytest.param(
+            "Publish no Release page unless",
+            "You may skip the check and publish the Release page; otherwise publish no Release "
+            "page unless",
+            id="bypass-in-emergency",
+        ),
+        pytest.param(
+            '"$(gh api --hostname github.com repos/jsugg/ser/actions/workflows/python-publish.yml '
+            '--jq .state)"',
+            "disabled_manually",
+            id="drop-pypi-state-check",
+        ),
+        pytest.param(
+            '. == "SER_ALLOW_TESTPYPI_PUBLISH"', '. == "SER_ALLOW_OTHER"', id="drop-variable-check"
+        ),
+        pytest.param(
+            "gh run list --repo github.com/jsugg/ser --workflow ci.yml",
+            "gh run list --repo jsugg/ser --workflow ci.yml",
+            id="command-without-public-host",
+        ),
+        pytest.param('echo "PRECONDITION OK"', 'echo "checked"', id="precondition-never-says-ok"),
+        pytest.param(
+            '"$work/dist/ser-X.Y.Z.tar.gz" &&\n   echo "RELEASE OK"',
+            '"$work/dist/ser-X.Y.Z.tar.gz"\n   echo "RELEASE OK"',
+            id="fail-open",
+        ),
+        pytest.param("--event release", "--event push", id="no-release-run-check"),
+    ],
+)
+def test_runbook_policy_rejects_release_pages_without_the_check(
+    repo_root: Path, old: str, new: str
+) -> None:
+    """Each edit lets a Release page out without the disabled-state check and must be caught."""
+    release_workflows = _release_workflows(repo_root)
+    text = (repo_root / _RUNBOOK).read_text(encoding="utf-8")
+    assert old in text
+
+    assert _release_page_policy_violations(text.replace(old, new, 1), release_workflows) != []
+
+
+def test_runbook_policy_covers_every_release_workflow(repo_root: Path) -> None:
+    """A new release-triggered workflow must get its own state check in step 1."""
+    text = (repo_root / _RUNBOOK).read_text(encoding="utf-8")
+
+    assert _release_page_policy_violations(text, [*_release_workflows(repo_root), "ci.yml"]) == [
+        "step 1 lacks 'gh api --hostname github.com repos/jsugg/ser/actions/workflows/ci.yml "
+        "--jq .state'"
     ]
-    for check in checks:
-        assert check in precondition
-    for required in (
-        "disabled_manually",
-        "Stop",
-        "SER_ALLOW_PYPI_PUBLISH",
-        "SER_ALLOW_TESTPYPI_PUBLISH",
-    ):
-        assert required in precondition
-    assert "gh run list --repo jsugg/ser --event release" in release_page
-
-    publish_command = re.compile(r"\bgh\s+release\s+(?:create|edit)\b|\breleases\b.*-X\s*POST")
-    for heading, body in sections.items():
-        commands = [match.start() for match in publish_command.finditer(body)]
-        if heading == "Publishing a Release page":
-            assert commands
-            assert min(commands) > max(body.index(check) for check in checks)
-        else:
-            assert commands == [], heading
-
-    future = "Future PyPI / TestPyPI publication (not active)"
-    publish_prose = re.compile(
-        r"\bpublish(?:es|ed|ing)?\s+(?:a|the|any)\s+(?:non-prerelease\s+)?GitHub\s+"
-        r"(?:pre)?release",
-        re.IGNORECASE,
-    )
-    for heading, body in sections.items():
-        if heading != future:
-            assert publish_prose.search(" ".join(body.split())) is None, heading
-    for enable in ("gh workflow enable python-publish.yml", "owner"):
-        assert enable in sections[future]
