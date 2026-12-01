@@ -34,8 +34,20 @@ classes are built, by name; the model library's class registry and its
 field outside the fields of the pinned files is refused with one line, so no
 field can name a backbone, checkpoint, repository or path. The model is built
 without initialising weights, and its tensors are views over the one verified
-buffer: the safetensors header is parsed with every offset and length checked
-against the buffer, and nothing is copied.
+buffer; nothing is copied. Each of the three files must be a regular file: it is
+opened without blocking and refused before a byte is read if it is a FIFO,
+device or directory. A final symbolic link is followed, because the hub cache
+links each snapshot file to its blob. The weights file is refused unless it is at
+least as well formed as the reference reader requires: a header of at most
+100,000,000 bytes, no repeated JSON key at any level, metadata of strings only,
+a supported dtype, a shape of non-negative 64-bit integers whose product, times
+the dtype's size, is the tensor's byte length, an aligned start, and byte ranges
+that, sorted, tile the data section from its first byte to its last with no
+overlap, gap or trailing byte. No two tensors may give the same encoder name
+once the `wav2vec2.` prefix and the weight-norm names are normalised;
+pretraining-head tensors under `project_hid.`, `project_q.` and `quantizer.` are
+discarded, and the remaining names must be exactly the encoder's. Tensor data is read as little-endian; on a
+big-endian host it is converted, which copies it.
 
 For the default encoder all three files are checked against recorded digests
 (`PINNED_FILE_SHA256`). An encoder set with `SER_MEDIUM_MODEL_ID` has no recorded

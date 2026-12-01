@@ -6,8 +6,11 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 import re
+import stat
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -153,8 +156,22 @@ def _check_digest(label: str, filename: str, digest: str, expected: str | None) 
 
 
 def _read_once(path: Path) -> bytearray:
-    with path.open("rb") as stream:
-        data = bytearray(os.fstat(stream.fileno()).st_size)
+    """Reads a regular file once, refusing anything else before a byte is read.
+
+    A final symbolic link is followed, because the hub cache links each snapshot file to
+    its blob. The open does not block, so a FIFO or device is refused instead of waited on.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{path.name} is not a regular file.")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with open(descriptor, "rb", buffering=0) as stream:
+        data = bytearray(info.st_size)
         view = memoryview(data)
         filled = 0
         while filled < len(data):
@@ -200,56 +217,104 @@ def read_verified_weights(
     return data, digest, path.parent.name
 
 
-_SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
-    "F64": ("float64", 8),
-    "F32": ("float32", 4),
-    "F16": ("float16", 2),
-    "BF16": ("bfloat16", 2),
+# Safetensors stores tensor data little-endian; bfloat16 is read as its 16-bit pattern.
+_SAFETENSORS_DTYPES: Final[dict[str, tuple[str, str]]] = {
+    "F64": ("<f8", "float64"),
+    "F32": ("<f4", "float32"),
+    "F16": ("<f2", "float16"),
+    "BF16": ("<i2", "bfloat16"),
 }
+_HOST_IS_LITTLE_ENDIAN: Final[bool] = sys.byteorder == "little"
+
+
+_MAX_DIMENSION: Final[int] = 2**63 - 1
+# The reference reader (safetensors 0.7.0) refuses a header longer than 100,000,000 bytes.
+_MAX_HEADER_SIZE: Final[int] = 100_000_000
+
+
+def _object_without_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"model.safetensors header repeats the key {key!r}.")
+        result[key] = value
+    return result
+
+
+def _refuse_constant(token: str) -> object:
+    raise ValueError(f"model.safetensors header uses the non-JSON token {token}.")
+
+
+def _strict_int(token: str) -> int:
+    if token == "-0":
+        raise ValueError("model.safetensors header has the number -0.")
+    return int(token)
 
 
 def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
-    """Tensors as views over one safetensors buffer, every offset and length checked."""
+    """Tensors over one safetensors buffer, every offset and length checked.
+
+    Tensor data is read as little-endian, as the format stores it. On a little-endian host
+    each tensor is a view over the buffer; on a big-endian host each is converted to the
+    host's order, which copies it.
+    """
     torch = importlib.import_module("torch")
-    if len(buffer) < 8:
-        raise ValueError("model.safetensors is shorter than its header length.")
     header_size = int.from_bytes(buffer[:8], "little")
+    if header_size > _MAX_HEADER_SIZE:
+        raise ValueError("model.safetensors header is larger than the format allows.")
     base = 8 + header_size
-    if base > len(buffer):
-        raise ValueError("model.safetensors header runs past the end of the file.")
-    header = json.loads(bytes(buffer[8:base]))
+    header = json.loads(
+        bytes(buffer[8:base]).decode("utf-8"),
+        object_pairs_hook=_object_without_duplicate_keys,
+        parse_constant=_refuse_constant,
+        parse_int=_strict_int,
+    )
+    json.dumps(header, ensure_ascii=False).encode("utf-8")
     if not isinstance(header, dict):
         raise ValueError("model.safetensors header is not a JSON object.")
-    tensors: dict[str, object] = {}
+    metadata = header.pop("__metadata__", {})
+    if not isinstance(metadata, dict) or not all(
+        isinstance(value, str) for value in metadata.values()
+    ):
+        raise ValueError("model.safetensors metadata is not an object of strings.")
+    entries: list[tuple[str, str, str, int, list[int], int, int]] = []
     for name, entry in header.items():
-        if name == "__metadata__":
-            continue
         dtype = entry.get("dtype") if isinstance(entry, dict) else None
         if dtype not in _SAFETENSORS_DTYPES:
             raise ValueError(f"model.safetensors tensor {name!r} has no supported dtype.")
-        dtype_name, itemsize = _SAFETENSORS_DTYPES[dtype]
+        code, dtype_name = _SAFETENSORS_DTYPES[dtype]
+        itemsize = np.dtype(code).itemsize
         shape, offsets = entry.get("shape"), entry.get("data_offsets")
         if not isinstance(shape, list) or not all(
-            type(size) is int and size >= 0 for size in shape
+            type(size) is int and 0 <= size <= _MAX_DIMENSION for size in shape
         ):
             raise ValueError(f"model.safetensors tensor {name!r} has an invalid shape.")
         if not (
             isinstance(offsets, list)
             and len(offsets) == 2
             and all(type(offset) is int for offset in offsets)
-            and 0 <= offsets[0] <= offsets[1] <= len(buffer) - base
         ):
             raise ValueError(f"model.safetensors tensor {name!r} has invalid offsets.")
-        count = int(np.prod(shape, dtype=np.int64))
+        count = math.prod(shape)
         if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
             raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
-        tensors[name] = (
-            torch.frombuffer(
-                buffer, dtype=getattr(torch, dtype_name), count=count, offset=base + offsets[0]
-            ).reshape(shape)
-            if count
-            else torch.empty(shape, dtype=getattr(torch, dtype_name))
-        )
+        entries.append((name, code, dtype_name, count, shape, offsets[0], offsets[1]))
+    position = 0
+    for *_, begin, end in sorted(entries, key=lambda item: (item[5], item[6])):
+        if begin != position:
+            raise ValueError("model.safetensors tensors overlap or leave a gap.")
+        position = end
+    if position != len(buffer) - base:
+        raise ValueError("model.safetensors data section does not end with its last tensor.")
+    tensors: dict[str, object] = {}
+    for name, code, dtype_name, count, shape, begin, _ in entries:
+        if not count:
+            tensors[name] = torch.empty(shape, dtype=getattr(torch, dtype_name))
+            continue
+        array = np.frombuffer(buffer, dtype=np.dtype(code), count=count, offset=base + begin)
+        if not _HOST_IS_LITTLE_ENDIAN:
+            array = array.astype(array.dtype.newbyteorder("="))
+        tensors[name] = torch.from_numpy(array).view(getattr(torch, dtype_name)).reshape(shape)
     return tensors
 
 
@@ -259,7 +324,10 @@ def _encoder_state_dict(tensors: Mapping[str, object]) -> dict[str, object]:
         key = name.removeprefix("wav2vec2.")
         if key.startswith(_PRETRAINING_HEADS):
             continue
-        state[_WEIGHT_NORM_KEYS.get(key, key)] = tensor
+        key = _WEIGHT_NORM_KEYS.get(key, key)
+        if key in state:
+            raise ValueError(f"model.safetensors names the encoder tensor {key!r} twice.")
+        state[key] = tensor
     return state
 
 
@@ -346,13 +414,14 @@ def _read_json_file(
     *,
     local_files_only: bool,
 ) -> tuple[dict[str, object], str]:
-    raw = _resolve_hub_file(
+    path = _resolve_hub_file(
         repo_id,
         filename,
         revision=revision,
         cache_dir=cache_dir,
         local_files_only=local_files_only,
-    ).read_bytes()
+    )
+    raw = bytes(_read_once(path))
     digest = hashlib.sha256(raw).hexdigest()
     _check_digest(f"{repo_id}@{revision}", filename, digest, expected)
     data = json.loads(raw)

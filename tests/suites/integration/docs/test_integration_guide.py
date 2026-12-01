@@ -396,7 +396,7 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
     listing = [".readings.jsonl.lock", "readings.jsonl"]
     if guide.reader == "convert":
         assert guide.outputs["batch-legacy"].stderr == (
-            "ser analyze: model is not conforming; see --allow-legacy-baseline.\n"
+            "ser: error: The legacy model requires baseline opt-in.\n"
         )
         listing = [".hinted.jsonl.lock", ".legacy.jsonl.lock", *listing, "hinted.jsonl"]
         listing.sort()

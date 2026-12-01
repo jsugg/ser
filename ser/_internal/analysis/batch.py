@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import BinaryIO, Never, cast, get_args
 
 from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
+from ser._internal.analysis.artifact import _ModelRefused
 from ser._internal.analysis.errors import AnalysisFeatureVersionError
 from ser._internal.analysis.worker import START_TIMEOUT_MESSAGE
 from ser.api import (
@@ -31,6 +32,7 @@ from ser.api import (
     AnalysisError,
     AnalysisModelLoadError,
     AnalysisModelNotConformingError,
+    AnalysisModelUnavailableError,
     UtteranceRecord,
     UtteranceStatus,
 )
@@ -442,12 +444,14 @@ def run_analyze_command(argv: Sequence[str], *, settings: AppConfig) -> int:
     except _InvalidBatch as error:
         print(f"ser analyze: {error}", file=sys.stderr)
         return 2
-    except AnalysisFeatureVersionError as error:
-        print(f"ser analyze: {error}", file=sys.stderr)
-        return 1
-    except AnalysisModelNotConformingError:
-        print("ser analyze: model is not conforming; see --allow-legacy-baseline.", file=sys.stderr)
-        return 1
+    except (
+        AnalysisFeatureVersionError,
+        AnalysisModelNotConformingError,
+        AnalysisModelUnavailableError,
+        _ModelRefused,
+    ) as error:
+        print(f"ser: error: {error}", file=sys.stderr)
+        return 2
     except AnalysisError as error:
         if isinstance(error, AnalysisModelLoadError) and str(error) == START_TIMEOUT_MESSAGE:
             print(

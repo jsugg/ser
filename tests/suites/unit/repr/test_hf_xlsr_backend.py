@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -830,25 +832,6 @@ def _safetensors(header: dict[str, object], data: bytes) -> bytearray:
     return bytearray(len(encoded).to_bytes(8, "little") + encoded + data)
 
 
-@pytest.mark.parametrize(
-    "buffer",
-    [
-        bytearray(b"\x00" * 4),
-        bytearray((10**9).to_bytes(8, "little") + b"{}"),
-        _safetensors({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]}}, b"\x00" * 8),
-        _safetensors({"w": {"dtype": "F32", "shape": [3], "data_offsets": [0, 8]}}, b"\x00" * 8),
-        _safetensors({"w": {"dtype": "F32", "shape": [1], "data_offsets": [2, 6]}}, b"\x00" * 8),
-        _safetensors({"w": {"dtype": "F32", "shape": [-2], "data_offsets": [0, 8]}}, b"\x00" * 8),
-        _safetensors({"w": {"dtype": "PICKLE", "shape": [8], "data_offsets": [0, 8]}}, b"\x00" * 8),
-        _safetensors({"w": {"dtype": "F32", "shape": [2], "data_offsets": [8, 0]}}, b"\x00" * 8),
-    ],
-)
-def test_safetensors_parser_refuses_a_malformed_buffer(buffer: bytearray) -> None:
-    pytest.importorskip("torch")
-    with pytest.raises(ValueError):
-        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
-
-
 def test_safetensors_parser_reads_what_the_reference_writer_wrote() -> None:
     torch = pytest.importorskip("torch")
     safetensors_torch = pytest.importorskip("safetensors.torch")
@@ -882,3 +865,457 @@ def test_load_verified_encoder_creates_nothing_in_the_cache_root_it_only_reads(
 
     assert sorted(populated.rglob("*")) == before
     assert not missing.exists()
+
+
+def _header_and_data(blob: bytes) -> tuple[dict[str, Any], bytes]:
+    size = int.from_bytes(blob[:8], "little")
+    return json.loads(blob[8 : 8 + size]), blob[8 + size :]
+
+
+def _raw_safetensors(header_text: str, data: bytes, *, pad: bool = True) -> bytearray:
+    encoded = header_text.encode()
+    if pad:
+        encoded += b" " * (-len(encoded) % 8)
+    return bytearray(len(encoded).to_bytes(8, "little") + encoded + data)
+
+
+def _tiny_weights_rewritten(rewrite: Any) -> dict[str, bytes]:
+    """The tiny encoder with its weights header rewritten; the data section is unchanged."""
+    files = tiny_encoder_files()
+    header, data = _header_and_data(files["model.safetensors"])
+    same_shape = next(
+        name
+        for name, entry in header.items()
+        if name not in ("__metadata__", "masked_spec_embed")
+        and entry["shape"] == header["masked_spec_embed"]["shape"]
+    )
+    return {
+        **files,
+        "model.safetensors": bytes(_raw_safetensors(rewrite(header, same_shape), data)),
+    }
+
+
+def _alias_masked_spec_embed(header: dict[str, Any], same_shape: str) -> str:
+    header["masked_spec_embed"] = dict(header[same_shape])
+    return json.dumps(header)
+
+
+def _masked_spec_embed_twice(header: dict[str, Any], same_shape: str) -> str:
+    second = json.dumps({"masked_spec_embed": header[same_shape]})[1:-1]
+    return "{" + json.dumps(header)[1:-1] + ", " + second + "}"
+
+
+def _prefixed_masked_spec_embed(header: dict[str, Any], same_shape: str) -> str:
+    header["wav2vec2.masked_spec_embed"] = dict(header[same_shape])
+    return json.dumps(header)
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [_alias_masked_spec_embed, _masked_spec_embed_twice, _prefixed_masked_spec_embed],
+    ids=["two-names-one-range", "same-name-twice", "prefix-collision"],
+)
+def test_load_verified_encoder_refuses_weights_that_would_load_another_tensors_values(
+    hub: HubStandIn, rewrite: Any
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, _tiny_weights_rewritten(rewrite))
+
+    with pytest.raises(RuntimeError, match="model.safetensors") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+
+
+def _f32(begin: int, end: int, count: int | None = None) -> dict[str, object]:
+    size = (end - begin) // 4 if count is None else count
+    return {"dtype": "F32", "shape": [size], "data_offsets": [begin, end]}
+
+
+_W = json.dumps({"w": _f32(0, 8)})[1:-1]
+LAYOUT_CASES: dict[str, bytearray] = {
+    "overlap": _safetensors({"a": _f32(0, 8), "b": _f32(4, 12)}, b"\x00" * 12),
+    "alias": _safetensors({"a": _f32(0, 8), "b": _f32(0, 8)}, b"\x00" * 8),
+    "gap": _safetensors({"a": _f32(0, 4), "b": _f32(8, 12)}, b"\x00" * 12),
+    "leading-gap": _safetensors({"a": _f32(4, 8)}, b"\x00" * 8),
+    "trailing-bytes": _safetensors({"a": _f32(0, 8)}, b"\x00" * 16),
+    "no-tensors-but-data": _safetensors({}, b"\x00" * 8),
+    "duplicate-key": _raw_safetensors("{" + _W + ", " + _W + "}", b"\x00" * 8),
+    "duplicate-nested-key": _raw_safetensors(
+        '{"w": {"dtype": "F32", "dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "metadata-not-object": _safetensors({"__metadata__": ["pt"], "w": _f32(0, 8)}, b"\x00" * 8),
+    "metadata-not-string": _safetensors(
+        {"__metadata__": {"format": "pt", "n": 3}, "w": _f32(0, 8)}, b"\x00" * 8
+    ),
+}
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs need a POSIX system")
+@pytest.mark.parametrize("name", ["model.safetensors", "config.json"])
+def test_load_verified_encoder_refuses_a_fifo_without_waiting_for_a_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    snapshot = tmp_path / "models--unit-test--xlsr-tiny" / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for file_name, data in tiny_encoder_files().items():
+        if file_name != name:
+            (snapshot / file_name).write_bytes(data)
+    os.mkfifo(snapshot / name)
+    outcome: list[BaseException] = []
+
+    def load() -> None:
+        try:
+            hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
+        except BaseException as err:
+            outcome.append(err)
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+    worker.join(30)
+
+    assert not worker.is_alive(), "the loader blocked on a FIFO"
+    [error] = outcome
+    assert isinstance(error, RuntimeError)
+    assert "\n" not in str(error)
+
+
+@pytest.mark.parametrize(("size_change", "message"), [(4, "became shorter"), (-4, "grew")])
+def test_read_once_refuses_a_file_whose_size_changes_while_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size_change: int, message: str
+) -> None:
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(b"x" * 64)
+    inode = path.stat().st_ino
+    original_fstat = os.fstat
+
+    def fstat_with_another_size(fd: int) -> os.stat_result:
+        info = original_fstat(fd)
+        if info.st_ino != inode:
+            return info
+        values = list(info)
+        values[6] = info.st_size + size_change
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", fstat_with_another_size)
+
+    with pytest.raises(OSError, match=message):
+        hf_xlsr_module._read_once(path)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_safetensors_parser_refuses_a_header_above_the_reference_limit() -> None:
+    pytest.importorskip("torch")
+    header_size = 100_000_001
+    buffer = bytearray(8 + header_size)
+    buffer[:8] = header_size.to_bytes(8, "little")
+    buffer[8:10] = b"{}"
+    buffer[10:] = b" " * (header_size - 2)
+
+    with pytest.raises(ValueError, match="header"):
+        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [[3, 6148914691236517206], [2**64, 0], [2**63, 0]],
+    ids=["product-wraps-to-match", "dimension-beyond-64-bits", "dimension-beyond-int64"],
+)
+def test_safetensors_parser_counts_elements_without_overflow(shape: list[int]) -> None:
+    pytest.importorskip("torch")
+    data = b"\x00" * 8 if shape[-1] else b""
+    end = len(data)
+    buffer = _safetensors({"w": {"dtype": "F32", "shape": shape, "data_offsets": [0, end]}}, data)
+
+    with pytest.raises(ValueError):
+        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_safetensors_dtypes_are_read_as_explicit_little_endian() -> None:
+    codes = [
+        code for code, _ in hf_xlsr_module._SAFETENSORS_DTYPES.values()
+    ]  # pyright: ignore[reportPrivateUsage]
+    assert codes and all(code.startswith("<") for code in codes)
+
+
+@pytest.mark.parametrize("little_endian_host", [True, False])
+def test_safetensors_parser_reads_every_dtype_in_file_order(
+    monkeypatch: pytest.MonkeyPatch, little_endian_host: bool
+) -> None:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    monkeypatch.setattr(hf_xlsr_module, "_HOST_IS_LITTLE_ENDIAN", little_endian_host)
+    values = torch.tensor([1.5, -2.25, 3.0, 0.125])
+    tensors = {
+        "f64": values.to(torch.float64),
+        "f32": values.reshape(2, 2),
+        "f16": values.to(torch.float16),
+        "bf16": values.to(torch.bfloat16),
+        "empty": torch.zeros(0, 3),
+    }
+
+    parsed = hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
+        bytearray(safetensors_torch.save(tensors))
+    )
+
+    assert set(parsed) == set(tensors)
+    for name, expected in tensors.items():
+        actual = cast(Any, parsed[name])
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual, expected)
+
+
+def _one_tensor(entry: dict[str, object], data: bytes = b"\x00" * 8) -> bytearray:
+    return _safetensors({"w": entry}, data)
+
+
+def _length_field_only(header_size: int, rest: bytes = b"") -> bytearray:
+    return bytearray(header_size.to_bytes(8, "little") + rest)
+
+
+_VALID = bytes(_one_tensor(_f32(0, 8)))
+_VALID_HEADER_END = 8 + int.from_bytes(_VALID[:8], "little")
+MALFORMED: dict[str, bytearray] = {
+    **LAYOUT_CASES,
+    # the header length field
+    "length-zero": _length_field_only(0),
+    "length-past-end": _length_field_only(1_000, b"{}"),
+    "length-2^63": _length_field_only(2**63, b"{}"),
+    "length-2^64-1": _length_field_only(2**64 - 1, b"{}"),
+    "length-without-header": _length_field_only(16),
+    # the header JSON
+    "not-json": _raw_safetensors("{not json", b""),
+    "not-utf-8": bytearray(b"\x08\x00\x00\x00\x00\x00\x00\x00" + b'{"\xff": 1}'),
+    "utf8-bom": bytearray((3 + len(b"{}")).to_bytes(8, "little") + b"\xef\xbb\xbf{}"),
+    "utf16-le": bytearray(len("{}".encode("utf-16")).to_bytes(8, "little") + "{}".encode("utf-16")),
+    "escaped-lone-surrogate-key": _raw_safetensors(
+        '{"\\ud800": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "escaped-lone-surrogate-metadata": _raw_safetensors(
+        '{"__metadata__": {"k": "\\ud800"}, "w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "raw-lone-surrogate": bytearray(
+        len(b'{"__metadata__": {"k": "\xed\xa0\x80"}}').to_bytes(8, "little")
+        + b'{"__metadata__": {"k": "\xed\xa0\x80"}}'
+    ),
+    "non-json-nan": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8], "extra": NaN}}',
+        b"\x00" * 8,
+    ),
+    "non-json-infinity": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8], "extra": Infinity}}',
+        b"\x00" * 8,
+    ),
+    "non-json-neg-infinity": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8], "extra": -Infinity}}',
+        b"\x00" * 8,
+    ),
+    "negative-zero-shape": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [-0], "data_offsets": [0, 0]}}',
+        b"",
+    ),
+    "negative-zero-offset": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [-0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "not-an-object": _raw_safetensors("[]", b""),
+    "entry-not-an-object": _safetensors({"w": [1]}, b""),
+    "dtype-missing": _one_tensor({"shape": [2], "data_offsets": [0, 8]}),
+    "dtype-unknown": _one_tensor({"dtype": "I64", "shape": [1], "data_offsets": [0, 8]}),
+    "dtype-pickle": _one_tensor({"dtype": "PICKLE", "shape": [8], "data_offsets": [0, 8]}),
+    "shape-missing": _one_tensor({"dtype": "F32", "data_offsets": [0, 8]}),
+    "shape-not-a-list": _one_tensor(
+        {"dtype": "F32", "shape": {}, "data_offsets": [0, 4]}, b"\x00" * 4
+    ),
+    "shape-negative": _one_tensor({"dtype": "F32", "shape": [-1, -2], "data_offsets": [0, 8]}),
+    "shape-boolean": _one_tensor({"dtype": "F32", "shape": [True, 2], "data_offsets": [0, 8]}),
+    "shape-float": _one_tensor({"dtype": "F32", "shape": [2.0], "data_offsets": [0, 8]}),
+    "shape-beyond-int64": _one_tensor(
+        {"dtype": "F32", "shape": [2**63, 0], "data_offsets": [0, 0]}, b""
+    ),
+    "shape-product-wraps": _one_tensor(
+        {"dtype": "F32", "shape": [3, 6148914691236517206], "data_offsets": [0, 8]}
+    ),
+    "shape-disagrees-with-bytes": _one_tensor(_f32(0, 8, count=1)),
+    "dtype-size-does-not-divide": _one_tensor(_f32(0, 6, count=1), b"\x00" * 6),
+    "offsets-missing": _one_tensor({"dtype": "F32", "shape": [2]}),
+    "offsets-three": _one_tensor({"dtype": "F32", "shape": [2], "data_offsets": [0, 8, 9]}),
+    "offsets-boolean": _one_tensor({"dtype": "F32", "shape": [2], "data_offsets": [False, 8]}),
+    "offsets-float": _one_tensor({"dtype": "F32", "shape": [2], "data_offsets": [0.0, 8.0]}),
+    "offsets-string": _one_tensor({"dtype": "F32", "shape": [2], "data_offsets": ["0", "8"]}),
+    "offsets-negative": _one_tensor({"dtype": "F32", "shape": [2], "data_offsets": [-8, 0]}),
+    "offsets-huge": _one_tensor({"dtype": "F32", "shape": [2], "data_offsets": [0, 2**70]}),
+    "offsets-reversed": _one_tensor({"dtype": "F32", "shape": [], "data_offsets": [8, 4]}),
+    "range-past-end": _one_tensor(_f32(0, 16)),
+    "misaligned": _raw_safetensors(json.dumps({"w": _f32(0, 4)}) + " ", b"\x00" * 4, pad=False),
+    # the file itself
+    "empty": bytearray(),
+    "truncated-in-length": bytearray(_VALID[:4]),
+    "truncated-after-length": bytearray(_VALID[:8]),
+    "truncated-in-header": bytearray(_VALID[: _VALID_HEADER_END - 5]),
+    "truncated-after-header": bytearray(_VALID[:_VALID_HEADER_END]),
+    "truncated-in-data": bytearray(_VALID[:-4]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED))
+def test_safetensors_parser_refuses_a_malformed_buffer(case: str) -> None:
+    pytest.importorskip("torch")
+    with pytest.raises(ValueError):
+        hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
+            bytearray(MALFORMED[case])
+        )
+
+
+def test_safetensors_parser_reads_a_very_long_name_and_a_zero_size_tensor() -> None:
+    torch = pytest.importorskip("torch")
+    name = "x" * 1_000_000
+    buffer = _safetensors(
+        {name: _f32(0, 8), "empty": {"dtype": "F32", "shape": [0, 3], "data_offsets": [8, 8]}},
+        np.asarray([1.5, -2.0], dtype="<f4").tobytes(),
+    )
+
+    parsed = hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+    assert torch.equal(cast(Any, parsed[name]), torch.tensor([1.5, -2.0]))
+    assert cast(Any, parsed["empty"]).shape == (0, 3)
+
+
+def _tiny_weights_with(extra: dict[str, Any], drop: str | None = None) -> dict[str, bytes]:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    files = tiny_encoder_files()
+    tensors = dict(safetensors_torch.load(files["model.safetensors"]))
+    if drop is not None:
+        del tensors[drop]
+    tensors.update({name: torch.as_tensor(value) for name, value in extra.items()})
+    return {**files, "model.safetensors": safetensors_torch.save(tensors)}
+
+
+def test_load_verified_encoder_refuses_a_tensor_the_encoder_does_not_have(
+    hub: HubStandIn,
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, _tiny_weights_with({"encoder.unexpected": [1.0]}))
+
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+
+def test_load_verified_encoder_refuses_weights_missing_an_encoder_tensor(
+    hub: HubStandIn,
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, _tiny_weights_with({}, drop="masked_spec_embed"))
+
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+
+def test_load_verified_encoder_ignores_the_pretraining_heads(hub: HubStandIn) -> None:
+    hub.publish(
+        TINY_REPO,
+        TINY_COMMIT,
+        _tiny_weights_with({"quantizer.codevectors": [[0.5, 0.25]], "project_q.bias": [1.0]}),
+    )
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert type(encoder.model).__name__ == "Wav2Vec2Model"
+
+
+def test_load_verified_encoder_refuses_a_weight_norm_name_given_twice(hub: HubStandIn) -> None:
+    files = tiny_encoder_files()
+    header, data = _header_and_data(files["model.safetensors"])
+    original0 = "encoder.pos_conv_embed.conv.parametrizations.weight.original0"
+    header["encoder.pos_conv_embed.conv.weight_g"] = dict(header[original0])
+    hub.publish(
+        TINY_REPO,
+        TINY_COMMIT,
+        {**files, "model.safetensors": bytes(_raw_safetensors(json.dumps(header), data))},
+    )
+
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+
+def test_load_verified_encoder_refuses_an_encoder_tensor_the_weights_cannot_fill(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    class EncoderWithUnsavedBuffer(transformers.Wav2Vec2Model):  # type: ignore[name-defined]
+        def __init__(self, config: object) -> None:
+            super().__init__(config)
+            self.register_buffer("unsaved", torch.zeros(1), persistent=False)
+
+    monkeypatch.setattr(transformers, "Wav2Vec2Model", EncoderWithUnsavedBuffer)
+    hub.publish(TINY_REPO, TINY_COMMIT, tiny_encoder_files())
+
+    with pytest.raises(RuntimeError, match="model.safetensors") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_load_verified_encoder_follows_the_cache_link_to_its_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    repository = tmp_path / "models--unit-test--xlsr-tiny"
+    snapshot = repository / "snapshots" / TINY_COMMIT
+    (repository / "blobs").mkdir(parents=True)
+    snapshot.mkdir(parents=True)
+    for name, data in tiny_encoder_files().items():
+        blob = repository / "blobs" / hashlib.sha256(data).hexdigest()
+        blob.write_bytes(data)
+        (snapshot / name).symlink_to(Path("..") / ".." / "blobs" / blob.name)
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
+
+    assert encoder.revision == TINY_COMMIT
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs and devices need a POSIX system")
+@pytest.mark.parametrize("kind", ["fifo", "directory", "device"])
+def test_read_once_refuses_anything_but_a_regular_file_before_reading(
+    tmp_path: Path, kind: str
+) -> None:
+    path = tmp_path / "model.safetensors"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to("/dev/null")
+    with pytest.raises(OSError, match="is not a regular file"):
+        hf_xlsr_module._read_once(path)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "extra_name",
+    ["wav2vec2.masked_spec_embed", "encoder.pos_conv_embed.conv.weight_g"],
+    ids=["prefixed-name", "weight-norm-name"],
+)
+def test_load_verified_encoder_refuses_two_tensors_for_one_encoder_name(
+    hub: HubStandIn, extra_name: str
+) -> None:
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    files = tiny_encoder_files()
+    tensors = safetensors_torch.load(files["model.safetensors"])
+    target = (
+        "masked_spec_embed"
+        if extra_name.endswith("masked_spec_embed")
+        else "encoder.pos_conv_embed.conv.parametrizations.weight.original0"
+    )
+    hub.publish(
+        TINY_REPO,
+        TINY_COMMIT,
+        _tiny_weights_with({extra_name: tensors[target] + 1.0}),
+    )
+
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
