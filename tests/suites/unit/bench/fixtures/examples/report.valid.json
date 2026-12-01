@@ -179,7 +179,11 @@
       "language": "und",
       "n_speakers": 4,
       "n_units": 4,
-      "reference_labels": [],
+      "reference_labels": [
+        "angry",
+        "happy",
+        "neutral"
+      ],
       "resampling_unit": "speaker_group",
       "results": {
         "chance": {
@@ -1080,7 +1084,7 @@
     "training_inventory_sha256": "97e0161ae2f6882b277069cb13bb14cf6135e639e2a2163b03e13ba499e66a33"
   },
   "protocol": {
-    "document_sha256": "6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797",
+    "document_sha256": "1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a98daa0c457582adee0e3",
     "id": "ser-bench-protocol",
     "version": 1
   },

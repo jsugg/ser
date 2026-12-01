@@ -6,14 +6,19 @@ import logging
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION, require_feature_version
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalSamples
+from ser._internal.utils.feature_version import (
+    LEGACY_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+    require_feature_version,
+)
 from ser._internal.utils.logger import get_logger
-from ser._internal.utils.numerical import import_numerical
+from ser._internal.utils.numerical import fnv_hashing_warning_ignored, import_numerical
 from ser.config import FeatureFlags
 
 if TYPE_CHECKING:
@@ -45,14 +50,12 @@ _FEATURE_EXTRACTION_WARNING_FILTERS: tuple[_WarningFilterDefinition, ...] = (
 )
 
 
-def _pad_audio_for_fft(
-    audio: NDArray[np.float32], minimum_window: int = 512
-) -> NDArray[np.float32]:
+def _pad_audio_for_fft(audio: CanonicalSamples, minimum_window: int = 512) -> CanonicalSamples:
     """Pads short clips so spectral features can be computed safely."""
     if audio.size >= minimum_window:
         return audio
     pad_width: int = minimum_window - audio.size
-    return np.pad(audio, (0, pad_width), mode="constant")
+    return cast(CanonicalSamples, np.pad(audio, (0, pad_width), mode="constant"))
 
 
 def configure_feature_extraction_warning_filters() -> None:
@@ -68,23 +71,52 @@ def configure_feature_extraction_warning_filters() -> None:
 
 @contextmanager
 def _scoped_feature_extraction_warning_filters() -> Iterator[None]:
-    """Suppresses known non-actionable `librosa` warnings for one extraction scope."""
-    with warnings.catch_warnings():
+    """Suppresses known warnings for one feature extraction."""
+    with fnv_hashing_warning_ignored():
         configure_feature_extraction_warning_filters()
         yield
 
 
 def _stable_chroma(
-    magnitude: NDArray[np.float32], *, sample_rate: int, n_fft: int
-) -> NDArray[np.float32]:
+    magnitude: CanonicalSamples, *, sample_rate: int, n_fft: int
+) -> CanonicalSamples:
     tuning = librosa.estimate_tuning(S=magnitude, sr=sample_rate, bins_per_octave=12)
     filters = librosa.filters.chroma(sr=sample_rate, n_fft=n_fft, tuning=tuning, n_chroma=12)
     chroma = np.einsum("cf,ft->ct", filters, magnitude, optimize=False)
-    return np.asarray(librosa.util.normalize(chroma, norm=np.inf, axis=-2), dtype=np.float32)
+    return cast(
+        CanonicalSamples,
+        np.asarray(librosa.util.normalize(chroma, norm=np.inf, axis=-2), dtype=magnitude.dtype),
+    )
+
+
+def _portable_contrast(magnitude: NDArray[np.float64], n_fft: int) -> NDArray[np.float64]:
+    contrast_input = np.maximum(magnitude, 1e-5 * magnitude.max(axis=0))
+    frequencies = librosa.fft_frequencies(sr=CANONICAL_SAMPLE_RATE, n_fft=n_fft)
+    edges = (0, 200, 400, 800, 1600, 3200, 6400)
+    peaks: list[NDArray[np.float64]] = []
+    valleys: list[NDArray[np.float64]] = []
+    for low, high in zip(edges, edges[1:], strict=False):
+        bins = np.flatnonzero((frequencies >= low) & (frequencies <= high))
+        if low:
+            bins = np.r_[bins[0] - 1, bins]
+        count = max(1, int(np.rint(0.02 * bins.size)))
+        ordered = np.sort(contrast_input[bins[:-1]], axis=0)
+        valleys.append(ordered[:count].mean(axis=0))
+        peaks.append(ordered[-count:].mean(axis=0))
+
+    shared_band = contrast_input[(frequencies >= 3300) & (frequencies < 3600)]
+    count = max(1, int(np.rint(0.02 * len(shared_band))))
+    ordered = np.sort(shared_band, axis=0)
+    valleys.append(ordered[:count].mean(axis=0))
+    peaks.append(ordered[-count:].mean(axis=0))
+    return np.asarray(
+        librosa.power_to_db(np.stack(peaks)) - librosa.power_to_db(np.stack(valleys)),
+        dtype=np.float64,
+    )
 
 
 def extract_feature_from_signal(
-    audio: NDArray[np.float32],
+    audio: CanonicalSamples,
     sample_rate: int,
     *,
     feature_flags: FeatureFlags | None = None,
@@ -93,7 +125,7 @@ def extract_feature_from_signal(
     """Extracts configured features from an in-memory mono signal.
 
     Args:
-        audio: Mono PCM samples in `float32`.
+        audio: Mono samples in single or double precision.
         sample_rate: Audio sample rate in Hz.
 
     Returns:
@@ -111,17 +143,24 @@ def extract_feature_from_signal(
 
     version = require_feature_version(feature_version)
     legacy = version == LEGACY_FEATURE_VERSION
+    portable = version == PORTABLE_FEATURE_VERSION
+    if portable and sample_rate != CANONICAL_SAMPLE_RATE:
+        raise ValueError("Version 3 requires canonical 16000 Hz audio.")
     active_feature_flags = feature_flags if feature_flags is not None else FeatureFlags()
     if not legacy and audio.size < _MIN_TONNETZ_SAMPLES:
-        raise ValueError(f"Audio is too short for version 2. Need {_MIN_TONNETZ_SAMPLES} samples.")
-    prepared_audio: NDArray[np.float32] = _pad_audio_for_fft(np.asarray(audio, dtype=np.float32))
+        raise ValueError(
+            f"Audio is too short for version {version}. Need {_MIN_TONNETZ_SAMPLES} samples."
+        )
+    prepared_audio = _pad_audio_for_fft(
+        np.asarray(audio, dtype=np.float64) if portable else np.asarray(audio, dtype=np.float32)
+    )
     if not bool(np.all(np.isfinite(prepared_audio))):
         raise ValueError("Audio buffer is not finite everywhere.")
     n_fft: int = min(prepared_audio.size, 2048)
     feature_parts: list[NDArray[np.float64]] = []
     try:
         with _scoped_feature_extraction_warning_filters():
-            stft_magnitude: NDArray[np.float32] = np.abs(librosa.stft(prepared_audio, n_fft=n_fft))
+            stft_magnitude: CanonicalSamples = np.abs(librosa.stft(prepared_audio, n_fft=n_fft))
             contrast_input = stft_magnitude
             if legacy:
                 contrast_input = librosa.power_to_db(np.square(stft_magnitude), ref=np.max)
@@ -142,7 +181,7 @@ def extract_feature_from_signal(
                         )
                         if mel_spectrogram is None
                         else librosa.feature.mfcc(
-                            S=librosa.power_to_db(mel_spectrogram.astype(np.float64)),
+                            S=librosa.power_to_db(mel_spectrogram.astype(np.float64, copy=False)),
                             n_mfcc=40,
                         )
                     ),
@@ -175,18 +214,22 @@ def extract_feature_from_signal(
                 feature_parts.append(np.asarray(mel, dtype=np.float64))
 
             if active_feature_flags.contrast:
-                spectral_contrast: NDArray[np.float64] = np.mean(
-                    librosa.feature.spectral_contrast(
+                contrast_frames = (
+                    _portable_contrast(stft_magnitude.astype(np.float64, copy=False), n_fft)
+                    if portable
+                    else librosa.feature.spectral_contrast(
                         S=contrast_input,
                         sr=sample_rate,
                         n_fft=n_fft,
-                    ),
-                    axis=1,
+                    )
                 )
+                spectral_contrast: NDArray[np.float64] = contrast_frames.mean(axis=1)
                 feature_parts.append(np.asarray(spectral_contrast, dtype=np.float64))
 
             if active_feature_flags.tonnetz:
-                tonnetz_audio = prepared_audio if legacy else prepared_audio.astype(np.float64)
+                tonnetz_audio = (
+                    prepared_audio if legacy or portable else prepared_audio.astype(np.float64)
+                )
                 harmonic = librosa.effects.harmonic(tonnetz_audio)
                 if legacy:
                     tonnetz_frames = librosa.feature.tonnetz(y=harmonic, sr=sample_rate)

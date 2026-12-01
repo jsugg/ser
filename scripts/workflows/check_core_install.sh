@@ -88,15 +88,16 @@ import numpy as np
 
 from ser._internal.models.artifact_safe import verify_artifact
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
-from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 
 version = verify_artifact((reference / "model.ser").read_bytes()).manifest["features"]["version"]
-if version != CURRENT_FEATURE_VERSION:
+if version not in (CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION):
     finish(
         False,
         f"Refused: model.ser uses handcrafted feature version {version}, whose scores depend on"
-        f" the machine; the reference needs version {CURRENT_FEATURE_VERSION}; {REGENERATE}",
+        f" the machine; the reference needs version {CURRENT_FEATURE_VERSION} or"
+        f" {PORTABLE_FEATURE_VERSION}; {REGENERATE}",
     )
 
 expected = json.loads((reference / "expected.json").read_text(encoding="utf-8"))
@@ -112,7 +113,11 @@ with UtteranceAnalyzer.load(
         rate = want["sample_rate_hz"]
         clip = np.load(reference / name, allow_pickle=False).astype(np.float32) / 32768
         record = analyzer.analyze(clip, sample_rate_hz=rate)
-        exact = rate == CANONICAL_SAMPLE_RATE or PLATFORM == EXACT_PLATFORM
+        exact = (
+            version == PORTABLE_FEATURE_VERSION
+            or rate == CANONICAL_SAMPLE_RATE
+            or PLATFORM == EXACT_PLATFORM
+        )
         limit = TOLERANCE if exact else RESAMPLED_BOUND
         print(f"{name} ({rate} Hz):")
         print(f"  status {record['status']} (expected {want['status']})")

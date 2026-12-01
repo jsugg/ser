@@ -38,7 +38,9 @@ from ser._internal.models.training_orchestration import (
 )
 from ser._internal.models.training_readiness import TrainingMode, TrainingOperation
 from ser._internal.runtime.phase_timing import format_duration
+from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION
 from ser._internal.utils.logger import configure_logging, get_logger
+from ser._internal.utils.numerical import silence_fnv_hashing_warning
 from ser._internal.utils.subtitles import SUPPORTED_SUBTITLE_FORMATS
 from ser.config import AppConfig, reload_settings, settings_override
 from ser.diagnostics.domain import PreflightMode
@@ -158,6 +160,15 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
         "--train",
         action="store_true",
         help="Train the emotion classification model",
+    )
+    parser.add_argument(
+        "--fast-feature-version",
+        type=int,
+        choices=(CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION),
+        help=(
+            "Handcrafted feature version of the new fast model (default: 2; "
+            "3 agrees within 1e-9 across the tested platforms at any input sample rate)"
+        ),
     )
     training_mode = parser.add_mutually_exclusive_group()
     training_mode.add_argument(
@@ -415,6 +426,8 @@ def _validate_training_mode_args(
     )
     if has_train_only_option and not args.train:
         parser.error("--dry-run, --prepare-only, --repair, and --prepared-plan require --train.")
+    if args.fast_feature_version is not None and not args.train:
+        parser.error("--fast-feature-version requires --train.")
     if args.repair and not (args.dry_run or args.prepare_only):
         parser.error("--repair is valid only with --dry-run or --prepare-only.")
     if args.prepared_plan is not None and (args.dry_run or args.prepare_only):
@@ -431,7 +444,12 @@ def _training_operation_from_args(args: argparse.Namespace) -> TrainingOperation
     prepared_plan = (
         Path(args.prepared_plan).expanduser() if isinstance(args.prepared_plan, str) else None
     )
-    return TrainingOperation(mode=mode, repair=bool(args.repair), prepared_plan=prepared_plan)
+    return TrainingOperation(
+        mode=mode,
+        repair=bool(args.repair),
+        prepared_plan=prepared_plan,
+        fast_feature_version=args.fast_feature_version or CURRENT_FEATURE_VERSION,
+    )
 
 
 def _log_training_mode_start(
@@ -530,7 +548,12 @@ def _run_inference_or_exit(args: argparse.Namespace, *, active_settings: object)
 
 def main() -> None:
     """Parses CLI arguments and runs training or inference workflows."""
+    silence_fnv_hashing_warning()
     load_dotenv()
+    if sys.argv[1:2] == ["bench"]:
+        from ser._internal.bench.cli import run_bench_command
+
+        raise SystemExit(run_bench_command(sys.argv[2:], stdout=sys.stdout, stderr=sys.stderr))
     pre_parser = _build_pre_parser()
     pre_args, pre_remaining = pre_parser.parse_known_args()
     configure_logging(pre_args.log_level)
@@ -546,6 +569,8 @@ def main() -> None:
         settings,
         cast(CliProfileName | None, args.profile),
     )
+    if args.fast_feature_version is not None and resolve_profile_name(active_settings) != "fast":
+        parser.error("--fast-feature-version requires the fast profile.")
     active_settings = apply_cli_timeout_override(
         active_settings,
         disable_timeouts=bool(args.disable_timeouts),

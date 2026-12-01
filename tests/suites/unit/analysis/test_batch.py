@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -10,16 +11,18 @@ import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Never, cast
 
 import pytest
 
-from ser._internal.analysis import batch
+from ser._internal.analysis import batch, worker
 from ser._internal.analysis.batch import run_analyze_command
 from ser._internal.models.artifact_cli import run_models_command
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
+    AnalysisConfig,
     AnalysisModelLoadError,
     AnalysisModelNotConformingError,
     AnalysisModelUnavailableError,
@@ -27,10 +30,14 @@ from ser.api import (
     UtteranceRecord,
 )
 from ser.config import get_settings
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S, LanguageHint
 
 _ROW = '{"id":"first","path":"audio/x.wav"}\n'
 _NOTICE = "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 _LOAD_FAILED = "ser analyze: analysis could not complete; check the model and settings.\n"
+
+
+_UNHURRIED_START = ("--worker-start-timeout", "600")
 
 
 def _run(*args: str | Path) -> int:
@@ -52,13 +59,36 @@ def no_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
 
 
+@dataclass
+class _StandInManifest:
+    proven_languages: tuple[LanguageHint, ...] | None = None
+
+
 @pytest.fixture
-def analyzed_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+def model_manifest() -> _StandInManifest:
+    return _StandInManifest()
+
+
+@pytest.fixture
+def analyzed_languages() -> list[LanguageHint | None]:
+    return []
+
+
+@pytest.fixture
+def analyzed_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    analyzed_languages: list[LanguageHint | None],
+    model_manifest: _StandInManifest,
+) -> list[Path]:
     paths: list[Path] = []
 
     class StandIn:
-        def analyze(self, path: Path) -> UtteranceRecord:
+        def __init__(self, manifest: _StandInManifest) -> None:
+            self.model_manifest = manifest
+
+        def analyze(self, path: Path, *, language: LanguageHint | None = None) -> UtteranceRecord:
             paths.append(path)
+            analyzed_languages.append(language)
             return {
                 "schema_version": UTTERANCE_SCHEMA_VERSION,
                 "ser_version": "1.0.0",
@@ -79,7 +109,7 @@ def analyzed_paths(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
     @contextmanager
     def load(**kwargs: object) -> Iterator[StandIn]:
-        yield StandIn()
+        yield StandIn(model_manifest)
 
     monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
     return paths
@@ -94,6 +124,91 @@ def test_batch_invalid_arguments_raise_exit_2(
         _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl", *args)
     assert error.value.code == 2
     assert capsys.readouterr().err.endswith("invalid arguments (see ser analyze --help)\n")
+
+
+@pytest.fixture
+def loaded_configs(monkeypatch: pytest.MonkeyPatch) -> list[AnalysisConfig]:
+    configs: list[AnalysisConfig] = []
+
+    def load(**kwargs: object) -> Never:
+        configs.append(cast(AnalysisConfig, kwargs["config"]))
+        raise AnalysisModelLoadError("private-model-path")
+
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
+    return configs
+
+
+_TIMEOUT_REFUSED = (
+    "\nser analyze: error: --worker-start-timeout takes seconds above 0 and at most 86400"
+    " (see ser analyze --help)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("600.5", 600.5), (str(MAX_WORKER_START_TIMEOUT_S), MAX_WORKER_START_TIMEOUT_S)],
+    ids=["option", "bound"],
+)
+def test_batch_worker_start_timeout_reaches_the_configuration(
+    manifest: Path, loaded_configs: list[AnalysisConfig], value: str, expected: float
+) -> None:
+    out = manifest.parent / "out.jsonl"
+    assert _run("--manifest", manifest, "--out", out, "--worker-start-timeout", value) == 1
+    assert [config.worker_start_timeout_s for config in loaded_configs] == [expected]
+
+
+def test_batch_worker_start_timeout_defaults_to_the_configurations(
+    manifest: Path, loaded_configs: list[AnalysisConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @dataclass(frozen=True)
+    class OtherDefault(AnalysisConfig):
+        worker_start_timeout_s: float = 123.25
+
+    monkeypatch.setattr(batch, "AnalysisConfig", OtherDefault)
+    assert _run("--manifest", manifest, "--out", manifest.parent / "out.jsonl") == 1
+    assert [config.worker_start_timeout_s for config in loaded_configs] == [123.25]
+    assert "(default: 123.25; at most 86400)" in " ".join(batch._parser().format_help().split())
+
+
+@pytest.mark.usefixtures("no_model")
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-5", "nan", "inf", "1e308", repr(math.nextafter(MAX_WORKER_START_TIMEOUT_S, math.inf))],
+)
+def test_batch_refuses_a_worker_start_timeout_out_of_bounds(
+    manifest: Path, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = manifest.parent / "out.jsonl"
+    with pytest.raises(SystemExit) as error:
+        _run("--manifest", manifest, "--out", out, f"--worker-start-timeout={value}")
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert stderr.startswith("usage: ser analyze")
+    assert "[--worker-start-timeout SECONDS]" in stderr
+    assert stderr.endswith(_TIMEOUT_REFUSED)
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"), [("90", "90"), ("0.123456789", "0.123456789"), ("2.5", "2.5")]
+)
+def test_batch_names_the_option_when_the_worker_does_not_start_in_time(
+    manifest: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+    shown: str,
+) -> None:
+    def load(**kwargs: object) -> Never:
+        raise AnalysisModelLoadError(worker.START_TIMEOUT_MESSAGE)
+
+    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
+    out = manifest.parent / "out.jsonl"
+    assert _run("--manifest", manifest, "--out", out, "--worker-start-timeout", value) == 1
+    assert capsys.readouterr() == (
+        "",
+        f"ser analyze: the analysis worker did not start within {shown} s;"
+        " raise --worker-start-timeout.\n",
+    )
 
 
 @pytest.mark.usefixtures("no_model")
@@ -293,6 +408,58 @@ def test_batch_without_fcntl_keeps_stale_staging(
     assert not (manifest.parent / ".out.jsonl.lock").exists()
 
 
+@pytest.mark.usefixtures("analyzed_paths")
+def test_batch_passes_each_resolved_language(
+    manifest: Path, analyzed_languages: list[LanguageHint | None]
+) -> None:
+    manifest.write_text('{"id":"first","path":"audio/x.wav","language":"en"}\n')
+    with manifest.open("a") as stream:
+        stream.write('{"id":"second","path":"audio/y.wav","language":null}\n')
+    assert (
+        _run("--manifest", manifest, "--out", manifest.parent / "hinted.jsonl", "--language", "es")
+        == 0
+    )
+    manifest.write_text(_ROW)
+    assert _run("--manifest", manifest, "--out", manifest.parent / "unhinted.jsonl") == 0
+    assert analyzed_languages == ["en", "es", None]
+
+
+def test_batch_refuses_an_unproven_resume_hint_before_analysis(
+    manifest: Path,
+    analyzed_paths: list[Path],
+    model_manifest: _StandInManifest,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model_manifest.proven_languages = ("en",)
+    out = manifest.parent / "out.jsonl"
+    args = ("--manifest", manifest, "--out", out)
+    assert _run(*args, "--language", "en") == 0
+    row = json.loads(out.read_bytes())
+    labels = {"calm": 1.0}
+    row["record"].update(
+        status="ok",
+        proven_language_set_id="test/en",
+        labels=labels,
+        top_label="calm",
+        confidence=1.0,
+        frames=[{"start_s": 0.0, "end_s": 1.0, "labels": labels}],
+        audio={"duration_s": 1.0, "input_sample_rate_hz": 16000},
+    )
+    checkpoint = (json.dumps(row) + "\n").encode()
+    out.write_bytes(checkpoint)
+    with manifest.open("a") as stream:
+        stream.write('{"id":"second","path":"audio/y.wav"}\n')
+    analyzed_paths.clear()
+
+    assert _run(*args, "--language", "es") == 2
+    assert capsys.readouterr() == (
+        "",
+        "ser analyze: The existing output was written with another language hint.\n",
+    )
+    assert analyzed_paths == []
+    assert out.read_bytes() == checkpoint
+
+
 @pytest.mark.usefixtures("no_model")
 @pytest.mark.parametrize(
     ("checkpoint", "diagnostic"),
@@ -425,7 +592,8 @@ def test_batch_prints_the_legacy_notice_once_per_load(
     args = ("--manifest", manifest, "--model", fast_model_path, "--allow-legacy-baseline")
     with warnings.catch_warnings(record=True) as shown:
         warnings.simplefilter(action, FutureWarning)
-        assert _run(*args, "--out", manifest.parent / "out.jsonl") == 0
+        # A real worker starts here; a busy machine must not fail it for the start limit.
+        assert _run(*args, "--out", manifest.parent / "out.jsonl", *_UNHURRIED_START) == 0
     assert capsys.readouterr() == ("", f"ser analyze: {_NOTICE}\n")
     assert shown == []
     _assert_api_load_warns(fast_model_path)

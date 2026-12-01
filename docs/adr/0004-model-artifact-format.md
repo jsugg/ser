@@ -31,6 +31,23 @@ Arrays are base64-encoded little-endian float32 or float64 bytes with an
 explicit shape; their binary values and dtype survive conversion. No
 training state, arbitrary import names, or executable objects are stored.
 
+The trainer fits and scores its held-out windows with every native thread
+pool limited to one thread. Matrix products in the fit sum in an order set by
+the thread count, so without the limit the weights differed in the last bits
+at 1, 2 and 4 threads, and on real data held-out predictions differed for up
+to 23% of clips. With it, the same inputs and seed give the same file bytes
+(apart from the creation time) whatever the caller's thread settings, on the
+same CPU and libraries. Another CPU or another build of the maths library can
+still differ in the last bits. The training report records the limit as
+`data_controls.fit_thread_limit`; the manifest has no field for it.
+
+The limit applies to the whole process while the fit and the scoring run, not
+to the training thread alone: other threads of a host process that use the
+maths libraries during that time also run on one thread. The guarantee, and
+the restoring of the caller's settings afterwards, hold only if nothing else
+changes the thread settings meanwhile; two trainings overlapping in one
+process, or a host that changes its own limits during a fit, can break both.
+
 The reader validates framing, both digests, the schema, and tensor
 dimensions before constructing an inference model. It uses NumPy and
 SciPy for the same dense operations, in the same order and dtype as the
@@ -54,12 +71,21 @@ The reader verifies `label_set_id` as `labels:` followed by the SHA-256
 of the sorted labels encoded as compact ASCII-escaped JSON.
 
 The analyser's `model_id` is the publisher's name, not a content address.
+A model written by `fast` training carries a `model_id` derived from its
+feature layout, for example
+`handcrafted-v2-16000hz-mfcc+chroma+mel+contrast+tonnetz`, so two such models
+can share it. A converted model carries the revision its envelope declared,
+or `fast-handcrafted` when it declared none. For every model, only
+`model_sha256` identifies the file.
 Its `model_sha256` hashes the entire file, including the trailer. The
 explicit baseline opt-in retains ADR 0001's baseline identity and licence
 rules. Pickle conversion is an explicit trusted-input operation; it
 deserializes the legacy envelope. Safe inspection and loading read only data.
 Use `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser` only with a
-trusted legacy envelope, and `ser models show NEW.ser` to inspect it.
+trusted legacy envelope, and `ser models show NEW.ser` to inspect it. Once its
+arguments are parsed, either command refuses with exit code 2 and one line on
+stderr, after any warning `convert` prints; an argument error also exits 2,
+with the parser's usage lines.
 
 The provenance JSON contains `datasets` (an array of records with `name`,
 `licence`, `licence_class` and `source`) and `training_audio` (an object

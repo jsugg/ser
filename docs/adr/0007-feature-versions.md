@@ -5,12 +5,12 @@ Status: Accepted.
 ## Decision
 
 Each fast model uses the handcrafted feature version it was trained with.
-Existing models keep version 1 and score as they did before this change in the
-same environment. Version 1 still depends on the NumPy major version. Moving a
+Existing models keep their feature version and score as before in the same
+environment. Version 1 still depends on the NumPy major version. Moving a
 version 1 model between NumPy majors changed 39 of 791 held-out window labels
 in the measured RAVDESS fit. Retrain to move to version 2.
 
-New training writes a version 2 safe model. Spectral contrast uses the STFT
+Training writes a version 2 safe model by default. Spectral contrast uses the STFT
 magnitude. Mel and chroma use fixed-order filter-bank reductions. MFCC uses
 the same mel spectrogram and performs decibel conversion and the DCT in
 float64. Tonnetz uses float64 for harmonic separation and the constant-Q
@@ -43,11 +43,32 @@ trained on version 2, 60 held-out speech clips recorded at 48 kHz gave the
 same status and the same top label on both platforms; per-label scores
 differed by 5.9e-5 at the median and 2.9e-3 at most. Two Linux x86_64
 machines with different CPU families agreed exactly on a resampled clip.
-This limit is accepted for version 2. Removing it needs a later feature
-version that resamples in double precision and bounds the top contrast band.
+Version 3 changes four parts of extraction:
 
-Both versions have the same feature groups, order and dimensions. Version 2
-requires 1,536 samples because harmonic filtering is unreliable
+- Mix and resample the canonical waveform in float64 with SoXR VHQ.
+- Compute the STFT magnitude and mel and chroma reductions in float64, and use
+  the double-precision waveform for harmonic separation.
+- Floor contrast magnitudes at 1e-5 times each frame's maximum before computing peaks and valleys.
+- Compute the seventh contrast slot over 3300 Hz up to, but excluding, 3600 Hz.
+
+Versions 1 and 2 use 6400–8000 Hz for that slot. Compare the seventh number
+only within the same feature version. The 3200–6400 Hz contrast number
+still differs between telephone-band (8 kHz) and wide-band audio in version 3
+because the telephone-band source lacks the part of that band above 4 kHz.
+
+Version 3 vectors agree within 1e-9 for the reference signals at 8, 16, 22.05,
+44.1 and 48 kHz on Linux x86_64 and Intel macOS. The largest measured
+difference was 2.3e-13. The fixture test and `--verify` use an absolute tolerance
+of 1e-9 per group. Verification prints the largest difference for each group.
+Writing the fixture requires the pinned platform and dependency set.
+
+Use `ser --train --fast-feature-version 3` to opt in. Specify the same version
+when preparing and reusing a training plan. The opened artifact selects
+canonical conversion and extraction for all scoring paths. Versions 1 and 2
+keep their existing conversion and extraction byte for byte in the same environment.
+
+All three versions have the same feature groups, order and dimensions. Versions
+2 and 3 require 1,536 samples because harmonic filtering is unreliable
 with fewer than four STFT frames. At the canonical rate that is 96 ms. The
 analyser's default minimum is 0.3 s, or 4,800 canonical samples.
 
@@ -57,7 +78,8 @@ Older pickle envelopes without a versioned revision use version 1. Use
 `ser models convert` and then `ser models show` to inspect the converted
 version. Training reports record `data_controls.feature_version` and
 `data_controls.feature_contract`. Older reports use the contract prefix.
-Readers refuse unknown versions and cache keys include the version.
+Readers refuse unknown versions. Training feature cache keys include the version,
+and version 3 keys also include the resampler distribution version.
 
 ## Reason
 

@@ -3,10 +3,78 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This project will follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
-after its first published distribution.
+This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `ser bench` runs the benchmark of `docs/benchmark-protocol.md` on a bundle: `audit` (the
+  leakage audit alone), `run` (audit, observe a model through the public analyser, archive
+  the predictions, report), `replay` (the report again from a run's archives, byte for byte),
+  `compare` and `select`. A failed audit prints the audit block and exits 2; any other
+  refusal exits 1 with one `ser-bench: error: <code>` line, and the troubleshooting table
+  of `docs/benchmark-harness.md` says what to do about the common codes. The harness takes
+  model cards, not model files, and refuses a model that declares a reading policy.
+- `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
+  another digest before anything in it is deserialised, as `load` does.
+- `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to
+  start (default: `AnalysisConfig.worker_start_timeout_s`, 60 s; at most 86400). A first
+  start that runs out of time now prints a message naming the option instead of
+  `analysis could not complete; check the model and settings.`
+
+### Fixed
+
+- `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
+  `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
+
+## [1.2.0] - 2026-11-30
+
+### Added
+
+- Fast training can opt into feature version 3 with `ser --train --fast-feature-version 3`.
+  Version 2 is the default. Version 3 reference vectors agree within 1e-9 per feature group
+  on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz. Existing version 1 and 2
+  models keep their calculations and scores in the same environment. Version 3 uses 3300–3600 Hz
+  for the seventh spectral-contrast number, compared with 6400–8000 Hz in versions 1 and 2.
+  Compare that number only within the same feature version. For telephone-band (8 kHz) audio,
+  the 3200–6400 Hz contrast number still differs from wide-band audio in version 3 because
+  the source lacks frequencies above 4 kHz.
+- Language hints for `ser analyze` via `--language` or a manifest row, with checkpoint validation.
+  The command now reads the previously ignored manifest `language` key and refuses the input
+  if the value is invalid.
+
+### Changed
+
+- `ser models show` and `ser models convert` exit with code 2, not 1, when they refuse
+  their input (a missing, unreadable or invalid model, invalid provenance, a path that
+  cannot be resolved, such as a symbolic-link loop, or an output that cannot be written),
+  as `ser models set-policy` does. The messages are unchanged; a path that cannot be
+  resolved, which used to fail with a logged error and exit 1, now gets one line.
+- A fast `training_report.json` records the model's file name in `model_artifacts`, not
+  its absolute path. It no longer records `dataset_glob_pattern`, at the top level or in
+  `provenance`, which named the RAVDESS pattern whatever datasets were used;
+  `provenance.dataset_ids` lists the datasets the training read.
+- `provenance.dependency_manifest_fingerprint`, in training reports and in the metadata of
+  `medium` and `accurate` models, is the SHA-256 of `uv.lock`. It looked for the lock in the
+  package directory, never found it and recorded `"unavailable"`. Without a lock, a
+  training report records it as `null`, with `dependency_manifest_fingerprint_reason`
+  beside it; model metadata omits both.
+- The integration guide and ADR 0004 state that two models written by `fast` training with
+  the same feature layout share a `model_id`, that a converted model carries the revision
+  its envelope declared, and that only `model_sha256` identifies a model file.
+
+### Fixed
+
+- Fast training gave a different model for the same data and seed when the
+  number of native maths threads differed, and the report did not record it.
+  The fit and the held-out scoring now run on one thread, so on the same CPU
+  and libraries the model is the same at any thread count; the training report
+  records `data_controls.fit_thread_limit`. Another CPU or another build of
+  the maths library can still give a model that differs in the last bits.
+- Suppress Numba's FNV hashing warning during analysis while preserving host warning filters.
+
+## [1.1.0] - 2026-11-29
 
 ### Added
 
@@ -176,4 +244,6 @@ after its first published distribution.
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/HEAD...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0
