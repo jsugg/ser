@@ -66,6 +66,12 @@ class AnalysisTargets:
     steady_memory_bytes: int = 1_000_000_000
 
 
+MAX_TIMEOUT_FLOOR_S: Final = 86_400.0
+"""The largest per-call deadline floor, in seconds."""
+
+MAX_TIMEOUT_PER_AUDIO_SECOND: Final = 86_400.0
+"""The largest per-call deadline rate, in seconds per second of audio."""
+
 MAX_WORKER_START_TIMEOUT_S: Final = 86_400.0
 """The largest ``worker_start_timeout_s``: one day, which every platform's waits accept."""
 

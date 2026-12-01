@@ -16,6 +16,12 @@ ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run-log 
 
 `--model` and `--comparator` take a model card (`ser.bench.model-card/v1`), never a model file.
 
+The bundle's `preprocessing.call.analysis_config` must keep `worker_start_timeout_s`,
+`timeout_floor_s` and `timeout_per_audio_second` above 0 and at most 86400, as the analysis
+API requires. A value above its bound yields `bundle_invalid` at load (L2).
+The protocol also pins the floor to 120 seconds and caps the deadline at 120 seconds for audio
+within the bundle's duration range.
+
 ## Building a bundle
 
 `scripts/build_bench_bundle.py` builds a bundle from the dataset roots:

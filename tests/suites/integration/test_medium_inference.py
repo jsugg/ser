@@ -5,9 +5,11 @@ from __future__ import annotations
 import pickle
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile as sf
 from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
 
@@ -27,6 +29,8 @@ from ser.runtime.contracts import InferenceRequest
 from ser.runtime.schema import OUTPUT_SCHEMA_VERSION
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("reset_ambient_settings")]
+
+_ORIGINAL_READ_AUDIO_FILE = medium_boundary.read_audio_file
 
 
 class _PredictModel(MLPClassifier):
@@ -362,3 +366,32 @@ def test_medium_single_flight_serializes_same_profile_model_calls(
         thread.join()
 
     assert state["max_active"] == 1
+
+
+def test_run_medium_inference_encodes_canonical_16khz_audio_from_a_48khz_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rates: list[int] = []
+
+    class _RateRecordingBackend(_FakeBackend):
+        def encode_sequence(
+            self, _audio: NDArray[np.float32], _sample_rate: int
+        ) -> EncodedSequence:
+            rates.append(_sample_rate)
+            return super().encode_sequence(_audio, _sample_rate)
+
+    settings = config.reload_settings()
+    _patch_runtime_prerequisites(
+        monkeypatch,
+        backend_model_id=settings.models.medium_model_id,
+        backend=_RateRecordingBackend(),
+    )
+    path = tmp_path / "clip.wav"
+    sf.write(path, np.zeros((144_000, 2), dtype=np.float32), 48_000)
+    monkeypatch.setattr(medium_boundary, "read_audio_file", _ORIGINAL_READ_AUDIO_FILE)
+
+    run_medium_inference(
+        InferenceRequest(file_path=str(path), language="en", save_transcript=False), settings
+    )
+
+    assert rates == [16_000]

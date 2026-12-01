@@ -17,10 +17,17 @@ from tests.suites.unit.analysis._contract import (
     assert_valid_record,
     load_artifact,
 )
-from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, noise, tone
+from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, noise, tone, write_wav
 from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 
-from ser.api import AnalysisConfig, AnalysisTargets, AnalysisUsageError, UtteranceStatus
+from ser._internal.analysis.pipeline import analysis_deadline_s
+from ser.api import (
+    AnalysisConfig,
+    AnalysisTargets,
+    AnalysisUsageError,
+    UtteranceAnalyzer,
+    UtteranceStatus,
+)
 from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S
 
 
@@ -77,6 +84,48 @@ def test_the_largest_start_limit_loads(tmp_path: Path) -> None:
     config = _with(worker_start_timeout_s=MAX_WORKER_START_TIMEOUT_S)
     with load_artifact(write_artifact(tmp_path / "model.ser"), config) as analyzer:
         assert analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "ok"
+
+
+@pytest.mark.parametrize("field", ["timeout_floor_s", "timeout_per_audio_second"])
+@pytest.mark.parametrize(
+    "value",
+    [math.nextafter(86_400.0, math.inf), 1e308, math.inf, math.nan, 0.0],
+    ids=["just-above", "huge", "infinity", "nan", "zero"],
+)
+def test_call_time_limits_are_refused_at_load(tmp_path: Path, field: str, value: float) -> None:
+    with pytest.raises(AnalysisUsageError, match=rf"^{field} must be above 0 and at most 86400\.$"):
+        UtteranceAnalyzer.load(
+            profile="fast", model_path=tmp_path / "absent.ser", config=_with(**{field: value})
+        )
+
+
+@pytest.mark.usefixtures("scripted")
+def test_maximum_call_time_limits_load_and_produce_a_finite_deadline(tmp_path: Path) -> None:
+    config = _with(timeout_floor_s=86_400.0, timeout_per_audio_second=86_400.0)
+    # Frame counts are signed 64-bit and the sample rate is at least 1 Hz.
+    longest_duration_s = float(2**63 - 1)
+    assert analysis_deadline_s(config, None) == 86_400.0
+    longest_deadline_s = analysis_deadline_s(config, longest_duration_s)
+    assert math.isfinite(longest_deadline_s)
+    assert longest_deadline_s == 86_400.0 * longest_duration_s
+    with load_artifact(write_artifact(tmp_path / "model.ser"), config) as analyzer:
+        assert analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "ok"
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize("file_input", [False, True], ids=["array", "file"])
+def test_maximum_timeout_rate_handles_deadlines_beyond_native_wait_limits(
+    tmp_path: Path, file_input: bool
+) -> None:
+    config = _with(timeout_floor_s=86_400.0, timeout_per_audio_second=86_400.0)
+    samples = np.zeros(120_000, dtype=np.float32)
+    with load_artifact(write_artifact(tmp_path / "model.ser"), config) as analyzer:
+        if file_input:
+            record = analyzer.analyze(write_wav(tmp_path / "long.wav", samples, sample_rate_hz=1))
+        else:
+            record = analyzer.analyze(samples, sample_rate_hz=1)
+    assert record["status"] == "too_long"
+    assert record["audio"]["duration_s"] == 120_000.0
 
 
 def _samples(count: int) -> NDArray[np.float32]:

@@ -649,9 +649,11 @@ Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, a
 restarts and deploys. After a deploy or stack change, start the same worker with the same runtime and
 cache before admitting traffic; gate readiness on a successful `load` and representative input. Measure
 empty-cache latency on the deployment host and budget the startup probe and `worker_start_timeout_s`
-separately from the first `analyze` deadline. `worker_start_timeout_s` takes seconds above 0 and at
-most 86400 (one day); `load` raises `AnalysisUsageError` for any other value. A warm cache reduces compilation but does not eliminate
-startup time or guarantee that all input paths have been warmed.
+separately from the first `analyze` deadline. `worker_start_timeout_s` and `timeout_floor_s` take
+seconds above 0 and at most 86400 (one day). `timeout_per_audio_second` takes seconds per second of
+audio, also above 0 and at most 86400. `load` raises `AnalysisUsageError` for any other value.
+A warm cache reduces compilation but does not eliminate startup time or guarantee that all input
+paths have been warmed.
 
 Why:
 
@@ -737,7 +739,9 @@ way.
 
 The missing file is not an error: it gets its normal `unreadable` record and counts as done. The run
 exits 0 when every row is written, whatever the statuses. It exits 2 for invalid arguments, input or
-existing output, or a held lock, and 1 for an operational failure such as a model that does not load.
+existing output, a held lock, or a refused model. A model refusal writes one line,
+`ser: error: <reason>`, to stderr and leaves stdout empty. Operational failures such as worker
+startup or batch input and output I/O errors exit 1.
 A list that does not start with the rows already written exits 2:
 
 <!-- example: batch-changed-input -->
@@ -749,16 +753,16 @@ status=0; ser analyze --model model.ser --manifest changed.jsonl --out results/r
 
 It prints `ser analyze: The existing output is not an ordered input prefix.` If you converted your own
 model, you can also see how the command treats a legacy model: passing `trusted.pkl` without
-`--allow-legacy-baseline` exits 1.
+`--allow-legacy-baseline` exits 2.
 
 <!-- example: batch-legacy -->
 ```bash
 status=0; ser analyze --model trusted.pkl --manifest recordings.jsonl --out results/legacy.jsonl || status=$?
-[ "$status" -eq 1 ]
+[ "$status" -eq 2 ]
 [ ! -e results/legacy.jsonl ]
 ```
 
-It prints `ser analyze: model is not conforming; see --allow-legacy-baseline.` and writes no output,
+It prints `ser: error: The legacy model requires baseline opt-in.` and writes no output,
 only its lock file, `results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
 
 Use `--language en` when the recordings are in English. A manifest row can supply its own hint.
@@ -799,7 +803,7 @@ What you must know before you run it on your own backlog:
   status, or after audio files change, write to a fresh output. A checkpoint must hold records of the
   current version; an output written with `ser.utterance/v1` records needs a fresh output. While work
   remains, the model digest in the first written record must match the model you pass, or the run
-  exits 1. Resume compares the current hint to the withheld language of every `language_unproven`
+  exits 2. Resume compares the current hint to the withheld language of every `language_unproven`
   or `low_confidence` record, including null. An `ok` record with a proven-language set ID requires a
   hint. If work remains and the loaded model declares a set, every checkpoint `ok` row's hint must
   belong to it. Failure of any of these checks exits 2 and leaves the checkpoint unchanged.
