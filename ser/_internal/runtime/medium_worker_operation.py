@@ -201,6 +201,41 @@ def ensure_medium_compatible_model(
         )
 
 
+def ensure_model_matches_loaded_encoder(
+    loaded_model: object,
+    backend: object,
+    *,
+    unavailable_error_factory: Callable[[str], Exception],
+) -> None:
+    """Refuses a model whose recorded encoder is not the encoder that was loaded."""
+    loaded = getattr(backend, "encoder_provenance", None)
+    if not isinstance(loaded, dict):
+        return
+    metadata = getattr(loaded_model, "artifact_metadata", None)
+    provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+    recorded = provenance.get("encoder") if isinstance(provenance, dict) else None
+    if not isinstance(recorded, dict):
+        raise unavailable_error_factory(
+            "The medium model records no encoder; retrain it with the pinned encoder."
+        )
+    for field in ("model_id", "revision"):
+        if recorded.get(field) != loaded.get(field):
+            raise unavailable_error_factory(
+                f"The medium model was trained with encoder {field} {recorded.get(field)!r}, "
+                f"but {loaded.get(field)!r} is loaded."
+            )
+    recorded_files = recorded.get("files")
+    loaded_files = loaded.get("files")
+    if not isinstance(recorded_files, dict) or not isinstance(loaded_files, dict):
+        raise unavailable_error_factory("The medium model records no encoder file digests.")
+    for name in sorted(set(recorded_files) | set(loaded_files)):
+        if recorded_files.get(name) != loaded_files.get(name):
+            raise unavailable_error_factory(
+                f"The medium model was trained with encoder {name} digest "
+                f"{recorded_files.get(name)!r}, but {loaded_files.get(name)!r} is loaded."
+            )
+
+
 def prepare_process_operation(
     payload: _PayloadLike,
     *,
@@ -240,6 +275,9 @@ def prepare_process_operation(
         runtime_policy.dtype,
     )
     prepare_medium_backend_runtime(backend)
+    ensure_model_matches_loaded_encoder(
+        loaded_model, backend, unavailable_error_factory=model_unavailable_error_factory
+    )
     return PreparedMediumOperation(
         loaded_model=loaded_model,
         backend=backend,
@@ -300,6 +338,11 @@ def prepare_in_process_operation(
             runtime_device,
             runtime_dtype,
         )
+    )
+    ensure_model_matches_loaded_encoder(
+        active_loaded_model,
+        active_backend,
+        unavailable_error_factory=model_unavailable_error_factory,
     )
     return PreparedMediumOperation(
         loaded_model=active_loaded_model,

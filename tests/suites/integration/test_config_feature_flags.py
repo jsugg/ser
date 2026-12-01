@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 
 import ser.config as config
 from ser._internal.config import bootstrap
-from ser._internal.config.schema import profile_artifact_file_names
+from ser._internal.config.schema import default_profile_model_id, profile_artifact_file_names
 from ser.profiles import get_profile_catalog
 
 pytestmark = [
@@ -70,7 +71,9 @@ def test_runtime_flags_and_schema_defaults() -> None:
     assert xlsr_override.device is None
     assert xlsr_override.dtype == "float32"
     assert settings.feature_runtime_policy.for_backend("hf_whisper") is None
-    assert settings.models.medium_model_id == "facebook/wav2vec2-xls-r-300m"
+    assert settings.models.medium_model_id == (
+        "facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979"
+    )
     assert settings.models.accurate_model_id == "openai/whisper-large-v3"
     assert settings.models.accurate_research_model_id == "iic/emotion2vec_plus_large"
     assert settings.models.whisper_model.name == "distil-large-v3"
@@ -100,6 +103,12 @@ def test_runtime_flags_and_schema_defaults() -> None:
     assert settings.models.secure_model_file_name == "ser_model.skops"
     assert settings.models.training_report_file_name == "training_report.json"
     assert settings.dataset.manifest_paths == ()
+
+
+def test_medium_default_encoder_is_pinned_to_a_full_commit() -> None:
+    assert re.fullmatch(
+        r"facebook/wav2vec2-xls-r-300m@[0-9a-f]{40}", default_profile_model_id("medium")
+    )
 
 
 def test_resolve_settings_inputs_rejects_conflicting_feature_runtime_defaults(
