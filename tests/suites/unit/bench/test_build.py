@@ -650,3 +650,36 @@ def test_the_committed_mesd_record_is_a_canonical_record_of_862_recordings() -> 
     assert record["raw_category_inventory"].keys() == MESD_ENTRY["raw_map"].keys()
     assert sum(record["raw_category_inventory"].values()) == 862
     assert record["speaker_id_per_row"] is False
+
+
+def test_a_truthful_record_of_a_category_outside_the_map_does_not_admit(
+    tmp_path: Path, policy: SourcePolicy
+) -> None:
+    _five_speakers(tmp_path / "a")
+    _gamma_files(tmp_path / "g")
+    _write(tmp_path / "g", "c/x8_BOR_0.wav", _tone(2900.0))
+    gamma = _gamma(tmp_path / "g", _record(tmp_path, _gamma(tmp_path / "g")))
+    result = build_bundle(
+        hash_sources([_source(tmp_path / "a"), gamma]), tmp_path / "out", "synth-v1", policy
+    )
+    assert result.not_admitted == ("synth-gamma",)
+
+
+def test_the_loader_refuses_a_record_whose_inventory_is_not_the_map(
+    tmp_path: Path, policy: SourcePolicy
+) -> None:
+    out = _mesd_bundle(tmp_path, policy)
+    rows = [json.loads(line) for line in (out / "manifest-rows.jsonl").read_bytes().splitlines()]
+    rows[0]["raw_category"] = "boredom"
+    data = b"".join(_canonical(row) for row in rows)
+    (out / "manifest-rows.jsonl").write_bytes(data)
+    manifest = json.loads((out / "manifest.json").read_bytes())
+    manifest["rows_sha256"] = hashlib.sha256(data).hexdigest()
+    (out / "manifest.json").write_bytes(_document(manifest))
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["raw_category"]] = counts.get(row["raw_category"], 0) + 1
+    _replace_record(out, {"raw_category_inventory": dict(sorted(counts.items()))})
+    with pytest.raises(BundleError) as caught:
+        load_bundle(out)
+    assert (caught.value.code, caught.value.check) == ("bundle_invalid", "L5")
