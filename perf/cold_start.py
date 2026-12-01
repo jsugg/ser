@@ -8,10 +8,10 @@ fresh Python process pinned with ``taskset``; it prints the parent's import of
 ``ser.api`` and the interval split into the parent's part of ``load``, worker spawn to
 ready, and the first call.
 
-``--cache empty`` gives every run a new, empty user cache, so the worker compiles its
-feature code in memory as the fixture's own worker does (its ``XDG_CACHE_HOME`` is a new
-directory); ``--cache warm`` shares one user cache filled by an untimed load first.
-The operating system's file cache stays warm across runs either way.
+``--cache warm`` (the default) shares one private compile cache, filled by an untimed load
+first, as the contract suite's session cache is filled before U7; ``--cache empty`` gives
+every run a new private one, so the worker compiles its feature code. The operating
+system's file cache stays warm across runs either way.
 """
 
 from __future__ import annotations
@@ -37,18 +37,21 @@ def _once(model: Path) -> None:
     import numpy as np
 
     from ser._internal.analysis import worker  # noqa: TID251
+    from ser._internal.analysis.backend import BackendLoader, BackendLoadRequest  # noqa: TID251
 
     spans: list[tuple[float, float]] = []
     original = worker.start_worker
 
-    def timed_start(*args: object, **kwargs: object) -> worker.AnalysisWorker:
+    def timed_start(
+        request: BackendLoadRequest, loader: BackendLoader, settings: worker.WorkerSettings
+    ) -> worker.AnalysisWorker:
         begun = time.monotonic()
         try:
-            return original(*args, **kwargs)  # type: ignore[arg-type]
+            return original(request, loader, settings)
         finally:
             spans.append((begun, time.monotonic()))
 
-    worker.start_worker = timed_start  # type: ignore[assignment]
+    worker.start_worker = timed_start
     t = np.arange(8_000, dtype=np.float32) / 16_000
     tone = (0.25 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
     load_started = time.monotonic()
@@ -81,31 +84,30 @@ def _summary(values: list[float]) -> dict[str, float]:
     }
 
 
-def _run(model: Path, cpus: str, cache_home: Path, extra_env: dict[str, str]) -> dict[str, float]:
-    env = {**os.environ, "XDG_CACHE_HOME": str(cache_home), **extra_env}
+def _run(model: Path, cpus: str, cache_home: Path) -> dict[str, float]:
+    env = {**os.environ, "XDG_CACHE_HOME": str(cache_home)}
     for key in [k for k in env if k.endswith("_NUM_THREADS") or k == "NUMBA_CACHE_DIR"]:
         del env[key]
     command = ["taskset", "-c", cpus, sys.executable, "-B", "-m", "perf.cold_start"]
     out = subprocess.run(
         [*command, "--once", str(model)], env=env, check=True, capture_output=True, text=True
     )
-    return json.loads(out.stdout.strip().splitlines()[-1])
+    result: dict[str, float] = json.loads(out.stdout.strip().splitlines()[-1])
+    return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="Time the analyser from load to its first result.")
     parser.add_argument("--once", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--cpus", default="0-3")
-    parser.add_argument("--cache", choices=("warm", "empty"), default="empty")
+    parser.add_argument("--cache", choices=("warm", "empty"), default="warm")
     parser.add_argument("--model", type=Path, help="a data-only fast model (default: generated)")
-    parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
     parser.add_argument("--json", type=Path, help="also write every run here")
     args = parser.parse_args()
     if args.once is not None:
         _once(args.once)
         return
-    extra_env = dict(item.split("=", 1) for item in args.env)
     with tempfile.TemporaryDirectory(prefix="ser-cold-start-") as scratch:
         root = Path(scratch)
         model = args.model
@@ -116,19 +118,21 @@ def main() -> None:
         warm = root / "warm-cache"
         warm.mkdir(mode=0o700)
         if args.cache == "warm":
-            _run(model, args.cpus, warm, extra_env)
+            _run(model, args.cpus, warm)
         runs = []
         for index in range(args.runs):
             home = warm
             if args.cache == "empty":
                 home = root / f"cache-{index}"
                 home.mkdir(mode=0o700)
-            runs.append(_run(model, args.cpus, home, extra_env))
+            runs.append(_run(model, args.cpus, home))
             print(json.dumps({k: round(v, 3) for k, v in runs[-1].items()}), file=sys.stderr)
     summary = {part: _summary([run[part] for run in runs]) for part in _PARTS}
     for part, values in summary.items():
-        print(f"{part:22} median {values['median']:7.3f}  min {values['min']:7.3f}"
-              f"  max {values['max']:7.3f}")
+        print(
+            f"{part:22} median {values['median']:7.3f}  min {values['min']:7.3f}"
+            f"  max {values['max']:7.3f}"
+        )
     if args.json is not None:
         args.json.write_text(json.dumps({"runs": runs, "summary": summary}, indent=2))
 
