@@ -249,7 +249,7 @@ def test_fast_cache_separates_blas_thread_counts(tmp_path: Path) -> None:
     assert len(list(cache.glob("*.npy"))) == 2
 
 
-def test_current_training_contract_uses_version_two() -> None:
+def test_the_contract_defaults_to_version_two() -> None:
     settings = AppConfig(emotions={})
     assert feature_extractor.fast_feature_contract(settings.feature_flags).startswith(
         "handcrafted-v2-"

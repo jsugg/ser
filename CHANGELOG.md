@@ -25,6 +25,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Fast training writes feature version 3 by default. `ser --train --fast-feature-version 2`
+  still trains version 2. Existing models keep the feature version they were trained with,
+  and analysis takes it from the model.
 - A medium encoder set with `SER_MEDIUM_MODEL_ID` must name a full commit, as
   `repository@<40-character commit hash>`; without one, loading is refused with a
   line that says how to pin it. A local directory is no longer accepted. The

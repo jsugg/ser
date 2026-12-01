@@ -782,10 +782,12 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
     for artifact, report in zip(artifacts, reports, strict=True):
         controls = report["data_controls"]
         assert isinstance(controls, dict)
-        assert artifact["model_revision"] == fast_feature_contract(settings.feature_flags)
+        assert artifact["model_revision"] == fast_feature_contract(
+            settings.feature_flags, feature_version=3
+        )
         assert controls["feature_contract"] == artifact["model_revision"]
-        assert controls["feature_version"] == 2
-        assert str(artifact["model_revision"]).startswith("handcrafted-v2-")
+        assert controls["feature_version"] == 3
+        assert str(artifact["model_revision"]).startswith("handcrafted-v3-")
         assert artifact["split_ledger_digest"] == controls["split_digest"] == digest
         assert report["dataset_corpus_samples"] == len(utterances)
         assert report["dataset_effective_samples"] == len(utterances)
@@ -1326,7 +1328,8 @@ def test_readiness_failure_prints_each_blocking_finding(
 @pytest.mark.parametrize(
     ("args", "version", "mode", "error"),
     [
-        (["--train"], 2, TrainingMode.TRAIN, None),
+        (["--train"], 3, TrainingMode.TRAIN, None),
+        (["--train", "--dry-run"], 3, TrainingMode.DRY_RUN, None),
         (["--train", "--fast-feature-version", "2"], 2, TrainingMode.TRAIN, None),
         (["--train", "--fast-feature-version", "3", "--dry-run"], 3, TrainingMode.DRY_RUN, None),
         (
@@ -1394,6 +1397,10 @@ def test_fast_feature_version_is_explicit_and_training_only(
         assert operations == [] and calls == []
 
 
+def test_fast_training_operation_defaults_to_feature_version_3() -> None:
+    assert TrainingOperation().fast_feature_version == 3
+
+
 @pytest.mark.parametrize("version", [1, 4, 2.0, True])
 def test_fast_training_operation_refuses_invalid_feature_version(version: object) -> None:
     with pytest.raises(ValueError, match="feature version"):
@@ -1433,7 +1440,7 @@ def test_v3_readiness_smoke_uses_checked_window_vectors(
     monkeypatch.setattr(orchestration, "_extract_feature_for_settings", legacy)
     legacy_probe = tmp_path / "legacy"
     legacy_probe.mkdir()
-    with training_operation_scope(TrainingOperation()):
+    with training_operation_scope(TrainingOperation(fast_feature_version=2)):
         orchestration._run_selected_backend_smoke_unbounded(
             settings=settings, samples=(sample,), probe_cache_dir=legacy_probe
         )
