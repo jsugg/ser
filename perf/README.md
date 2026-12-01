@@ -6,7 +6,7 @@ analyser (`ser.api`); the stand-in model builder is the one use of SER internals
 ## Run
 
 ```bash
-uv sync --frozen --extra dev
+uv sync --frozen --extra dev --compile-bytecode
 # tiny generated model: checks the harness, numbers mean nothing for any real model
 uv run --frozen --extra dev python -B -m perf.run --stand-in
 # a real model file

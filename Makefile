@@ -93,7 +93,7 @@ test-release-gate:
 	env $$clean SER_RELEASE_GATE_RESULT="$$result" SER_RELEASE_GATE_NONCE="$$nonce" \
 		SER_RELEASE_RECORD="$$SER_RELEASE_RECORD" SER_RELEASE_RECORD_DIR="$$invocation_dir" \
 		SER_RELEASE_ARTEFACTS="$$artefacts" \
-		uv run --frozen --extra dev python -m pytest -c "$$root/pyproject.toml" \
+		uv run --frozen --extra dev --compile-bytecode python -m pytest -c "$$root/pyproject.toml" \
 		--rootdir="$$root" -p no:cacheprovider -p tests.suites.contract._release_gate \
 		-q -s "$$suite"; \
 	status=$$?; \
