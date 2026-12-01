@@ -1321,3 +1321,242 @@ def test_readiness_failure_prints_each_blocking_finding(
 
     errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
     assert errors == [pin]
+
+
+@pytest.mark.parametrize(
+    ("args", "version", "mode", "error"),
+    [
+        (["--train"], 2, TrainingMode.TRAIN, None),
+        (["--train", "--fast-feature-version", "2"], 2, TrainingMode.TRAIN, None),
+        (["--train", "--fast-feature-version", "3", "--dry-run"], 3, TrainingMode.DRY_RUN, None),
+        (
+            ["--train", "--fast-feature-version", "3", "--prepare-only"],
+            3,
+            TrainingMode.PREPARE_ONLY,
+            None,
+        ),
+        (
+            ["--train", "--fast-feature-version", "3", "--prepared-plan", "plan.json"],
+            3,
+            TrainingMode.TRAIN,
+            None,
+        ),
+        (["--train", "--fast-feature-version", "1"], None, None, "invalid choice"),
+        (["--train", "--fast-feature-version", "4"], None, None, "invalid choice"),
+        (["--fast-feature-version", "3", "--file", "clip.wav"], None, None, "requires --train"),
+        (
+            ["--train", "--profile", "medium", "--fast-feature-version", "3"],
+            None,
+            None,
+            "fast profile",
+        ),
+    ],
+)
+def test_fast_feature_version_is_explicit_and_training_only(
+    args: list[str],
+    version: int | None,
+    mode: TrainingMode | None,
+    error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys
+
+    import ser.__main__ as cli
+
+    operations: list[TrainingOperation] = []
+    calls: list[str] = []
+    monkeypatch.setattr(sys, "argv", ["ser", *args])
+    monkeypatch.setattr(cli, "_run_preflight_gate", lambda *a, **kw: calls.append("preflight"))
+    monkeypatch.setattr(cli, "_run_restricted_backend_gate", lambda *a, **kw: None)
+
+    def train(*args: object, **kwargs: object) -> None:
+        operations.append(orchestration.current_training_state().operation)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "_run_training_or_exit", train)
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    if error is None:
+        assert result.value.code == 0
+        assert calls == ["preflight"]
+        [operation] = operations
+        assert operation.fast_feature_version == version
+        assert operation.mode is mode
+        if "--prepared-plan" in args:
+            assert operation.prepared_plan == Path("plan.json")
+    else:
+        assert result.value.code == 2
+        stderr = capsys.readouterr().err
+        assert error in stderr
+        if error == "invalid choice":
+            assert args[-1] in stderr.split("invalid choice", 1)[1]
+        assert operations == [] and calls == []
+
+
+@pytest.mark.parametrize("version", [1, 4, 2.0, True])
+def test_fast_training_operation_refuses_invalid_feature_version(version: object) -> None:
+    with pytest.raises(ValueError, match="feature version"):
+        TrainingOperation(fast_feature_version=cast(int, version)).validate()
+
+
+def test_v3_readiness_smoke_uses_checked_window_vectors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import soundfile as sf
+    from tests.suites.unit.analysis._stand_ins import tone
+
+    from ser._internal.utils.audio_utils import to_canonical_audio
+    from ser._internal.utils.dsp import extract_feature_from_signal
+
+    audio = tmp_path / "clip.wav"
+    pcm = (tone(4, sample_rate_hz=8000) * 32768).astype(np.int16)
+    sf.write(audio, pcm, 8000)
+    sample = Utterance(
+        1,
+        "clip",
+        "generated",
+        audio,
+        "calm",
+        speaker_id="actor",
+        start_seconds=0.25,
+        duration_seconds=3.125,
+    )
+    settings = _settings()
+    calls: list[str] = []
+
+    def legacy(path: str, **kwargs: object) -> np.ndarray:
+        calls.append(path)
+        return np.zeros(193)
+
+    monkeypatch.setattr(orchestration, "_extract_feature_for_settings", legacy)
+    legacy_probe = tmp_path / "legacy"
+    legacy_probe.mkdir()
+    with training_operation_scope(TrainingOperation()):
+        orchestration._run_selected_backend_smoke_unbounded(
+            settings=settings, samples=(sample,), probe_cache_dir=legacy_probe
+        )
+    assert calls == [str(audio)]
+
+    v3_probe = tmp_path / "portable"
+    v3_probe.mkdir()
+    with training_operation_scope(TrainingOperation(fast_feature_version=3)):
+        result = orchestration._run_selected_backend_smoke_unbounded(
+            settings=settings, samples=(sample,), probe_cache_dir=v3_probe
+        )
+    assert calls == [str(audio)]
+    assert result.cache_round_trip and result.feature_dim == 193
+    canonical = to_canonical_audio(pcm[2000:27000], 8000, feature_version=3).samples
+    expected = np.stack(
+        [
+            extract_feature_from_signal(window, 16000, feature_version=3)
+            for window in (canonical[:48000], canonical[16000:])
+        ]
+    )
+    with np.load(v3_probe / "handcrafted-smoke.npz", allow_pickle=False) as probe:
+        np.testing.assert_array_equal(probe["features"], expected)
+    assert list(tmp_path.rglob("*.npy")) == []
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_fast_prepared_plans_cannot_cross_feature_versions(
+    tmp_path: Path,
+    version: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = replace(
+        _settings(),
+        tmp_folder=tmp_path / "tmp",
+        dataset=DatasetConfig(folder=tmp_path),
+        training=TrainingConfig(test_size=0.25, dev_size=0.25),
+        models=ModelsConfig(folder=tmp_path / "models", model_cache_dir=tmp_path / "cache"),
+    )
+    utterances = tuple(
+        Utterance(
+            1,
+            f"sample-{index}",
+            "generated",
+            tmp_path / f"{index}.wav",
+            "calm" if index % 2 == 0 else "happy",
+            speaker_id=f"actor-{index // 2}",
+        )
+        for index in range(8)
+    )
+    readiness = ReadinessReport(
+        1,
+        "2026-01-01T00:00:00+00:00",
+        "fast",
+        "settings",
+        "registry",
+        "manifest",
+        "media",
+        (),
+        (),
+        effective_sample_ids=tuple(item.sample_id for item in utterances),
+    )
+    train, test, _ = dataset_splitting.split_utterances(
+        samples=list(utterances), settings=settings, logger=orchestration.logger
+    )
+    x_train = np.arange(len(train) * 3, dtype=np.float64).reshape(-1, 3)
+    x_test = np.arange(len(test) * 3, dtype=np.float64).reshape(-1, 3)
+    revision = fast_feature_contract(settings.feature_flags, feature_version=version)
+    with training_operation_scope(
+        TrainingOperation(mode=TrainingMode.PREPARE_ONLY, fast_feature_version=version)
+    ) as state:
+        state.readiness = readiness
+        state.utterances = utterances
+        orchestration.publish_prepared_features(
+            settings=settings,
+            backend_id="handcrafted",
+            model_id="builtin",
+            dtype="float64",
+            device="cpu",
+            utterances=utterances,
+            x_train=x_train,
+            x_test=x_test,
+            y_train=[sample.require_label() for sample in train],
+            y_test=[sample.require_label() for sample in test],
+            metadata={
+                "model_revision": revision,
+                "train_meta": [{"sample_id": sample.sample_id} for sample in train],
+                "test_meta": [{"sample_id": sample.sample_id} for sample in test],
+            },
+            cache_namespace="fast_features",
+            windowing_policy={"strategy": "analysis_windows", "feature_contract": revision},
+            noise_statistics={},
+        )
+    plan_path = settings.tmp_folder / "prepared-training-fast.json"
+
+    def validate(version: int) -> orchestration.PreparedPlan:
+        with training_operation_scope(
+            TrainingOperation(prepared_plan=plan_path, fast_feature_version=version)
+        ) as state:
+            state.readiness = readiness
+            state.utterances = utterances
+            plan = orchestration.validate_operation_plan(
+                settings=settings,
+                backend_id="handcrafted",
+                model_id="builtin",
+                dtype="float64",
+                device="cpu",
+            )
+            assert plan is not None
+            return plan
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            orchestration, "read_prepared_feature_payload", lambda *args: pytest.fail("read arrays")
+        )
+        with pytest.raises(PreparedPlanError, match="model_revision"):
+            validate(5 - version)
+
+    plan = validate(version)
+    assert plan.windowing_policy["feature_contract"] == revision
+    with training_operation_scope(
+        TrainingOperation(prepared_plan=plan_path, fast_feature_version=version)
+    ) as state:
+        state.readiness = readiness
+        state.utterances = utterances
+        payload = orchestration.read_prepared_feature_payload(plan)
+    assert payload.metadata["model_revision"] == revision

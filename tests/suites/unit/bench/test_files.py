@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from ser._internal.bench import files
-from ser._internal.bench.errors import BundleError, OutputExistsError
+from ser._internal.bench.errors import BenchError, BundleError, OutputExistsError
 from ser._internal.bench.files import read_regular_file, staged_output, write_files
 
 
@@ -39,6 +39,44 @@ def test_a_failure_leaves_nothing(tmp_path: Path) -> None:
     with pytest.raises(_Boom), staged_output(out) as staging:
         write_files(staging, {"report.json": b"{}\n"})
         raise _Boom
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failure_removes_only_the_directories_this_call_made(tmp_path: Path) -> None:
+    (tmp_path / "already-here").mkdir()
+    out = tmp_path / "missing" / ".." / "already-here" / "out"
+    with pytest.raises(_Boom), staged_output(out):
+        raise _Boom
+    assert [p.name for p in tmp_path.iterdir()] == ["already-here"]
+
+
+@pytest.mark.parametrize("out", ["sealed/out", "n" * 300], ids=["no-search", "name-too-long"])
+def test_a_name_the_filesystem_will_not_look_up_is_unwritable(tmp_path: Path, out: str) -> None:
+    (tmp_path / "sealed").mkdir()
+    (tmp_path / "sealed").chmod(0o000)
+    try:
+        with pytest.raises(BenchError) as refusal, staged_output(tmp_path / out):
+            pass
+    finally:
+        (tmp_path / "sealed").chmod(0o755)
+    assert refusal.value.code == "output_unwritable"
+    assert [p.name for p in tmp_path.iterdir()] == ["sealed"]
+
+
+@pytest.mark.parametrize("made", ["new", "new/parent", "new/parent/out.incomplete"])
+def test_an_interrupt_right_after_a_directory_is_made_leaves_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, made: str
+) -> None:
+    make = os.mkdir
+
+    def interrupted(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
+        make(path, *args, **kwargs)
+        if Path(path) == tmp_path / made:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "mkdir", interrupted)
+    with pytest.raises(KeyboardInterrupt), staged_output(tmp_path / "new" / "parent" / "out"):
+        pass
     assert list(tmp_path.iterdir()) == []
 
 

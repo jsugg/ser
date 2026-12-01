@@ -328,3 +328,87 @@ def test_read_audio_file_chains_the_terminal_decoder_failure(
         )
 
     assert exc_info.value.__cause__ is terminal_error
+
+
+@pytest.mark.parametrize("rate", [8_000, 16_000, 22_050, 44_100, 48_000])
+def test_v3_canonical_audio_uses_float64_and_vhq(
+    rate: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offset = 2.0**-30
+    samples = np.asarray([[2, -0.5 + offset], [-2, 0.5], [0.5, 0.5]])
+    mixed = np.asarray([0.25 + offset / 2, -0.25, 0.5])
+    calls = []
+
+    def resample(
+        mono: NDArray[np.float64], *, orig_sr: int, target_sr: int, res_type: str, fix: bool
+    ) -> NDArray[np.float64]:
+        calls.append(orig_sr)
+        assert mono.dtype == np.float64
+        np.testing.assert_array_equal(mono, mixed)
+        assert (orig_sr, target_sr, res_type, fix) == (rate, 16_000, "soxr_vhq", False)
+        return np.asarray([1.1, -1.1, 0.75, 0.25, 0.5])
+
+    monkeypatch.setattr(au.librosa, "resample", resample)
+    audio = au.to_canonical_audio(samples, rate, feature_version=3)
+
+    assert audio.samples.dtype == np.float64
+    assert audio.sample_rate == 16_000
+    assert audio.original_sample_rate == rate
+    assert audio.duration_seconds == 3 / rate
+    assert not np.shares_memory(audio.samples, samples)
+    np.testing.assert_array_equal(samples, [[2, -0.5 + offset], [-2, 0.5], [0.5, 0.5]])
+    length = (3 * 16_000 + rate - 1) // rate
+    assert audio.samples.shape == (length,)
+    if rate == 16_000:
+        assert calls == []
+        np.testing.assert_array_equal(audio.samples, mixed)
+    else:
+        assert calls == [rate]
+        np.testing.assert_array_equal(audio.samples, [1, -1, 0.75, 0.25, 0.5, 0][:length])
+
+    with pytest.raises(ValueError, match="finite"):
+        au.to_canonical_audio(np.asarray([[np.inf, 0.0]]), rate, feature_version=3)
+
+
+@pytest.mark.parametrize("rate", [8_000, 16_000, 22_050, 44_100, 48_000])
+def test_v1_v2_and_default_canonical_bytes_match(rate: int) -> None:
+    stereo = np.asarray([[2, -0.3], [-2, 0.5], [0.6, 0.5], [0.5, 0.1], [0.2, 0.1]])
+    pcm = (stereo * 7500).astype(np.int16)
+    for samples in (stereo, stereo[:, 1], pcm, pcm[:, 1]):
+        if samples.dtype == np.int16:
+            expected = (samples.astype(np.float64) / 32768).astype(np.float32)
+        else:
+            expected = np.clip(samples, -1, 1).astype(np.float32)
+        if expected.ndim == 2:
+            expected = expected.mean(axis=1, dtype=np.float32)
+        if rate != 16_000:
+            length = (len(samples) * 16_000 + rate - 1) // rate
+            resampled = au.librosa.resample(
+                expected, orig_sr=rate, target_sr=16_000, res_type="soxr_hq", fix=False
+            )
+            expected = np.asarray(au.librosa.util.fix_length(resampled, size=length), np.float32)
+            np.clip(expected, -1, 1, out=expected)
+        assert au.to_canonical_audio(samples, rate).samples.tobytes() == expected.tobytes()
+        for version in (1, 2):
+            audio = au.to_canonical_audio(samples, rate, feature_version=version)
+            assert audio.samples.tobytes() == expected.tobytes()
+
+
+def test_v3_file_decode_preserves_double_samples(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
+
+    samples = np.asarray([0.5, 0.5 + 2.0**-30, -0.5])
+    path = tmp_path / "double.wav"
+    sf.write(path, samples, 16_000, subtype="DOUBLE")
+
+    legacy = decode_file(path, max_duration_s=1)
+    decoded = decode_file(path, max_duration_s=1, feature_version=3)
+    assert isinstance(legacy, DecodedAudio)
+    assert isinstance(decoded, DecodedAudio)
+    assert legacy.samples.dtype == np.float32
+    assert decoded.samples.dtype == np.float64
+    assert legacy.samples[0] == legacy.samples[1]
+    np.testing.assert_array_equal(decoded.samples, samples)
+    np.testing.assert_array_equal(canonicalize(decoded, feature_version=3).samples, samples)

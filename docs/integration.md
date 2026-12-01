@@ -28,7 +28,7 @@ them until they land.
 ## Install the core
 
 Create and activate a Python 3.12 or 3.13 virtual environment. Replace `<commit>` with the full Git
-commit you deploy. Use the release tag instead once `v1.1.0` is published.
+commit you deploy, or use a release tag such as `v1.2.0` in its place.
 
 The example test does not run this command, because it needs network access.
 
@@ -62,6 +62,16 @@ export EXPECTED_MODEL_SHA256=<publisher-digest>
 - **By converting your own model.** You have a trusted legacy envelope, `trusted.pkl`, and know its
   real dataset licences and training audio. Follow the rest of this section. The demonstration of a
   legacy model in the [batch section](#stored-recordings-the-batch-command) also applies only to you.
+
+Fast training writes feature version 2 by default. Use `ser --train --fast-feature-version 3`
+to opt in. Pass the same flag when preparing features and when reusing the prepared plan.
+Run `ser models show MODEL.ser` and read `manifest.features.version`.
+Existing version 1 and 2 models keep their feature calculations and scores in the same environment.
+
+The seventh spectral-contrast number covers 3300–3600 Hz in version 3 and 6400–8000 Hz in
+versions 1 and 2. Compare that number only within the same feature version. At version 3,
+telephone-band (8 kHz) audio still gives a different 3200–6400 Hz contrast number from
+wide-band audio because the telephone-band source lacks content above 4 kHz.
 
 The converter accepts a trusted fast handcrafted SER legacy envelope; it is not a generic pickle
 converter. Convert only if you can verify the actual feature and audio contract. The conversion takes
@@ -105,13 +115,18 @@ raises `AnalysisModelLoadError` ("The model licence record is incomplete."), and
 
 Compare the SHA-256 of the actual deployed bytes; a repeated conversion of the same envelope and
 provenance can yield the same digest. That digest equals the `model_sha256` in every record the model
-produces.
+produces. The manifest's `model_id` does not identify the file. A model written by `fast` training carries
+an id derived from its feature layout, such as `handcrafted-v2-16000hz-mfcc+chroma+mel+contrast+tonnetz`,
+so two such models can share it. A converted model carries the revision its envelope declared, or
+`fast-handcrafted` when it declared none. For every model, only the digest identifies the file.
 
 `UtteranceAnalyzer.inspect_model(profile=..., model_path=...)` returns a typed analysis manifest without
 starting a worker; it is not the full CLI JSON. `manifest.provenance.datasets` is a tuple of
 `LicenceRecord(name, licence, licence_class, source)` values, where `licence_class` is one of `open`,
 `non-commercial`, `research-only`, `academic-only` or `share-alike`. Check every dataset record
-against your allow-list before `load`, as `open_analyzer` does below.
+against your allow-list before `load`, as `open_analyzer` does below. If you already know the file's
+SHA-256, pass it as `expected_sha256`: a file with another digest raises `AnalysisModelLoadError` before
+anything in it is deserialised.
 
 A `.ser` file contains no executable code, is at most 8 MiB, and states the extensions a reader must
 understand in a `required` list. A reader refuses a file that lists an extension it does not know
@@ -297,6 +312,8 @@ installed decoder supports. PCM and float WAV work, including 44.1 kHz stereo. A
 one-dimensional NumPy `float32` with a positive built-in `int` rate; finite values outside `[-1, 1]` are
 clipped. Sources that reach conversion are mixed to mono and resampled to 16,000 Hz; an opted-in
 noncanonical baseline was not necessarily trained on that representation (D7, D8).
+The model's feature version selects the conversion and extraction. Version 3 converts in float64
+internally. Array callers supply float32.
 
 - `analyze(path)` takes the rate from the file. Passing a rate with a path is a usage error.
 - `analyze(samples, sample_rate_hz=16_000)` takes the samples and their rate.
@@ -487,7 +504,7 @@ is the closed JSON schema `ser.utterance/v2`, with 15 fields in every record and
 |---|---|
 | `schema_version` | it tells you which schema to read the record with |
 | `ser_version` | it is the package version that produced the record |
-| `model_id` | a descriptive label the publisher gave the model (D5); store it, but use the digest as the model's identity |
+| `model_id` | a descriptive label the publisher gave the model (D5); two models written by `fast` training with the same feature layout share it, so store it, but use the digest as the model's identity |
 | `model_sha256` | readings are comparable only within one model file; key on it |
 | `label_set_id`, `labels`, `top_label`, `confidence` | the reading; `confidence` is the top score |
 | `frames` | each frame has `start_s`, `end_s` and `labels`; `fast` starts frames every second, uses up to three seconds per frame and stops when a frame reaches the end. Do not treat them as a second verdict (D10) |
@@ -547,12 +564,13 @@ at most about 1.8e-8 per score, and no winner changed. Within one thread setting
 the same audio and model gave an identical record apart from `timing_ms` (D14). Identity across
 dependency builds or machines is not promised ([ADR 0004](adr/0004-model-artifact-format.md), parity).
 
-Across platforms the difference is larger than this tolerance for audio that is not at 16 kHz, so
-re-check a stored reading on the platform that produced it. Between Linux x86_64 and Intel macOS,
-16 kHz audio gave identical scores. Audio at other rates is resampled by a single-precision step that
-rounds differently on the two platforms: on 60 held-out speech clips recorded at 48 kHz, a fast model
-with feature version 2 gave the same status and top label on both, and per-label scores that differed
-by 5.9e-5 at the median and 2.9e-3 at most ([ADR 0007](adr/0007-feature-versions.md)).
+For feature version 2, re-check a stored reading on the platform that produced it when the input
+rate differs from 16 kHz. Between Linux x86_64 and Intel macOS, 16 kHz audio gave identical scores.
+Single-precision resampling rounds differently on the two platforms. On 60 held-out speech clips
+at 48 kHz, a version 2 fast model gave the same status and top label on both, and per-label scores
+that differed by 5.9e-5 at the median and 2.9e-3 at most. Version 3 reference feature vectors agree
+within 1e-9 on Linux x86_64 and Intel macOS at 8, 16, 22.05, 44.1 and 48 kHz.
+See [ADR 0007](adr/0007-feature-versions.md).
 
 This program re-analyses every stored `ok` row and reports any that disagree. It reuses `service.py`
 from above, and loads the analyser with the thread setting the rows were stored with:
@@ -631,7 +649,8 @@ Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, a
 restarts and deploys. After a deploy or stack change, start the same worker with the same runtime and
 cache before admitting traffic; gate readiness on a successful `load` and representative input. Measure
 empty-cache latency on the deployment host and budget the startup probe and `worker_start_timeout_s`
-separately from the first `analyze` deadline. A warm cache reduces compilation but does not eliminate
+separately from the first `analyze` deadline. `worker_start_timeout_s` takes seconds above 0 and at
+most 86400 (one day); `load` raises `AnalysisUsageError` for any other value. A warm cache reduces compilation but does not eliminate
 startup time or guarantee that all input paths have been warmed.
 
 Why:
@@ -699,8 +718,8 @@ ser analyze --model model.ser --manifest first-32.jsonl --out results/readings.j
 With the policy-free stand-in model of this guide, this exits 0 and prints on stderr
 `{"analyzed": 32, "read": 32, "skipped": 0, "statuses": {"ok": 32}}`. The summary is the last line
 on stderr; a library may print its own warnings before it. A publisher model can give
-different statuses. If it declares a proven-language set, the command counts successfully scored rows
-as `language_unproven`.
+different statuses. With a proven-language set, successfully scored rows without a hint are
+`language_unproven`.
 Then run the same command over the full list:
 
 <!-- example: batch-resume -->
@@ -742,27 +761,30 @@ status=0; ser analyze --model trusted.pkl --manifest recordings.jsonl --out resu
 It prints `ser analyze: model is not conforming; see --allow-legacy-baseline.` and writes no output,
 only its lock file, `results/.legacy.jsonl.lock`. Diagnostics name no paths or IDs.
 
-The command passes no language hint and ignores a `language` key in a manifest row (see
-[Known limits](#the-batch-command-passes-no-language-hint)). If you built `policy.ser` in
-[A model's reading policy](#a-models-reading-policy), a manifest that gives every row `"language":
-"en"` still gets no reading for rows whose valid scores arrive within the deadline:
+Use `--language en` when the recordings are in English. A manifest row can supply its own hint.
+In this example, the first row gives `en` and the second uses the command-line hint.
+The model in [A model's reading policy](#a-models-reading-policy) is proven for English and applies
+a confidence floor of 0.9.
 
-<!-- example: batch-no-hint -->
+<!-- example: batch-language -->
 ```bash
-printf '{"id": "en-%s", "path": "a.wav", "language": "en"}\n' 1 2 > hinted.jsonl
-ser analyze --model policy.ser --manifest hinted.jsonl --out results/hinted.jsonl --summary
+printf '{"id": "en-1", "path": "a.wav", "language": "en"}\n{"id": "en-2", "path": "a.wav"}\n' > hinted.jsonl
+ser analyze --model policy.ser --manifest hinted.jsonl --out results/hinted.jsonl --language en --summary
 ```
 
 With the stand-in model of this guide it prints
-`{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"language_unproven": 2}}`, and each record's
-`unaccepted_model_output.language` is `null`.
+`{"analyzed": 2, "read": 2, "skipped": 0, "statuses": {"low_confidence": 2}}`, and each record's
+`unaccepted_model_output.language` is `"en"`.
 
 What you must know before you run it on your own backlog:
 
 - **Inputs.** Each manifest line is a JSON object with a unique string `id` and a non-empty string
-  `path`; other keys are ignored, and relative paths resolve against the manifest's directory. A malformed line or a repeated ID exits 2 before any
-  output is written. `--dir DIRECTORY` takes instead the `.wav` files directly in that directory,
-  matched case-insensitively, in filename order, with the filename as ID.
+  `path`. A `language` of `"en"`, `"es"` or `"pt"` overrides `--language`. A missing or null
+  value falls back to `--language` if given, and any other value invalidates the row. Other keys are
+  ignored, and relative paths resolve against the manifest's directory. An invalid row or a repeated
+  ID exits 2 before output is written. `--dir DIRECTORY` takes the `.wav` files directly in that
+  directory, matched case-insensitively, in filename order, with the filename as ID and the
+  command-line hint if given.
 - **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v2 record>}`. The output's
   directory must exist and must not be the directory of any input file. On POSIX a new output file has
   mode `0600`.
@@ -777,7 +799,12 @@ What you must know before you run it on your own backlog:
   status, or after audio files change, write to a fresh output. A checkpoint must hold records of the
   current version; an output written with `ser.utterance/v1` records needs a fresh output. While work
   remains, the model digest in the first written record must match the model you pass, or the run
-  exits 1.
+  exits 1. Resume compares the current hint to the withheld language of every `language_unproven`
+  or `low_confidence` record, including null. An `ok` record with a proven-language set ID requires a
+  hint. If work remains and the loaded model declares a set, every checkpoint `ok` row's hint must
+  belong to it. Failure of any of these checks exits 2 and leaves the checkpoint unchanged.
+  If the command reports `The existing output was written with another language hint.`, rerun with
+  the hints originally used for those rows or choose a new `--out` path.
 - **One writer.** A second run on the same output while the first holds the lock exits 2 without
   writing. On platforms without `fcntl`, you must make sure there is only one writer yourself.
 - **Crash safety.** This example simulates a process crash. Each successful atomic replacement
@@ -788,6 +815,18 @@ What you must know before you run it on your own backlog:
   a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of
   `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and
   `--summary` write to stderr; stdout stays empty.
+- **Worker start.** The worker gets `--worker-start-timeout SECONDS` to start, by default
+  `worker_start_timeout_s` of `AnalysisConfig` (60 s). A first start compiles the feature code (see
+  [Start-up, the compile cache, and worker versus in-process](#start-up-the-compile-cache-and-worker-versus-in-process)),
+  and on a busy machine it can take longer than that. If the first start does not finish in time,
+  the command exits 1 with
+  `ser analyze: the analysis worker did not start within 60 s; raise --worker-start-timeout.`
+  If the worker dies later in the run, it is restarted with the same limit. A restart that fails,
+  including one that runs out of time, logs the warning `Analysis worker restart failed.`; the row
+  waiting on it gets `model_error`, or `timeout` if its own deadline passed first. A row that arrives
+  while that restart is still running shares it, and its failure; a row that arrives after it has
+  failed tries one more start. The run exits 0 once every row is written. The option takes seconds above 0
+  and at most 86400 (one day); any other value exits 2.
 
 ## Versioning: what you can rely on
 
@@ -808,15 +847,6 @@ package metadata and can be the same for different commits.
 ## Known limits today
 
 These are limits of this revision.
-
-### The batch command passes no language hint
-
-`ser analyze` gives the analyser no language hint, and it ignores a `language` key in a manifest row.
-With a model that declares a proven-language set, every row whose valid scores arrive within the
-deadline is therefore `language_unproven`; rows that end earlier, for example as `silent` or
-`unreadable`, keep that status, as the [batch section](#stored-recordings-the-batch-command) shows.
-For such a model, analyse stored recordings through the Python API with the real hint, as the service
-example does.
 
 ### Start-up needs a writable cache location
 

@@ -6,6 +6,7 @@ import re
 
 LEGACY_FEATURE_VERSION = 1
 CURRENT_FEATURE_VERSION = 2
+PORTABLE_FEATURE_VERSION = 3
 _REVISION_VERSION = re.compile(r"^handcrafted-v([0-9]+)(?:-|$)")
 
 
@@ -16,7 +17,7 @@ class UnsupportedFeatureVersionError(ValueError):
 def require_feature_version(version: object) -> int:
     if not isinstance(version, int) or isinstance(version, bool):
         raise ValueError("Invalid handcrafted feature version.")
-    if version not in (LEGACY_FEATURE_VERSION, CURRENT_FEATURE_VERSION):
+    if version not in (LEGACY_FEATURE_VERSION, CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION):
         raise UnsupportedFeatureVersionError(
             f"Unsupported handcrafted feature version {version} in fast feature contract."
         )

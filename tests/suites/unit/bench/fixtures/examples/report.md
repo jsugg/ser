@@ -1,6 +1,6 @@
 # SER benchmark report: toy-v1
 
-- protocol: ser-bench-protocol version 1, document `6dd31b88cb51e59a03691f0d239fea8649cc11c722eec3337100944b6818b797`
+- protocol: ser-bench-protocol version 1, document `1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a98daa0c457582adee0e3`
 - bundle manifest: `a86209a1bf1943d82952346bfbd28ab10edc93b02ffdd37fe009da8d80fbfc6e`
 - split ledger: `ec120a9d63135996aaf48d7004f3fe11de24b64f7548441d181869fec9d7b66b`
 - identity ledger: `c62907d207560e079bc1a1bb6d5255e5b658b7fa4d85a3827277b28bd52e17f2`
@@ -79,7 +79,7 @@ result=PASS
 
 - language und, role test_only, label set toy-3-v1
 - resampling unit speaker_group, units 4, speakers 4
-- reference labels: —
+- reference labels: angry, happy, neutral
 - reference labels without test rows: —
 - flags: underpowered
 

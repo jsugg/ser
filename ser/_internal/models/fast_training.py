@@ -11,6 +11,7 @@ from typing import Protocol
 import numpy as np
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
+from threadpoolctl import threadpool_limits
 
 from ser import __version__
 from ser._internal.data import Utterance
@@ -41,6 +42,9 @@ from ser.config import AppConfig, FeatureFlags
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
+
+# The fit's matrix products sum in an order set by the native thread count.
+FIT_THREAD_LIMIT = 1
 
 
 def validate_fast_feature_contract(
@@ -201,11 +205,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "Dataset not loaded: fast training requires labeled utterances with speaker identity."
         )
     hooks.ensure_dataset_consents_for_training(utterances=list(utterances_for_consent))
-    revision = fast_feature_contract(
-        settings.feature_flags, feature_version=CURRENT_FEATURE_VERSION
-    )
-
     state = current_training_state()
+    feature_version = state.operation.fast_feature_version
+    revision = fast_feature_contract(settings.feature_flags, feature_version=feature_version)
     plan = None
     if state.operation.prepared_plan is not None:
         plan = validate_operation_plan(
@@ -219,7 +221,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     test_ids: list[str] = []
     if plan is not None:
         payload = read_prepared_feature_payload(plan)
-        validate_fast_feature_contract(payload.metadata, settings.feature_flags)
+        validate_fast_feature_contract(
+            payload.metadata, settings.feature_flags, feature_version=feature_version
+        )
         x_train, x_test = payload.x_train, payload.x_test
         y_train, y_test = payload.y_train, payload.y_test
         train_ids = training_meta_sample_ids(
@@ -290,10 +294,10 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     model = hooks.create_classifier()
     hooks.logger.info(msg="Dataset loaded successfully.")
 
-    model.fit(x_train, y_train)
-    hooks.logger.info(msg=f"Model trained with {len(x_train)} samples")
-
-    y_pred = [str(item) for item in model.predict(x_test)]
+    with threadpool_limits(limits=FIT_THREAD_LIMIT):
+        model.fit(x_train, y_train)
+        hooks.logger.info(msg=f"Model trained with {len(x_train)} samples")
+        y_pred = [str(item) for item in model.predict(x_test)]
     evaluation = hooks.evaluate_training_predictions(y_true=y_test, y_pred=y_pred)
     hooks.logger.info(msg=f"Accuracy: {evaluation.accuracy * 100:.2f}%")
     hooks.logger.info(msg=f"Macro F1 score: {evaluation.macro_f1:.4f}")
@@ -314,7 +318,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         model,
         path=model_path,
         model_revision=revision,
-        feature_version=CURRENT_FEATURE_VERSION,
+        feature_version=feature_version,
         feature_flags=settings.feature_flags,
         fit_utterances=[item for item in partitions["train"] if item.sample_id in fitted_ids],
         split_ledger_digest=split_digest,
@@ -324,7 +328,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     report_provenance = {
         **provenance,
         "training_robustness": build_training_robustness_provenance(),
+        "dataset_ids": sorted({item.corpus for item in inventory}),
     }
+    report_provenance.pop("dataset_glob_pattern", None)
     report = hooks.build_training_report(
         accuracy=evaluation.accuracy,
         macro_f1=evaluation.macro_f1,
@@ -338,14 +344,16 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         provenance=report_provenance,
         data_controls={
             "feature_contract": revision,
-            "feature_version": CURRENT_FEATURE_VERSION,
+            "feature_version": feature_version,
             "split_digest": split_digest,
             "speaker_overlap_count": 0,
             "clip_counts": {name: len(clips) for name, clips in partitions.items()},
             "evaluation_unit": "window",
+            "fit_thread_limit": FIT_THREAD_LIMIT,
         },
     )
     skipped_clips = len(state.quarantine_records)
+    report.pop("dataset_glob_pattern", None)
     report.update(
         dataset_corpus_samples=len(inventory) + skipped_clips,
         dataset_effective_samples=len(inventory),

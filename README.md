@@ -185,6 +185,7 @@ uv run --frozen --extra dev pytest -q \
 - Compatibility details: [docs/compatibility-matrix.md](https://github.com/jsugg/ser/blob/main/docs/compatibility-matrix.md)
 - Public API stability: [docs/api-stability.md](docs/api-stability.md)
 - Integrating the utterance analyser: [docs/integration.md](https://github.com/jsugg/ser/blob/main/docs/integration.md)
+- Running the benchmark (`ser bench`): [docs/benchmark-harness.md](docs/benchmark-harness.md)
 - Hardware validation workflows: [docs/ci/hardware-validation.md](https://github.com/jsugg/ser/blob/main/docs/ci/hardware-validation.md)
 - Security policy: [SECURITY.md](https://github.com/jsugg/ser/blob/main/SECURITY.md)
 - Architecture decisions index: [docs/adr/README.md](https://github.com/jsugg/ser/blob/main/docs/adr/README.md)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, noise, tone
 from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 
 from ser.api import AnalysisConfig, AnalysisTargets, AnalysisUsageError, UtteranceStatus
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S
 
 
 def _with(**changes: Any) -> AnalysisConfig:
@@ -50,6 +52,10 @@ _INVALID: dict[str, AnalysisConfig] = {
     "nice-negative": _with(worker_nice=-1),
     "nice-above-19": _with(worker_nice=20),
     "start-timeout-zero": _with(worker_start_timeout_s=0.0),
+    "start-timeout-above-bound": _with(
+        worker_start_timeout_s=math.nextafter(MAX_WORKER_START_TIMEOUT_S, math.inf)
+    ),
+    "start-timeout-huge": _with(worker_start_timeout_s=1e308),
     "p95-zero": _targets(p95_real_time_factor=0.0),
     "cold-start-negative": _targets(cold_start_s=-1.0),
     "memory-zero": _targets(steady_memory_bytes=0),
@@ -64,6 +70,13 @@ def test_invalid_configuration_is_a_usage_error(tmp_path: Path, bad_config: Anal
 
     with pytest.raises(AnalysisUsageError):
         load_artifact(path, bad_config)
+
+
+@pytest.mark.usefixtures("scripted")
+def test_the_largest_start_limit_loads(tmp_path: Path) -> None:
+    config = _with(worker_start_timeout_s=MAX_WORKER_START_TIMEOUT_S)
+    with load_artifact(write_artifact(tmp_path / "model.ser"), config) as analyzer:
+        assert analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "ok"
 
 
 def _samples(count: int) -> NDArray[np.float32]:

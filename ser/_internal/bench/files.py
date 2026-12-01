@@ -12,42 +12,91 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from ser._internal.bench.errors import BundleError, OutputExistsError
+from ser._internal.bench.errors import BenchError, BundleError, OutputExistsError
 
 
 @contextmanager
 def staged_output(out: Path) -> Iterator[Path]:
     """Yields ``<out>.incomplete``, created empty, and renames it to ``out`` on success.
 
-    On any exception the staging directory is removed and ``out`` is never created.
+    Missing parents of ``out`` are created once both names are seen to be free. On any
+    exception, an interrupt included, the staging directory and every parent this call
+    made are removed, a directory that was already there is left alone, and ``out`` is
+    never created.
 
     Raises:
         OutputExistsError: ``out`` or ``<out>.incomplete`` exists (nothing is touched).
+        BenchError: ``output_unwritable`` if ``out`` has no name of its own (``.``,
+            ``..``, a root) or the filesystem refuses to look up, create, write or
+            rename it (a parent that is a file, permission, a name too long, a
+            read-only or full filesystem).
     """
+    if out.name in ("", ".", ".."):
+        raise BenchError("output_unwritable")
     staging = out.with_name(out.name + ".incomplete")
-    if out.exists() or out.is_symlink():
+    if os.path.lexists(out) or os.path.lexists(staging):
         raise OutputExistsError
+    parents: list[Path] = []
+    staged: list[Path] = []
     try:
-        staging.mkdir()
-    except FileExistsError:
-        raise OutputExistsError from None
-    try:
+        for parent in reversed((out.parent, *out.parent.parents)):
+            try:
+                _make_directory(parent, parents)
+            except OSError:
+                if not os.path.isdir(parent):
+                    raise BenchError("output_unwritable") from None
+        try:
+            _make_directory(staging, staged)
+        except FileExistsError:
+            raise OutputExistsError from None
+        except OSError:
+            raise BenchError("output_unwritable") from None
         yield staging
-        if out.exists() or out.is_symlink():
+        if os.path.lexists(out):
             raise OutputExistsError
-        staging.rename(out)
+        try:
+            staging.rename(out)
+        except OSError:
+            raise BenchError("output_unwritable") from None
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        for directory in staged:
+            shutil.rmtree(directory, ignore_errors=True)
+        for directory in reversed(parents):
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+        raise
+
+
+def _make_directory(path: Path, made: list[Path]) -> None:
+    """Creates ``path`` and lists it in ``made``; raises ``OSError`` if it cannot.
+
+    The path is listed before it is created and unlisted only when the creation fails,
+    so an interrupt that lands between the two still finds it in ``made``.
+    """
+    made.append(path)
+    try:
+        os.mkdir(path)
+    except OSError:
+        made.pop()
         raise
 
 
 def write_files(directory: Path, files: Mapping[str, bytes]) -> None:
-    """Writes each relative POSIX name's bytes, creating parent directories, mode 0o644."""
+    """Writes each relative POSIX name's bytes, creating parent directories, mode 0o644.
+
+    Raises:
+        BenchError: ``output_unwritable`` if the filesystem refuses a write.
+    """
     for name, data in files.items():
         path = directory.joinpath(*PurePosixPath(name).parts)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        path.chmod(0o644)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o644)
+        except OSError:
+            raise BenchError("output_unwritable") from None
 
 
 MAX_FILE_BYTES = 1 << 29

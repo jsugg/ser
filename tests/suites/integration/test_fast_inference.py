@@ -186,7 +186,9 @@ def test_isolated_model_refusal_reaches_cli(monkeypatch: pytest.MonkeyPatch) -> 
     assert disposition.message == _CONTRACT_REFUSAL
 
 
-@pytest.mark.parametrize("revision", ["handcrafted-v3-16000hz-mfcc", "", 123])
+@pytest.mark.parametrize(
+    "revision", ["handcrafted-v3-16000hz-mfcc", "handcrafted-v4-16000hz-mfcc", "", 123]
+)
 @pytest.mark.parametrize("path", ["inference", "worker", "gate"])
 def test_legacy_paths_refuse_unsupported_artifact_revision(
     tmp_path: Path, revision: object, path: str
@@ -227,8 +229,8 @@ def test_legacy_paths_refuse_unsupported_artifact_revision(
                 training_report_file_name=settings.models.training_report_file_name,
                 settings=settings,
             )
-    if revision == "handcrafted-v3-16000hz-mfcc":
-        assert "feature version 3" in str(refused.value)
+    if revision == "handcrafted-v4-16000hz-mfcc":
+        assert "feature version 4" in str(refused.value)
     else:
         assert str(refused.value) == f"ser_model.pkl: {_CUSTOM_CONTRACT_REFUSAL}"
 

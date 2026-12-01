@@ -227,8 +227,10 @@ def test_unexpected_restart_exception_sets_failed_and_can_retry(
         return real_start(request, loader, settings)
 
     monkeypatch.setattr(worker, "start_worker", start)
+    # The deadline only bounds a hang; the restart is not what is timed here.
+    watchdog_s = 60.0
     with load_artifact(
-        write_artifact(tmp_path / "model.ser"), AnalysisConfig(timeout_floor_s=2.0)
+        write_artifact(tmp_path / "model.ser"), AnalysisConfig(timeout_floor_s=watchdog_s)
     ) as analyzer:
         runner = analyzer._session.runner
         assert isinstance(runner, worker.WorkerSupervisor)
@@ -236,13 +238,15 @@ def test_unexpected_restart_exception_sets_failed_and_can_retry(
         runner._worker.kill()
         with runner._condition:
             assert runner._condition.wait_for(
-                lambda: not runner._worker or not runner._worker.alive, 3
+                lambda: not runner._worker or not runner._worker.alive, watchdog_s
             )
         assert (
             analyzer.analyze(tone(0.5), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "model_error"
         )
         assert runner.state == "failed"
+        assert starts == 2
         assert analyzer.analyze(tone(0.5), sample_rate_hz=CANONICAL_RATE_HZ)["status"] == "ok"
+        assert (starts, runner.state) == (3, "ready")
 
 
 def _load_blocking(

@@ -40,9 +40,14 @@ import sys
 from ser.__main__ import main
 
 output = sys.argv.pop(1)
+after_first = sys.argv[1] == "after-first"
+if after_first:
+    sys.argv.pop(1)
 
 def pause_before_publish(event, args):
     if event == "os.rename" and os.fspath(args[1]) == output:
+        if after_first and not os.path.exists(output):
+            return
         print("ready to rename", file=sys.stderr, flush=True)
         sys.stdin.buffer.read(1)
 
@@ -561,3 +566,389 @@ def test_batch_sigkill_resume_keeps_every_row_once(tmp_path: Path, batch_model: 
         "skipped": len(rows),
         "statuses": {"ok": total},
     }
+
+
+def test_v3_batch_scores_and_resume_are_bound_to_the_artifact(tmp_path: Path) -> None:
+    from tests.suites.unit.analysis._contract import without_timing
+    from tests.suites.unit.analysis.test_analyzer_inputs import (
+        contrast_model,
+        direct_contrast_scores,
+    )
+
+    v2 = contrast_model(tmp_path / "v2.ser", 2)
+    v3 = contrast_model(tmp_path / "v3.ser", 3)
+    manifest = tmp_path / "manifest.jsonl"
+    samples = tone(0.35, sample_rate_hz=8000)
+    path = write_wav(tmp_path / "audio" / "clip.wav", samples, sample_rate_hz=8000)
+    rows = [json.dumps({"id": key, "path": "audio/clip.wav"}) + "\n" for key in ("one", "two")]
+    manifest.write_text(rows[0])
+    out = tmp_path / "out.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model")
+    initial = _run(*args, v3)
+    assert initial.returncode == 0, initial.stderr
+    prefix = out.read_bytes()
+
+    manifest.write_text("".join(rows))
+    wrong = _run(*args, v2)
+    assert wrong.returncode == 1
+    assert "analysis could not complete" in wrong.stderr
+    assert out.read_bytes() == prefix
+
+    resumed = _run(*args, v3)
+    assert resumed.returncode == 0, resumed.stderr
+    actual = _rows(out)
+    assert out.read_bytes().startswith(prefix)
+    assert [row["id"] for row in actual] == ["one", "two"]
+
+    old_out = tmp_path / "old.jsonl"
+    manifest.write_text(rows[0])
+    old_args = ("--manifest", manifest, "--out", old_out, "--model")
+    old = _run(*old_args, v2)
+    assert old.returncode == 0, old.stderr
+    old_prefix = old_out.read_bytes()
+    manifest.write_text("".join(rows))
+    attempt = _run(*old_args, v3)
+    assert attempt.returncode == 1 and "analysis could not complete" in attempt.stderr
+    assert old_out.read_bytes() == old_prefix
+
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=v3, config=AnalysisConfig(isolation="inline")
+    ) as analyzer:
+        direct = analyzer.analyze(path)
+    assert _rows(old_out)[0]["record"]["model_id"] == direct["model_id"]
+    assert [without_timing(row["record"]) for row in actual] == [without_timing(direct)] * 2
+    expected = direct_contrast_scores(v3, samples, 8000, 3)[0]
+    assert direct["labels"] == pytest.approx(expected, abs=1e-12, rel=0)
+
+
+def test_batch_help_lists_language() -> None:
+    result = _run("--help")
+    assert result.returncode == 0, result.stderr
+    assert "--language {en,es,pt}" in result.stdout
+    assert "Language hint for every recording without its own (en, es or pt)" in " ".join(
+        result.stdout.split()
+    )
+
+
+def test_batch_rejects_invalid_language_option(tmp_path: Path) -> None:
+    manifest = tmp_path / "input.jsonl"
+    manifest.touch()
+    out = tmp_path / "output.jsonl"
+    result = _run("--manifest", manifest, "--out", out, "--language", "fr")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--language {en,es,pt}" in result.stderr
+    assert result.stderr.endswith(
+        "ser analyze: error: invalid arguments (see ser analyze --help)\n"
+    )
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("language", ["fr", "EN", "", 1, True, ["en"], {}])
+def test_batch_rejects_invalid_manifest_language(tmp_path: Path, language: object) -> None:
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(
+        '{"id":"first","path":"audio/missing.wav"}\n'
+        + json.dumps({"id": "second", "path": "audio/missing.wav", "language": language})
+        + "\n"
+    )
+    out = tmp_path / "output.jsonl"
+    result = _run("--manifest", manifest, "--out", out)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "ser analyze: Invalid manifest row 2.\n"
+    assert not out.exists()
+
+
+def test_batch_checks_manifest_language_before_output(tmp_path: Path) -> None:
+    manifest = tmp_path / "input.jsonl"
+    out = tmp_path / "missing" / "output.jsonl"
+    manifest.write_text('{"id":"clip","path":"audio/missing.wav","language":"fr"}\n')
+    invalid_row = _run("--manifest", manifest, "--out", out)
+    assert invalid_row.returncode == 2
+    assert invalid_row.stdout == ""
+    assert invalid_row.stderr == "ser analyze: Invalid manifest row 1.\n"
+
+    manifest.write_text('{"id":"clip","path":"audio/missing.wav","language":"en"}\n')
+    invalid_out = _run("--manifest", manifest, "--out", out)
+    assert invalid_out.returncode == 2
+    assert invalid_out.stdout == ""
+    assert (
+        invalid_out.stderr == "ser analyze: The output directory must exist and be a directory.\n"
+    )
+    assert not out.parent.exists()
+
+
+@pytest.fixture(scope="module")
+def proven_batch_model(tmp_path_factory: pytest.TempPathFactory, batch_model: Path) -> Path:
+    directory = tmp_path_factory.mktemp("proven-batch-model")
+    return _convert_batch_model(
+        directory, batch_model, {"proven_language_set": {"id": "fixture/v1", "languages": ["en"]}}
+    )
+
+
+def _tone_manifest(tmp_path: Path, entries: list[dict[str, object]]) -> Path:
+    audio = write_wav(tmp_path / "audio" / "tone.wav", tone(0.35))
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(
+        "".join(
+            json.dumps({"id": str(index), "path": str(audio.relative_to(tmp_path)), **entry}) + "\n"
+            for index, entry in enumerate(entries)
+        )
+    )
+    return manifest
+
+
+def test_batch_rejects_invalid_language_in_last_manifest_row(
+    tmp_path: Path, safe_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}] * 39 + [{"language": "fr"}])
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    out = output_dir / "records.jsonl"
+    result = _run(
+        "--manifest", manifest, "--out", out, "--model", safe_batch_model, "--language", "en"
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "ser analyze: Invalid manifest row 40.\n"
+    assert list(output_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("option", "status", "withheld_language"),
+    [
+        ((), "language_unproven", None),
+        (("--language", "en"), "ok", None),
+        (("--language", "es"), "language_unproven", "es"),
+    ],
+)
+def test_batch_uses_language_option(
+    tmp_path: Path,
+    proven_batch_model: Path,
+    option: tuple[str, ...],
+    status: str,
+    withheld_language: str | None,
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}])
+    out = tmp_path / "output.jsonl"
+    result = _run("--manifest", manifest, "--out", out, "--model", proven_batch_model, *option)
+    assert result.returncode == 0, result.stderr
+    (row,) = _rows(out)
+    record = row["record"]
+    assert record["status"] == status
+    if status == "language_unproven":
+        assert record["unaccepted_model_output"]["language"] == withheld_language
+
+
+def test_batch_manifest_language_overrides_option(tmp_path: Path, proven_batch_model: Path) -> None:
+    manifest = _tone_manifest(tmp_path, [{"language": "en"}, {"language": "es"}])
+    out = tmp_path / "output.jsonl"
+    result = _run(
+        "--manifest",
+        manifest,
+        "--out",
+        out,
+        "--model",
+        proven_batch_model,
+        "--language",
+        "es",
+        "--progress",
+        "--summary",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    progress_first, progress_second, summary = (
+        line
+        for line in result.stderr.splitlines()
+        if line.startswith(("Analyzed ", '{"analyzed":'))
+    )
+    assert (progress_first, progress_second) == ("Analyzed 1/2", "Analyzed 2/2")
+    assert json.loads(summary) == {
+        "read": 2,
+        "analyzed": 2,
+        "skipped": 0,
+        "statuses": {"ok": 1, "language_unproven": 1},
+    }
+    first, second = _rows(out)
+    assert first.keys() == second.keys() == {"id", "record"}
+    assert first["record"]["status"] == "ok"
+    assert second["record"]["status"] == "language_unproven"
+    assert second["record"]["unaccepted_model_output"]["language"] == "es"
+
+
+def test_batch_null_and_missing_language_use_option(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{"language": None}, {}])
+    out = tmp_path / "output.jsonl"
+    result = _run(
+        "--manifest", manifest, "--out", out, "--model", proven_batch_model, "--language", "en"
+    )
+    assert result.returncode == 0, result.stderr
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok", "ok"]
+
+
+def test_batch_directory_uses_language_option(tmp_path: Path, proven_batch_model: Path) -> None:
+    audio = write_wav(tmp_path / "audio" / "tone.wav", tone(0.35))
+    out = tmp_path / "output.jsonl"
+    result = _run(
+        "--dir", audio.parent, "--out", out, "--model", proven_batch_model, "--language", "en"
+    )
+    assert result.returncode == 0, result.stderr
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok"]
+
+
+def test_batch_language_preserves_scores_without_proven_set(
+    tmp_path: Path, safe_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}])
+    unhinted = tmp_path / "unhinted.jsonl"
+    hinted = tmp_path / "hinted.jsonl"
+    args = ("--manifest", manifest, "--model", safe_batch_model)
+    first = _run(*args, "--out", unhinted)
+    second = _run(*args, "--out", hinted, "--language", "en")
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 0, second.stderr
+    (before,) = _rows(unhinted)
+    (after,) = _rows(hinted)
+    assert before["record"]["status"] == after["record"]["status"] == "ok"
+    assert before["record"]["labels"] == after["record"]["labels"]
+    assert before["record"]["frames"] == after["record"]["frames"]
+
+
+def _partial_language_batch(
+    tmp_path: Path, model: Path, *option: str, status: str
+) -> tuple[tuple[str | Path, ...], Path, bytes]:
+    manifest = _tone_manifest(tmp_path, [{}] * (_CHUNK_ROWS + 1))
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", model, "--threads", "1")
+    argv = [
+        sys.executable,
+        "-c",
+        _PAUSE_BEFORE_RENAME,
+        str(out),
+        "after-first",
+        "analyze",
+        *map(str, (*args, *option)),
+    ]
+    _kill_after_event(argv, b"ready to rename")
+    assert [row["record"]["status"] for row in _rows(out)] == [status] * _CHUNK_ROWS
+    return args, out, out.read_bytes()
+
+
+def _assert_language_resume_refused(
+    resume: subprocess.CompletedProcess[str], out: Path, checkpoint: bytes
+) -> None:
+    assert resume.returncode == 2, resume.stderr
+    assert resume.stdout == ""
+    assert [line for line in resume.stderr.splitlines() if line.startswith("ser analyze: ")] == [
+        "ser analyze: The existing output was written with another language hint."
+    ]
+    assert out.read_bytes() == checkpoint
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_refuses_adding_language_to_unproven_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, status="language_unproven"
+    )
+    _assert_language_resume_refused(_run(*args, "--language", "en"), out, checkpoint)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_refuses_removing_language_from_ok_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, "--language", "en", status="ok"
+    )
+    _assert_language_resume_refused(_run(*args), out, checkpoint)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_completes_with_same_language(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, "--language", "en", status="ok"
+    )
+    resume = _run(*args, "--language", "en")
+    assert resume.returncode == 0, resume.stderr
+    assert out.read_bytes().startswith(checkpoint)
+    assert [row["record"]["status"] for row in _rows(out)] == ["ok"] * (_CHUNK_ROWS + 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGKILL process-resume proof")
+def test_batch_resume_refuses_unproven_language_for_ok_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    args, out, checkpoint = _partial_language_batch(
+        tmp_path, proven_batch_model, "--language", "en", status="ok"
+    )
+    _assert_language_resume_refused(_run(*args, "--language", "es"), out, checkpoint)
+
+
+def test_batch_resume_refuses_changing_language_of_low_confidence_row(
+    tmp_path: Path, batch_model: Path
+) -> None:
+    model = _convert_batch_model(
+        tmp_path,
+        batch_model,
+        {
+            "confidence_floor": 1.0,
+            "proven_language_set": {"id": "fixture/en-pt", "languages": ["en", "pt"]},
+        },
+    )
+    manifest = _tone_manifest(tmp_path, [{}])
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", model)
+    first = _run(*args, "--language", "en")
+    assert first.returncode == 0, first.stderr
+    (row,) = _rows(out)
+    assert row["record"]["status"] == "low_confidence"
+    assert row["record"]["unaccepted_model_output"]["language"] == "en"
+    checkpoint = out.read_bytes()
+
+    _assert_language_resume_refused(_run(*args, "--language", "pt"), out, checkpoint)
+
+
+def test_batch_resume_compares_the_manifest_language(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{"language": "es"}])
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", proven_batch_model, "--language", "en")
+    first = _run(*args)
+    assert first.returncode == 0, first.stderr
+    (row,) = _rows(out)
+    assert row["record"]["status"] == "language_unproven"
+    assert row["record"]["unaccepted_model_output"]["language"] == "es"
+    checkpoint = out.read_bytes()
+
+    same_hint = _run(*args)
+    assert same_hint.returncode == 0, same_hint.stderr
+    assert out.read_bytes() == checkpoint
+
+    entry = json.loads(manifest.read_text())
+    entry["language"] = "pt"
+    manifest.write_text(json.dumps(entry) + "\n")
+    _assert_language_resume_refused(_run(*args), out, checkpoint)
+
+
+def test_batch_resume_refuses_removing_language_from_finished_ok_rows(
+    tmp_path: Path, proven_batch_model: Path
+) -> None:
+    manifest = _tone_manifest(tmp_path, [{}])
+    out = tmp_path / "output.jsonl"
+    args = ("--manifest", manifest, "--out", out, "--model", proven_batch_model)
+    first = _run(*args, "--language", "en")
+    assert first.returncode == 0, first.stderr
+    (row,) = _rows(out)
+    assert row["record"]["status"] == "ok"
+    assert row["record"]["proven_language_set_id"] == "fixture/v1"
+    checkpoint = out.read_bytes()
+
+    _assert_language_resume_refused(_run(*args), out, checkpoint)

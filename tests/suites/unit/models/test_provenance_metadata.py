@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -9,6 +10,7 @@ from typing import cast
 import pytest
 from sklearn.neural_network import MLPClassifier
 
+import ser._internal.license_check as license_check
 import ser._internal.models.artifact_envelope as artifact_envelope
 import ser._internal.models.training_support as training_support
 from ser import config
@@ -50,6 +52,32 @@ def test_build_provenance_metadata_contains_required_fields(
     assert provenance["backend_access_source"] == "unrestricted"
     assert isinstance(provenance["restricted_backend_policy_fingerprint"], str)
     assert isinstance(provenance["license_source_url"], str)
+
+
+def test_dependency_fingerprint_is_the_digest_of_the_lock_file() -> None:
+    lock = Path(license_check.__file__).resolve().parents[2] / "uv.lock"
+    provenance = build_provenance_metadata(
+        settings=config.reload_settings(), backend_id="handcrafted", profile="fast"
+    )
+
+    assert provenance["dependency_manifest_fingerprint"] == (
+        hashlib.sha256(lock.read_bytes()).hexdigest()
+    )
+    assert "dependency_manifest_fingerprint_reason" not in provenance
+
+
+def test_dependency_fingerprint_is_null_with_a_reason_without_a_lock_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(license_check, "_DEPENDENCY_LOCK", tmp_path / "uv.lock")
+    provenance = build_provenance_metadata(
+        settings=config.reload_settings(), backend_id="handcrafted", profile="fast"
+    )
+
+    assert provenance["dependency_manifest_fingerprint"] is None
+    assert provenance["dependency_manifest_fingerprint_reason"] == (
+        "uv.lock is not available in this installation."
+    )
 
 
 def test_build_provenance_metadata_records_persisted_consent_details(

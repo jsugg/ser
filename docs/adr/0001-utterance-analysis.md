@@ -390,7 +390,9 @@ The safe format is the seam that brief P2-4 fills.
 
 `UtteranceAnalyzer.inspect_model(...)` returns the manifest without starting a backend. The caller checks
 the licences against its own allow-list. It then calls `load(expected_sha256=...)`, so that the bytes that
-load are the bytes it inspected. SER keeps no allow-list.
+load are the bytes it inspected. SER keeps no allow-list. A caller that already knows the digest passes
+`inspect_model(expected_sha256=...)` too: a file with another digest is refused, as by `load`, before anything
+in it is deserialised.
 
 **Rule: pickle**
 
@@ -726,7 +728,9 @@ below the configured threshold. Exact equality is an acceptance item (below).
 - `isolation="worker"`;
 - `max_threads=2`;
 - `worker_nice=5`;
-- `worker_start_timeout_s=60.0`.
+- `worker_start_timeout_s=60.0`, above 0 and at most 86400 (one day, a wait every supported
+  platform accepts); `load` refuses any other value with `AnalysisUsageError`, as it refuses
+  the other invalid values of the configuration.
 
 **Rule: targets**
 

@@ -64,7 +64,7 @@ _SHELL = (
     "batch-resume",
     "batch-changed-input",
     "batch-legacy",
-    "batch-no-hint",
+    "batch-language",
     "run-inline",
 )
 _ONLY = {
@@ -78,7 +78,7 @@ _ONLY = {
     "run-policy": "convert",
     "policy.json": "convert",
     "run-set-policy": "convert",
-    "batch-no-hint": "convert",
+    "batch-language": "convert",
 }
 _READERS = ("publisher", "convert")
 _PLACEHOLDER = "<publisher-digest>"
@@ -370,14 +370,14 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
     for printed in (first.stderr, resumed.stderr):
         assert f"`{printed.splitlines()[-1]}`" in text
     if guide.reader == "convert":
-        unhinted = guide.outputs["batch-no-hint"]
-        assert _summary(unhinted.stderr) == {
+        hinted = guide.outputs["batch-language"]
+        assert _summary(hinted.stderr) == {
             "analyzed": 2,
             "read": 2,
             "skipped": 0,
-            "statuses": {"language_unproven": 2},
+            "statuses": {"low_confidence": 2},
         }
-        _shown(unhinted.stderr.splitlines()[-1])
+        _shown(hinted.stderr.splitlines()[-1])
         for row in _rows(guide.work / "results" / "hinted.jsonl"):
             record = row["record"]
             assert (record["confidence_floor"], record["proven_language_set_id"]) == (
@@ -385,7 +385,7 @@ def test_the_batch_example_prints_the_counts_the_guide_shows(guide: _Guide) -> N
                 "stand-in-en",
             )
             assert record["top_label"] is None
-            assert record["unaccepted_model_output"]["language"] is None
+            assert record["unaccepted_model_output"]["language"] == "en"
     rows = _rows(guide.work / "results" / "readings.jsonl")
     assert [row["id"] for row in rows] == [f"call-{i:02d}" for i in range(1, 63)]
     assert [row["record"]["status"] for row in rows[-3:]] == ["ok", "silent", "unreadable"]
@@ -528,3 +528,25 @@ def test_the_service_refuses_a_model_other_than_the_deployed_one(converted: _Gui
     assert refused.returncode == 1
     assert "not the one this service was deployed with" in refused.stderr
     assert not (converted.work / "refused.jsonl").exists()
+
+
+def test_fast_feature_version_opt_in_matches_training_help(tmp_path: Path) -> None:
+    from tests.suites.unit.analysis.test_analyzer_inputs import contrast_model
+
+    guide = _GUIDE.read_text(encoding="utf-8")
+    assert "`ser --train --fast-feature-version 3`" in guide
+    assert "`manifest.features.version`" in guide
+
+    help_result = _run(["ser", "--help"], tmp_path)
+    assert help_result.returncode == 0, help_result.stderr
+    help_text = " ".join(help_result.stdout.split())
+    assert "--fast-feature-version {2,3}" in help_text
+    assert (
+        "Handcrafted feature version of the new fast model (default: 2; "
+        "3 agrees within 1e-9 across the tested platforms at any input sample rate)"
+    ) in help_text
+
+    model = contrast_model(tmp_path / "portable.ser", 3)
+    shown = _run(["ser", "models", "show", str(model)], tmp_path)
+    assert shown.returncode == 0, shown.stderr
+    assert json.loads(shown.stdout)["manifest"]["features"]["version"] == 3

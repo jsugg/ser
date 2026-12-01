@@ -1973,10 +1973,16 @@
                     "default": "None",
                     "kind": "keyword-only",
                     "name": "settings"
+                  },
+                  {
+                    "annotation": "str | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "expected_sha256"
                   }
                 ],
                 "returns": "ModelManifest",
-                "signature": "(*, profile: ProfileName, model_path: str | os.PathLike[str] | None = None, allow_legacy_baseline: bool = False, settings: AppConfig | None = None) -> ModelManifest"
+                "signature": "(*, profile: ProfileName, model_path: str | os.PathLike[str] | None = None, allow_legacy_baseline: bool = False, settings: AppConfig | None = None, expected_sha256: str | None = None) -> ModelManifest"
               },
               "load": {
                 "kind": "function",

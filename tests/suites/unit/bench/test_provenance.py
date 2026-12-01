@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -10,8 +11,8 @@ from typing import Any, cast
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
-from tests.suites.unit.bench._pending import PENDING
 
+from ser._internal.bench import provenance as provenance_module
 from ser._internal.bench.audit import run_audit
 from ser._internal.bench.bundle import LoadedBundle, load_bundle
 from ser._internal.bench.contracts import BundleManifest
@@ -277,7 +278,6 @@ def test_an_inventory_id_absent_from_the_bundle_never_verifies_separation(
     assert assessment.level == "declared"
 
 
-@PENDING
 def test_an_unresolved_id_beside_a_test_overlap_keeps_both_flags(tmp_path: Path) -> None:
     written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
     test_row = synth.first_in([r for r in written.rows if r.dataset == "synth-alpha"], "test")
@@ -302,6 +302,56 @@ def test_an_unresolved_id_beside_a_test_overlap_keeps_both_flags(tmp_path: Path)
         "declared",
         1,
     )
+
+
+def _first_protocol_dataset() -> str:
+    text = (Path(__file__).resolve().parents[4] / "docs" / "benchmark-protocol.md").read_text()
+    found = re.search(r"^\| `([a-z0-9-]+)` \|", text, re.MULTILINE)
+    assert found is not None
+    return found.group(1)
+
+
+@pytest.mark.parametrize(
+    ("named", "collections", "flagged"),
+    [
+        (["unlisted-corpus"], [], {"corpus-a", "corpus-b"}),
+        ([], ["unlisted-studio"], {"corpus-a", "corpus-b"}),
+        (["corpus-a-studio"], [], set()),
+        (["corpus-a"], [], set()),
+        ([_first_protocol_dataset()], [], set()),
+        ([], [], set()),
+    ],
+    ids=[
+        "unnamed-dataset",
+        "unnamed-stage-collection",
+        "bundle-collection",
+        "bundle-dataset",
+        "protocol-dataset",
+        "nothing-named",
+    ],
+)
+def test_a_training_source_the_harness_cannot_name_flags_every_test_dataset(
+    named: list[str], collections: list[str], flagged: set[str]
+) -> None:
+    """A string the card names that is no bundle dataset, source collection or identity
+    node and no dataset of protocol section 3 may be a training-only entry of the source
+    policy, so nothing rules out sharing with any test dataset."""
+    bundle = _bundle(
+        manifest={
+            "datasets": [
+                _dataset("corpus-a", "train_dev_test", True),
+                _dataset("corpus-b", "train_dev_test", True),
+            ]
+        },
+        rows=[("corpus-a", "t", "test", "a"), ("corpus-b", "t", "test", "b")],
+        cards={
+            "corpus-a": _dataset_card("corpus-a-studio"),
+            "corpus-b": _dataset_card("corpus-b-studio"),
+        },
+    )
+    stages = [{"all_rows_known": True, "name": "fit", "source_collections": collections}]
+    card = _runs.model_card("synth-m", b"m", named=named, stages=stages)
+    assert _assess(card, bundle).overlap_unverified == frozenset(flagged)
 
 
 def test_naming_a_test_speaker_node_sets_test_overlap(tmp_path: Path) -> None:
@@ -428,7 +478,6 @@ def test_a_manifest_reporting_another_label_set_is_a_mismatch(tmp_path: Path) ->
     assert caught.value.code == "model_mismatch"
 
 
-@PENDING
 def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
     card = derive_comparator_card(
         _legacy_manifest(),
@@ -460,6 +509,10 @@ def test_the_derived_comparator_card_pins_the_legacy_artifact() -> None:
     }
 
 
+def test_the_legacy_fast_artifact_was_fitted_on_ravdess_alone() -> None:
+    assert legacy_fast_named() == ("ravdess",)
+
+
 def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
     with pytest.raises(ModelCardError) as caught:
         derive_comparator_card(
@@ -468,7 +521,6 @@ def test_a_safe_artifact_is_not_the_legacy_comparator() -> None:
     assert caught.value.code == "comparator_invalid"
 
 
-@PENDING
 def test_a_legacy_label_set_no_bundle_set_matches_gets_a_schema_valid_alias() -> None:
     card = derive_comparator_card(
         _legacy_manifest(), Path("fast.pkl"), {"ser-8-v1": list(synth.REFERENCE_LABELS)}
@@ -808,3 +860,31 @@ def test_a_training_only_card_rules_sharing_out_only_for_the_revision_the_bundle
         trained_revisions=None if revisions is None else {"synth-epsilon": revisions},
     )
     assert assessment.overlap_unverified == frozenset(flagged)
+
+
+@pytest.mark.parametrize("unnamed_rule", [True, False], ids=["rule-on", "rule-off"])
+def test_a_node_known_only_through_an_alias_is_no_unnamed_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unnamed_rule: bool
+) -> None:
+    """Protocol 5.2: both endpoints of an identity-ledger alias are identity nodes, even
+    when no row carries them."""
+    nodes = ["source:synth-alpha-studio/old-a", "source:synth-alpha-studio/old-b"]
+
+    def add_alias(files: dict[str, bytes]) -> None:
+        card = json.loads(files["cards/synth-alpha.json"])
+        card["same_identity"] = [nodes]
+        files["cards/synth-alpha.json"] = synth.dumps_document(card)
+        alias = synth.dumps_line({"card": "synth-alpha", "kind": "alias", "nodes": nodes})
+        lines = files["identity-ledger.jsonl"].splitlines(keepends=True)
+        files["identity-ledger.jsonl"] = b"".join(sorted([*lines, alias]))
+        synth.rehash(files)
+
+    spec = synth.clean_spec()
+    spec.tamper.append(add_alias)
+    bundle = load_bundle(synth.write_bundle(spec, tmp_path / "bundle").root)
+    assert not any(
+        nodes[0] in e.get("nodes", []) for e in bundle.identity_ledger if e["kind"] == "row"
+    )
+    card = load_model_card(_runs.write_model(tmp_path / "m", "synth-candidate", named=[nodes[0]]))
+    monkeypatch.setattr(provenance_module, "UNNAMED_SOURCE_IS_TRAINING_ONLY", unnamed_rule)
+    assert assess_provenance(card, bundle).overlap_unverified == frozenset()

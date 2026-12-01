@@ -495,6 +495,7 @@ def load_checked_fast_data(
     utterances: Sequence[Utterance],
     settings: AppConfig,
     handle_sample_failure: Callable[[Utterance, Exception], bool] | None = None,
+    feature_version: int = CURRENT_FEATURE_VERSION,
 ) -> CheckedFastData | None:
     """Extracts fast features from exactly the readiness-checked utterance view."""
     from ser._internal.models.dataset_splitting import split_utterances
@@ -524,7 +525,7 @@ def load_checked_fast_data(
             try:
                 features = fast_training_vectors(
                     utterance,
-                    feature_version=CURRENT_FEATURE_VERSION,
+                    feature_version=feature_version,
                     feature_flags=settings.feature_flags,
                     cache_dir=cache_dir,
                 )

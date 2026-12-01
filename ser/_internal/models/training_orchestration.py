@@ -26,10 +26,14 @@ from ser.config import AppConfig
 from ser.profiles import resolve_profile_name
 
 from ..data import EmbeddingCache, Utterance  # noqa: TID251
-from ..features.feature_extractor import _extract_feature_for_settings  # noqa: TID251
+from ..features.feature_extractor import (  # noqa: TID251
+    _extract_feature_for_settings,
+    fast_training_vectors,
+)
 from ..pool import mean_std_pool, temporal_pooling_windows  # noqa: TID251
 from ..repr import FeatureBackend  # noqa: TID251
 from ..utils.audio_utils import read_audio_file  # noqa: TID251
+from ..utils.feature_version import PORTABLE_FEATURE_VERSION  # noqa: TID251
 from ..utils.logger import get_logger  # noqa: TID251
 from .feature_runtime_encoding import (  # noqa: TID251
     MEDIUM_AUDIO_FORM,
@@ -243,9 +247,11 @@ def _current_quarantine_digest() -> str:
 
 def _resolved_model_revision(*, backend_id: str, model_id: str) -> str:
     """Returns an exact backend-resolved revision or rejects unverifiable reuse."""
-    if backend_id == "handcrafted" and model_id == "builtin":
-        return PREPARATION_CODE_VERSION
     state = current_training_state()
+    if backend_id == "handcrafted" and model_id == "builtin":
+        if state.operation.fast_feature_version == PORTABLE_FEATURE_VERSION:
+            return f"{PREPARATION_CODE_VERSION}-handcrafted-v{PORTABLE_FEATURE_VERSION}"
+        return PREPARATION_CODE_VERSION
     backend = state.checked_backend
     if (
         backend is None
@@ -327,28 +333,39 @@ def _run_selected_backend_smoke_unbounded(
         raise RuntimeError("Backend smoke requires at least one selected sample.")
     profile = resolve_profile_name(settings)
     if profile == "fast":
-        features = [
-            np.asarray(
-                _extract_feature_for_settings(
-                    str(sample.audio_path),
-                    feature_flags=settings.feature_flags,
-                    audio_read_config=settings.audio_read,
-                ),
-                dtype=np.float64,
-            )
-            for sample in samples
-        ]
+        version = current_training_state().operation.fast_feature_version
+        if version == PORTABLE_FEATURE_VERSION:
+            features = [
+                fast_training_vectors(
+                    sample, feature_flags=settings.feature_flags, feature_version=version
+                )
+                for sample in samples
+            ]
+            feature_ndim = 2
+        else:
+            features = [
+                np.asarray(
+                    _extract_feature_for_settings(
+                        str(sample.audio_path),
+                        feature_flags=settings.feature_flags,
+                        audio_read_config=settings.audio_read,
+                    ),
+                    dtype=np.float64,
+                )
+                for sample in samples
+            ]
+            feature_ndim = 1
         if any(
-            vector.ndim != 1 or vector.size <= 0 or not np.all(np.isfinite(vector))
+            vector.ndim != feature_ndim or vector.size <= 0 or not np.all(np.isfinite(vector))
             for vector in features
         ):
             raise ValueError("Handcrafted smoke feature output is non-finite or shape-invalid.")
+        expected = np.vstack(features)
         probe_path = probe_cache_dir / "handcrafted-smoke.npz"
         with probe_path.open("wb") as handle:
-            np.savez_compressed(handle, features=np.vstack(features))
+            np.savez_compressed(handle, features=expected)
         with np.load(probe_path, allow_pickle=False) as payload:
             round_trip = np.asarray(payload["features"], dtype=np.float64)
-        expected = np.vstack(features)
         return SmokeResult(
             attempted=len(samples),
             succeeded=len(samples),
