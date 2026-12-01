@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import struct
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Literal, cast
@@ -258,6 +259,7 @@ class VerifiedArtifact:
     feature_version: int
     reading_policy: ReadingPolicy
     _weights: _Weights
+    training_rows_sha256: str | None = None
 
     @property
     def classifier(self) -> SafeClassifier:
@@ -334,6 +336,25 @@ def read_reading_policy(data: bytes) -> ReadingPolicy:
             "A policy file declares confidence_floor, proven_language_set or both, and no other key."
         )
     return _reading_policy(fields)
+
+
+def training_inventory_bytes(sample_ids: Iterable[str]) -> bytes:
+    """The training inventory whose SHA-256 ``provenance.training_rows_sha256`` records.
+
+    One ``ser.bench.training-inventory/v1`` line per distinct ``sample_id``, stage
+    ``fit``, in code-point order: ``json.dumps`` with ``ensure_ascii=False``, sorted keys
+    and no spaces, UTF-8, then LF.
+    """
+    return b"".join(
+        json.dumps(
+            {"audio_sha256": None, "sample_id": sample_id, "stage": "fit"},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+        for sample_id in sorted(set(sample_ids))
+    )
 
 
 def _label_set_id(labels: tuple[str, ...] | list[str]) -> str:
@@ -418,6 +439,11 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     split = provenance.get("split_ledger_digest")
     if split is not None and _DIGEST.fullmatch(_text(split, "split digest")) is None:
         raise _invalid("split digest")
+    rows = provenance.get("training_rows_sha256")
+    if "training_rows_sha256" in provenance and (
+        not isinstance(rows, str) or _DIGEST.fullmatch(rows) is None
+    ):
+        raise _invalid("training rows digest")
     ser_version = provenance.get("ser_version")
     if ser_version is not None:
         _text(ser_version, "SER version")
@@ -441,6 +467,7 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         feature_version,
         reading_policy,
         weights,
+        cast(str | None, rows),
     )
 
 
@@ -510,6 +537,7 @@ def encode_model(
     ser_version: str | None = None,
     created_at: str | None = None,
     reading_policy: ReadingPolicy = _NO_READING_POLICY,
+    training_rows_sha256: str | None = None,
 ) -> bytes:
     """Converts a fitted fast estimator's numeric prediction state to safe bytes."""
     from sklearn.neural_network import MLPClassifier
@@ -571,6 +599,11 @@ def encode_model(
                 "encoder": "none",
                 "datasets": [asdict(dataset) for dataset in datasets],
                 "split_ledger_digest": split_ledger_digest,
+                **(
+                    {"training_rows_sha256": training_rows_sha256}
+                    if training_rows_sha256 is not None
+                    else {}
+                ),
                 "ser_version": ser_version,
                 "created_at": created_at or datetime.now(UTC).isoformat(),
             },

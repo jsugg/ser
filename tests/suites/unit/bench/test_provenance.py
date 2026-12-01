@@ -86,18 +86,19 @@ def test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule(tmp_pa
 
 
 def test_a_verified_claim_gets_only_the_level_its_evidence_supports(tmp_path: Path) -> None:
+    written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    bundle = load_bundle(written.root)
     with_list = load_model_card(
         _runs.write_model(tmp_path / "a", "synth-a", level="verified", inventory=[])
     )
-    assert effective_level(with_list.card) == "declared"
+    assert effective_level(with_list, bundle) == "declared"
     without = load_model_card(
         _runs.write_model(
             tmp_path / "b", "synth-b", level="verified", inventory=[], publisher_list=False
         )
     )
-    assert effective_level(without.card) == "unknown"
-    written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
-    assert assess_provenance(without, load_bundle(written.root)).level == "unknown"
+    assert effective_level(without, bundle) == "unknown"
+    assert assess_provenance(without, bundle).level == "unknown"
 
 
 def test_a_card_breaking_its_schema_is_refused(tmp_path: Path) -> None:
@@ -557,10 +558,11 @@ def _loaded(card: dict[str, object]) -> LoadedModelCard:
     ],
 )
 def test_the_effective_level_follows_the_evidence(
-    level: str, publisher_list: bool, effective: str
+    tmp_path: Path, level: str, publisher_list: bool, effective: str
 ) -> None:
     card = _runs.model_card("synth-a", b"a", level=level, publisher_list=publisher_list)
-    assert effective_level(card) == effective  # type: ignore[arg-type]
+    bundle = load_bundle(synth.write_bundle(synth.clean_spec(), tmp_path / "bundle").root)
+    assert effective_level(_loaded(card), bundle) == effective
 
 
 @pytest.mark.parametrize(

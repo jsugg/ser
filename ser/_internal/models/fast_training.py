@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,7 +21,11 @@ from ser._internal.data.data_loader import CheckedFastData
 from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
 from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models.artifact_persistence import atomic_write_bytes
-from ser._internal.models.artifact_safe import encode_model, verify_artifact
+from ser._internal.models.artifact_safe import (
+    encode_model,
+    training_inventory_bytes,
+    verify_artifact,
+)
 from ser._internal.models.dataset_splitting import (
     fast_split_digest,
     split_utterances,
@@ -42,6 +48,8 @@ from ser.config import AppConfig, FeatureFlags
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
+
+TRAINING_INVENTORY_ENV = "SER_TRAINING_INVENTORY_FILE"
 
 # The fit's matrix products sum in an order set by the native thread count.
 FIT_THREAD_LIMIT = 1
@@ -180,7 +188,18 @@ def persist_fast_model(
     fit_utterances: Sequence[Utterance],
     split_ledger_digest: str,
 ) -> dict[str, object]:
-    """Write fitted fast weights and the training feature and data contract."""
+    """Write fitted fast weights and the training feature and data contract.
+
+    With ``SER_TRAINING_INVENTORY_FILE`` set, the inventory of the fitted rows
+    (``training_inventory_bytes``) is written there first and its SHA-256 recorded as
+    ``provenance.training_rows_sha256``.
+    """
+    inventory_path = os.environ.get(TRAINING_INVENTORY_ENV, "").strip()
+    inventory = (
+        training_inventory_bytes(item.sample_id for item in fit_utterances)
+        if inventory_path
+        else None
+    )
     data = encode_model(
         model,
         model_id=model_revision,
@@ -190,8 +209,13 @@ def persist_fast_model(
         datasets=_training_licences(fit_utterances),
         split_ledger_digest=split_ledger_digest,
         ser_version=__version__,
+        training_rows_sha256=(
+            hashlib.sha256(inventory).hexdigest() if inventory is not None else None
+        ),
     )
     manifest = verify_artifact(data).manifest
+    if inventory is not None:
+        atomic_write_bytes(Path(inventory_path), inventory)
     atomic_write_bytes(path, data)
     return manifest
 

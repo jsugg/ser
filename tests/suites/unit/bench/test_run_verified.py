@@ -18,6 +18,7 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 from ser._internal.bench.replay import replay_run
 from ser._internal.bench.run import RunRequest, run_benchmark
 from ser._internal.models.artifact_safe import encode_model
+from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 LABEL_SET = "synth-alpha-4-v1"
 
@@ -31,7 +32,8 @@ def _safe_model(training_rows_sha256: str | None) -> bytes:
         model_id="synth-candidate",
         feature_version=2,
         enabled_features=("mfcc", "chroma", "mel", "contrast", "tonnetz"),
-        training_audio=None,
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("synth-alpha", "CC0-1.0", "open", "generated"),),
         training_rows_sha256=training_rows_sha256,
     )
 
@@ -43,6 +45,7 @@ def _request(tmp_path: Path, recorded: str | None, *, listed: bool = True) -> Ru
     card_path = _runs.write_model(
         models,
         "synth-candidate",
+        profile="fast",
         label_set_id=LABEL_SET,
         level="verified",
         inventory=entries if listed else None,
@@ -51,7 +54,9 @@ def _request(tmp_path: Path, recorded: str | None, *, listed: bool = True) -> Ru
     artifact = _safe_model(recorded)
     (models / "synth-candidate.ser").write_bytes(artifact)
     card: dict[str, Any] = json.loads(card_path.read_bytes())
-    card["artifact"]["sha256"] = hashlib.sha256(artifact).hexdigest()
+    card["artifact"].update(
+        sha256=hashlib.sha256(artifact).hexdigest(), allow_legacy_baseline=False
+    )
     card_path.write_bytes(synth.dumps_document(card))
     return RunRequest(
         bundle=written.root,

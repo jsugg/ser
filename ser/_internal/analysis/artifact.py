@@ -124,6 +124,7 @@ class SafeModelFormat:
                     payload_sha256=hashlib.sha256(verified.payload).hexdigest(),
                     encoder="none",
                     datasets=verified.datasets,
+                    training_rows_sha256=verified.training_rows_sha256,
                 ),
             ),
             verified.payload,

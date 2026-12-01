@@ -7,7 +7,7 @@ form of these shapes.
 
 from __future__ import annotations
 
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, NotRequired, TypedDict
 
 from ser.profiles import ProfileName
 from ser.runtime.schema import UtteranceStatus
@@ -462,6 +462,8 @@ class ModelIdentityRef(TypedDict):
     public_label_set_id: str
     labels: list[str]
     profile: ProfileName
+    training_rows_sha256: NotRequired[str]
+    """In an archive header only: the digest the observed artifact records, if any."""
 
 
 class PredictionsHeader(TypedDict):

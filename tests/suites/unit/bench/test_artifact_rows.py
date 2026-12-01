@@ -49,10 +49,9 @@ def _card(
     **card: Any,
 ) -> LoadedModelCard:
     card.setdefault("level", "verified")
+    card.setdefault("stages", _runs.SEPARATING_STAGES)
     loaded = load_model_card(
-        _runs.write_model(
-            directory, "synth-candidate", inventory=entries, stages=_runs.SEPARATING_STAGES, **card
-        )
+        _runs.write_model(directory, "synth-candidate", inventory=entries, **card)
     )
     return replace(loaded, artifact_training_rows_sha256=recorded)
 
@@ -193,9 +192,7 @@ def test_the_digest_ignores_line_ends_and_key_order(
     entries = _rows(written, "train")
     card = _card(tmp_path / "m", entries, _digest(entries))
     crlf = b"".join(
-        (
-            '{"stage":"fit","sample_id":"' + e["sample_id"] + '","audio_sha256":null}\r\n'
-        ).encode()
+        ('{"stage":"fit","sample_id":"' + e["sample_id"] + '","audio_sha256":null}\r\n').encode()
         for e in entries
     )
     rewritten = _rewritten(card, crlf)
@@ -206,5 +203,7 @@ def test_the_digest_ignores_line_ends_and_key_order(
 
 def test_the_digest_is_independent_of_dict_ordering(written: synth.WrittenBundle) -> None:
     entries = _rows(written, "train")
-    shuffled = [{"stage": e["stage"], "audio_sha256": None, "sample_id": e["sample_id"]} for e in entries]
+    shuffled = [
+        {"stage": e["stage"], "audio_sha256": None, "sample_id": e["sample_id"]} for e in entries
+    ]
     assert inventory_rows_sha256(shuffled) == inventory_rows_sha256(entries) == _digest(entries)

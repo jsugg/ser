@@ -1322,6 +1322,11 @@
                 "annotation": "str",
                 "kind": "attribute",
                 "value": null
+              },
+              "training_rows_sha256": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": "None"
               }
             }
           },
