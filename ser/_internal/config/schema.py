@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import sys
 from collections.abc import Mapping
@@ -262,7 +263,8 @@ class DatasetConfig:
     @property
     def glob_pattern(self) -> str:
         """Returns the on-disk glob pattern for dataset audio files."""
-        return str(self.folder / self.subfolder_prefix / self.extension)
+        folder = Path(glob.escape(str(self.folder)))
+        return str(folder / self.subfolder_prefix / self.extension)
 
 
 @dataclass(frozen=True)
