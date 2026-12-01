@@ -1,0 +1,64 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.qualification-record/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "dataset": {
+      "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+      "type": "string"
+    },
+    "files": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "listing_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
+    "raw_category_inventory": {
+      "additionalProperties": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "propertyNames": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "raw_category_source": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "schema": {
+      "const": "ser.bench.qualification-record/v1"
+    },
+    "source_revision": {
+      "minLength": 1,
+      "pattern": "^[^\\n]+$(?!\\n)",
+      "type": "string"
+    },
+    "source_url": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "speaker_id_per_row": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema",
+    "dataset",
+    "source_url",
+    "source_revision",
+    "raw_category_source",
+    "raw_category_inventory",
+    "speaker_id_per_row",
+    "files",
+    "listing_sha256"
+  ],
+  "title": "A candidate dataset's admission record",
+  "type": "object"
+}

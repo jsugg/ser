@@ -35,6 +35,8 @@ from neutral or sleepy labels.
 Run `ser data download --dataset mesd` to install the pinned Mendeley release
 (`10.17632/cy34mh68j9.5`, CC BY 4.0). Run the same command with `--skip-download` to
 rebuild from the extracted release; external labels and audio paths are not accepted.
+The dataset is the release's 862 human recordings; its 288 naturalness-reduced files are
+derived from them by processing and are not source recordings of the dataset.
 The manifest contains 861 distinct human recordings,
 including child voices (`voice_type: C`, alongside adult `F` and `M`). The six source
 emotions map to the same emotions in SER's ontology. There are no per-clip speaker IDs.

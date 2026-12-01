@@ -7,7 +7,11 @@ import re
 from pathlib import Path
 
 from ser._internal.bench.bundle import DatasetRule, protocol_dataset_rule
-from ser._internal.bench.contracts import PROTOCOL_DOCUMENT_SHA256
+from ser._internal.bench.contracts import (
+    PROTOCOL_DOCUMENT_SHA256,
+    SOURCE_POLICY_SHA256,
+    DatasetRole,
+)
 
 PROTOCOL = Path(__file__).resolve().parents[4] / "docs" / "benchmark-protocol.md"
 
@@ -25,11 +29,21 @@ def test_the_pin_is_the_digest_of_the_protocol_document() -> None:
     assert hashlib.sha256(PROTOCOL.read_bytes()).hexdigest() == PROTOCOL_DOCUMENT_SHA256
 
 
+def test_the_source_policy_pin_is_the_documents() -> None:
+    text = PROTOCOL.read_text(encoding="utf-8")
+    section = _section(text, "## 3. Datasets and roles")
+    assert section.split("SHA-256 is\n\n```text\n", 1)[1].split("\n", 1)[0] == SOURCE_POLICY_SHA256
+
+
 def test_the_dataset_rules_are_the_documents_tables() -> None:
     text = PROTOCOL.read_text(encoding="utf-8")
-    roles = {
-        row[0].strip("`"): row[-1]
-        for row in _table(_section(text, "## 3. Datasets and roles"), "Dataset id")
+    table = _table(_section(text, "## 3. Datasets and roles"), "Dataset id")
+    roles = {row[0].strip("`"): row[-1] for row in table}
+    languages = {row[0].strip("`"): re.findall(r"`([^`]+)`", row[1])[0] for row in table}
+    licences = {row[0].strip("`"): re.findall(r"`([^`]+)`", row[4]) for row in table}
+    label_sets = {
+        row[2]: row[0].strip("`")
+        for row in _table(_section(text, "### 4.1 Label sets and source maps"), "Label set id")
     }
     maps = {
         row[0].strip("`"): dict(re.findall(r"`([^`]+)` ([a-z]+)", row[2]))
@@ -37,11 +51,24 @@ def test_the_dataset_rules_are_the_documents_tables() -> None:
     }
     assert roles.keys() == maps.keys()
     for dataset, role in roles.items():
+        allowed: frozenset[DatasetRole]
         if role == "train/dev/test":
-            expected = DatasetRule(frozenset({"train_dev_test"}), False, maps[dataset])
+            allowed = frozenset[DatasetRole]({"train_dev_test"})
+            qualified = False
         else:
             assert role.startswith("test-only candidate")
-            expected = DatasetRule(frozenset({"test_only", "train_dev_test"}), True, maps[dataset])
+            allowed = frozenset[DatasetRole]({"test_only", "train_dev_test"})
+            qualified = True
+        licence, policy = licences[dataset][0], licences[dataset][1]
+        expected = DatasetRule(
+            allowed,
+            qualified,
+            maps[dataset],
+            languages[dataset],
+            label_sets[f"`{dataset}`"],
+            licence,
+            policy,
+        )
         assert protocol_dataset_rule(dataset) == expected
 
 

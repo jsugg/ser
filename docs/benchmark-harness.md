@@ -16,6 +16,21 @@ ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run-log 
 
 `--model` and `--comparator` take a model card (`ser.bench.model-card/v1`), never a model file.
 
+## Building a bundle
+
+`scripts/build_bench_bundle.py` builds a bundle from the dataset roots:
+
+```text
+python scripts/build_bench_bundle.py --source-policy FILE --ravdess DIR --crema-d DIR
+                                     [--mesd DIR --mesd-record FILE] [--workers N] --out DIR
+```
+
+`--source-policy` is the private source policy file of protocol section 3; the build refuses a
+file other than the pinned one and a dataset its entry does not bind. MESD enters only with
+its qualification record (`benchmarks/datasets/records/mesd.json`); without it, or when the record
+fails a check, MESD is left out and the script prints it under `not_admitted`. The same sources
+give the same bytes.
+
 ## The comparator
 
 Without `--comparator`, `run` derives the comparator from the installed `fast` model file, which

@@ -17,7 +17,12 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, cast
 
-from ser._internal.bench.canonical_json import InexactFloat, loads_strict, sha256_hex
+from ser._internal.bench.canonical_json import (
+    InexactFloat,
+    dumps_line,
+    loads_strict,
+    sha256_hex,
+)
 from ser._internal.bench.contracts import (
     ANALYSIS_CONFIG_INTEGER_RANGES,
     ANALYSIS_CONFIG_POSITIVE,
@@ -34,13 +39,16 @@ from ser._internal.bench.contracts import (
     PROTOCOL_ID,
     PROTOCOL_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
+    RECORDS_DIR,
     REFERENCE_LABEL_SET_ID,
     REFERENCE_LABELS,
     SCHEMA_BUNDLE,
     SCHEMA_BUNDLE_ROWS,
     SCHEMA_DATASET_CARD,
     SCHEMA_IDENTITY_LEDGER,
+    SCHEMA_QUALIFICATION_RECORD,
     SCHEMA_SPLIT_LEDGER,
+    SOURCE_POLICY_SHA256,
     SPLIT_LEDGER_FILE,
     SYNTHETIC_DATASET_PREFIX,
     BundleDataset,
@@ -50,6 +58,7 @@ from ser._internal.bench.contracts import (
     DatasetRole,
     IdentityLedgerEntry,
     LedgerReason,
+    QualificationRecord,
     SchemaId,
     Segment,
     Split,
@@ -127,6 +136,12 @@ class DatasetRule:
     category_map: Mapping[str, str] | None
     """Protocol 4.1's raw category map for the id, which its card must equal; ``None``
     for a training-only id."""
+    language: str | None = None
+    label_set_id: str | None = None
+    licence_id: str | None = None
+    catalogue_policy: str | None = None
+    """Protocol 3's language, licence id and catalogue policy and 4.1's label set of
+    the id, which the manifest and card must equal; ``None`` for an unlisted id."""
 
 
 def protocol_dataset_rule(dataset_id: str) -> DatasetRule | None:
@@ -155,6 +170,10 @@ _PROTOCOL_DATASETS: Final[Mapping[str, DatasetRule]] = {
                 "SAD": "sad",
             }
         ),
+        "en",
+        "crema-d-6-v1",
+        "odbl-1.0",
+        "share_alike",
     ),
     "mesd": DatasetRule(
         frozenset({"test_only", "train_dev_test"}),
@@ -169,6 +188,10 @@ _PROTOCOL_DATASETS: Final[Mapping[str, DatasetRule]] = {
                 "sadness": "sad",
             }
         ),
+        "es",
+        "mesd-6-v1",
+        "cc-by-4.0",
+        "open",
     ),
     "ravdess": DatasetRule(
         frozenset({"train_dev_test"}),
@@ -185,11 +208,15 @@ _PROTOCOL_DATASETS: Final[Mapping[str, DatasetRule]] = {
                 "08": "surprised",
             }
         ),
+        "en",
+        "ravdess-8-v1",
+        "cc-by-nc-sa-4.0",
+        "noncommercial",
     ),
 }
 """Protocol section 3's table and 4.1's maps for the datasets the document names. The
-source policy may hold further entries the document does not list; without that file
-as an input, they are refused like any other unlisted id."""
+source policy may hold further entries the document does not list; the policy file is
+private and not in a bundle, so they are refused like any other unlisted id."""
 _UNLISTED: Final = DatasetRule(frozenset(), False, None)
 
 
@@ -244,6 +271,7 @@ def load_bundle(root: Path) -> LoadedBundle:
     listings = _check_rows(manifest, rows, files)
     _check_cards(manifest, rows, cards, files)
     _check_datasets(manifest, cards)
+    _check_records(manifest, rows, cards, files)
     if serialise_split_ledger(split_ledger) != files.split_ledger_bytes:
         raise _invalid("L6", "the split ledger is not canonical")
     if serialise_identity_ledger(identity_ledger) != files.identity_ledger_bytes:
@@ -357,6 +385,8 @@ class _Files:
     card_bytes: dict[str, bytes]
     cards: dict[str, object]
     listing_bytes: dict[str, bytes]
+    record_bytes: dict[str, bytes]
+    records: dict[str, object]
 
 
 def _json(data: bytes) -> object:
@@ -375,8 +405,11 @@ def _json_lines(data: bytes) -> list[object]:
     return [_json(line) for line in lines]
 
 
-def _manifest_dataset_ids(manifest: object) -> list[str]:
-    """Ids of ``manifest``'s datasets that can name a file; the rest are L2's to refuse."""
+def _manifest_dataset_ids(manifest: object, *, with_record: bool = False) -> list[str]:
+    """Ids of ``manifest``'s datasets that can name a file; the rest are L2's to refuse.
+
+    ``with_record`` keeps only those whose ``qualification_record_sha256`` is a string.
+    """
     if not isinstance(manifest, dict):
         return []
     datasets = manifest.get("datasets")
@@ -385,6 +418,8 @@ def _manifest_dataset_ids(manifest: object) -> list[str]:
     ids = []
     for entry in datasets:
         value = entry.get("id") if isinstance(entry, dict) else None
+        if with_record and not isinstance(entry.get("qualification_record_sha256"), str):
+            continue
         if isinstance(value, str) and _DATASET_ID.fullmatch(value) and value not in ids:
             ids.append(value)
     return ids
@@ -423,6 +458,10 @@ def _read_files(root: Path) -> _Files:
     ids = _manifest_dataset_ids(manifest)
     card_bytes = {d: read(f"{CARDS_DIR}/{d}.json") for d in ids}
     listing_bytes = {d: read(f"{LISTINGS_DIR}/{d}.txt") for d in ids}
+    record_bytes = {
+        d: read(f"{RECORDS_DIR}/{d}.json")
+        for d in _manifest_dataset_ids(manifest, with_record=True)
+    }
     return _Files(
         manifest_bytes=manifest_bytes,
         manifest=manifest,
@@ -435,6 +474,8 @@ def _read_files(root: Path) -> _Files:
         card_bytes=card_bytes,
         cards={d: _json(b) for d, b in card_bytes.items()},
         listing_bytes=listing_bytes,
+        record_bytes=record_bytes,
+        records={d: _json(b) for d, b in record_bytes.items()},
     )
 
 
@@ -445,6 +486,7 @@ def _check_schemas(files: _Files) -> None:
         (SCHEMA_SPLIT_LEDGER, files.split_ledger),
         (SCHEMA_IDENTITY_LEDGER, files.identity_ledger),
         (SCHEMA_DATASET_CARD, list(files.cards.values())),
+        (SCHEMA_QUALIFICATION_RECORD, list(files.records.values())),
     )
     for schema_id, instances in checks:
         for instance in instances:
@@ -601,6 +643,7 @@ def _check_cards(
             or card["speaker_identity"] != dataset["speaker_identity"]
             or card["row_count"] != len(own)
             or card["native_sample_rates_hz"] != rates
+            or card["revision"] != dataset["source_revision"]
         ):
             raise _invalid("L4", f"card of {name} disagrees with the manifest or rows")
         if not (
@@ -625,6 +668,8 @@ def _check_cards(
 
 
 def _check_datasets(manifest: BundleManifest, cards: Mapping[str, DatasetCard]) -> None:
+    if manifest["source_policy_sha256"] != SOURCE_POLICY_SHA256:
+        raise _invalid("L5", "the manifest names another source policy")
     if manifest["label_sets"].get(REFERENCE_LABEL_SET_ID) != list(REFERENCE_LABELS):
         raise _invalid("L5", "the reference label set is not REFERENCE_LABELS")
     for label_set_id, labels in manifest["label_sets"].items():
@@ -651,6 +696,47 @@ def _check_datasets(manifest: BundleManifest, cards: Mapping[str, DatasetCard]) 
             raise _invalid("L5", f"{name} has a qualification record its rule does not allow")
         if rule.category_map is not None and cards[name]["category_map"] != rule.category_map:
             raise _invalid("L5", f"category_map of {name} is not the protocol's")
+        card = cards[name]
+        if (dataset["language"], dataset["label_set_id"], card["licence_id"]) != (
+            rule.language,
+            rule.label_set_id,
+            rule.licence_id,
+        ) or card["catalogue_policy"] != rule.catalogue_policy:
+            raise _invalid("L5", f"{name} is not bound as the protocol binds it")
+
+
+def _check_records(
+    manifest: BundleManifest,
+    rows: Sequence[BundleRow],
+    cards: Mapping[str, DatasetCard],
+    files: _Files,
+) -> None:
+    """A candidate's record (protocol 3, admission): the pinned bytes, for that dataset at
+    the pinned revision and listing, its inventory the card's map and the rows' counts,
+    and its speaker statement the dataset's role."""
+    for dataset in manifest["datasets"]:
+        name = dataset["id"]
+        if dataset["qualification_record_sha256"] is None:
+            continue
+        data = files.record_bytes[name]
+        record = cast("QualificationRecord", files.records[name])
+        own = [r for r in rows if r["dataset"] == name]
+        counts: dict[str, int] = {}
+        for row in own:
+            if (raw := row["raw_category"]) is not None:
+                counts[raw] = counts.get(raw, 0) + 1
+        if (
+            sha256_hex(data) != dataset["qualification_record_sha256"]
+            or data != dumps_line(record)
+            or record["dataset"] != name
+            or record["source_revision"] != dataset["source_revision"]
+            or record["listing_sha256"] != dataset["source_listing_sha256"]
+            or record["files"] != len(own)
+            or record["raw_category_inventory"].keys() != cards[name]["category_map"].keys()
+            or record["raw_category_inventory"] != counts
+            or record["speaker_id_per_row"] != (dataset["role"] == "train_dev_test")
+        ):
+            raise _invalid("L5", f"the qualification record of {name} does not admit it")
 
 
 def _check_ledger(

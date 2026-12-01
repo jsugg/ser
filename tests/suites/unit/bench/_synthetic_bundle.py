@@ -26,6 +26,7 @@ PROTOCOL = {
     "version": 1,
     "document_sha256": "1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a98daa0c457582adee0e3",
 }
+SOURCE_POLICY_SHA256 = "676e3bb6fccd89373237e31d873057231584d254f1f6f1387f52e33fa1621f2e"
 CONTRACTS = {
     "audio_hash": "pcm16k-s16le-v1",
     "dataset_card": "ser.bench.dataset-card/v1",
@@ -628,7 +629,7 @@ def _card(dataset: Dataset, rows: Sequence[Row]) -> dict[str, Any]:
         "native_sample_rates_hz": sorted({r.rate for r in own}),
         "official_split": {"evidence_url": None, "exists": False, "speaker_disjoint": False},
         "raw_category_source": "file name prefix",
-        "revision": "sha256:" + sha256_hex(dataset.id.encode()),
+        "revision": revision(dataset.id),
         "row_count": sum(r.dataset == dataset.id for r in rows),
         "same_identity": [],
         "schema": "ser.bench.dataset-card/v1",
@@ -636,6 +637,10 @@ def _card(dataset: Dataset, rows: Sequence[Row]) -> dict[str, Any]:
         "source_url": f"https://example.invalid/{dataset.id}",
         "speaker_identity": dataset.speaker_identity,
     }
+
+
+def revision(dataset_id: str) -> str:
+    return "sha256:" + sha256_hex(dataset_id.encode())
 
 
 def _rows_line(r: Row) -> dict[str, Any]:
@@ -723,6 +728,7 @@ def bundle_files(spec: BundleSpec) -> dict[str, bytes]:
                 "qualification_record_sha256": None,
                 "role": d.role,
                 "source_listing_sha256": sha256_hex(listings[d.id]),
+                "source_revision": revision(d.id),
                 "speaker_identity": d.speaker_identity,
             }
             for d in sorted(spec.datasets, key=lambda d: d.id)
@@ -734,6 +740,7 @@ def bundle_files(spec: BundleSpec) -> dict[str, bytes]:
         "protocol": PROTOCOL,
         "rows_sha256": sha256_hex(rows_file),
         "schema": "ser.bench.bundle/v1",
+        "source_policy_sha256": SOURCE_POLICY_SHA256,
         "split_ledger_sha256": sha256_hex(ledger),
         "split_seed": 17,
     }

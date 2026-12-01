@@ -18,6 +18,11 @@ PROTOCOL_DOCUMENT_SHA256: Final = "1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a9
 """SHA-256 of ``docs/benchmark-protocol.md`` this harness implements; a bundle naming
 another protocol document is refused (``protocol_mismatch``)."""
 
+SOURCE_POLICY_SHA256: Final = "676e3bb6fccd89373237e31d873057231584d254f1f6f1387f52e33fa1621f2e"
+"""SHA-256 of the source policy file protocol section 3 pins; a bundle whose
+``source_policy_sha256`` differs is refused (load check L5)."""
+SCHEMA_SOURCE_POLICY: Final = "ser.bench.source-policy/v1"
+
 SCHEMA_BUNDLE: Final = "ser.bench.bundle/v1"
 SCHEMA_BUNDLE_ROWS: Final = "ser.bench.bundle-rows/v1"
 SCHEMA_SPLIT_LEDGER: Final = "ser.bench.split-ledger/v1"
@@ -33,6 +38,7 @@ SCHEMA_SELECTION: Final = "ser.bench.selection/v1"
 SCHEMA_COMPARISON: Final = "ser.bench.comparison/v1"
 SCHEMA_OWN_RECORDINGS: Final = "ser.bench.own-recordings/v1"
 SCHEMA_COST_EVIDENCE: Final = "ser.bench.cost-evidence/v1"
+SCHEMA_QUALIFICATION_RECORD: Final = "ser.bench.qualification-record/v1"
 
 type SchemaId = Literal[
     "ser.bench.bundle/v1",
@@ -44,6 +50,7 @@ type SchemaId = Literal[
     "ser.bench.model-card/v1",
     "ser.bench.own-recordings/v1",
     "ser.bench.predictions/v1",
+    "ser.bench.qualification-record/v1",
     "ser.bench.replay-manifest/v1",
     "ser.bench.report/v1",
     "ser.bench.run-log/v1",
@@ -134,6 +141,7 @@ BUNDLE_ROWS_FILE: Final = "manifest-rows.jsonl"
 SPLIT_LEDGER_FILE: Final = "split-ledger.jsonl"
 IDENTITY_LEDGER_FILE: Final = "identity-ledger.jsonl"
 CARDS_DIR: Final = "cards"
+RECORDS_DIR: Final = "records"
 AUDIO_DIR: Final = "audio"
 
 REPORT_FILE: Final = "report.json"
@@ -270,6 +278,8 @@ class BundleDataset(TypedDict):
     speaker_identity: bool
     card_sha256: str
     qualification_record_sha256: str | None
+    source_revision: str
+    """The source revision the dataset is built from; its card's ``revision``."""
     source_listing_sha256: str
     """SHA-256 of ``listings/<id>.txt``: the pinned source listing, one record per source
     row, whose zero-based line index is ``<n>`` in ``<id>!<n>`` (decision 1)."""
@@ -287,8 +297,24 @@ class BundleManifest(TypedDict):
     rows_sha256: str
     split_ledger_sha256: str
     identity_ledger_sha256: str
+    source_policy_sha256: str
     label_sets: dict[str, list[str]]
     datasets: list[BundleDataset]
+
+
+class QualificationRecord(TypedDict):
+    """``records/<dataset>.json``: a candidate's admission record (protocol 3)."""
+
+    schema: Literal["ser.bench.qualification-record/v1"]
+    dataset: str
+    source_url: str
+    source_revision: str
+    raw_category_source: str
+    raw_category_inventory: dict[str, int]
+    """Normalised raw category to the number of source rows that carry it."""
+    speaker_id_per_row: bool
+    files: int
+    listing_sha256: str
 
 
 class Segment(TypedDict):

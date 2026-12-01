@@ -19,7 +19,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `scripts/build_bench_bundle.py` builds a benchmark bundle from the RAVDESS, CREMA-D and
   MESD roots: canonical audio hashes, the exclusions and the speaker split of the protocol,
   both ledgers, the dataset cards and listings. The same sources give the same bytes. It
-  refuses a source file whose bytes change between listing and reading.
+  refuses a source file whose bytes change between listing and reading, and a source policy
+  (`--source-policy`, required) other than the pinned one. MESD enters through its
+  qualification record, `benchmarks/datasets/records/mesd.json`.
+- A bundle manifest records `source_policy_sha256` and each dataset's `source_revision`;
+  `ser bench` refuses a bundle naming another source policy or whose qualification record
+  does not admit its dataset.
 - `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
   another digest before anything in it is deserialised, as `load` does.
 - `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to

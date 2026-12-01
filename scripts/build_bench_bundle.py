@@ -13,6 +13,7 @@ from ser._internal.bench.build import (
     build_bundle,
     crema_d,
     hash_sources,
+    load_source_policy,
     mesd,
     ravdess,
 )
@@ -24,6 +25,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--crema-d", type=Path, help="CREMA-D root (holds AudioWAV/)")
     parser.add_argument("--mesd", type=Path, help="MESD extracted release root")
     parser.add_argument("--mesd-record", type=Path, help="MESD qualification record file")
+    parser.add_argument(
+        "--source-policy", type=Path, required=True, help="the source policy file (protocol 3)"
+    )
     parser.add_argument("--bundle-id", default="bench-v1")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--out", type=Path, required=True, help="new bundle directory")
@@ -38,21 +42,22 @@ def main() -> int:
     if args.crema_d is not None:
         sources.append(crema_d(args.crema_d))
     if args.mesd is not None:
-        if args.mesd_record is None:
-            print("error: --mesd needs --mesd-record (protocol 3, admission)", file=sys.stderr)
-            return 2
         sources.append(mesd(args.mesd, args.mesd_record))
     if not sources:
         print("error: name at least one dataset", file=sys.stderr)
         return 2
     try:
-        result = build_bundle(hash_sources(sources), args.out, args.bundle_id, args.workers)
+        policy = load_source_policy(args.source_policy)
+        result = build_bundle(
+            hash_sources(sources), args.out, args.bundle_id, policy, args.workers
+        )
     except BuildError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"manifest_sha256={result.manifest_sha256}")
     print(f"split_ledger_sha256={result.split_ledger_sha256}")
     print(f"identity_ledger_sha256={result.identity_ledger_sha256}")
+    print(f"not_admitted={','.join(result.not_admitted) or '-'}")
     return 0
 
 

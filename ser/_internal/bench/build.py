@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import multiprocessing
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, cast
 
 from ser._internal.bench.canonical_json import dumps_document, dumps_line, sha256_hex
 from ser._internal.bench.contracts import (
@@ -35,6 +36,7 @@ from ser._internal.bench.contracts import (
     PROTOCOL_ID,
     PROTOCOL_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
+    RECORDS_DIR,
     REFERENCE_LABEL_SET_ID,
     REFERENCE_LABELS,
     RESAMPLER_OPTIONS,
@@ -42,7 +44,10 @@ from ser._internal.bench.contracts import (
     SCHEMA_BUNDLE_ROWS,
     SCHEMA_DATASET_CARD,
     SCHEMA_IDENTITY_LEDGER,
+    SCHEMA_QUALIFICATION_RECORD,
+    SCHEMA_SOURCE_POLICY,
     SCHEMA_SPLIT_LEDGER,
+    SOURCE_POLICY_SHA256,
     SPLIT_LEDGER_FILE,
     SPLIT_SEED,
     TARGET_SAMPLE_RATE_HZ,
@@ -54,6 +59,7 @@ from ser._internal.bench.contracts import (
     IdentityLedgerEntry,
     LedgerReason,
     Preprocessing,
+    QualificationRecord,
     Resampler,
     Split,
     SplitLedgerEntry,
@@ -105,6 +111,8 @@ class DatasetSource:
     labels: tuple[str, ...]
     category_map: Mapping[str, str]
     raw_category_source: str
+    normalisation: str
+    """``none`` or ``casefold`` (protocol 4.1); ``raw_category`` already applies it."""
     speaker_identity: bool
     licence_id: str
     catalogue_policy: str
@@ -142,6 +150,154 @@ class Observed:
 
     audio_sha256: str | None
     native_sample_rate_hz: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class SourcePolicy:
+    """The source policy of protocol section 3, its bytes as read and its entries."""
+
+    data: bytes
+    entries: Mapping[str, Mapping[str, Any]]
+
+
+_COMMON_KEYS: Final = frozenset({"catalogue_policy", "language", "licence_id", "may_train", "role"})
+_SCORED_KEYS: Final = frozenset(
+    {"label_set", "labels", "normalisation", "raw_category_source", "raw_map"}
+)
+_POLICY_KEYS: Final[Mapping[str, frozenset[str]]] = {
+    "train/dev/test": _COMMON_KEYS | _SCORED_KEYS | {"speaker_identity_verified"},
+    "test-only candidate": _COMMON_KEYS | _SCORED_KEYS,
+    "training-only": _COMMON_KEYS
+    | {
+        "copy_of",
+        "copy_revision",
+        "copy_source",
+        "introduced_label_rows",
+        "introduced_label_sample_ids_sha256",
+        "official_split",
+        "speaker_identity_verified",
+    },
+    "excluded": _COMMON_KEYS | {"exclusion"},
+}
+"""Protocol 3: the keys an entry of each role has, exactly."""
+
+
+def load_source_policy(path: Path, pinned_sha256: str = SOURCE_POLICY_SHA256) -> SourcePolicy:
+    """Reads the source policy and checks it as protocol section 3 says.
+
+    Raises:
+        BuildError: Its bytes do not hash to ``pinned_sha256``, are not the canonical
+            serialisation of the object they decode to, or an entry or the object has
+            other keys than its role requires.
+    """
+    data = path.read_bytes()
+    if sha256_hex(data) != pinned_sha256:
+        raise BuildError("the source policy does not hash to the pinned digest")
+    try:
+        policy = json.loads(data)
+    except ValueError:
+        raise BuildError("the source policy is not JSON") from None
+    if not isinstance(policy, dict) or dumps_line(policy) != data:
+        raise BuildError("the source policy is not canonical JSON")
+    if set(policy) != {"datasets", "may_train_unlisted", "nonce", "schema"} or (
+        policy["schema"] != SCHEMA_SOURCE_POLICY or not isinstance(policy["datasets"], dict)
+    ):
+        raise BuildError("the source policy is not a source policy object")
+    for name, entry in policy["datasets"].items():
+        keys = _POLICY_KEYS.get(str(entry.get("role"))) if isinstance(entry, dict) else None
+        if keys is None or set(entry) != keys:
+            raise BuildError(f"the policy entry of {name} does not have its role's keys")
+    return SourcePolicy(data, policy["datasets"])
+
+
+def _bind(source: DatasetSource, policy: SourcePolicy) -> Mapping[str, Any]:
+    """The policy entry of ``source``, which binds it exactly (protocol 3).
+
+    Raises:
+        BuildError: No entry, an entry of a role this builder does not build, or any
+            field of ``source`` other than the entry's.
+    """
+    entry = policy.entries.get(source.id)
+    if entry is None or entry["role"] not in ("train/dev/test", "test-only candidate"):
+        raise BuildError(f"the source policy does not let {source.id} be built")
+    expected = {
+        "catalogue_policy": source.catalogue_policy,
+        "label_set": source.label_set_id,
+        "labels": list(source.labels),
+        "language": source.language,
+        "licence_id": source.licence_id,
+        "normalisation": source.normalisation,
+        "raw_category_source": source.raw_category_source,
+        "raw_map": dict(source.category_map),
+    }
+    if any(entry[key] != value for key, value in expected.items()):
+        raise BuildError(f"{source.id} is not the dataset its policy entry binds")
+    if entry["role"] == "train/dev/test" and (
+        source.role != "train_dev_test"
+        or entry["speaker_identity_verified"] is not source.speaker_identity
+    ):
+        raise BuildError(f"{source.id} does not have its policy entry's role")
+    return entry
+
+
+def qualification_record(
+    inventory: SourceInventory, dataset_id: str, raw_category_source: str, speaker_id_per_row: bool
+) -> bytes:
+    """``ser.bench.qualification-record/v1`` of a dataset as ``inventory`` lists it."""
+    source = next(d for d in inventory.datasets if d.id == dataset_id)
+    record: QualificationRecord = {
+        "dataset": dataset_id,
+        "files": sum(r.dataset == dataset_id for r in inventory.rows),
+        "listing_sha256": sha256_hex(inventory.listings[dataset_id]),
+        "raw_category_inventory": _raw_counts(inventory, source),
+        "raw_category_source": raw_category_source,
+        "schema": SCHEMA_QUALIFICATION_RECORD,
+        "source_revision": source.revision,
+        "source_url": source.source_url,
+        "speaker_id_per_row": speaker_id_per_row,
+    }
+    return dumps_line(record)
+
+
+def _raw_counts(inventory: SourceInventory, source: DatasetSource) -> dict[str, int]:
+    counts: dict[str, int] = defaultdict(int)
+    for row in inventory.rows:
+        if row.dataset == source.id and (raw := source.raw_category(row.path)) is not None:
+            counts[raw] += 1
+    return dict(sorted(counts.items()))
+
+
+def _admitted(source: DatasetSource, inventory: SourceInventory) -> bytes | None:
+    """The record bytes that admit a candidate (protocol 3), or ``None``.
+
+    Raises:
+        BuildError: The record admits the dataset in a role ``source`` does not have.
+    """
+    from ser._internal.bench.schemas import SchemaValidationError, validate
+
+    if source.qualification_record is None:
+        return None
+    data = source.qualification_record.read_bytes()
+    try:
+        record = json.loads(data)
+        validate(SCHEMA_QUALIFICATION_RECORD, record)
+    except (ValueError, SchemaValidationError):
+        return None
+    typed = cast(QualificationRecord, record)
+    if (
+        dumps_line(record) != data
+        or typed["dataset"] != source.id
+        or typed["source_revision"] != source.revision
+        or typed["listing_sha256"] != sha256_hex(inventory.listings[source.id])
+        or typed["files"] != sum(r.dataset == source.id for r in inventory.rows)
+        or typed["raw_category_inventory"].keys() != source.category_map.keys()
+        or typed["raw_category_inventory"] != _raw_counts(inventory, source)
+    ):
+        return None
+    role: DatasetRole = "train_dev_test" if typed["speaker_id_per_row"] else "test_only"
+    if role != source.role:
+        return None
+    return data
 
 
 def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
@@ -240,10 +396,10 @@ def assign(
 ) -> list[SplitLedgerEntry]:
     """The split ledger of protocol 5.5: reasons in the order of 2.1, 4.1, 5.1, 5.3, 5.4.
 
+    Two rows in no speaker group have the same (absent) group for 5.1.
+
     Raises:
-        BuildError: A role other than ``train_dev_test`` or ``test_only``, or a duplicate
-            group of 5.1 whose rows have no speaker group and the same dataset and label,
-            which 5.1 does not settle.
+        BuildError: A role other than ``train_dev_test`` or ``test_only``.
     """
     for role in roles.values():
         if role not in ("train_dev_test", "test_only"):
@@ -313,11 +469,6 @@ def _exclude_duplicates(
         labels = {m.label for m in members}
         member_groups = {group[k] for k in keys}
         if len(datasets) == 1 and len(labels) == 1 and None not in labels:
-            if member_groups == {None}:
-                raise BuildError(
-                    "rows without a speaker group share audio, dataset and label: "
-                    "protocol 5.1 does not say whether they have the same speaker group"
-                )
             if len(member_groups) == 1:
                 first = min(keys, key=lambda k: k[1])
                 for k in keys:
@@ -391,23 +542,43 @@ class BuildResult:
     manifest_sha256: str
     split_ledger_sha256: str
     identity_ledger_sha256: str
+    not_admitted: tuple[str, ...]
+    """Candidates left out because their record is missing or fails a check."""
 
 
 def build_bundle(
-    inventory: SourceInventory, out: Path, bundle_id: str, workers: int = 1
+    inventory: SourceInventory,
+    out: Path,
+    bundle_id: str,
+    policy: SourcePolicy,
+    workers: int = 1,
 ) -> BuildResult:
     """Writes the bundle into ``out``, which must not exist.
 
+    Each dataset is bound to its policy entry; a candidate enters only if its record
+    admits it (protocol 3) and is otherwise absent from the bundle.
+
     Raises:
         SourceChangedError: A file's bytes differ from those ``hash_sources`` hashed.
-        BuildError: ``out`` exists, a candidate has no qualification record, or
-            ``assign`` refuses.
+        BuildError: ``out`` exists, a dataset is not its policy entry, or ``assign``
+            refuses.
     """
     if out.exists():
         raise BuildError("the output directory exists")
+    records: dict[str, bytes] = {}
+    not_admitted: list[str] = []
     for dataset in inventory.datasets:
-        if dataset.role == "test_only" and dataset.qualification_record is None:
-            raise BuildError(f"{dataset.id} needs its qualification record (protocol 3)")
+        if _bind(dataset, policy)["role"] == "test-only candidate":
+            record = _admitted(dataset, inventory)
+            if record is None:
+                not_admitted.append(dataset.id)
+            else:
+                records[dataset.id] = record
+    inventory = SourceInventory(
+        tuple(d for d in inventory.datasets if d.id not in not_admitted),
+        tuple(r for r in inventory.rows if r.dataset not in not_admitted),
+        {d: b for d, b in inventory.listings.items() if d not in not_admitted},
+    )
     preprocessing = installed_preprocessing()
     sources = {d.id: d for d in inventory.datasets}
     tasks = [
@@ -478,6 +649,8 @@ def build_bundle(
     for dataset in inventory.datasets:
         files[f"{LISTINGS_DIR}/{dataset.id}.txt"] = inventory.listings[dataset.id]
         files[f"{CARDS_DIR}/{dataset.id}.json"] = dumps_document(_card(dataset, bundle_rows))
+    for dataset_id, record in records.items():
+        files[f"{RECORDS_DIR}/{dataset_id}.json"] = record
     manifest = {
         "bundle_id": bundle_id,
         "contracts": {
@@ -495,10 +668,11 @@ def build_bundle(
                 "label_set_id": d.label_set_id,
                 "language": d.language,
                 "qualification_record_sha256": (
-                    None if d.qualification_record is None else _file_sha256(d.qualification_record)
+                    sha256_hex(records[d.id]) if d.id in records else None
                 ),
                 "role": d.role,
                 "source_listing_sha256": sha256_hex(inventory.listings[d.id]),
+                "source_revision": d.revision,
                 "speaker_identity": d.speaker_identity,
             }
             for d in inventory.datasets
@@ -514,6 +688,7 @@ def build_bundle(
         },
         "rows_sha256": sha256_hex(files[BUNDLE_ROWS_FILE]),
         "schema": SCHEMA_BUNDLE,
+        "source_policy_sha256": sha256_hex(policy.data),
         "split_ledger_sha256": sha256_hex(files[SPLIT_LEDGER_FILE]),
         "split_seed": SPLIT_SEED,
     }
@@ -526,6 +701,7 @@ def build_bundle(
         manifest_sha256=sha256_hex(files[BUNDLE_MANIFEST_FILE]),
         split_ledger_sha256=sha256_hex(files[SPLIT_LEDGER_FILE]),
         identity_ledger_sha256=sha256_hex(files[IDENTITY_LEDGER_FILE]),
+        not_admitted=tuple(not_admitted),
     )
 
 
@@ -595,7 +771,8 @@ def ravdess(root: Path) -> DatasetSource:
             "07": "disgust",
             "08": "surprised",
         },
-        raw_category_source="third '-'-separated field of the file name",
+        raw_category_source="third `-`-separated field of the file name",
+        normalisation="none",
         speaker_identity=True,
         licence_id=RAVDESS_DATASET_LICENSE_ID,
         catalogue_policy=RAVDESS_DATASET_POLICY_ID,
@@ -632,7 +809,8 @@ def crema_d(root: Path) -> DatasetSource:
             "NEU": "neutral",
             "SAD": "sad",
         },
-        raw_category_source="third '_'-separated field of the file name",
+        raw_category_source="third `_`-separated field of the file name",
+        normalisation="none",
         speaker_identity=True,
         licence_id=CREMA_D_DATASET_LICENSE_ID,
         catalogue_policy=CREMA_D_DATASET_POLICY_ID,
@@ -645,9 +823,16 @@ def crema_d(root: Path) -> DatasetSource:
     )
 
 
-def mesd(root: Path, qualification_record: Path) -> DatasetSource:
-    """``mesd`` (protocol 3, 4.1) as test-only, its root the extracted release: every
-    WAV file; the category is the first ``_``-separated field of the name, case-folded."""
+MESD_HUMAN_RECORDINGS: Final = "cy34mh68j9-5/Mexican Emotional Speech Database (MESD)"
+"""The folder of MESD's 862 human recordings, relative to the extracted release. The
+release's naturalness-reduced files are derived from them by processing: they are not
+source recordings of the dataset and not rows."""
+
+
+def mesd(root: Path, qualification_record: Path | None) -> DatasetSource:
+    """``mesd`` (protocol 3, 4.1) as test-only, its root the extracted release: the WAV
+    files of the human recordings; the category is the first ``_``-separated field of
+    the name, case-folded."""
     from ser._internal.data.catalog.public_datasets import (
         MESD_DATASET_LICENSE_ID,
         MESD_DATASET_POLICY_ID,
@@ -670,14 +855,15 @@ def mesd(root: Path, qualification_record: Path) -> DatasetSource:
             "neutral": "neutral",
             "sadness": "sad",
         },
-        raw_category_source="first '_'-separated field of the file name, case-folded",
+        raw_category_source="category named by the source (D4-2 records where)",
+        normalisation="casefold",
         speaker_identity=False,
         licence_id=MESD_DATASET_LICENSE_ID,
         catalogue_policy=MESD_DATASET_POLICY_ID,
         source_url=MESD_SOURCE_URL,
         revision=MESD_DATASET_REVISION,
         source_collection="mesd",
-        files=_wav_files("**/*.wav"),
+        files=_wav_files(f"{MESD_HUMAN_RECORDINGS}/*.wav"),
         raw_category=_field("_", 0, casefold=True),
         speaker=lambda _: None,
         qualification_record=qualification_record,
@@ -686,6 +872,10 @@ def mesd(root: Path, qualification_record: Path) -> DatasetSource:
 
 __all__ = [
     "CALL_CONFIG",
+    "MESD_HUMAN_RECORDINGS",
+    "SourcePolicy",
+    "load_source_policy",
+    "qualification_record",
     "BuildError",
     "BuildResult",
     "DatasetSource",

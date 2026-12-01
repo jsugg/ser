@@ -1,0 +1,16 @@
+{
+  "dataset": "synth-gamma",
+  "files": 4,
+  "listing_sha256": "cc6f88ae5da67188b87531ef45c0982adaef42d50f6978b8c1e4df3edaa09a3d",
+  "raw_category_inventory": {
+    "ANG": 1,
+    "HAP": 1,
+    "NEU": 1,
+    "SAD": 1
+  },
+  "raw_category_source": "second '_'-separated field of the file name",
+  "schema": "ser.bench.qualification-record/v1",
+  "source_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "source_url": "https://example.invalid/synth-gamma",
+  "speaker_id_per_row": false
+}
