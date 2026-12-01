@@ -11,7 +11,7 @@ import platform
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from importlib import import_module
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -113,6 +113,20 @@ def _burn_until(deadline: float, block: bytes) -> None:
         hashlib.sha256(block).digest()
 
 
+def _get_affinity() -> set[int]:
+    getter = getattr(os, "sched_getaffinity", None)
+    if getter is None:
+        raise RuntimeError("CPU affinity is only supported on Linux")
+    return set(getter(0))
+
+
+def _set_affinity(cpus: set[int]) -> None:
+    setter = getattr(os, "sched_setaffinity", None)
+    if setter is None:
+        raise RuntimeError("CPU affinity is only supported on Linux")
+    setter(0, cpus)
+
+
 def _contend(
     connection: Connection,
     kind: str,
@@ -125,7 +139,7 @@ def _contend(
     with connection, ThreadPoolExecutor(max_workers=threads) as pool:
         try:
             if cpus is not None:
-                os.sched_setaffinity(0, cpus)
+                _set_affinity(cpus)
             decode = _whisper_decoder(snapshot, threads) if kind == "whisper" else None
             if decode is not None:
                 decode(clips[min(clips)])
@@ -149,7 +163,8 @@ def _contend(
         except (EOFError, BrokenPipeError):
             return
         except Exception as exc:
-            connection.send(type(exc).__name__)
+            with suppress(EOFError, BrokenPipeError, OSError):
+                connection.send(type(exc).__name__)
 
 
 def receive(connection: Connection, timeout_s: float) -> float:
@@ -197,12 +212,12 @@ def contender_process(
 
 @contextmanager
 def _affinity(cpus: set[int]) -> Iterator[None]:
-    original = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, cpus)
+    original = _get_affinity()
+    _set_affinity(cpus)
     try:
         yield
     finally:
-        os.sched_setaffinity(0, original)
+        _set_affinity(original)
 
 
 def _rss_kib(pid: int) -> int:
@@ -316,7 +331,7 @@ def _audio_digest(path: Path | None) -> str:
 
 
 def _run(args: argparse.Namespace) -> None:
-    allowed = os.sched_getaffinity(0)
+    allowed = _get_affinity()
     representatives = {min(_core_members(cpu) & allowed) for cpu in allowed}
     ser_cpus = set(args.ser_cpus or sorted(representatives)[:SER_THREADS])
     reserved = {sibling for cpu in ser_cpus & allowed for sibling in _core_members(cpu)}
