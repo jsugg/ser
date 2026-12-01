@@ -25,6 +25,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fresh CREMA-D downloads verify the pinned v1.0 commit before fetching audio, and dataset
+  discovery treats glob characters in configured folder names literally.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
   `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
 
