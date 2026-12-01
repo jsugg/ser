@@ -549,7 +549,10 @@ else:
 
         return Backend()
 
-    request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
+    from ser._internal.analysis.backend import BackendLoadRequest
+
+    manifest = SimpleNamespace(identity=SimpleNamespace(labels=()))
+    request = BackendLoadRequest("safe", b"", manifest, None)
     session = analyzer._InlineSession(request, loader, 600.0)
     value = session._backend.value
     if os.environ.get("SER_TEST_DECORATE_AFTER"):
