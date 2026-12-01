@@ -649,9 +649,11 @@ Set `NUMBA_CACHE_DIR` to a persistent writable directory for the service user, a
 restarts and deploys. After a deploy or stack change, start the same worker with the same runtime and
 cache before admitting traffic; gate readiness on a successful `load` and representative input. Measure
 empty-cache latency on the deployment host and budget the startup probe and `worker_start_timeout_s`
-separately from the first `analyze` deadline. `worker_start_timeout_s` takes seconds above 0 and at
-most 86400 (one day); `load` raises `AnalysisUsageError` for any other value. A warm cache reduces compilation but does not eliminate
-startup time or guarantee that all input paths have been warmed.
+separately from the first `analyze` deadline. `worker_start_timeout_s` and `timeout_floor_s` take
+seconds above 0 and at most 86400 (one day). `timeout_per_audio_second` takes seconds per second of
+audio, also above 0 and at most 86400. `load` raises `AnalysisUsageError` for any other value.
+A warm cache reduces compilation but does not eliminate startup time or guarantee that all input
+paths have been warmed.
 
 Why:
 

@@ -25,6 +25,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bound per-call analysis timeout settings, reject out-of-range timeouts when loading a
+  benchmark bundle, and let the own-recordings evaluation set `--worker-start-timeout`.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
   `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
 

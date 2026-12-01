@@ -6,6 +6,7 @@ import ast
 import csv
 import importlib.util
 import json
+import math
 import os
 import random
 import stat
@@ -27,6 +28,8 @@ from tests.suites.unit.analysis._stand_ins import (
 )
 
 from ser._internal.features.feature_extractor import extract_feature_from_signal
+from ser.api import AnalysisConfig
+from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "own_recordings_eval.py"
@@ -140,6 +143,11 @@ def test_template_and_help_document_usage_and_coarse_mapping(eval_module: Module
     result = _run_eval("--help")
     assert result.returncode == 0, result.stderr
     help_text = result.stdout
+    assert (
+        "--worker-start-timeout SECONDS Time the analysis worker may take to start; a first"
+        " start compiles the feature code and can take longer on a busy machine"
+        f" (default: 60.0; at most {MAX_WORKER_START_TIMEOUT_S:g})"
+    ) in " ".join(help_text.split())
     heading = "How to fill scripts/own_recordings_template.csv:\n"
     assert heading in help_text
     instructions = help_text.split(heading, 1)[1].split("\n\n", 1)[0].splitlines()
@@ -166,6 +174,53 @@ def test_template_and_help_document_usage_and_coarse_mapping(eval_module: Module
             ),
         )
     }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, 60.0),
+        ("120.5", 120.5),
+        (str(MAX_WORKER_START_TIMEOUT_S), MAX_WORKER_START_TIMEOUT_S),
+    ],
+)
+def test_worker_start_timeout_reaches_the_analyzer(
+    controlled_eval: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    value: str | None,
+    expected: float,
+) -> None:
+    csv_path = _write_labels(tmp_path, "happy.wav,en,happy,,\n")
+    load = controlled_eval.UtteranceAnalyzer.load
+    timeouts: list[float] = []
+
+    def capture(*, config: AnalysisConfig, **kwargs: object) -> object:
+        timeouts.append(config.worker_start_timeout_s)
+        return load(config=config, **kwargs)
+
+    monkeypatch.setattr(controlled_eval.UtteranceAnalyzer, "load", capture)
+    args = ["--csv", str(csv_path), "--audio-dir", str(tmp_path), "--bootstrap-samples", "1"]
+    if value is not None:
+        args.extend(["--worker-start-timeout", value])
+    assert controlled_eval.main(args) == 0
+    assert timeouts == [expected]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-1", "inf", "nan", "1e308", repr(math.nextafter(MAX_WORKER_START_TIMEOUT_S, math.inf))],
+)
+def test_worker_start_timeout_refuses_invalid_values(
+    eval_module: ModuleType, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        eval_module.main(["--csv", "absent.csv", f"--worker-start-timeout={value}"])
+    assert raised.value.code == 2
+    assert (
+        f"--worker-start-timeout takes seconds above 0 and at most {MAX_WORKER_START_TIMEOUT_S:g}"
+        in capsys.readouterr().err
+    )
 
 
 def test_no_marker_leaks_to_stdout_stderr_or_output_file(
