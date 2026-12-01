@@ -7,6 +7,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `ser models show`, `convert` and `set-policy` refuse unreadable or invalid model files with
+  exit code 2 and one stderr line. `convert` prints its trust warning after a successful
+  conversion.
+- Inline `UtteranceAnalyzer.load` warms the feature extractor within its startup budget, so the
+  first `analyze` call does not pay cold-cache compilation inside its utterance timeout.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
