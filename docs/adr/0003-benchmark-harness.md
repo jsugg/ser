@@ -253,7 +253,9 @@ run:
 - `test_overlap` on dataset `d`: a known `sample_id` in `d`'s test partition, a known row in a test row's speaker
   group, a known `audio_sha256` equal to a test row's, a `named` string equal to `d`, one of its card's source
   collections or an identity node of one of its test rows, or a stage's source collection equal to `d` or one of
-  its card's source collections (exact strings; protocol 6.1 makes any training stage's source enough);
+  its card's source collections (exact strings; protocol 6.1 makes any training stage's source enough); at
+  `verified`, a dataset id or source collection does not count when every known row of `d` is a train or dev row
+  (O16);
 - `separation_unverified` on a test-only dataset without speaker identity, unless the card has an inventory with no
   unresolved entry, it lists at least one stage, every stage has `all_rows_known` true, at least one inventory entry and at least one source
   collection, no stage lists one of the dataset's source collections and `named` names neither it nor them.
@@ -933,7 +935,8 @@ deleted from a temporary repository, with and without a commit-graph file writte
 
 ## Open questions
 
-O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to O15 follow the recommended reading.
+O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to O15 follow the recommended reading;
+O16 is decided by the lead.
 
 - **O1** (protocol 9, `fast@native`). Decided (D4): probe the loaded artifact at every native rate; no flag when
   it takes them, the fallback archive and `confounded_code_revision` when it does not.
@@ -949,11 +952,11 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
 - **O7** `docs/adr` is listed in `.gitignore`; this record is force-added as ADR 0001 was. Narrowing that ignore is
   a separate change.
 - **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of `docs/benchmark-protocol.md` as committed
-  (`1fbb1d1b…e0e3`, the document since 0fd3cf6, whose only change after 39d3e83 is the wording of one licence
-  cell), and `test_protocol_document.py` hashes the file against it. When the protocol bytes change, that change
-  updates the constant and every copy of the digest (`_synthetic_bundle.PROTOCOL`, and the `bundle`,
-  `replay-manifest`, `report`, `selection-plan` examples and `report.md`) in one commit; a difference that changes
-  a rule also needs a new protocol version (protocol 1, first paragraph) and a revision of this record.
+  (`c80d6402…5141`, the document since the sentence of O16), and `test_protocol_document.py` hashes the file
+  against it. When the protocol bytes change, that change updates the constant and every copy of the digest
+  (`_synthetic_bundle.PROTOCOL`, and the `bundle`, `replay-manifest`, `report`, `selection-plan` examples and
+  `report.md`) in one commit; a difference that changes a rule also needs a new protocol version (protocol 1, first
+  paragraph) and a revision of this record.
 - **O9** (10.4, line 556: "the E3-4 check on the owner's Portuguese recordings is recorded (status and turn count
   only)"). Decided by the lead: a presence condition. `accepted` needs a `pt` entry in the own-recordings file; its
   status and turn count are reported and never compared, so `not_recorded` with zero or null turns passes and a
@@ -1003,6 +1006,11 @@ O1 to O10 are decided as stated; O11 is decided by the lead as followed; O12 to 
 
   No other key at either level: profile, model id, agreement, intervals, UAR and confusion stay in the kit's text
   report. The kit run must be matched to the candidate artifact when its status file is prepared.
+- **O16** (5.6 against 6.1). 5.6 trains every benchmark model on the ledger's train and dev rows, and 6.1 set
+  `test_overlap` wherever the card names a dataset, so a model trained by the rules could never be selected on the
+  dataset it truthfully names. Decided by the lead: one sentence in 6.1 exempts the dataset id and its source
+  collections at `verified` when every listed row of that dataset is a train or dev row; the row conditions and
+  named speakers and recordings still set the flag, and `declared` and `unknown` are unchanged.
 
 **Implementer follow-ups** (third review). The implementing change settles these; each has the test that decides it.
 
