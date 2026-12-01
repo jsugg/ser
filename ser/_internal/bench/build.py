@@ -1,0 +1,705 @@
+"""Builds a ``ser.bench.bundle/v1`` directory from dataset sources (protocol 2 to 5).
+
+Two phases: ``hash_sources`` lists every source row and hashes its file;
+``build_bundle`` reads each file again, refuses it if its bytes changed since they were
+hashed, decodes those bytes (protocol 2.1, 2.3), applies the exclusions and the split of
+sections 4.1 and 5.1 to 5.4, and writes the bundle. The same sources give the same
+bytes in every file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import multiprocessing
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+from ser._internal.bench.canonical_json import dumps_document, dumps_line, sha256_hex
+from ser._internal.bench.contracts import (
+    AUDIO_DIR,
+    AUDIO_HASH_CONTRACT,
+    BUNDLE_MANIFEST_FILE,
+    BUNDLE_ROWS_FILE,
+    CARDS_DIR,
+    DECODER_OPTIONS,
+    IDENTITY_LEDGER_FILE,
+    LISTING_WHOLE_FILE,
+    LISTINGS_DIR,
+    PREPROCESSING_CONTRACT,
+    PROTOCOL_DOCUMENT_SHA256,
+    PROTOCOL_ID,
+    PROTOCOL_TIMEOUT_SECONDS,
+    PROTOCOL_VERSION,
+    REFERENCE_LABEL_SET_ID,
+    REFERENCE_LABELS,
+    RESAMPLER_OPTIONS,
+    SCHEMA_BUNDLE,
+    SCHEMA_BUNDLE_ROWS,
+    SCHEMA_DATASET_CARD,
+    SCHEMA_IDENTITY_LEDGER,
+    SCHEMA_SPLIT_LEDGER,
+    SPLIT_LEDGER_FILE,
+    SPLIT_SEED,
+    TARGET_SAMPLE_RATE_HZ,
+    AnalysisCallConfig,
+    BundleRow,
+    DatasetCard,
+    DatasetRole,
+    Decoder,
+    IdentityLedgerEntry,
+    LedgerReason,
+    Preprocessing,
+    Resampler,
+    Split,
+    SplitLedgerEntry,
+)
+from ser._internal.bench.identity import (
+    ListingRecord,
+    generated_split_counts,
+    generated_split_order,
+    listing_sample_id,
+    serialise_identity_ledger,
+    serialise_split_ledger,
+    speaker_groups,
+)
+
+CALL_CONFIG: Final[AnalysisCallConfig] = {
+    "isolation": "worker",
+    "max_duration_s": 120.0,
+    "max_threads": 2,
+    "min_duration_s": 0.3,
+    "silence_rms_dbfs": -60.0,
+    "timeout_floor_s": 120.0,
+    "timeout_per_audio_second": 1.0,
+    "worker_nice": 5,
+    "worker_start_timeout_s": 60.0,
+}
+"""``AnalysisConfig``'s defaults, except the two load check L2 forces:
+``timeout_floor_s`` equals ``timeout_seconds`` and ``timeout_per_audio_second ×
+max_duration_s`` does not exceed it."""
+
+
+class BuildError(Exception):
+    """The sources cannot give a bundle under the protocol; the message says why."""
+
+
+class SourceChangedError(BuildError):
+    """A source file's bytes differ from those hashed when the sources were listed."""
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetSource:
+    """One dataset as the protocol binds it, and how to read its rows from the source."""
+
+    id: str
+    root: Path
+    """The dataset root: ``<path>`` of a ``sample_id`` is relative to it."""
+    language: str
+    role: DatasetRole
+    label_set_id: str
+    labels: tuple[str, ...]
+    category_map: Mapping[str, str]
+    raw_category_source: str
+    speaker_identity: bool
+    licence_id: str
+    catalogue_policy: str
+    source_url: str
+    revision: str
+    source_collection: str
+    files: Callable[[Path], Sequence[str]]
+    """Relative POSIX paths of the source files, one source row each."""
+    raw_category: Callable[[str], str | None]
+    speaker: Callable[[str], str | None]
+    """Speaker id of a row's path, ``None`` without one."""
+    qualification_record: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRow:
+    dataset: str
+    sample_id: str
+    path: str
+    source_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class SourceInventory:
+    """Every source row of every dataset, its file hashed once, and each listing."""
+
+    datasets: tuple[DatasetSource, ...]
+    rows: tuple[SourceRow, ...]
+    listings: Mapping[str, bytes]
+
+
+@dataclass(frozen=True, slots=True)
+class Observed:
+    """Protocol 2.1 and 2.3 for one row: ``None`` fields for ``decode_invalid``."""
+
+    audio_sha256: str | None
+    native_sample_rate_hz: int | None
+
+
+def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
+    """Lists each dataset's source rows and hashes every file (the pinned listing, 2.1).
+
+    Raises:
+        BuildError: Two datasets share an id, or two rows a ``sample_id``.
+    """
+    ordered = tuple(sorted(datasets, key=lambda d: d.id))
+    if len({d.id for d in ordered}) != len(ordered):
+        raise BuildError("two datasets share an id")
+    rows: list[SourceRow] = []
+    listings: dict[str, bytes] = {}
+    for dataset in ordered:
+        lines = sorted(
+            (f"{p.encode().hex()}\t{LISTING_WHOLE_FILE}\n".encode(), p)
+            for p in dataset.files(dataset.root)
+        )
+        listings[dataset.id] = b"".join(line for line, _ in lines)
+        for index, (_, path) in enumerate(lines):
+            sample_id = listing_sample_id(dataset.id, ListingRecord(path.encode(), None))
+            rows.append(
+                SourceRow(
+                    dataset.id,
+                    sample_id or f"{dataset.id}!{index}",
+                    path,
+                    _file_sha256(dataset.root / path),
+                )
+            )
+    keys = [(r.dataset, r.sample_id) for r in rows]
+    if len(set(keys)) != len(keys):
+        raise BuildError("two rows share a sample_id")
+    return SourceInventory(
+        ordered, tuple(sorted(rows, key=lambda r: (r.dataset, r.sample_id))), listings
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def observe(data: bytes, decoder: Decoder, resampler: Resampler) -> Observed:
+    """``audio_sha256`` and native rate of a whole-file row, or ``decode_invalid``."""
+    from ser._internal.bench.preprocess import decode_mono, pcm16k_sha256, resample_16k
+
+    try:
+        decoded = decode_mono(io.BytesIO(data), None, decoder)
+    except ValueError:
+        return Observed(None, None)
+    return Observed(pcm16k_sha256(resample_16k(decoded, resampler)), decoded.sample_rate_hz)
+
+
+def _observe_row(task: tuple[Path, str, Path, Decoder, Resampler]) -> Observed:
+    source, expected, copy_to, decoder, resampler = task
+    data = source.read_bytes()
+    if sha256_hex(data) != expected:
+        raise SourceChangedError("a source file changed after it was hashed")
+    observed = observe(data, decoder, resampler)
+    if observed.audio_sha256 is not None:
+        copy_to.parent.mkdir(parents=True, exist_ok=True)
+        copy_to.write_bytes(data)
+    return observed
+
+
+def installed_preprocessing() -> Preprocessing:
+    """The ``preprocessing`` block pinned to the installed decoder and resampler."""
+    from ser._internal.bench.preprocess import installed_codecs
+
+    decoder, resampler = installed_codecs()
+    return {
+        "call": {"analysis_config": dict(CALL_CONFIG), "language": None},  # type: ignore[typeddict-item]
+        "contract": PREPROCESSING_CONTRACT,
+        "decoder": {**decoder, "options": dict(DECODER_OPTIONS)},
+        "resampler": {**resampler, "options": dict(RESAMPLER_OPTIONS)},
+        "target_sample_rate_hz": TARGET_SAMPLE_RATE_HZ,
+        "timeout_seconds": PROTOCOL_TIMEOUT_SECONDS,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerInput:
+    """What the exclusions and the split of a row read."""
+
+    dataset: str
+    sample_id: str
+    label: str | None
+    audio_sha256: str | None
+    nodes: tuple[str, ...]
+
+
+def assign(
+    rows: Sequence[LedgerInput],
+    roles: Mapping[str, DatasetRole],
+    languages: Mapping[str, str],
+) -> list[SplitLedgerEntry]:
+    """The split ledger of protocol 5.5: reasons in the order of 2.1, 4.1, 5.1, 5.3, 5.4.
+
+    Raises:
+        BuildError: A role other than ``train_dev_test`` or ``test_only``, or a duplicate
+            group of 5.1 whose rows have no speaker group and the same dataset and label,
+            which 5.1 does not settle.
+    """
+    for role in roles.values():
+        if role not in ("train_dev_test", "test_only"):
+            raise BuildError(f"the builder does not build a {role} dataset")
+    groups = speaker_groups(
+        [
+            {"dataset": r.dataset, "kind": "row", "nodes": list(r.nodes), "sample_id": r.sample_id}
+            for r in rows
+        ]
+    )
+    group = {(r.dataset, r.sample_id): groups[(r.dataset, r.sample_id)] for r in rows}
+    reason: dict[tuple[str, str], LedgerReason] = {}
+    split: dict[tuple[str, str], Split] = {}
+
+    def exclude(key: tuple[str, str], why: LedgerReason) -> None:
+        if key not in reason:
+            reason[key], split[key] = why, "excluded"
+
+    for r in rows:
+        key = (r.dataset, r.sample_id)
+        if r.audio_sha256 is None:
+            exclude(key, "decode_invalid")
+        elif r.label is None:
+            exclude(key, "label_not_scored")
+    _exclude_duplicates(rows, group, exclude)
+    _assign_components(rows, roles, group, reason, split)
+    for dataset, role in roles.items():
+        kept = {split[(r.dataset, r.sample_id)] for r in rows if r.dataset == dataset} - {
+            "excluded"
+        }
+        required = {"test"} if role == "test_only" else {"train", "dev", "test"}
+        if not required <= kept:
+            for r in rows:
+                if r.dataset == dataset and split[(r.dataset, r.sample_id)] != "excluded":
+                    reason[(r.dataset, r.sample_id)] = "empty_partition"
+                    split[(r.dataset, r.sample_id)] = "excluded"
+    return [
+        {
+            "audio_sha256": r.audio_sha256,
+            "dataset": r.dataset,
+            "label": r.label,
+            "language": languages[r.dataset],
+            "reason": reason[(r.dataset, r.sample_id)],
+            "sample_id": r.sample_id,
+            "speaker_group": group[(r.dataset, r.sample_id)],
+            "split": split[(r.dataset, r.sample_id)],
+        }
+        for r in sorted(rows, key=lambda r: (r.dataset, r.sample_id))
+    ]
+
+
+def _exclude_duplicates(
+    rows: Sequence[LedgerInput],
+    group: Mapping[tuple[str, str], str | None],
+    exclude: Callable[[tuple[str, str], LedgerReason], None],
+) -> None:
+    """Protocol 5.1 over every row with a non-null ``audio_sha256``."""
+    by_audio: dict[str, list[LedgerInput]] = defaultdict(list)
+    for r in rows:
+        if r.audio_sha256 is not None:
+            by_audio[r.audio_sha256].append(r)
+    for members in by_audio.values():
+        if len(members) < 2:
+            continue
+        keys = [(m.dataset, m.sample_id) for m in members]
+        datasets = {m.dataset for m in members}
+        labels = {m.label for m in members}
+        member_groups = {group[k] for k in keys}
+        if len(datasets) == 1 and len(labels) == 1 and None not in labels:
+            if member_groups == {None}:
+                raise BuildError(
+                    "rows without a speaker group share audio, dataset and label: "
+                    "protocol 5.1 does not say whether they have the same speaker group"
+                )
+            if len(member_groups) == 1:
+                first = min(keys, key=lambda k: k[1])
+                for k in keys:
+                    if k != first:
+                        exclude(k, "duplicate_same_label")
+                continue
+        why: LedgerReason = (
+            "duplicate_conflicting_label" if len(labels) > 1 else "duplicate_identity_conflict"
+        )
+        for k in keys:
+            exclude(k, why)
+
+
+def _assign_components(
+    rows: Sequence[LedgerInput],
+    roles: Mapping[str, DatasetRole],
+    group: Mapping[tuple[str, str], str | None],
+    reason: dict[tuple[str, str], LedgerReason],
+    split: dict[tuple[str, str], Split],
+) -> None:
+    """Protocol 5.3 rules 3 and 4, then 5.4; quarantine and official splits never apply
+    to the datasets this builder takes (no training-only role, no official split)."""
+    components: dict[str, list[LedgerInput]] = defaultdict(list)
+    for r in rows:
+        component = group[(r.dataset, r.sample_id)]
+        if component is not None:
+            components[component].append(r)
+    by_dataset: dict[str, list[str]] = defaultdict(list)
+    placed: dict[str, Split] = {}
+    for component, members in components.items():
+        owners = sorted({m.dataset for m in members if roles[m.dataset] == "train_dev_test"})
+        if owners:
+            by_dataset[owners[0]].append(component)
+        else:
+            placed[component] = "test"
+    too_few: set[str] = set()
+    for dataset, owned in by_dataset.items():
+        if len(owned) < 3:
+            too_few.update(owned)
+            continue
+        counts = generated_split_counts(len(owned))
+        for index, component in enumerate(generated_split_order(dataset, owned)):
+            placed[component] = (
+                "train"
+                if index < counts.train
+                else "dev" if index < counts.train + counts.dev else "test"
+            )
+    for r in rows:
+        key = (r.dataset, r.sample_id)
+        if key in reason:
+            continue
+        component = group[key]
+        role = roles[r.dataset]
+        if component is None:
+            if role == "test_only":
+                reason[key], split[key] = "test_only_dataset", "test"
+            else:
+                reason[key], split[key] = "no_speaker_identity", "excluded"
+        elif component in too_few:
+            reason[key], split[key] = "too_few_speaker_groups", "excluded"
+        elif role == "test_only" and placed[component] != "test":
+            reason[key], split[key] = "speaker_in_training_partition", "excluded"
+        elif component in {c for owned in by_dataset.values() for c in owned}:
+            reason[key], split[key] = "assigned", placed[component]
+        else:
+            reason[key], split[key] = "test_only_dataset", "test"
+
+
+@dataclass(frozen=True, slots=True)
+class BuildResult:
+    manifest_sha256: str
+    split_ledger_sha256: str
+    identity_ledger_sha256: str
+
+
+def build_bundle(
+    inventory: SourceInventory, out: Path, bundle_id: str, workers: int = 1
+) -> BuildResult:
+    """Writes the bundle into ``out``, which must not exist.
+
+    Raises:
+        SourceChangedError: A file's bytes differ from those ``hash_sources`` hashed.
+        BuildError: ``out`` exists, a candidate has no qualification record, or
+            ``assign`` refuses.
+    """
+    if out.exists():
+        raise BuildError("the output directory exists")
+    for dataset in inventory.datasets:
+        if dataset.role == "test_only" and dataset.qualification_record is None:
+            raise BuildError(f"{dataset.id} needs its qualification record (protocol 3)")
+    preprocessing = installed_preprocessing()
+    sources = {d.id: d for d in inventory.datasets}
+    tasks = [
+        (
+            sources[r.dataset].root / r.path,
+            r.source_sha256,
+            out / AUDIO_DIR / r.dataset / r.path,
+            preprocessing["decoder"],
+            preprocessing["resampler"],
+        )
+        for r in inventory.rows
+    ]
+    out.mkdir(parents=True)
+    if workers > 1:
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+            observed = list(pool.map(_observe_row, tasks, chunksize=16))
+    else:
+        observed = [_observe_row(task) for task in tasks]
+    bundle_rows: list[BundleRow] = []
+    inputs: list[LedgerInput] = []
+    identity: list[IdentityLedgerEntry] = []
+    for row, seen in zip(inventory.rows, observed, strict=True):
+        source = sources[row.dataset]
+        raw = source.raw_category(row.path)
+        speaker = source.speaker(row.path) if source.speaker_identity else None
+        nodes = (f"{row.dataset}:speaker:{speaker}",) if speaker is not None else ()
+        kept = seen.audio_sha256 is not None
+        bundle_rows.append(
+            {
+                "audio_path": row.path if kept else None,
+                "dataset": row.dataset,
+                "native_sample_rate_hz": seen.native_sample_rate_hz,
+                "official_split": None,
+                "raw_category": raw,
+                "sample_id": row.sample_id,
+                "segment": None,
+                "source_sha256": row.source_sha256 if kept else None,
+            }
+        )
+        inputs.append(
+            LedgerInput(
+                row.dataset,
+                row.sample_id,
+                None if raw is None else source.category_map.get(raw),
+                seen.audio_sha256,
+                nodes,
+            )
+        )
+        identity.append(
+            {
+                "dataset": row.dataset,
+                "kind": "row",
+                "nodes": list(nodes),
+                "sample_id": row.sample_id,
+            }
+        )
+    ledger = assign(
+        inputs,
+        {d.id: d.role for d in inventory.datasets},
+        {d.id: d.language for d in inventory.datasets},
+    )
+    files: dict[str, bytes] = {
+        BUNDLE_ROWS_FILE: b"".join(dumps_line(r) for r in bundle_rows),
+        SPLIT_LEDGER_FILE: serialise_split_ledger(ledger),
+        IDENTITY_LEDGER_FILE: serialise_identity_ledger(identity),
+    }
+    for dataset in inventory.datasets:
+        files[f"{LISTINGS_DIR}/{dataset.id}.txt"] = inventory.listings[dataset.id]
+        files[f"{CARDS_DIR}/{dataset.id}.json"] = dumps_document(_card(dataset, bundle_rows))
+    manifest = {
+        "bundle_id": bundle_id,
+        "contracts": {
+            "audio_hash": AUDIO_HASH_CONTRACT,
+            "dataset_card": SCHEMA_DATASET_CARD,
+            "identity_ledger": SCHEMA_IDENTITY_LEDGER,
+            "preprocessing": PREPROCESSING_CONTRACT,
+            "rows": SCHEMA_BUNDLE_ROWS,
+            "split_ledger": SCHEMA_SPLIT_LEDGER,
+        },
+        "datasets": [
+            {
+                "card_sha256": sha256_hex(files[f"{CARDS_DIR}/{d.id}.json"]),
+                "id": d.id,
+                "label_set_id": d.label_set_id,
+                "language": d.language,
+                "qualification_record_sha256": (
+                    None if d.qualification_record is None else _file_sha256(d.qualification_record)
+                ),
+                "role": d.role,
+                "source_listing_sha256": sha256_hex(inventory.listings[d.id]),
+                "speaker_identity": d.speaker_identity,
+            }
+            for d in inventory.datasets
+        ],
+        "identity_ledger_sha256": sha256_hex(files[IDENTITY_LEDGER_FILE]),
+        "label_sets": {REFERENCE_LABEL_SET_ID: list(REFERENCE_LABELS)}
+        | {d.label_set_id: list(d.labels) for d in inventory.datasets},
+        "preprocessing": preprocessing,
+        "protocol": {
+            "document_sha256": PROTOCOL_DOCUMENT_SHA256,
+            "id": PROTOCOL_ID,
+            "version": PROTOCOL_VERSION,
+        },
+        "rows_sha256": sha256_hex(files[BUNDLE_ROWS_FILE]),
+        "schema": SCHEMA_BUNDLE,
+        "split_ledger_sha256": sha256_hex(files[SPLIT_LEDGER_FILE]),
+        "split_seed": SPLIT_SEED,
+    }
+    files[BUNDLE_MANIFEST_FILE] = dumps_document(manifest)
+    for relative, data in files.items():
+        path = out / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return BuildResult(
+        manifest_sha256=sha256_hex(files[BUNDLE_MANIFEST_FILE]),
+        split_ledger_sha256=sha256_hex(files[SPLIT_LEDGER_FILE]),
+        identity_ledger_sha256=sha256_hex(files[IDENTITY_LEDGER_FILE]),
+    )
+
+
+def _card(dataset: DatasetSource, rows: Sequence[BundleRow]) -> DatasetCard:
+    own = [r for r in rows if r["dataset"] == dataset.id]
+    return {
+        "catalogue_policy": dataset.catalogue_policy,
+        "category_map": dict(dataset.category_map),
+        "dataset": dataset.id,
+        "licence_id": dataset.licence_id,
+        "may_share": [],
+        "native_sample_rates_hz": sorted(
+            {rate for r in own if (rate := r["native_sample_rate_hz"]) is not None}
+        ),
+        "official_split": {"evidence_url": None, "exists": False, "speaker_disjoint": False},
+        "raw_category_source": dataset.raw_category_source,
+        "revision": dataset.revision,
+        "row_count": len(own),
+        "same_identity": [],
+        "schema": SCHEMA_DATASET_CARD,
+        "source_collections": [dataset.source_collection],
+        "source_url": dataset.source_url,
+        "speaker_identity": dataset.speaker_identity,
+    }
+
+
+def _wav_files(pattern: str) -> Callable[[Path], Sequence[str]]:
+    def files(root: Path) -> Sequence[str]:
+        return [p.relative_to(root).as_posix() for p in root.glob(pattern) if p.is_file()]
+
+    return files
+
+
+def _field(separator: str, index: int, casefold: bool = False) -> Callable[[str], str | None]:
+    def read(path: str) -> str | None:
+        fields = Path(path).stem.split(separator)
+        if len(fields) <= index or not fields[index]:
+            return None
+        return fields[index].casefold() if casefold else fields[index]
+
+    return read
+
+
+def ravdess(root: Path) -> DatasetSource:
+    """``ravdess`` (protocol 3, 4.1): ``Actor_*/*.wav``; actor and category in the name."""
+    from ser._internal.data.adapters.ravdess import (
+        RAVDESS_DATASET_LICENSE_ID,
+        RAVDESS_DATASET_POLICY_ID,
+        RAVDESS_DATASET_REVISION,
+        RAVDESS_SOURCE_URL,
+    )
+
+    return DatasetSource(
+        id="ravdess",
+        root=root,
+        language="en",
+        role="train_dev_test",
+        label_set_id="ravdess-8-v1",
+        labels=REFERENCE_LABELS,
+        category_map={
+            "01": "neutral",
+            "02": "calm",
+            "03": "happy",
+            "04": "sad",
+            "05": "angry",
+            "06": "fearful",
+            "07": "disgust",
+            "08": "surprised",
+        },
+        raw_category_source="third '-'-separated field of the file name",
+        speaker_identity=True,
+        licence_id=RAVDESS_DATASET_LICENSE_ID,
+        catalogue_policy=RAVDESS_DATASET_POLICY_ID,
+        source_url=RAVDESS_SOURCE_URL,
+        revision=RAVDESS_DATASET_REVISION,
+        source_collection="ravdess",
+        files=_wav_files("Actor_*/*.wav"),
+        raw_category=_field("-", 2),
+        speaker=_field("-", 6),
+    )
+
+
+def crema_d(root: Path) -> DatasetSource:
+    """``crema-d`` (protocol 3, 4.1): ``AudioWAV/*.wav``; actor and category in the name."""
+    from ser._internal.data.adapters.crema_d import (
+        CREMA_D_DATASET_LICENSE_ID,
+        CREMA_D_DATASET_POLICY_ID,
+        CREMA_D_DATASET_REVISION,
+        CREMA_D_SOURCE_URL,
+    )
+
+    return DatasetSource(
+        id="crema-d",
+        root=root,
+        language="en",
+        role="train_dev_test",
+        label_set_id="crema-d-6-v1",
+        labels=("angry", "disgust", "fearful", "happy", "neutral", "sad"),
+        category_map={
+            "ANG": "angry",
+            "DIS": "disgust",
+            "FEA": "fearful",
+            "HAP": "happy",
+            "NEU": "neutral",
+            "SAD": "sad",
+        },
+        raw_category_source="third '_'-separated field of the file name",
+        speaker_identity=True,
+        licence_id=CREMA_D_DATASET_LICENSE_ID,
+        catalogue_policy=CREMA_D_DATASET_POLICY_ID,
+        source_url=CREMA_D_SOURCE_URL,
+        revision=CREMA_D_DATASET_REVISION,
+        source_collection="crema-d",
+        files=_wav_files("AudioWAV/*.wav"),
+        raw_category=_field("_", 2),
+        speaker=_field("_", 0),
+    )
+
+
+def mesd(root: Path, qualification_record: Path) -> DatasetSource:
+    """``mesd`` (protocol 3, 4.1) as test-only, its root the extracted release: every
+    WAV file; the category is the first ``_``-separated field of the name, case-folded."""
+    from ser._internal.data.catalog.public_datasets import (
+        MESD_DATASET_LICENSE_ID,
+        MESD_DATASET_POLICY_ID,
+        MESD_DATASET_REVISION,
+        MESD_SOURCE_URL,
+    )
+
+    return DatasetSource(
+        id="mesd",
+        root=root,
+        language="es",
+        role="test_only",
+        label_set_id="mesd-6-v1",
+        labels=("angry", "disgust", "fearful", "happy", "neutral", "sad"),
+        category_map={
+            "anger": "angry",
+            "disgust": "disgust",
+            "fear": "fearful",
+            "happiness": "happy",
+            "neutral": "neutral",
+            "sadness": "sad",
+        },
+        raw_category_source="first '_'-separated field of the file name, case-folded",
+        speaker_identity=False,
+        licence_id=MESD_DATASET_LICENSE_ID,
+        catalogue_policy=MESD_DATASET_POLICY_ID,
+        source_url=MESD_SOURCE_URL,
+        revision=MESD_DATASET_REVISION,
+        source_collection="mesd",
+        files=_wav_files("**/*.wav"),
+        raw_category=_field("_", 0, casefold=True),
+        speaker=lambda _: None,
+        qualification_record=qualification_record,
+    )
+
+
+__all__ = [
+    "CALL_CONFIG",
+    "BuildError",
+    "BuildResult",
+    "DatasetSource",
+    "LedgerInput",
+    "Observed",
+    "SourceChangedError",
+    "SourceInventory",
+    "SourceRow",
+    "assign",
+    "build_bundle",
+    "crema_d",
+    "hash_sources",
+    "installed_preprocessing",
+    "mesd",
+    "observe",
+    "ravdess",
+]
