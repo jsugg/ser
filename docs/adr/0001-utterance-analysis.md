@@ -728,7 +728,9 @@ below the configured threshold. Exact equality is an acceptance item (below).
 
 `AnalysisConfig` holds the enforced limits. Their defaults are:
 - `min_duration_s=0.3` and `max_duration_s=120.0`, both inclusive;
-- `timeout_floor_s=10.0` and `timeout_per_audio_second=2.0`;
+- `timeout_floor_s=10.0` seconds and `timeout_per_audio_second=2.0` seconds per second of audio.
+  Both must be above 0 and at most 86400. `load` raises `AnalysisUsageError` naming the field
+  and its bound for any other value.
 - `silence_rms_dbfs=-60.0`;
 - `isolation="worker"`;
 - `max_threads=2`;
@@ -852,7 +854,8 @@ Memory growth of under 5% across many calls is measured by the C7 harness, not h
 only the parent. The worker's load count, I/O, network and logs are acceptance items (below).
 
 The parent-pipe watcher needs the Python interpreter lock. On POSIX, a job also arms a kernel
-alarm through its deadline, rounded up to a whole second, plus one second of grace. This bounds
+alarm through its deadline, rounded up to a whole second, plus one second of grace, when that
+value fits the alarm's signed integer argument. This bounds
 a job that holds the lock after its parent dies without changing the caller's deadline. Linux
 also has a kernel parent-death signal. On other platforms, a lock-holding hang outside an active
 job (for example during warm-up or shutdown), or on a platform without `signal.alarm`, has no
