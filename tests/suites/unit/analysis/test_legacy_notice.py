@@ -97,7 +97,7 @@ def test_failed_reporting_load_leaves_the_api_warning(
     notices: list[str] = []
     with pytest.raises(AnalysisModelLoadError):
         _load_reporting(notices.append, corrupt)
-    assert notices == [artifact.LEGACY_MODEL_NOTICE]
+    assert notices == []
     _assert_api_warns(fast_model_path)
 
 

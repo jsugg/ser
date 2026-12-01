@@ -608,8 +608,11 @@ def test_unknown_feature_version_is_named(safe_bytes: bytes, tmp_path: Path) -> 
         check=False,
         timeout=60,
     )
-    assert result.returncode == 1
-    assert "feature version 4" in result.stderr
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == (
+        "ser: error: Unsupported handcrafted feature version 4 in fast feature contract.\n"
+    )
 
 
 def test_v3_artifact_round_trips_recorded_feature_version() -> None:

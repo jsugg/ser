@@ -25,6 +25,21 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A medium encoder set with `SER_MEDIUM_MODEL_ID` must name a full commit, as
+  `repository@<40-character commit hash>`; without one, loading is refused with a
+  line that says how to pin it. A local directory is no longer accepted. The
+  encoder loads only from its `model.safetensors`, and no other weight file is
+  tried, and only the wav2vec2 classes are built, from the fields the pinned
+  files use; any other field is refused. The model envelope and the training
+  report of a medium model record under `encoder` in their provenance the commit
+  the weights came from and the SHA-256 of `config.json`,
+  `preprocessor_config.json` and `model.safetensors`; the optional `.skops`
+  classifier export does not. Medium inference refuses a model whose recorded
+  encoder differs from the one it loaded.
+- When training readiness fails, each blocking finding is printed on the
+  console, one line each, before the line that points to the readiness report.
+- `ser analyze` returns exit status 2 with one `ser: error: <reason>` line on stderr when
+  it refuses a model. Unexpected failures still exit 1.
 - `docs/release-and-rollback.md`: each tag may have a GitHub Release page carrying its changelog
   section, wheel and source archive with their SHA-256, published only after checking that both
   package-index workflows are `disabled_manually` and both `SER_ALLOW_*_PUBLISH` variables are
@@ -33,6 +48,29 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Medium training reads every clip as 16 kHz mono through the same conversion
+  as fast training and analysis, so 48 kHz corpora such as RAVDESS and MESD
+  train; before, the first 48 kHz clip stopped training. Medium inference reads
+  audio the same way, and the XLS-R encoder refuses any other rate. Media the
+  primary decoder cannot read, such as AAC in M4A, still decode through the
+  fallback decoder when ffmpeg is installed. Medium audio is no longer
+  peak-normalised.
+- The default medium encoder is pinned to the commit that publishes its
+  `model.safetensors`, and the file's SHA-256 is checked before every load, so
+  it loads offline from the cache and records the commit its weights came from.
+  The configuration and preprocessor files are checked against recorded digests
+  too.
+  Medium models trained before this change record the wrong encoder commit and
+  were trained on peak-normalised audio; they no longer load, so retrain them.
+  Earlier embedding cache entries under
+  `<tmp_folder>/medium_embeddings/hf_xlsr/facebook__wav2vec2-xls-r-300m/` are no
+  longer read and can be deleted. Prepared plans from earlier versions are
+  refused as stale; prepare again.
+- `ser bench`: at provenance level `verified`, a card naming a dataset or its source collection
+  no longer sets `test_overlap` on it when every listed row of that dataset is a train or dev row
+  of the bundle (protocol 6.1). A model trained by protocol 5.6 could never be selected there.
+- Fresh CREMA-D downloads verify the pinned v1.0 commit before fetching audio, and dataset
+  discovery treats glob characters in configured folder names literally.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
   `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -30,6 +31,7 @@ from tests.suites.unit.analysis._stand_ins import (
 
 from ser._internal.analysis.batch import _CHUNK_ROWS
 from ser._internal.features.feature_extractor import extract_feature_from_signal
+from ser._internal.models import artifact_safe
 from ser._internal.models.artifact_cli import run_models_command
 from ser.api import AnalysisConfig, UtteranceAnalyzer, utterance_record_json_schema
 
@@ -329,33 +331,120 @@ def test_batch_empty_input_needs_no_model(tmp_path: Path) -> None:
     assert json.loads(result.stderr) == {"read": 0, "analyzed": 0, "skipped": 0, "statuses": {}}
 
 
-def test_batch_rejects_a_model_change_on_partial_resume(tmp_path: Path, batch_model: Path) -> None:
+@pytest.mark.parametrize("source", ["--manifest", "--dir"])
+def test_batch_rejects_a_model_change_on_partial_resume(
+    tmp_path: Path, batch_model: Path, source: str
+) -> None:
     manifest = tmp_path / "input.jsonl"
     manifest.write_text('{"id":"first","path":"audio/missing.wav"}\n')
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    (audio / "first.wav").touch()
+    path = manifest if source == "--manifest" else audio
     out = tmp_path / "output.jsonl"
-    args = ("--manifest", manifest, "--out", out, "--allow-legacy-baseline", "--model")
+    args = (source, path, "--out", out, "--allow-legacy-baseline", "--model")
     first = _run(*args, batch_model)
     assert first.returncode == 0, first.stderr
     checkpoint = out.read_bytes()
     with manifest.open("a") as stream:
         stream.write('{"id":"second","path":"audio/missing.wav"}\n')
+    (audio / "second.wav").touch()
     changed = tmp_path / f"{_PRIVATE}.pkl"
     changed.write_bytes(batch_model.read_bytes() + b"\x00")
     resume = _run(*args, changed)
-    assert resume.returncode == 1
-    assert _PRIVATE not in resume.stderr
+    assert resume.returncode == 2
+    assert resume.stdout == ""
+    assert resume.stderr == "ser: error: The model digest does not match.\n"
     assert out.read_bytes() == checkpoint
 
 
-def test_batch_requires_legacy_opt_in(tmp_path: Path, batch_model: Path) -> None:
-    manifest = tmp_path / "input.jsonl"
+@pytest.fixture(scope="module")
+def refused_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from tests.suites.unit.analysis.test_analyzer_inputs import contrast_model
+
+    directory: Path = tmp_path_factory.mktemp("refused-models")
+    safe = contrast_model(directory / "safe.ser", 2).read_bytes()
+    manifest_end = 18 + int.from_bytes(safe[14:18], "big")
+    manifest = json.loads(safe[18:manifest_end])
+    features = manifest["features"]
+
+    def rewrite(name: str, **changes: object) -> None:
+        header = json.dumps({**manifest, **changes}).encode()
+        body = safe[:14] + len(header).to_bytes(4, "big") + header + safe[manifest_end:-32]
+        (directory / name).write_bytes(body + hashlib.sha256(body).digest())
+
+    rewrite("profile.ser", profile="medium")
+    rewrite("feature-version.ser", features={**features, "version": 4})
+    rewrite("baseline.ser", features={**features, "training_audio": None})
+    rewrite("feature-subset.ser", features={**features, "enabled": None})
+    rewrite("licence.ser", provenance={**manifest["provenance"], "datasets": []})
+    rewrite("model-id.ser", model_id=None)
+    rewrite("label-set-id.ser", label_set_id=None)
+    rewrite("payload-digest.ser", payload_sha256="0" * 64)
+    (directory / "unknown.ser").write_bytes(b"unknown format")
+    (directory / "truncated.ser").write_bytes(artifact_safe.MAGIC)
+    (directory / "checksum.ser").write_bytes(safe[:-1] + bytes([safe[-1] ^ 1]))
+    (directory / "format-version.ser").write_bytes(safe[:10] + b"\x00\x00\x00\xff" + safe[14:])
+    (directory / "broken.pkl").write_bytes(b"\x80\x04")
+    with (directory / "oversize.ser").open("wb") as stream:
+        stream.truncate(artifact_safe.MAX_FILE_SIZE + 1)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(directory / "fifo")
+    write_model(directory / "legacy.pkl", feature_size=7)
+    write_model(directory / "profile.pkl", feature_size=7, profile="medium")
+    return directory
+
+
+@pytest.mark.parametrize("source", ["--manifest", "--dir"])
+@pytest.mark.parametrize(
+    ("model", "opt_in", "reason"),
+    [
+        ("missing.ser", False, "No model file is available."),
+        (".", False, "The model file could not be read."),
+        ("fifo", False, "The model must be a regular file."),
+        ("oversize.ser", False, "Invalid model file size."),
+        ("unknown.ser", False, "Unrecognised model format."),
+        ("legacy.pkl", False, "The legacy model requires baseline opt-in."),
+        ("baseline.ser", False, "The model requires baseline opt-in."),
+        ("feature-subset.ser", True, "The model does not record its feature subset."),
+        ("profile.ser", False, "Invalid safe model profile."),
+        ("profile.pkl", True, "The model does not match the requested profile."),
+        ("broken.pkl", True, "The model artifact could not be opened."),
+        ("truncated.ser", False, "Invalid safe model format size."),
+        ("checksum.ser", False, "The safe model digest does not match."),
+        ("payload-digest.ser", False, "The safe model payload digest does not match."),
+        ("licence.ser", True, "The model licence record is incomplete."),
+        ("model-id.ser", False, "Invalid safe model model id."),
+        ("label-set-id.ser", False, "Invalid safe model label set id."),
+        (
+            "format-version.ser",
+            False,
+            "The safe model uses newer format version 255; supported: 1.",
+        ),
+        (
+            "feature-version.ser",
+            False,
+            "Unsupported handcrafted feature version 4 in fast feature contract.",
+        ),
+    ],
+)
+def test_batch_model_refusal(
+    tmp_path: Path, refused_models: Path, source: str, model: str, opt_in: bool, reason: str
+) -> None:
+    if model == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("named pipes require POSIX")
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    (audio / "x.wav").touch()
+    manifest = tmp_path / "in.jsonl"
     manifest.write_text('{"id":"clip","path":"audio/x.wav"}\n')
     out = tmp_path / "output.jsonl"
-    result = _run("--manifest", manifest, "--out", out, "--model", batch_model)
-    assert result.returncode == 1
-    assert "--allow-legacy-baseline" in result.stderr
-    assert batch_model.name not in result.stderr
+    path = manifest if source == "--manifest" else audio
+    options = ("--allow-legacy-baseline",) if opt_in else ()
+    result = _run(source, path, "--out", out, "--model", refused_models / model, *options)
+    assert result.returncode == 2, result.stderr
     assert result.stdout == ""
+    assert result.stderr == f"ser: error: {reason}\n"
     assert not out.exists()
 
 
@@ -590,8 +679,8 @@ def test_v3_batch_scores_and_resume_are_bound_to_the_artifact(tmp_path: Path) ->
 
     manifest.write_text("".join(rows))
     wrong = _run(*args, v2)
-    assert wrong.returncode == 1
-    assert "analysis could not complete" in wrong.stderr
+    assert wrong.returncode == 2
+    assert wrong.stderr == "ser: error: The model digest does not match.\n"
     assert out.read_bytes() == prefix
 
     resumed = _run(*args, v3)
@@ -608,7 +697,8 @@ def test_v3_batch_scores_and_resume_are_bound_to_the_artifact(tmp_path: Path) ->
     old_prefix = old_out.read_bytes()
     manifest.write_text("".join(rows))
     attempt = _run(*old_args, v3)
-    assert attempt.returncode == 1 and "analysis could not complete" in attempt.stderr
+    assert attempt.returncode == 2
+    assert attempt.stderr == "ser: error: The model digest does not match.\n"
     assert old_out.read_bytes() == old_prefix
 
     with UtteranceAnalyzer.load(
