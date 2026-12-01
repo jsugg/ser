@@ -687,6 +687,11 @@ Programming errors and unusable models raise. All exceptions derive from `Analys
 Errors are raised `from None`, and their messages contain no caller paths. A traceback therefore
 reveals nothing through `__cause__`.
 
+`ser analyze` exits 2 when it refuses a missing, unreadable, invalid or incompatible model,
+including a digest mismatch or a baseline that requires opt-in. It writes one line,
+`ser: error: <reason>`, to stderr and leaves stdout empty. Worker startup and other
+operational failures exit 1.
+
 `KeyboardInterrupt` and `MemoryError` propagate unchanged in inline mode. In worker mode they happen in
 the child and are reported as `model_error`.
 

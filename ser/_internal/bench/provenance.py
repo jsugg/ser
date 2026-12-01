@@ -27,7 +27,7 @@ from ser._internal.bench.contracts import (
     TrainingInventoryEntry,
 )
 from ser._internal.bench.errors import ModelCardError
-from ser._internal.bench.identity import speaker_groups
+from ser._internal.bench.identity import node_groups, speaker_groups
 from ser.runtime.contracts import ModelManifest
 
 _LEVEL_FLAG: dict[ProvenanceLevel, tuple[ResultFlag, ...]] = {
@@ -374,9 +374,14 @@ def assess_provenance(
       ``test`` row of ``d``;
     - a ``named`` string equals ``d``, one of ``d``'s card ``source_collections``, or an
       identity node of a ``test`` row of ``d`` (``d:speaker:…``, ``d:session:…``,
-      ``source:…``), compared as exact strings;
+      ``source:…``) or a node in that node's group (an alias of it), compared as exact
+      strings;
     - a stage's ``source_collections`` holds ``d`` or one of ``d``'s card
       ``source_collections``, compared as exact strings.
+
+    At ``level`` ``verified`` the last two do not apply to ``d`` when every known row of
+    ``d`` is a ``train`` or ``dev`` row of the split ledger; a ``named`` identity node
+    still applies.
 
     ``separation_unverified`` holds a test-only dataset ``d`` without speaker identity
     unless every one of these holds: the card has an inventory and none of its entries
@@ -456,15 +461,30 @@ def assess_provenance(
     def names(dataset: str) -> frozenset[str]:
         return frozenset({dataset}) | collections.get(dataset, frozenset())
 
+    level = effective_level(described)
+    unledgered_datasets = frozenset(dataset for dataset, _ in unledgered)
+    own_rows_only = frozenset(
+        d
+        for d in test_datasets
+        if level == "verified"
+        and card.inventory is not None
+        and d not in unledgered_datasets
+        and all(row["split"] in ("train", "dev") for row in known_rows if row["dataset"] == d)
+    )
     test_overlap = {
-        d for d in test_datasets if not (named | stage_collections).isdisjoint(names(d))
+        d
+        for d in test_datasets - own_rows_only
+        if not (named | stage_collections).isdisjoint(names(d))
     }
+    # A name reaches a test row through the row's own nodes or an alias of one (5.2).
+    group_of = node_groups(bundle.identity_ledger)
+    named_groups = frozenset(group_of[name] for name in named if name in group_of)
     for row in bundle.split_ledger:
         if row["split"] == "test" and (
             row["sample_id"] in known_ids
             or row["speaker_group"] in known_groups
             or row["audio_sha256"] in known_audio
-            or not named.isdisjoint(nodes.get(row["sample_id"], frozenset()))
+            or any(group_of[n] in named_groups for n in nodes.get(row["sample_id"], ()))
         ):
             test_overlap.add(row["dataset"])
 
@@ -516,7 +536,7 @@ def assess_provenance(
             shares = frozenset(share["dataset"] for share in dataset_card["may_share"])
         overlap_unverified |= test_datasets & shares
     return ProvenanceAssessment(
-        level=effective_level(described),
+        level=level,
         test_overlap=frozenset(test_overlap),
         separation_unverified=separation_unverified,
         overlap_unverified=frozenset(overlap_unverified),
