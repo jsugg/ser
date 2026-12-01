@@ -38,6 +38,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   encoder differs from the one it loaded.
 - When training readiness fails, each blocking finding is printed on the
   console, one line each, before the line that points to the readiness report.
+- `ser analyze` returns exit status 2 with one `ser: error: <reason>` line on stderr when
+  it refuses a model. Unexpected failures still exit 1.
 
 ### Fixed
 
@@ -59,6 +61,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `<tmp_folder>/medium_embeddings/hf_xlsr/facebook__wav2vec2-xls-r-300m/` are no
   longer read and can be deleted. Prepared plans from earlier versions are
   refused as stale; prepare again.
+- `ser bench`: at provenance level `verified`, a card naming a dataset or its source collection
+  no longer sets `test_overlap` on it when every listed row of that dataset is a train or dev row
+  of the bundle (protocol 6.1). A model trained by protocol 5.6 could never be selected there.
 - Fresh CREMA-D downloads verify the pinned v1.0 commit before fetching audio, and dataset
   discovery treats glob characters in configured folder names literally.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
