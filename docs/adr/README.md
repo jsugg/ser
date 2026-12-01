@@ -18,6 +18,7 @@ The repository currently keeps its architecture guidance in these maintained doc
 - [ADR 0003: Benchmark harness](0003-benchmark-harness.md)
 - [ADR 0004: Data-only fast model artifacts](0004-model-artifact-format.md)
 - [ADR 0006: Core install and extras](0006-core-install-and-extras.md)
+- [ADR 0008: Encoder weights and medium training audio](0008-encoder-weights.md)
 
 ## How this directory should be used
 

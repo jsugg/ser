@@ -18,6 +18,7 @@ from ser._internal.models.artifact_loading import ModelFeatureMismatchError
 from ser._internal.models.emotion_model import LoadedModel as EmotionLoadedModel
 from ser._internal.models.emotion_model import load_model
 from ser._internal.models.fast_model import FastArtifactLoadError, FastModelChoice
+from ser._internal.models.feature_runtime_encoding import read_canonical_audio
 from ser._internal.models.profile_model import (
     LoadProfileModel,
     ReportChoice,
@@ -124,10 +125,17 @@ from ser._internal.runtime.worker_lifecycle import run_with_timeout as _run_with
 from ser._internal.runtime.worker_lifecycle import (
     terminate_worker_process as _terminate_worker_process_impl,
 )
-from ser._internal.utils.audio_utils import read_audio_file
-from ser.config import AppConfig, MediumRuntimeConfig
+from ser.config import AppConfig, AudioReadConfig, MediumRuntimeConfig
 from ser.runtime.contracts import InferenceRequest
 from ser.runtime.schema import InferenceResult
+
+
+def read_audio_file(
+    file_path: str, *, audio_read_config: AudioReadConfig | None = None
+) -> tuple[NDArray[np.float32], int]:
+    """Reads medium input as canonical 16 kHz mono audio, as medium training does."""
+    del audio_read_config
+    return read_canonical_audio(file_path)
 
 
 class _MediumLoadedModel(_MediumExecutionLoadedModelLike, _MediumRuntimeLoadedModelLike, Protocol):

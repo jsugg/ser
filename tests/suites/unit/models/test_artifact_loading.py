@@ -325,3 +325,37 @@ def test_pickle_loader_keeps_matching_versions_and_other_warnings_quiet(
 
     assert caplog.records == []
     assert escaped == []
+
+
+@pytest.mark.parametrize(
+    ("backend_model_id", "hinted"),
+    [
+        ("facebook/wav2vec2-xls-r-300m", True),
+        ("facebook/wav2vec2-xls-r-300m@" + "1" * 40, False),
+    ],
+)
+def test_refused_medium_model_trained_before_encoder_pinning_is_named(
+    tmp_path: Path, backend_model_id: str, hinted: bool
+) -> None:
+    candidate = _Candidate(path=tmp_path / "ser_model_medium.pkl", artifact_format="pickle")
+    candidate.path.write_bytes(b"model")
+    loaded = _LoadedModel(
+        artifact_metadata={
+            "backend_id": "hf_xlsr",
+            "profile": "medium",
+            "backend_model_id": backend_model_id,
+        }
+    )
+
+    with pytest.raises(FileNotFoundError, match="No compatible model artifact") as raised:
+        resolve_model_for_loading(
+            candidates=(candidate,),
+            load_secure_model=lambda _candidate: loaded,
+            load_pickle_model=lambda _candidate: loaded,
+            logger=logging.getLogger("tests.artifact_loading.unpinned"),
+            expected_backend_id="hf_xlsr",
+            expected_profile="medium",
+            expected_backend_model_id="facebook/wav2vec2-xls-r-300m@" + "0" * 40,
+        )
+
+    assert ("trained before encoder pinning" in str(raised.value)) is hinted
