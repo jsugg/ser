@@ -228,14 +228,10 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
     host's order, which copies it.
     """
     torch = importlib.import_module("torch")
-    if len(buffer) < 8:
-        raise ValueError("model.safetensors is shorter than its header length.")
     header_size = int.from_bytes(buffer[:8], "little")
     if header_size > _MAX_HEADER_SIZE:
         raise ValueError("model.safetensors header is larger than the format allows.")
     base = 8 + header_size
-    if base > len(buffer):
-        raise ValueError("model.safetensors header runs past the end of the file.")
     header = json.loads(bytes(buffer[8:base]), object_pairs_hook=_object_without_duplicate_keys)
     if not isinstance(header, dict):
         raise ValueError("model.safetensors header is not a JSON object.")
@@ -260,7 +256,6 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
             isinstance(offsets, list)
             and len(offsets) == 2
             and all(type(offset) is int for offset in offsets)
-            and 0 <= offsets[0] <= offsets[1] <= len(buffer) - base
         ):
             raise ValueError(f"model.safetensors tensor {name!r} has invalid offsets.")
         count = math.prod(shape)
@@ -273,7 +268,7 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
             raise ValueError("model.safetensors tensors overlap or leave a gap.")
         position = end
     if position != len(buffer) - base:
-        raise ValueError("model.safetensors has bytes after its last tensor.")
+        raise ValueError("model.safetensors data section does not end with its last tensor.")
     tensors: dict[str, object] = {}
     for name, code, dtype_name, count, shape, begin, _ in entries:
         if not count:
