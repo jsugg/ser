@@ -47,6 +47,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   console, one line each, before the line that points to the readiness report.
 - `ser analyze` returns exit status 2 with one `ser: error: <reason>` line on stderr when
   it refuses a model. Unexpected failures still exit 1.
+- `docs/release-and-rollback.md`: each tag may have a GitHub Release page carrying its changelog
+  section, wheel and source archive with their SHA-256, published only after checking that both
+  package-index workflows are `disabled_manually` and both `SER_ALLOW_*_PUBLISH` variables are
+  unset. Re-enabling a workflow is for the owner alone. A Release page can be deleted without
+  touching its tag. `SECURITY.md` ships security fixes as patch tags by that procedure.
 
 ### Fixed
 

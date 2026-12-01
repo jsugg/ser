@@ -1,7 +1,8 @@
 # Release and Rollback Runbook
 
-This runbook covers cutting tagged versions from this repository today and the future-only
-prerequisites and procedures if package publication to PyPI or TestPyPI is later authorized.
+This runbook covers cutting tagged versions from this repository today, the
+[Release page](#publishing-a-release-page) of each tag, and the future-only prerequisites and
+procedures if package publication to PyPI or TestPyPI is later authorized.
 
 ## Current distribution status
 
@@ -10,22 +11,28 @@ published until a non-conflicting distribution name is chosen and the owner expl
 ending tag-only distribution: live state captured on 2026-07-05 showed PyPI project `ser` version
 `0.1.0` pointing at another repository and TestPyPI project `ser` returning 404.
 
-**Do not publish any GitHub Release** (including a prerelease, or a draft that gets published).
-Both publish workflows start on every `on: release: types: [published]` event regardless of
-prerelease status; only their jobs filter by prerelease:
+When enabled, both publish workflows start on every `on: release: types: [published]` event
+regardless of prerelease status; only their jobs filter by prerelease:
 
 - `.github/workflows/python-publish.yml` (trigger at lines 3–5): `verify-ci` (line 16),
-  `release-required` (line 125), and `publish-to-pypi` (line 218) filter on
+  `release-required` (line 122), and `publish-to-pypi` (line 230) filter on
   `github.event.release.prerelease == false`; `publish-to-pypi` additionally requires repository
-  variable `vars.SER_ALLOW_PYPI_PUBLISH == 'true'` (line 218).
+  variable `vars.SER_ALLOW_PYPI_PUBLISH == 'true'` (line 230).
 - `.github/workflows/python-publish-testpypi.yml` (trigger at lines 3–5): `verify-ci` (line 16),
-  `release-required` (line 103), and `publish-to-testpypi` (line 190) filter on
+  `release-required` (line 99), and `publish-to-testpypi` (line 198) filter on
   `github.event.release.prerelease == true`; `publish-to-testpypi` additionally requires repository
-  variable `vars.SER_ALLOW_TESTPYPI_PUBLISH == 'true'` (line 190).
+  variable `vars.SER_ALLOW_TESTPYPI_PUBLISH == 'true'` (line 198).
 
 Leaving `SER_ALLOW_PYPI_PUBLISH` and `SER_ALLOW_TESTPYPI_PUBLISH` unset blocks the upload jobs, not
-the workflows themselves from starting. Keep both variables unset and do not publish any GitHub
-Release.
+the workflows themselves from starting. For an existing tag GitHub runs the workflow files stored
+in that tag, so no change to the files on `main` can stop them. What stops them is that both
+workflows are disabled in the repository settings (state `disabled_manually`): a disabled workflow
+starts for no event and no tag, and cannot be started by hand. The workflow files stay in the
+repository unchanged.
+
+A GitHub Release page (never a prerelease) may be published for a tag only while both workflows
+are `disabled_manually` and both variables are unset; see
+[Publishing a Release page](#publishing-a-release-page). Nothing is uploaded to a package index.
 
 ## Tagging a version (current release process)
 
@@ -36,13 +43,15 @@ Release.
    ```
 2. Verify default CI (`.github/workflows/ci.yml`) passed on `main` for that exact commit:
    ```bash
-   gh run list --workflow ci.yml --commit <commit-sha> --branch main \
-     --json databaseId,status,conclusion,headSha
+   gh run list --repo github.com/jsugg/ser --workflow ci.yml --commit <commit-sha> \
+     --branch main --json databaseId,status,conclusion,headSha
    ```
-   Confirm a run with `status: "completed"`, `conclusion: "success"`, and matching `headSha`.
+   If the command fails, stop. After it exits 0, confirm a run with `status: "completed"`,
+   `conclusion: "success"`, and matching `headSha`.
 3. Verify `project.version` in `pyproject.toml`, the installed `ser.__version__`, and the target
-   tag `vX.Y.Z` (without the leading `v`) agree. When bumping the version, update
-   `pyproject.toml` and `tests/suites/integration/architecture/test_api_import_boundary.py`
+   tag `vX.Y.Z` (without the leading `v`) agree, and that `CHANGELOG.md` has a `## [X.Y.Z]`
+   section. When bumping the version, update `pyproject.toml` and
+   `tests/suites/integration/architecture/test_api_import_boundary.py`
    (`test_root_package_exposes_metadata_version` pins `ser.__version__`) in the commit merged to
    `main` before tagging:
    ```bash
@@ -61,7 +70,120 @@ Release.
    ```
    To keep transcription, install `ser[transcript] @ git+https://github.com/jsugg/ser.git@vX.Y.Z`
    and put `ffmpeg` on `PATH`.
-6. Do not create or publish a GitHub Release for the tag.
+6. Publish the tag's Release page as described in
+   [Publishing a Release page](#publishing-a-release-page).
+
+## Publishing a Release page
+
+Run every step in one shell, from a checkout of `jsugg/ser` with `vX.Y.Z` already pushed. Each
+block in steps 1–5 prints a line ending in `OK` on success. If that line is missing, stop there.
+
+1. Precondition. Both package-index workflows must be disabled and neither variable that allows
+   publishing may be set. Listing Actions variables needs a `gh` login with collaborator access to
+   `jsugg/ser` and either a classic token with `repo` scope or a fine-grained token with the
+   repository permission Variables: read. The block checks command exit status before interpreting
+   any output.
+   ```bash
+   pypi_state="$(gh api --hostname github.com repos/jsugg/ser/actions/workflows/python-publish.yml --jq .state)" &&
+   testpypi_state="$(gh api --hostname github.com repos/jsugg/ser/actions/workflows/python-publish-testpypi.yml --jq .state)" &&
+   test "$pypi_state" = disabled_manually &&
+   test "$testpypi_state" = disabled_manually &&
+   allow_vars="$(gh variable list --repo github.com/jsugg/ser --json name \
+     --jq '.[].name | select(. == "SER_ALLOW_PYPI_PUBLISH" or . == "SER_ALLOW_TESTPYPI_PUBLISH")')" &&
+   test -z "$allow_vars" &&
+   echo "PRECONDITION OK"
+   ```
+2. Build the wheel and source archive from the tagged commit in a fresh clone, into a fresh output
+   directory:
+   ```bash
+   tag=vX.Y.Z &&
+   work="$(mktemp -d)" &&
+   git -c advice.detachedHead=false clone --quiet --branch "$tag" --depth 1 \
+     https://github.com/jsugg/ser.git "$work/src" &&
+   commit="$(git rev-parse "refs/tags/$tag^{commit}")" &&
+   checked_out="$(git -C "$work/src" rev-parse HEAD)" &&
+   test "$checked_out" = "$commit" &&
+   checkout_status="$(git -C "$work/src" status --porcelain)" &&
+   test -z "$checkout_status" &&
+   uv build --out-dir "$work/dist" "$work/src" &&
+   assets="$(cd "$work/dist" && LC_ALL=C ls)" &&
+   test "$assets" = "$(printf '%s\n' ser-X.Y.Z-py3-none-any.whl ser-X.Y.Z.tar.gz)" &&
+   echo "BUILD OK"
+   ```
+3. Write the notes: the `## [X.Y.Z]` section of the tag's `CHANGELOG.md` verbatim (without its
+   heading line), followed by the SHA-256 of both files. The block stops if that section is missing
+   or empty. `v1.1.0` was tagged before its `## [1.1.0]` section was written. For that tag only,
+   make sure `v1.2.0` is available locally and replace `notes_ref="$commit"` with
+   `notes_ref=refs/tags/v1.2.0`. Every later tag must have its section committed before tagging.
+   ```bash
+   notes_ref="$commit" &&
+   git show "$notes_ref:CHANGELOG.md" > "$work/changelog.md" &&
+   awk -v v="${tag#v}" '/^\[[^]]*\]: /{f = 0} index($0, "## [") == 1 {f = index($0, "## [" v "]") == 1; next} f' \
+     "$work/changelog.md" > "$work/notes.md" &&
+   grep -q '[^[:space:]]' "$work/notes.md" &&
+   checksums="$(cd "$work/dist" && sha256sum ser-X.Y.Z-py3-none-any.whl ser-X.Y.Z.tar.gz)" &&
+   printf '\n## SHA-256\n\n```text\n%s\n```\n' "$checksums" >> "$work/notes.md" &&
+   echo "NOTES OK"
+   ```
+   Read `"$work/notes.md"` before going on.
+4. Record the start time and use the tag and commit verified in step 2. Create a stable Release
+   page for the existing tag. Pass `--latest` for the newest version tag and `--latest=false` for
+   an older tag.
+   ```bash
+   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)" &&
+   gh release create "$tag" --repo github.com/jsugg/ser --verify-tag --prerelease=false --latest \
+     --title "$tag" --notes-file "$work/notes.md" \
+     "$work/dist/ser-X.Y.Z-py3-none-any.whl" "$work/dist/ser-X.Y.Z.tar.gz" &&
+   echo "RELEASE OK"
+   ```
+   `gh` uploads the assets to a draft and publishes it afterwards. If the block fails, look for a
+   leftover draft with `gh release view vX.Y.Z --repo github.com/jsugg/ser --json isDraft`. If
+   the command succeeds and `isDraft` is `true`, delete the draft as in
+   [Removing a Release page](#removing-a-release-page) and start again from step 1.
+5. Check that the release event started no workflow run for this tag. The loop looks six times,
+   ten seconds apart, for release-event runs matching the tag and commit and created at or after
+   `started`.
+   ```bash
+   runs_ok=yes
+   for attempt in 1 2 3 4 5 6; do
+     sleep 10
+     if ! runs="$(gh run list --repo github.com/jsugg/ser --event release --branch "$tag" --commit "$commit" \
+       --created ">=$started" --json databaseId,workflowName,status,createdAt)"; then
+       runs_ok=no
+       echo "STOP: run list failed" >&2
+       break
+     fi
+     if [ "$runs" != "[]" ]; then
+       runs_ok=no
+       printf 'STOP: %s\n' "$runs"
+       break
+     fi
+   done
+   test "$runs_ok" = yes && echo "RUNS OK"
+   ```
+   If it prints runs, cancel the listed runs that are still queued or in progress with
+   `gh run cancel --repo github.com/jsugg/ser <databaseId>` and treat any matching run as an
+   incident. If the query failed, fix the error and rerun step 5 with the same values.
+6. Remove the build directory: `rm -rf "$work"`.
+
+Re-enabling either workflow (`gh workflow enable --repo github.com/jsugg/ser python-publish.yml`
+or `gh workflow enable --repo github.com/jsugg/ser python-publish-testpypi.yml`) is authorized by
+the owner alone, and only for the package-index procedure in
+[Future PyPI / TestPyPI publication](#future-pypi--testpypi-publication-not-active). While either
+workflow is enabled, step 1 stops, so no Release page goes out by the steps above; disable it again
+with `gh workflow disable --repo github.com/jsugg/ser <file>` when that window closes.
+
+## Removing a Release page
+
+Deleting a Release page leaves its tag in place (do not pass `--cleanup-tag`):
+
+```bash
+gh release delete vX.Y.Z --repo github.com/jsugg/ser --yes &&
+git ls-remote --tags origin refs/tags/vX.Y.Z
+```
+
+`git ls-remote` must still print the tag. To fix the page instead, delete it and publish it again
+from step 1 of [Publishing a Release page](#publishing-a-release-page).
 
 ## Rolling back a bad tag
 
@@ -77,7 +199,8 @@ Git tag points to a broken commit:
    installing from Git tags know to update their pin. Cutting a superseding tag leaves existing
    consumers pinned to the old tag unchanged; deleting a tag breaks fresh resolution of that tag
    without altering already-installed environments.
-4. Only if a tag was pushed in error before external use should it be deleted using the explicit
+4. Only if a tag was pushed in error before external use should it be deleted, after removing its
+   Release page (see [Removing a Release page](#removing-a-release-page)), using the explicit
    remote tag ref:
    ```bash
    git push origin :refs/tags/vX.Y.Z
@@ -87,7 +210,11 @@ Git tag points to a broken commit:
 ## Future PyPI / TestPyPI publication (not active)
 
 None of the steps below are active today. Execute them only after a non-conflicting distribution
-name has been chosen and the owner has explicitly authorized ending tag-only distribution.
+name has been chosen and the owner has explicitly authorized ending tag-only distribution and
+re-enabling the workflow concerned
+(`gh workflow enable --repo github.com/jsugg/ser python-publish-testpypi.yml` for Stage 2,
+`gh workflow enable --repo github.com/jsugg/ser python-publish.yml` for Stage 3). Disable each
+again with `gh workflow disable --repo github.com/jsugg/ser <file>` when its window closes.
 
 ### Stage 1: Prerequisites before any TestPyPI rehearsal
 
@@ -143,7 +270,9 @@ required, update the publish workflow and the workflow contract tests in the sam
 ## Emergency bypass
 
 Use environment or ruleset bypass only for urgent security fixes when the normal path is unavailable.
-Preserve the prohibition on publishing GitHub Releases while distribution remains tag-only. Record:
+Publish no Release page unless both publish workflows are `disabled_manually` and both publishing
+variables are unset, as checked in step 1 of [Publishing a Release page](#publishing-a-release-page).
+Record:
 
 - reason for bypass;
 - actor approving and performing the bypass;
