@@ -7,9 +7,12 @@ import os
 import pickle
 import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -24,12 +27,14 @@ from tests.suites.unit.analysis._contract import (
 )
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 from tests.suites.unit.analysis._synthetic_artifacts import SyntheticSafeFormat, write_artifact
+from tests.suites.unit.repr.test_hf_xlsr_backend import TINY_COMMIT, TINY_REPO, tiny_encoder_files
 
 import ser._internal.analysis.artifact as artifact_module
 import ser._internal.analysis.backend as backend_module
+import ser._internal.repr.hf_xlsr as hf_xlsr
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoadRequest
 from ser._internal.heads.torch_head import build_torch_mlp_head
-from ser._internal.repr.hf_xlsr import XLSRBackend
+from ser._internal.repr.hf_xlsr import VerifiedEncoder, XLSRBackend
 from ser.api import (
     AnalysisConfig,
     AnalysisModelLoadError,
@@ -45,6 +50,8 @@ class _TinyConfig:
     def __init__(self, hidden_size: int) -> None:
         self.hidden_size = hidden_size
         self._commit_hash = "tiny-stand-in-rev"
+        self.conv_kernel = (400,)
+        self.conv_stride = (320,)
 
 
 class _TinyOutput:
@@ -89,8 +96,11 @@ class _TinyEncoderModel:
 
     def __call__(self, **kwargs: object) -> _TinyOutput:
         raw = cast(NDArray[np.float32], kwargs["input_values"])
-        frame_step = 320
-        frame_count = max(1, int(raw.size) // frame_step)
+        (frame_step,) = self._config.conv_stride
+        (minimum,) = self._config.conv_kernel
+        if raw.size < minimum:
+            raise ValueError("The encoder input is shorter than its convolution kernel.")
+        frame_count = 1 + (int(raw.size) - minimum) // frame_step
         frames = np.zeros((frame_count, self._config.hidden_size), dtype=np.float32)
         for index in range(frame_count):
             chunk = raw[index * frame_step : (index + 1) * frame_step]
@@ -107,6 +117,63 @@ class _TinyEncoderModel:
             )
             frames[index] = stats @ self._proj
         return _TinyOutput(frames[np.newaxis, :, :])
+
+
+class _ConstantScorer:
+    def predict_proba(self, features: NDArray[np.float64]) -> NDArray[np.float64]:
+        return np.full((len(features), len(MEDIUM_LABELS)), 1 / len(MEDIUM_LABELS))
+
+
+def _stand_in_artifact(
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    max_chunk_seconds: float = 1.0,
+) -> tuple[Path, _TinyFeatureExtractor]:
+    import ser._internal.analysis.medium as medium_module
+    from ser._internal.analysis.medium_head import LoadedMediumHead
+
+    extractor = _TinyFeatureExtractor()
+    head = LoadedMediumHead(
+        _ConstantScorer(),
+        MEDIUM_LABELS,
+        2 * TINY_HIDDEN_SIZE,
+        f"{TINY_REPO}@{TINY_COMMIT}",
+        1.0,
+        1.0,
+        max_chunk_seconds,
+    )
+    encoder = VerifiedEncoder(extractor, _TinyEncoderModel(), TINY_REPO, TINY_COMMIT, {})
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    monkeypatch.setattr(medium_module, "_require_medium_dependencies", lambda: None)
+    monkeypatch.setattr(medium_module, "_offline_hub_requests", nullcontext)
+    monkeypatch.setattr(medium_module, "load_medium_head", lambda _: head)
+    monkeypatch.setattr(medium_module, "load_verified_encoder", lambda *_args, **_kwargs: encoder)
+    return (
+        write_artifact(
+            path, script={}, labels=MEDIUM_LABELS, profile="medium", backend_id="hf_xlsr"
+        ),
+        extractor,
+    )
+
+
+@pytest.mark.parametrize("tail_samples", [1, 399])
+def test_medium_pads_short_encoder_tail_without_extending_record(
+    tail_samples: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_path, extractor = _stand_in_artifact(tmp_path / "medium.ser", monkeypatch)
+    duration_s = 1.0 + tail_samples / CANONICAL_RATE_HZ
+    samples = tone(duration_s)
+    assert len(samples) == CANONICAL_RATE_HZ + tail_samples
+    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE) as analyzer:
+        record = analyzer.analyze(samples, sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert record["audio"]["duration_s"] == pytest.approx(duration_s, abs=1e-12)
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 2
+    assert frames[-1]["end_s"] == pytest.approx(duration_s, abs=1e-12)
+    assert extractor.calls == [(CANONICAL_RATE_HZ, CANONICAL_RATE_HZ), (CANONICAL_RATE_HZ, 400)]
 
 
 def _fit_tiny_torch_head(
@@ -154,6 +221,7 @@ def _write_medium_safe_artifact(
     max_chunk_seconds: float = 30.0,
     confidence_floor: float | None = None,
     proven_languages: tuple[LanguageHint, ...] | None = None,
+    manifest_labels: tuple[str, ...] | None = None,
 ) -> Path:
     from ser._internal.analysis.medium_head import serialize_torch_mlp_head
 
@@ -173,7 +241,7 @@ def _write_medium_safe_artifact(
     return write_artifact(
         path,
         script=script,
-        labels=labels,
+        labels=labels if manifest_labels is None else manifest_labels,
         profile="medium",
         backend_id="hf_xlsr",
         model_id="medium-test-head-v1",
@@ -192,8 +260,15 @@ def _load_stand_in_medium_worker(request: BackendLoadRequest) -> AnalysisBackend
         model_id: str,
         *,
         max_chunk_seconds: float,
-        offline: bool,
     ) -> XLSRBackend:
+        probe = os.environ.get("SER_TEST_MEDIUM_RUNTIME")
+        if probe == "threads":
+            from torch import get_num_threads
+
+            assert get_num_threads() == request.max_threads == 2
+        if probe == "offline":
+            assert os.environ.get("HF_HUB_OFFLINE") == "1"
+            assert os.environ.get("TRANSFORMERS_OFFLINE") == "1"
         return XLSRBackend(
             model_id=model_id,
             max_chunk_seconds=max_chunk_seconds,
@@ -203,7 +278,90 @@ def _load_stand_in_medium_worker(request: BackendLoadRequest) -> AnalysisBackend
             model=_TinyEncoderModel(),
         )
 
-    return medium_module.load_medium(request, encoder_builder=_stand_in_encoder)
+    with patch.object(medium_module, "build_offline_xlsr_encoder", _stand_in_encoder):
+        return medium_module.load_medium(request)
+
+
+def test_medium_keeps_the_final_overlapping_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_path, _ = _stand_in_artifact(tmp_path / "medium.ser", monkeypatch)
+    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE) as analyzer:
+        record = analyzer.analyze(tone(1.2), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 2
+    assert (frames[0]["start_s"], frames[0]["end_s"]) == pytest.approx((0.0, 1.0))
+    assert (frames[1]["start_s"], frames[1]["end_s"]) == pytest.approx((0.2, 1.2))
+
+
+@pytest.mark.parametrize("probe", ["threads", "offline"])
+def test_medium_worker_configures_encoder_runtime(
+    probe: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": _load_stand_in_medium_worker}
+    )
+    monkeypatch.setenv("SER_TEST_MEDIUM_RUNTIME", probe)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+    model_path = _write_medium_safe_artifact(tmp_path / "medium.ser")
+    with UtteranceAnalyzer.load(
+        profile="medium", model_path=model_path, config=replace(UNHURRIED, max_threads=2)
+    ):
+        pass
+
+
+def test_medium_refuses_head_labels_that_differ_from_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    monkeypatch.setattr(backend_module, "_load_medium", _load_stand_in_medium_worker)
+    model_path = _write_medium_safe_artifact(
+        tmp_path / "medium.ser", manifest_labels=(*MEDIUM_LABELS[:-1], "calm")
+    )
+    with pytest.raises(AnalysisModelLoadError, match=r"^The analysis backend could not start\.$"):
+        UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE)
+
+
+def test_medium_checks_deadline_after_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ser._internal.analysis.medium as medium_module
+    from ser._internal.analysis.medium_head import LoadedMediumHead
+    from ser._internal.repr.backend import EncodedSequence
+    from ser._internal.utils.audio_utils import to_canonical_audio
+
+    model_id = f"{TINY_REPO}@{TINY_COMMIT}"
+    head = LoadedMediumHead(_ConstantScorer(), MEDIUM_LABELS, None, model_id, 1.0, 1.0, 1.0)
+    encoder = XLSRBackend(
+        model_id=model_id,
+        feature_extractor=_TinyFeatureExtractor(),
+        model=_TinyEncoderModel(),
+    )
+    encode = XLSRBackend.encode_sequence
+    expired = False
+
+    def slow_encode(
+        encoder: XLSRBackend, audio: NDArray[np.float32], sample_rate: int
+    ) -> EncodedSequence:
+        nonlocal expired
+        encoded = encode(encoder, audio, sample_rate)
+        expired = True
+        return encoded
+
+    def unexpected_pooling(*args: object, **kwargs: object) -> None:
+        pytest.fail("The medium backend pooled frames after the deadline.")
+
+    monkeypatch.setattr(XLSRBackend, "encode_sequence", slow_encode)
+    monkeypatch.setattr(
+        medium_module, "time", SimpleNamespace(monotonic=lambda: 2.0 if expired else 0.0)
+    )
+    monkeypatch.setattr(medium_module, "temporal_pooling_windows", unexpected_pooling)
+    backend = medium_module.MediumBackend(encoder=encoder, head=head)
+    audio = to_canonical_audio(tone(1.0), CANONICAL_RATE_HZ)
+    with pytest.raises(TimeoutError):
+        backend.extract(audio, deadline_monotonic_s=1.0)
 
 
 def test_importing_ser_api_does_not_load_torch_or_transformers(repo_root: Path) -> None:
@@ -269,25 +427,63 @@ def test_offline_encoder_names_the_extra_when_torch_is_missing(
         build_offline_xlsr_encoder("example/xlsr", cache_dir=tmp_path)
 
 
-def test_explicit_encoder_revision_never_uses_an_unrelated_conversion(tmp_path: Path) -> None:
-    from ser._internal.analysis.medium import resolve_cached_xlsr_paths
+@pytest.mark.parametrize(
+    "cache_case", ["pickle-only", "flipped-byte", "pull-request-copy", "pinned"]
+)
+def test_medium_checks_the_cached_encoder_before_scoring(
+    cache_case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard: IoGuard
+) -> None:
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    files = tiny_encoder_files()
+    monkeypatch.setitem(
+        hf_xlsr.PINNED_FILE_SHA256,
+        (TINY_REPO, TINY_COMMIT),
+        {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    )
 
-    repo = tmp_path / "models--example--xlsr"
-    pinned = repo / "snapshots" / "pinned"
-    pinned.mkdir(parents=True)
-    for name in ("config.json", "preprocessor_config.json", "pytorch_model.bin"):
-        (pinned / name).touch()
-    conversion = repo / "snapshots" / "other"
-    conversion.mkdir()
-    (conversion / "model.safetensors").touch()
-    ref = repo / "refs" / "refs" / "pr" / "1"
-    ref.parent.mkdir(parents=True)
-    ref.write_text("other", encoding="utf-8")
+    hub = tmp_path / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub))
+    repo = hub / f"models--{TINY_REPO.replace('/', '--')}"
+    requested_revision = TINY_COMMIT
+    cached_commit = TINY_COMMIT
+    if cache_case == "pull-request-copy":
+        requested_revision, cached_commit = "refs/pr/36", "a" * 40
+        ref = repo / "refs" / requested_revision
+        ref.parent.mkdir(parents=True)
+        ref.write_text(cached_commit, encoding="utf-8")
+    snapshot = repo / "snapshots" / cached_commit
+    snapshot.mkdir(parents=True)
+    weights = files.pop("model.safetensors")
+    if cache_case == "pickle-only":
+        torch.save(safetensors.load(weights), snapshot / "pytorch_model.bin")
+    else:
+        if cache_case == "flipped-byte":
+            weights = weights[:-1] + bytes([weights[-1] ^ 1])
+        files["model.safetensors"] = weights
+    for name, data in files.items():
+        (snapshot / name).write_bytes(data)
 
-    resolved = resolve_cached_xlsr_paths("example/xlsr@pinned", cache_dir=tmp_path)
-
-    assert resolved is not None
-    assert resolved.weights_dir == pinned
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    model_path = _write_medium_safe_artifact(
+        tmp_path / "medium.ser", encoder_model_id=f"{TINY_REPO}@{requested_revision}"
+    )
+    config = replace(INLINE, timeout_floor_s=120.0)
+    if cache_case == "pinned":
+        with UtteranceAnalyzer.load(
+            profile="medium", model_path=model_path, config=config
+        ) as analyzer:
+            record = analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
+        assert record["status"] == "ok"
+    else:
+        with (
+            guard.watching(),
+            pytest.raises(
+                AnalysisModelLoadError, match=r"^The analysis backend could not start\.$"
+            ),
+        ):
+            UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config)
+        assert guard.network == []
 
 
 def test_medium_contract_with_fitted_torch_head_and_stand_in_encoder(
@@ -304,10 +500,9 @@ def test_medium_contract_with_fitted_torch_head_and_stand_in_encoder(
     extractor = _TinyFeatureExtractor()
     encoder_model = _TinyEncoderModel()
 
-    def _build(model_id: str, *, max_chunk_seconds: float, offline: bool) -> XLSRBackend:
+    def _build(model_id: str, *, max_chunk_seconds: float) -> XLSRBackend:
         nonlocal encoder_builds
         encoder_builds += 1
-        assert offline is True
         return XLSRBackend(
             model_id=model_id,
             max_chunk_seconds=max_chunk_seconds,
@@ -354,7 +549,7 @@ def test_medium_48khz_audio_reaches_encoder_at_16khz(
     extractor = _TinyFeatureExtractor()
     encoder_model = _TinyEncoderModel()
 
-    def _build(model_id: str, *, max_chunk_seconds: float, offline: bool) -> XLSRBackend:
+    def _build(model_id: str, *, max_chunk_seconds: float) -> XLSRBackend:
         return XLSRBackend(
             model_id=model_id,
             max_chunk_seconds=max_chunk_seconds,
@@ -399,7 +594,7 @@ def test_medium_long_audio_chunks_and_pools_within_record_limits(
     extractor = _TinyFeatureExtractor()
     encoder_model = _TinyEncoderModel()
 
-    def _build(model_id: str, *, max_chunk_seconds: float, offline: bool) -> XLSRBackend:
+    def _build(model_id: str, *, max_chunk_seconds: float) -> XLSRBackend:
         return XLSRBackend(
             model_id=model_id,
             max_chunk_seconds=max_chunk_seconds,
@@ -433,6 +628,18 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
         "artifact_formats",
         lambda: (SyntheticSafeFormat(), artifact_module.LegacyPickleFormat()),
     )
+    hub = pytest.importorskip("huggingface_hub")
+    attempts: list[object] = []
+    session = hub.get_session()
+    adapters = session.adapters
+
+    def refuse_send(request: object, **kwargs: object) -> None:
+        attempts.append(request)
+        raise OSError("Network access is forbidden in this test.")
+
+    for adapter in adapters.values():
+        monkeypatch.setattr(adapter, "send", refuse_send)
+
     empty_cache = tmp_path / "empty-hf-cache"
     empty_cache.mkdir()
     monkeypatch.setenv("HF_HUB_CACHE", str(empty_cache))
@@ -440,12 +647,14 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
     monkeypatch.setenv("XDG_CACHE_HOME", str(empty_cache))
     model_path = _write_medium_safe_artifact(
         tmp_path / "medium.ser",
-        encoder_model_id="org-does-not-exist/xlsr-missing-cache-test",
+        encoder_model_id=f"{TINY_REPO}@{TINY_COMMIT}",
     )
 
     with guard.watching(), pytest.raises(AnalysisModelLoadError):
         UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE)
 
+    assert attempts == []
+    assert session.adapters is adapters
     assert guard.network == []
 
 
@@ -465,7 +674,7 @@ def test_medium_inline_mode_does_not_mutate_env_or_torch_threads(
     monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
     threads_before = torch.get_num_threads()
 
-    def _build(model_id: str, *, max_chunk_seconds: float, offline: bool) -> XLSRBackend:
+    def _build(model_id: str, *, max_chunk_seconds: float) -> XLSRBackend:
         return XLSRBackend(
             model_id=model_id,
             max_chunk_seconds=max_chunk_seconds,

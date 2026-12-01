@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -23,7 +25,7 @@ from ser._internal.analysis.medium_head import (
     load_medium_head,
 )
 from ser._internal.pool import mean_std_pool, temporal_pooling_windows
-from ser._internal.repr.hf_xlsr import XLSRBackend, _EncoderModel, _FeatureExtractor
+from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
 from ser.runtime.contracts import LanguageHint
@@ -36,29 +38,15 @@ else:
 
 
 @dataclass(frozen=True)
-class CachedXLSRPaths:
-    """Local configuration and weight directories for one XLS-R model."""
-
-    config_dir: Path
-    weights_dir: Path
-    use_safetensors: bool
-
-
-@dataclass(frozen=True)
 class _MediumFeatures:
     spans: tuple[tuple[float, float], ...]
     vectors: NDArray[np.float64]
     duration_s: float
 
 
-class _EncoderBuilder(Protocol):
-    def __call__(
-        self,
-        model_id: str,
-        *,
-        max_chunk_seconds: float,
-        offline: bool,
-    ) -> XLSRBackend: ...
+class _ConvolutionConfig(Protocol):
+    conv_kernel: Sequence[int]
+    conv_stride: Sequence[int]
 
 
 def _default_hf_hub_cache_dir() -> Path:
@@ -83,75 +71,18 @@ def _require_medium_dependencies() -> None:
         )
 
 
-def _has_safetensors(directory: Path) -> bool:
-    return (directory / "model.safetensors").is_file() or (
-        directory / "model.safetensors.index.json"
-    ).is_file()
-
-
-def _has_pytorch_bin(directory: Path) -> bool:
-    return (directory / "pytorch_model.bin").is_file() or (
-        directory / "pytorch_model.bin.index.json"
-    ).is_file()
-
-
-def resolve_cached_xlsr_paths(
-    model_id: str,
-    *,
-    cache_dir: Path | None = None,
-) -> CachedXLSRPaths | None:
-    """Locates cached config and weight snapshots for ``model_id`` without network access.
-
-    Accepts direct local directories and cached snapshots. Weights and
-    configuration must come from the same snapshot.
-    """
-    local_path = Path(model_id)
-    if local_path.is_dir():
-        if _has_safetensors(local_path):
-            return CachedXLSRPaths(local_path, local_path, use_safetensors=True)
-        if _has_pytorch_bin(local_path):
-            return CachedXLSRPaths(local_path, local_path, use_safetensors=False)
-        return None
-
-    repo_id, separator, requested_revision = model_id.rpartition("@")
-    if not separator:
-        repo_id = model_id
-        requested_revision = ""
-    if not repo_id:
-        return None
-
-    hub_dir = cache_dir if cache_dir is not None else _default_hf_hub_cache_dir()
-    repo_dir = hub_dir / f"models--{repo_id.replace('/', '--')}"
-    snapshots_dir = repo_dir / "snapshots"
-    if not snapshots_dir.is_dir():
-        return None
-
-    revision = requested_revision.strip()
-    if not revision:
-        main_ref = repo_dir / "refs" / "main"
-        if not main_ref.is_file():
-            return None
-        revision = main_ref.read_text(encoding="utf-8").strip()
-
-    config_dir = snapshots_dir / revision
-    if not config_dir.is_dir():
-        ref_file = repo_dir / "refs" / revision
-        if ref_file.is_file():
-            config_dir = snapshots_dir / ref_file.read_text(encoding="utf-8").strip()
-    if not (
-        config_dir.is_dir()
-        and (config_dir / "config.json").is_file()
-        and (config_dir / "preprocessor_config.json").is_file()
-    ):
-        return None
-
-    if _has_safetensors(config_dir):
-        return CachedXLSRPaths(config_dir, config_dir, use_safetensors=True)
-
-    if _has_pytorch_bin(config_dir):
-        return CachedXLSRPaths(config_dir, config_dir, use_safetensors=False)
-
-    return None
+@contextmanager
+def _offline_hub_requests() -> Iterator[None]:
+    # The shared loader uses the Hub client, whose session is cached per thread.
+    # A cache miss must fail even if other host code has already imported the Hub.
+    hub = import_numerical("huggingface_hub")
+    session = hub.get_session()
+    adapters = session.adapters
+    session.adapters = type(adapters)()
+    try:
+        yield
+    finally:
+        session.adapters = adapters
 
 
 def build_offline_xlsr_encoder(
@@ -159,31 +90,17 @@ def build_offline_xlsr_encoder(
     *,
     max_chunk_seconds: float = DEFAULT_MEDIUM_MAX_CHUNK_S,
     cache_dir: Path | None = None,
-    offline: bool = True,
 ) -> XLSRBackend:
-    """Loads an XLS-R encoder strictly from the local cache with CPU float32 settings."""
-    if not offline:
-        raise ValueError("Utterance analysis never permits online encoder downloads.")
-
+    """Adapts the shared verified encoder to the analyser's CPU and framing rules."""
     _require_medium_dependencies()
-    cached = resolve_cached_xlsr_paths(model_id, cache_dir=cache_dir)
-    if cached is None:
-        raise AnalysisModelLoadError("Cached XLS-R encoder weights were not found locally.")
-
-    transformers_module = import_numerical("transformers")
-    auto_config = getattr(transformers_module, "AutoConfig", None)
-    auto_feature_extractor = getattr(transformers_module, "AutoFeatureExtractor", None)
-    auto_model = getattr(transformers_module, "AutoModel", None)
-    if auto_config is None or auto_feature_extractor is None or auto_model is None:
-        raise RuntimeError(
-            "transformers package does not expose AutoConfig/AutoFeatureExtractor/AutoModel."
+    repo_id, separator, revision = model_id.rpartition("@")
+    with _offline_hub_requests():
+        verified = load_verified_encoder(
+            repo_id if separator else model_id,
+            revision or None,
+            cache_dir=cache_dir if cache_dir is not None else _default_hf_hub_cache_dir(),
         )
-
-    config = auto_config.from_pretrained(str(cached.config_dir), local_files_only=True)
-    feature_extractor = cast(
-        _FeatureExtractor,
-        auto_feature_extractor.from_pretrained(str(cached.config_dir), local_files_only=True),
-    )
+    config = cast(_ConvolutionConfig, verified.model.config)
     minimum_samples = 1
     for kernel, stride in reversed(tuple(zip(config.conv_kernel, config.conv_stride, strict=True))):
         minimum_samples = (minimum_samples - 1) * stride + kernel
@@ -198,27 +115,17 @@ def build_offline_xlsr_encoder(
         # Pad only the encoder input; XLSRBackend timestamps the original chunk.
         if audio.size < minimum_samples:
             audio = np.pad(audio, (0, minimum_samples - audio.size))
-        return feature_extractor(
+        return verified.feature_extractor(
             audio, sampling_rate=sampling_rate, return_tensors=return_tensors, padding=padding
         )
 
-    model = cast(
-        _EncoderModel,
-        auto_model.from_pretrained(
-            str(cached.weights_dir),
-            config=config,
-            use_safetensors=cached.use_safetensors,
-            local_files_only=True,
-        ),
-    )
-    model.eval()
     return XLSRBackend(
-        model_id=model_id,
+        model_id=f"{verified.model_id}@{verified.revision}",
         max_chunk_seconds=max_chunk_seconds,
         device="cpu",
         dtype="float32",
         feature_extractor=extract_features,
-        model=model,
+        model=verified.model,
     )
 
 
@@ -322,34 +229,49 @@ def _configure_worker_runtime(max_threads: int) -> None:
             pass
 
 
-def load_medium(
-    request: BackendLoadRequest,
-    *,
-    encoder_builder: _EncoderBuilder | None = None,
-) -> MediumBackend:
+@contextmanager
+def _compiler_cache(root: str | None, *, worker: bool) -> Iterator[None]:
+    if root is None:
+        raise RuntimeError("Medium analysis requires a private compiler cache.")
+    variable = "TORCHINDUCTOR_CACHE_DIR"
+    previous_cache = os.environ.get(variable)
+    previous_temp = tempfile.tempdir
+    os.environ[variable] = os.path.join(root, "torchinductor")
+    # The compiler calls gettempdir() at import even with its cache configured.
+    tempfile.tempdir = root
+    if worker:
+        os.environ["TMPDIR"] = root
+    try:
+        yield
+    finally:
+        if not worker:
+            tempfile.tempdir = previous_temp
+            if previous_cache is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous_cache
+
+
+def load_medium(request: BackendLoadRequest) -> MediumBackend:
     """Loads the medium head and offline XLS-R encoder once for the process."""
-    if encoder_builder is None:
-        _require_medium_dependencies()
-    if request.max_threads is not None:
-        _configure_worker_runtime(request.max_threads)
-    head = load_medium_head(request)
-    builder = encoder_builder if encoder_builder is not None else build_offline_xlsr_encoder
-    encoder = builder(
-        head.encoder_model_id,
-        max_chunk_seconds=head.max_chunk_seconds,
-        offline=True,
-    )
-    encoder.prepare_runtime()
-    pooled_dim = encoder.feature_dim * 2
+    _require_medium_dependencies()
+    with _compiler_cache(request.compile_cache_root, worker=request.max_threads is not None):
+        if request.max_threads is not None:
+            _configure_worker_runtime(request.max_threads)
+        head = load_medium_head(request)
+        encoder = build_offline_xlsr_encoder(
+            head.encoder_model_id,
+            max_chunk_seconds=head.max_chunk_seconds,
+        )
+        encoder.prepare_runtime()
+        pooled_dim = encoder.feature_dim * 2
     if head.expected_feature_size is not None and head.expected_feature_size != pooled_dim:
         raise ValueError("Medium head input width does not match encoder pooled dimension.")
     return MediumBackend(encoder=encoder, head=head)
 
 
 __all__ = [
-    "CachedXLSRPaths",
     "MediumBackend",
     "build_offline_xlsr_encoder",
     "load_medium",
-    "resolve_cached_xlsr_paths",
 ]

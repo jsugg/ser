@@ -154,7 +154,7 @@ def _worker_main(
                 connection.send(WorkerEvent("refused", notices=(str(error),)))
                 return
             cache_policy.disable_audio_cache(os.environ)
-            backend = loader(request)
+            backend = loader(replace(request, compile_cache_root=compile_cache.root))
             try:
                 warm_up = getattr(backend, "warm_up", None)
                 if callable(warm_up):

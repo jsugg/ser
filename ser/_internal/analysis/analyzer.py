@@ -9,7 +9,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Condition
 from types import TracebackType
 from typing import Self, TypeVar, overload
@@ -134,7 +134,9 @@ class _InlineSession:
             raise AnalysisModelLoadError(str(error)) from None
         try:
             with cache_policy.installed(compile_cache):
-                self._start(request, loader, deadline)
+                self._start(
+                    replace(request, compile_cache_root=compile_cache.root), loader, deadline
+                )
         except cache_policy.UnsupportedCompiler as error:
             raise AnalysisModelLoadError(str(error)) from None
         except (AnalysisModelLoadError, MemoryError):

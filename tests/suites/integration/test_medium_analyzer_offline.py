@@ -27,11 +27,12 @@ _LABELS: tuple[str, ...] = ("angry", "happy", "neutral", "sad")
 
 
 def _cached_xlsr_available() -> bool:
-    try:
-        from ser._internal.analysis.medium import resolve_cached_xlsr_paths
-    except ImportError:
-        return False
-    return resolve_cached_xlsr_paths(_XLSR_MODEL_ID) is not None
+    hub = pytest.importorskip("huggingface_hub")
+    repo_id, _, revision = _XLSR_MODEL_ID.rpartition("@")
+    found = hub.try_to_load_from_cache(
+        repo_id, "model.safetensors", revision=revision, cache_dir=os.environ.get("HF_HUB_CACHE")
+    )
+    return isinstance(found, str)
 
 
 def _build_real_medium_artifact(
