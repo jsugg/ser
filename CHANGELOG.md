@@ -23,6 +23,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   start that runs out of time now prints a message naming the option instead of
   `analysis could not complete; check the model and settings.`
 
+### Changed
+
+- `ser analyze` returns exit status 2 with one `ser: error: <reason>` line on stderr when
+  it refuses a model. Unexpected failures still exit 1.
+
 ### Fixed
 
 - `ser bench`: at provenance level `verified`, a card naming a dataset or its source collection
