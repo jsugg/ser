@@ -14,7 +14,7 @@ from ser.runtime.schema import UtteranceStatus
 
 PROTOCOL_ID: Final = "ser-bench-protocol"
 PROTOCOL_VERSION: Final = 1
-PROTOCOL_DOCUMENT_SHA256: Final = "1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a98daa0c457582adee0e3"
+PROTOCOL_DOCUMENT_SHA256: Final = "c80d640226d1f659feb3bd3b2a4076c6e887552916b7bdfc9d309e9d1c145141"
 """SHA-256 of ``docs/benchmark-protocol.md`` this harness implements; a bundle naming
 another protocol document is refused (``protocol_mismatch``)."""
 

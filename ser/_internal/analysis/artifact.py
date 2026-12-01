@@ -39,6 +39,10 @@ LEGACY_MODEL_NOTICE: Final = (
 )
 
 
+class _ModelRefused(AnalysisModelLoadError):
+    """A model file failed an explicit check before backend startup."""
+
+
 @dataclass(frozen=True)
 class ArtifactMetadata:
     """What a format reads from a model file before the payload is deserialised.
@@ -104,7 +108,7 @@ class SafeModelFormat:
         except UnsupportedFeatureVersionError as err:
             raise AnalysisFeatureVersionError(str(err)) from None
         except ValueError as err:
-            raise AnalysisModelLoadError(str(err)) from None
+            raise _ModelRefused(str(err)) from None
         if verified.enabled_features is None:
             raise AnalysisModelNotConformingError("The model does not record its feature subset.")
         return OpenedArtifact(
@@ -187,17 +191,17 @@ def read_model_file(path: str | os.PathLike[str]) -> bytes:
         ) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise AnalysisModelLoadError("The model must be a regular file.")
+                raise _ModelRefused("The model must be a regular file.")
             if info.st_size > artifact_safe.MAX_FILE_SIZE:
-                raise AnalysisModelLoadError("Invalid model file size.")
+                raise _ModelRefused("Invalid model file size.")
             data = stream.read(artifact_safe.MAX_FILE_SIZE + 1)
             if len(data) > artifact_safe.MAX_FILE_SIZE:
-                raise AnalysisModelLoadError("Invalid model file size.")
+                raise _ModelRefused("Invalid model file size.")
             return data
     except FileNotFoundError:
         raise AnalysisModelUnavailableError("No model file is available.") from None
     except (OSError, ValueError):
-        raise AnalysisModelLoadError("The model file could not be read.") from None
+        raise _ModelRefused("The model file could not be read.") from None
 
 
 _LICENCE_CLASSES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
@@ -248,25 +252,27 @@ def open_model(
     """
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
-        raise AnalysisModelLoadError("The model digest does not match.") from None
+        raise _ModelRefused("The model digest does not match.") from None
 
     artifact_format = next((fmt for fmt in artifact_formats() if fmt.claims(data)), None)
     if artifact_format is None:
-        raise AnalysisModelLoadError("Unrecognised model format.") from None
+        raise _ModelRefused("Unrecognised model format.") from None
     legacy = artifact_format.name == "legacy-pickle"
     if legacy and not allow_legacy_baseline:
         raise AnalysisModelNotConformingError(
             "The legacy model requires baseline opt-in."
         ) from None
     if legacy:
+        from pickle import UnpicklingError
+
         if legacy_notice is None:
             warnings.warn(LEGACY_MODEL_NOTICE, FutureWarning, stacklevel=4)
-        else:
-            legacy_notice(LEGACY_MODEL_NOTICE)
         try:
             opened = artifact_format.open(data)
         except (AnalysisFeatureVersionError, MemoryError):
             raise
+        except (EOFError, UnpicklingError, ValueError):
+            raise _ModelRefused("The model artifact could not be opened.") from None
         except Exception:
             raise AnalysisModelLoadError("The model artifact could not be opened.") from None
     else:
@@ -281,17 +287,17 @@ def open_model(
             provenance is None
             or provenance.payload_sha256 != hashlib.sha256(opened.payload).hexdigest()
         ):
-            raise AnalysisModelLoadError("The model payload lacks verified provenance.") from None
+            raise _ModelRefused("The model payload lacks verified provenance.") from None
         if (
             (provenance.encoder != "none" and not _complete_licence(provenance.encoder))
             or not provenance.datasets
             or not all(map(_complete_licence, provenance.datasets))
         ):
-            raise AnalysisModelLoadError("The model licence record is incomplete.") from None
+            raise _ModelRefused("The model licence record is incomplete.") from None
         if not model_id or not label_set_id:
-            raise AnalysisModelLoadError("The model or label set identifier is missing.") from None
+            raise _ModelRefused("The model or label set identifier is missing.") from None
     if metadata.profile != profile:
-        raise AnalysisModelLoadError("The model does not match the requested profile.") from None
+        raise _ModelRefused("The model does not match the requested profile.") from None
     baseline = legacy or metadata.training_audio != TrainingAudioForm(16_000, 1, True)
     if baseline:
         if not allow_legacy_baseline:
@@ -306,7 +312,9 @@ def open_model(
         or not label_set_id
         or not all(not any(map(str.isspace, identifier)) for identifier in (model_id, label_set_id))
     ):
-        raise AnalysisModelLoadError("The model identifiers are invalid.") from None
+        raise _ModelRefused("The model identifiers are invalid.") from None
+    if legacy and legacy_notice is not None:
+        legacy_notice(LEGACY_MODEL_NOTICE)
     identity = ModelIdentity(profile, model_id, digest, label_set_id, metadata.labels)
     return (
         ModelManifest(

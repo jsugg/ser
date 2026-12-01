@@ -17,15 +17,13 @@ from typing import Literal, Never, cast
 
 import pytest
 
-from ser._internal.analysis import batch, worker
+from ser._internal.analysis import batch, legacy, worker
 from ser._internal.analysis.batch import run_analyze_command
 from ser._internal.models.artifact_cli import run_models_command
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     AnalysisConfig,
     AnalysisModelLoadError,
-    AnalysisModelNotConformingError,
-    AnalysisModelUnavailableError,
     UtteranceAnalyzer,
     UtteranceRecord,
 )
@@ -478,28 +476,25 @@ def test_batch_rejects_invalid_checkpoint(
     assert out.read_bytes() == checkpoint
 
 
-@pytest.mark.parametrize(
-    ("error", "diagnostic"),
-    [
-        (AnalysisModelNotConformingError, "--allow-legacy-baseline"),
-        (AnalysisModelUnavailableError, "check the model and settings"),
-    ],
-)
-def test_batch_model_load_error_exits_1(
+def test_batch_unexpected_legacy_loader_exception_exits_1(
     manifest: Path,
-    error: type[Exception],
-    diagnostic: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def load(**kwargs: object) -> Never:
-        raise error("private-model-path")
+    def load(_data: bytes) -> Never:
+        raise RuntimeError("private-model-path")
 
-    monkeypatch.setattr(batch, "load_reporting_legacy_notice", load)
+    monkeypatch.setattr(legacy, "load_legacy", load)
+    model = manifest.parent / "model.pkl"
+    model.write_bytes(b"\x80\x04")
     out = manifest.parent / "out.jsonl"
-    assert _run("--manifest", manifest, "--out", out) == 1
-    stderr = capsys.readouterr().err
-    assert diagnostic in stderr and "private-model-path" not in stderr
+    assert (
+        _run("--manifest", manifest, "--out", out, "--model", model, "--allow-legacy-baseline") == 1
+    )
+    stdout, stderr = capsys.readouterr()
+    assert stdout == ""
+    assert stderr.endswith(_LOAD_FAILED)
+    assert "private-model-path" not in stderr
     assert not out.exists()
 
 
@@ -603,7 +598,6 @@ def test_batch_failed_legacy_load_uninstalls_the_notice(
     manifest: Path,
     fast_model_path: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     corrupt = tmp_path / "corrupt.pkl"
@@ -611,8 +605,8 @@ def test_batch_failed_legacy_load_uninstalls_the_notice(
     args = ("--manifest", manifest, "--out", manifest.parent / "out.jsonl", "--model", corrupt)
     with warnings.catch_warnings(record=True) as shown:
         warnings.simplefilter("always")
-        assert _run(*args, "--allow-legacy-baseline") == 1
-    assert capsys.readouterr() == ("", f"ser analyze: {_NOTICE}\n{_LOAD_FAILED}")
+        assert _run(*args, "--allow-legacy-baseline") == 2
+    assert capsys.readouterr() == ("", "ser: error: The model artifact could not be opened.\n")
     assert shown == []
     _assert_api_load_warns(fast_model_path)
 
