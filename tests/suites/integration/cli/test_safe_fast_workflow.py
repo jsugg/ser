@@ -468,7 +468,7 @@ def _patch(module_name, class_name):
     cls = getattr(importlib.import_module(module_name), class_name)
     cls._encode_chunk = _encode_chunk
     cls.feature_dim = property(lambda self: 8)
-    cls.model_revision = property(lambda self: "0" * 40)
+    cls.model_revision = property(lambda self: getattr(self, "_requested_revision", None) or "0" * 40)
     cls.prepare_runtime = lambda self: None
 
 
@@ -479,7 +479,7 @@ _patch("ser._internal.repr.hf_whisper", "WhisperBackend")
 
 @pytest.mark.parametrize("secure", ["installed", "absent"])
 @pytest.mark.parametrize("profile", ["medium", "accurate"])
-def test_pickle_profiles_train_and_predict_without_opt_in(
+def test_profiles_train_and_predict_without_opt_in(
     tmp_path: Path, profile: str, secure: str
 ) -> None:
     if secure == "installed":
@@ -493,7 +493,54 @@ def test_pickle_profiles_train_and_predict_without_opt_in(
     )
     assert trained.returncode == 0, trained.stderr
     suffixes = sorted(path.suffix for path in (tmp_path / "models").glob("ser_model*"))
-    assert suffixes == ([".pkl", ".skops"] if secure == "installed" else [".pkl"])
+    if profile == "medium":
+        assert suffixes == [".ser"]
+        (model_path,) = (tmp_path / "models").glob("ser_model*.ser")
+        manifest = UtteranceAnalyzer.inspect_model(profile="medium", model_path=model_path)
+        assert manifest.baseline is False
+        assert manifest.provenance is not None
+        assert [record.name for record in manifest.provenance.datasets] == ["generated"]
+        probe = tmp_path / "probe.wav"
+        _tone(probe, rate=16000)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import sys
+from ser._internal.analysis import medium
+from ser.api import AnalysisConfig, UtteranceAnalyzer
+
+medium._require_medium_dependencies = lambda: None
+medium.build_offline_xlsr_encoder = lambda model_id, **kwargs: medium.XLSRBackend(model_id=model_id)
+with UtteranceAnalyzer.load(profile="medium", model_path=sys.argv[1],
+                            config=AnalysisConfig(isolation="inline", timeout_floor_s=60)) as analyser:
+    status = analyser.analyze(sys.argv[2])["status"]
+    assert status == "ok", status
+
+from dataclasses import replace
+from pathlib import Path
+from ser.config import reload_settings
+from ser._internal.runtime.profile_quality_gate import _build_medium_predictor
+
+path = Path(sys.argv[1])
+settings = reload_settings()
+predict = _build_medium_predictor(model_file_name=path.name, secure_model_file_name="unused.skops",
+    training_report_file_name="unused.json", language=None,
+    settings=replace(settings, models=replace(settings.models, folder=path.parent)))
+assert predict(sys.argv[2])
+
+""",
+                str(model_path),
+                str(probe),
+            ],
+            check=True,
+            timeout=90,
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(tmp_path), **offline},
+        )
+    else:
+        assert suffixes == ([".pkl", ".skops"] if secure == "installed" else [".pkl"])
     isolation = f"SER_{profile.upper()}_PROCESS_ISOLATION"
     for isolated in ("true", "false"):
         predicted = _cli(

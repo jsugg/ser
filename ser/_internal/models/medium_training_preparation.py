@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import replace
@@ -10,10 +11,19 @@ from typing import Protocol, TypeVar, cast
 
 import numpy as np
 
+from ser import __version__
+from ser._internal.config.schema import medium_analysis_file
 from ser._internal.data import EmbeddingCache, Utterance
+from ser._internal.models.artifact_safe import encode_model, training_inventory_bytes
 from ser._internal.models.dataset_splitting import (
     MediumSplitMetadata,
     medium_split_metadata_from_mapping,
+)
+from ser._internal.models.fast_training import (
+    _publish,
+    _training_licences,
+    check_fitted_rows,
+    training_inventory_destination,
 )
 from ser._internal.models.medium_noise_controls import (
     MediumNoiseControlStats,
@@ -22,6 +32,7 @@ from ser._internal.models.medium_noise_controls import (
 from ser._internal.models.training_execution import run_medium_profile_training
 from ser._internal.models.training_orchestration import (
     canonical_train_partition,
+    current_split_digest,
     current_training_state,
     prepare_until_quarantine_stable,
     publish_prepared_features,
@@ -44,6 +55,7 @@ from ser._internal.models.training_types import (
 )
 from ser._internal.repr import XLSRBackend
 from ser.config import AppConfig
+from ser.runtime.contracts import TrainingAudioForm
 
 _MetaT = TypeVar("_MetaT")
 _NoiseStatsT = TypeVar("_NoiseStatsT")
@@ -120,6 +132,42 @@ def prepare_medium_xlsr_training(
     )
 
 
+def persist_medium_model(
+    model: object,
+    *,
+    settings: AppConfig,
+    encoder_model_id: str,
+    train_windows: list[str],
+    fitted_count: int,
+    train_utterances: list[Utterance],
+    split_digest: str,
+) -> Path:
+    path = medium_analysis_file(settings.models)
+    inventory_path = training_inventory_destination(path, settings=settings)
+    fitted_ids = set(train_windows)
+    fitted = [sample for sample in train_utterances if sample.sample_id in fitted_ids]
+    check_fitted_rows(train_windows, fitted_count, fitted)
+    inventory = training_inventory_bytes(train_windows) if inventory_path else None
+    data = encode_model(
+        model,
+        model_id=encoder_model_id,
+        encoder_model_id=encoder_model_id,
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=settings.medium_runtime.pool_window_size_seconds,
+        frame_stride_seconds=settings.medium_runtime.pool_window_stride_seconds,
+        training_audio=TrainingAudioForm(16000, 1, True),
+        datasets=_training_licences(fitted),
+        split_ledger_digest=split_digest,
+        ser_version=__version__,
+        training_rows_sha256=(
+            hashlib.sha256(inventory).hexdigest() if inventory is not None else None
+        ),
+    )
+    _publish(path, data, inventory_path, inventory)
+    return path
+
+
 def run_medium_profile_training_from_prepared(
     *,
     prepared: MediumTrainingPreparation[
@@ -141,10 +189,13 @@ def run_medium_profile_training_from_prepared(
     attach_grouped_metrics: Callable[..., dict[str, object]],
     build_model_artifact: Callable[..., dict[str, object]],
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
-    persist_model_artifacts: Callable[
-        [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
-    ],
+    persist_model_artifacts: (
+        Callable[
+            [_ModelT, dict[str, object]],
+            PersistedArtifactsLike,
+        ]
+        | None
+    ),
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[Utterance]], dict[str, object]],
     build_medium_noise_controls: Callable[..., dict[str, object]],
@@ -157,6 +208,18 @@ def run_medium_profile_training_from_prepared(
 ) -> dict[str, object]:
     """Runs medium-profile training from a prepared payload."""
     encoder = getattr(current_training_state().checked_backend, "encoder_provenance", None)
+
+    def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
+        return persist_medium_model(
+            model,
+            settings=settings,
+            encoder_model_id=prepared.model_id,
+            train_windows=training_meta_sample_ids(prepared.train_meta),
+            fitted_count=len(prepared.x_train),
+            train_utterances=prepared.train_utterances,
+            split_digest=current_split_digest(settings),
+        )
+
     return run_medium_profile_training(
         prepared=prepared,
         utterances=utterances,
@@ -172,7 +235,7 @@ def run_medium_profile_training_from_prepared(
         attach_grouped_metrics=attach_grouped_metrics,
         build_model_artifact=build_model_artifact,
         extract_artifact_metadata=extract_artifact_metadata,
-        persist_model_artifacts=persist_model_artifacts,
+        persist_model_artifacts=persist_model_artifacts or persist_safe,
         build_provenance_metadata=lambda **kwargs: (
             build_provenance_metadata(**kwargs)
             if encoder is None
@@ -209,10 +272,13 @@ def train_medium_profile_model(
     attach_grouped_metrics: Callable[..., dict[str, object]],
     build_model_artifact: Callable[..., dict[str, object]],
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
-    persist_model_artifacts: Callable[
-        [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
-    ],
+    persist_model_artifacts: (
+        Callable[
+            [_ModelT, dict[str, object]],
+            PersistedArtifactsLike,
+        ]
+        | None
+    ),
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[Utterance]], dict[str, object]],
     build_medium_noise_controls: Callable[..., dict[str, object]],
@@ -436,10 +502,13 @@ def train_medium_profile_entrypoint(
     attach_grouped_metrics: Callable[..., dict[str, object]],
     build_model_artifact: Callable[..., dict[str, object]],
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
-    persist_model_artifacts: Callable[
-        [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
-    ],
+    persist_model_artifacts: (
+        Callable[
+            [_ModelT, dict[str, object]],
+            PersistedArtifactsLike,
+        ]
+        | None
+    ),
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[Utterance]], dict[str, object]],
     build_medium_noise_controls: Callable[..., dict[str, object]],

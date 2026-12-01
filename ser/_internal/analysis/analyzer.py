@@ -33,6 +33,7 @@ from ser._internal.analysis.pipeline import (
     run_pipeline,
     top_label,
 )
+from ser._internal.config.schema import medium_analysis_file
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
@@ -109,7 +110,10 @@ def _open_model(
     legacy_notice: Callable[[str], None] | None = None,
 ) -> tuple[ModelManifest, artifact.OpenedArtifact]:
     if model_path is None:
-        model_path = (settings if settings is not None else reload_settings()).models.model_file
+        models = (settings if settings is not None else reload_settings()).models
+        model_path = medium_analysis_file(models) if profile == "medium" else models.model_file
+        if profile == "medium" and allow_legacy_baseline and not model_path.exists():
+            model_path = models.model_file
     return artifact.open_model(
         artifact.read_model_file(model_path),
         profile=profile,
@@ -377,6 +381,7 @@ def _start(
         feature_flags=settings.feature_flags,
         enabled_features=opened.metadata.enabled_features,
         feature_version=opened.metadata.feature_version,
+        medium=opened.metadata.medium,
     )
     worker_runner: worker.WorkerSupervisor | None = None
     if config.isolation == "inline":

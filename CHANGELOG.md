@@ -7,6 +7,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
+  training provenance. Inspect it with `ser models show`, declare its reading
+  policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
+  `ser --file --profile medium`, or the release quality gate.
+  `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

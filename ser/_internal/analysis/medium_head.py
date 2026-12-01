@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from ser._internal.analysis.backend import BackendLoadRequest
-from ser._internal.analysis.legacy import capture_legacy_warnings, load_legacy
 from ser._internal.config.schema import default_profile_model_id
 from ser._internal.heads.torch_head import build_torch_mlp_head, forward_torch_head
+from ser._internal.models.artifact_safe import load_classifier_payload
 from ser._internal.utils.numerical import import_numerical
 
 if TYPE_CHECKING:
@@ -35,7 +35,7 @@ TORCH_MLP_HEAD_FORMAT = "medium-torch-mlp/v1"
 class MediumHeadScorer(Protocol):
     """Scores pooled embedding rows into class probabilities."""
 
-    def predict_proba(self, features: NDArray[np.float64]) -> NDArray[np.float64]:
+    def predict_proba(self, features: NDArray[np.float64]) -> NDArray[np.float32 | np.float64]:
         """Returns a 2D probability matrix aligned with the head's labels."""
         ...
 
@@ -80,6 +80,8 @@ class _SklearnMediumScorer:
         predict_proba = getattr(self._model, "predict_proba", None)
         if not callable(predict_proba):
             raise ValueError("Medium classifier does not expose predict_proba.")
+        from ser._internal.analysis.legacy import capture_legacy_warnings
+
         with capture_legacy_warnings():
             return np.asarray(predict_proba(features), dtype=np.float64)
 
@@ -214,6 +216,8 @@ def _load_torch_mlp_payload(payload: bytes) -> LoadedMediumHead:
 
 
 def _load_legacy_medium_head(payload: bytes) -> LoadedMediumHead:
+    from ser._internal.analysis.legacy import load_legacy
+
     loaded, _ = load_legacy(payload)
     metadata = loaded.artifact_metadata
     if metadata is None or metadata.get("backend_id") != MEDIUM_BACKEND_ID:
@@ -246,6 +250,21 @@ def load_medium_head(request: BackendLoadRequest) -> LoadedMediumHead:
         if not request.manifest.baseline:
             raise ValueError("Legacy medium pickle requires baseline opt-in.")
         loaded = _load_legacy_medium_head(request.payload)
+    elif request.medium is not None:
+        spec = request.medium
+        labels = request.manifest.identity.labels
+        classifier = load_classifier_payload(
+            request.payload, labels=labels, dimension=spec.expected_feature_dim
+        )
+        loaded = LoadedMediumHead(
+            classifier,
+            labels,
+            spec.expected_feature_dim,
+            spec.model_id,
+            spec.frame_size_seconds,
+            spec.frame_stride_seconds,
+            DEFAULT_MEDIUM_MAX_CHUNK_S,
+        )
     else:
         loaded = _load_torch_mlp_payload(request.payload)
 

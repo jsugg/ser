@@ -175,7 +175,7 @@ def finalize_profile_training_report(
     evaluation: TrainingEvaluation,
     ser_metrics: dict[str, object],
     artifact_metadata: dict[str, object],
-    persisted_artifacts: PersistedArtifactsLike,
+    persisted_artifacts: PersistedArtifactsLike | Path,
     x_train: np.ndarray,
     x_test: np.ndarray,
     y_train: Sequence[str],
@@ -191,8 +191,16 @@ def finalize_profile_training_report(
     logger.info(msg=f"{profile_label} accuracy: {evaluation.accuracy * 100:.2f}%")
     logger.info(msg=f"{profile_label} macro F1 score: {evaluation.macro_f1:.4f}")
     logger.info(msg=f"{profile_label} UAR: {evaluation.uar:.4f}")
-    logger.info("%s model saved to %s", profile_label, persisted_artifacts.pickle_path)
-    if persisted_artifacts.secure_path is not None:
+    logger.info(
+        "%s model saved to %s",
+        profile_label,
+        (
+            persisted_artifacts
+            if isinstance(persisted_artifacts, Path)
+            else persisted_artifacts.pickle_path
+        ),
+    )
+    if not isinstance(persisted_artifacts, Path) and persisted_artifacts.secure_path is not None:
         logger.info(
             "%s secure model saved to %s",
             profile_label,
@@ -243,7 +251,7 @@ def run_medium_profile_training(
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
     persist_model_artifacts: Callable[
         [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
+        PersistedArtifactsLike | Path,
     ],
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[_UtteranceT]], dict[str, object]],

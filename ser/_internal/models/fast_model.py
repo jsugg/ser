@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ser._internal.analysis.artifact import (
+    ModelProfileMismatch,
     OpenedArtifact,
     SafeModelFormat,
     open_model,
@@ -86,7 +87,7 @@ def _open_scorable(data: bytes) -> tuple[ModelManifest, OpenedArtifact] | None:
     """The verified model, or None when it verifies but this command cannot score it."""
     try:
         return open_model(data, profile="fast", expected_sha256=None, allow_legacy_baseline=False)
-    except AnalysisModelNotConformingError:
+    except (AnalysisModelNotConformingError, ModelProfileMismatch):
         return None
 
 

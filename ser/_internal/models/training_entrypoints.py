@@ -173,12 +173,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
         attach_grouped_metrics=_training_support.attach_grouped_training_metrics,
         build_model_artifact=_artifact_envelope.build_model_artifact,
         extract_artifact_metadata=_training_support.extract_artifact_metadata,
-        persist_model_artifacts=partial(
-            _training_support.persist_model_artifacts,
-            settings=settings,
-            persist_pickle=_artifact_persistence.persist_pickle_artifact,
-            persist_secure=_artifact_persistence.persist_secure_artifact,
-        ),
+        persist_model_artifacts=None,
         build_provenance_metadata=_license_check.build_provenance_metadata,
         build_dataset_controls=partial(_training_support.build_dataset_controls, settings=settings),
         build_medium_noise_controls=_training_reporting.build_medium_noise_controls,
