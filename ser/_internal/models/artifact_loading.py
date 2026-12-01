@@ -404,6 +404,7 @@ def resolve_model_for_loading(
 
     last_error: Exception | None = None
     rejected_candidate = False
+    unpinned_encoder = False
     refused_legacy = False
     for candidate in existing_candidates:
         try:
@@ -423,6 +424,10 @@ def resolve_model_for_loading(
             ):
                 return candidate, loaded_model
             rejected_candidate = True
+            metadata = loaded_model.artifact_metadata
+            if isinstance(metadata, dict) and metadata.get("backend_id") == "hf_xlsr":
+                recorded_id = metadata.get("backend_model_id")
+                unpinned_encoder |= isinstance(recorded_id, str) and "@" not in recorded_id
         except LegacyModelOptInRequired:
             refused_legacy = True
         except MemoryError:
@@ -445,6 +450,11 @@ def resolve_model_for_loading(
         raise FileNotFoundError(
             f"No compatible model artifact is available for {constraint_text}. "
             "Train/select a matching artifact and retry."
+            + (
+                " A medium model here was trained before encoder pinning; retrain it."
+                if unpinned_encoder
+                else ""
+            )
         )
 
     raise ValueError("Failed to deserialize model from any candidate path.") from last_error

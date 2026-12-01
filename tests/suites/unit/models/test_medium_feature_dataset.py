@@ -9,6 +9,8 @@ from typing import cast
 
 import numpy as np
 import pytest
+import soundfile as sf
+from numpy.typing import NDArray
 
 import ser._internal.models.emotion_model as emotion_model
 import ser._internal.models.medium_feature_dataset as mfd
@@ -17,6 +19,7 @@ from ser._internal.models.medium_noise_controls import (
     MediumNoiseControlStats,
 )
 from ser._internal.repr import EncodedSequence, XLSRBackend
+from ser._internal.utils import audio_utils
 from ser.config import AppConfig, AudioReadConfig
 
 
@@ -173,3 +176,114 @@ def test_encode_medium_sequence_uses_profile_specific_default_model_id(
     assert captured["backend_id"] == emotion_model.MEDIUM_BACKEND_ID
     assert captured["frame_size_seconds"] == 1.25
     assert captured["frame_stride_seconds"] == 0.5
+
+
+class _RecordingBackend:
+    backend_id = "hf_xlsr"
+    feature_dim = 2
+
+    def __init__(self) -> None:
+        self.inputs: list[tuple[NDArray[np.float32], int]] = []
+
+    def encode_sequence(self, audio: NDArray[np.float32], sample_rate: int) -> EncodedSequence:
+        self.inputs.append((np.array(audio, copy=True), sample_rate))
+        return EncodedSequence(
+            embeddings=np.zeros((2, 2), dtype=np.float32),
+            frame_start_seconds=np.asarray([0.0, 0.5], dtype=np.float64),
+            frame_end_seconds=np.asarray([0.5, 1.0], dtype=np.float64),
+            backend_id=self.backend_id,
+        )
+
+
+def _write_48khz_stereo(path: Path) -> NDArray[np.float32]:
+    t = np.arange(48_000, dtype=np.float32) / 48_000
+    stereo = np.column_stack((0.6 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 330 * t)))
+    sf.write(path, stereo.astype(np.float32), 48_000, subtype="FLOAT")
+    decoded, _ = sf.read(path, dtype="float32")
+    return np.asarray(decoded, dtype=np.float32)
+
+
+def _encode_file(
+    path: Path, tmp_path: Path, *, start: float | None = None, duration: float | None = None
+) -> _RecordingBackend:
+    backend = _RecordingBackend()
+    mfd.encode_medium_sequence(
+        audio_path=str(path),
+        start_seconds=start,
+        duration_seconds=duration,
+        backend=cast(XLSRBackend, backend),
+        cache=EmbeddingCache(tmp_path / "cache"),
+        model_id="unit/xlsr@" + "a" * 40,
+        settings=_settings_stub(),
+        backend_id=emotion_model.MEDIUM_BACKEND_ID,
+        logger=emotion_model.logger,
+    )
+    return backend
+
+
+def test_encode_medium_sequence_feeds_canonical_16khz_audio_from_a_48khz_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "clip.wav"
+    decoded = _write_48khz_stereo(path)
+    conversions: list[int] = []
+    convert = audio_utils.to_canonical_audio
+
+    def counting_convert(
+        samples: NDArray[np.generic], sample_rate: int, *, channel_axis: int = 1
+    ) -> audio_utils.CanonicalAudio:
+        conversions.append(sample_rate)
+        return convert(samples, sample_rate, channel_axis=channel_axis)
+
+    monkeypatch.setattr(audio_utils, "to_canonical_audio", counting_convert)
+
+    backend = _encode_file(path, tmp_path)
+
+    [(samples, rate)] = backend.inputs
+    assert rate == 16_000
+    assert conversions == [48_000]
+    np.testing.assert_array_equal(samples, convert(decoded, 48_000).samples)
+
+
+def test_medium_segment_is_cut_before_canonical_conversion(tmp_path: Path) -> None:
+    path = tmp_path / "clip.wav"
+    decoded = _write_48khz_stereo(path)
+
+    backend = _encode_file(path, tmp_path, start=0.25, duration=0.5)
+
+    [(samples, rate)] = backend.inputs
+    assert rate == 16_000
+    assert samples.size == 8_000
+    np.testing.assert_array_equal(
+        samples, audio_utils.to_canonical_audio(decoded[12_000:36_000], 48_000).samples
+    )
+
+
+def test_encode_medium_sequence_keys_its_cache_by_the_canonical_audio_form(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "clip.wav"
+    _write_48khz_stereo(path)
+
+    _encode_file(path, tmp_path)
+    native = EmbeddingCache(tmp_path / "cache").get_or_compute(
+        audio_path=str(path),
+        backend_id=emotion_model.MEDIUM_BACKEND_ID,
+        model_id="unit/xlsr@" + "a" * 40,
+        frame_size_seconds=1.25,
+        frame_stride_seconds=0.5,
+        compute=lambda: _RecordingBackend().encode_sequence(np.zeros(4, np.float32), 16_000),
+    )
+    canonical = EmbeddingCache(tmp_path / "cache").get_or_compute(
+        audio_path=str(path),
+        backend_id=emotion_model.MEDIUM_BACKEND_ID,
+        model_id="unit/xlsr@" + "a" * 40,
+        frame_size_seconds=1.25,
+        frame_stride_seconds=0.5,
+        audio_form=mfd.MEDIUM_AUDIO_FORM,
+        compute=lambda: _RecordingBackend().encode_sequence(np.zeros(4, np.float32), 16_000),
+    )
+
+    assert mfd.MEDIUM_AUDIO_FORM == "canonical-16k-mono"
+    assert native.cache_hit is False
+    assert canonical.cache_hit is True

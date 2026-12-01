@@ -93,7 +93,35 @@ def normalize_provenance_metadata(raw_value: object) -> dict[str, object]:
                 "Model artifact metadata contains invalid provenance field " f"{field_name!r}."
             )
         normalized[field_name] = field_value
+    encoder = raw_value.get("encoder")
+    if encoder is not None:
+        normalized["encoder"] = _normalize_encoder_provenance(encoder)
     return normalized
+
+
+def _normalize_encoder_provenance(raw_value: object) -> dict[str, object]:
+    """Validates the encoder's repository, weights commit and file digests."""
+    error = ValueError("Model artifact metadata contains invalid provenance field 'encoder'.")
+    if not isinstance(raw_value, dict):
+        raise error
+    model_id = raw_value.get("model_id")
+    revision = raw_value.get("revision")
+    files = raw_value.get("files")
+    if (
+        not isinstance(model_id, str)
+        or not model_id.strip()
+        or not isinstance(revision, str)
+        or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+        or not isinstance(files, dict)
+        or not all(
+            isinstance(name, str)
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest)
+            for name, digest in files.items()
+        )
+    ):
+        raise error
+    return {"model_id": model_id, "revision": revision, "files": dict(files)}
 
 
 def normalize_v2_artifact_metadata(

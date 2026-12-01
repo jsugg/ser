@@ -3,18 +3,32 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import Callable
-from typing import Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
 from ser._internal.data import EmbeddingCache
 from ser._internal.data.embedding_cache import EmbeddingCacheEntry
 from ser._internal.repr import EncodedSequence, FeatureBackend
 from ser._internal.repr.runtime_policy import resolve_feature_runtime_policy
-from ser._internal.utils.audio_utils import read_audio_file
+from ser._internal.utils.audio_utils import (
+    CANONICAL_SAMPLE_RATE,
+    AudioDecodeError,
+    read_audio_file,
+    reject_git_lfs_pointer,
+)
+from ser._internal.utils.numerical import import_numerical
 from ser.config import AppConfig, ProfileRuntimeConfig
+
+if TYPE_CHECKING:
+    import librosa
+else:
+    librosa = import_numerical("librosa")
 
 
 class ReadAudioFile(Protocol):
@@ -27,6 +41,58 @@ class ReadAudioFile(Protocol):
         start_seconds: float | None = None,
         duration_seconds: float | None = None,
     ) -> tuple[NDArray[np.float32], int]: ...
+
+
+MEDIUM_AUDIO_FORM: Final[str] = "canonical-16k-mono"
+
+
+def _decode_with_fallback(path: Path) -> DecodedAudio:
+    """Decodes media the primary decoder cannot read, keeping native channels and rate.
+
+    librosa tries soundfile, then audioread (ffmpeg, GStreamer or Core Audio, whichever is
+    installed), as the earlier medium reader did. A RIFF file the primary decoder refused is
+    damaged and stays refused.
+    """
+    with path.open("rb") as stream:
+        if stream.read(4) in (b"RIFF", b"RIFX"):
+            raise AudioDecodeError(f"Audio file could not be decoded: {path}")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            samples, rate = librosa.load(path, sr=None, mono=False)
+    except Exception as err:
+        raise AudioDecodeError(f"Audio file could not be decoded: {path}") from err
+    frames_first = np.asarray(samples, dtype=np.float32).T
+    if frames_first.size == 0:
+        raise AudioDecodeError(f"Audio file could not be decoded: {path}")
+    return DecodedAudio(np.ascontiguousarray(frames_first), int(rate))
+
+
+def read_canonical_audio(
+    file_path: str,
+    *,
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+) -> tuple[NDArray[np.float32], int]:
+    """Decodes a file, cuts the segment at the native rate, then converts it to 16 kHz mono.
+
+    The same steps and converter as fast training and analysis, so every profile sees
+    the same samples for the same file.
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Audio file not found: {file_path}")
+    if not path.is_file():
+        raise OSError(f"Path is not a regular file: {file_path}")
+    reject_git_lfs_pointer(path)
+    decoded = decode_file(path, max_duration_s=float("inf"))
+    if not isinstance(decoded, DecodedAudio):
+        decoded = _decode_with_fallback(path)
+    rate = decoded.sample_rate_hz
+    first = round((start_seconds or 0.0) * rate)
+    stop = None if duration_seconds is None else first + round(duration_seconds * rate)
+    canonical = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
+    return np.asarray(canonical.samples, dtype=np.float32), CANONICAL_SAMPLE_RATE
 
 
 class RuntimePolicyLike(Protocol):
@@ -124,6 +190,7 @@ def encode_sequence_with_cache(
     log_prefix: str,
     logger: logging.Logger,
     read_audio: ReadAudioFile = read_audio_file,
+    audio_form: str | None = None,
 ) -> EncodedSequence:
     """Encodes one audio sequence and caches embeddings with runtime selectors."""
     from ser._internal.models.training_orchestration import (  # noqa: TID251
@@ -151,6 +218,7 @@ def encode_sequence_with_cache(
         frame_stride_seconds=frame_stride_seconds,
         start_seconds=start_seconds,
         duration_seconds=duration_seconds,
+        audio_form=audio_form,
         compute=_compute_sequence,
     )
     record_cache_activity(

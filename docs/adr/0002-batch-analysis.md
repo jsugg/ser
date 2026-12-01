@@ -89,9 +89,10 @@ thread cap (default 2). The worker keeps its lowered priority (nice 5) and its
 analysis deadline (`max(10 s, 2 × audio duration)`); the caller is not reniced.
 
 Exit 0 means every input has a committed row, regardless of row status. Exit 2
-means invalid arguments, input, or existing output, or a held output lock. Exit 1
-means an operational failure such as I/O after path validation or model load
-failure. Before loading a model, SER creates and removes a staging file to check
+means invalid arguments, input, or existing output, a held output lock, or a
+refused model (which writes one `ser: error: <reason>` line to stderr and leaves
+stdout empty). Exit 1 means an operational failure such as I/O after path
+validation or worker startup failure. Before loading a model, SER creates and removes a staging file to check
 that the output directory is writable. It holds the lock during this check on
 platforms with `fcntl`.
 

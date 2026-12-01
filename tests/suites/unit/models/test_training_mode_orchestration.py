@@ -1285,6 +1285,46 @@ def test_published_fast_model_keeps_the_licence_of_every_fitted_corpus(tmp_path:
     ]
 
 
+def test_readiness_failure_prints_each_blocking_finding(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from ser._internal.models.training_readiness import FailureSeverity, ReadinessFinding
+
+    pin = (
+        "review/encoder@: the encoder is not pinned to a commit; "
+        "set it as review/encoder@<40-character commit hash>."
+    )
+    findings = (
+        ReadinessFinding(
+            "backend_smoke",
+            FailureReasonCode.BACKEND_OUTPUT_INVALID,
+            FailureSeverity.ERROR,
+            pin,
+            True,
+        ),
+        ReadinessFinding(
+            "dataset_media",
+            FailureReasonCode.BACKEND_OUTPUT_INVALID,
+            FailureSeverity.WARNING,
+            "a warning",
+            False,
+        ),
+    )
+    report = ReadinessReport(
+        1, "2026-01-01T00:00:00+00:00", "medium", "s", "r", "m", "media", (), findings
+    )
+    monkeypatch.setattr(orchestration, "run_training_readiness", lambda **_kwargs: (report, ()))
+
+    with training_operation_scope(TrainingOperation()):
+        with caplog.at_level(logging.INFO), pytest.raises(TrainingReadinessError):
+            orchestration.ensure_entrypoint_readiness(
+                settings=_settings(), load_utterances=lambda: []
+            )
+
+    errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+    assert errors == [pin]
+
+
 @pytest.mark.parametrize(
     ("args", "version", "mode", "error"),
     [
