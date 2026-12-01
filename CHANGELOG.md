@@ -7,6 +7,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
+  Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

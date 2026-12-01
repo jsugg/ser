@@ -18,13 +18,6 @@ accepts only `ser.utterance/v1`, by validating against the v1 schema or by compa
 upgrade SER. Records you stored earlier stay version 1; validate them with
 `utterance_record_json_schema("ser.utterance/v1")` (D9).
 
-## Not on main yet
-
-The following items describe work that is not on `main`. Treat them as planned, and do not build on
-them until they land.
-
-1. **Numbers for running under CPU contention.** They are not yet measured. See [Running beside a busy application](#running-beside-a-busy-application).
-
 ## Install the core
 
 Create and activate a Python 3.12 or 3.13 virtual environment. Replace `<commit>` with the full Git
@@ -691,11 +684,42 @@ analysis takes longer and can reach its deadline, which in worker mode returns `
 Inline runs at the priority and native pool limits you set, loads the model synchronously without
 worker warm-up, and cannot preempt a running stage.
 
-**Not on main yet: contention numbers.** How much a loaded machine slows an analysis, and how much the
-analyser slows its neighbour, have not been measured under controlled conditions. Until they are, size
-the deadline from your own measurements. The targets the project measures against are a p95 real-time
-factor of 0.5, a 20 s cold start and 1.0 GB steady memory (`AnalysisConfig.targets`). These are targets,
-not guarantees (D13); the cold starts above did not meet the 20 s target.
+The table uses the fast v1.3.0 model, feature version 3, on Linux with eight logical CPUs
+across four physical cores and 16 GB of RAM. SER ran at nice 19 with two threads pinned
+to distinct cores. The contender was a local `faster-distil-whisper-large-v3` CPU decode
+with two threads at nice 10, int8, beam size 1 and VAD off. In **separate** it could use
+the other two physical cores. In **shared** it could use all eight logical CPUs.
+
+Each row measures ten calls after one warm-up. Both programs received the same 16 kHz
+mono buffer of synthesized English speech. SER time runs from buffer handoff to the
+returned reading. RTF is wall time divided by clip length. Idle RSS is the SER worker's
+RSS after model load. Peak RSS is the worker's maximum sampled every 20 ms during the
+timed calls. The solo worker populated the compile cache before the paired workers loaded.
+
+| Clip | CPU layout | SER p50 / p95 (s) | RTF p50 / p95 | Idle / peak RSS (MiB) | Decode p50 / p95 (s) |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 5 s | SER alone | 0.63 / 0.65 | 0.127 / 0.131 | 406.8 / 420.0 | — |
+| 5 s | Separate | 0.73 / 0.76 | 0.147 / 0.152 | 278.2 / 288.8 | 15.54 / 15.95 |
+| 5 s | Shared | 0.75 / 0.86 | 0.149 / 0.172 | 278.0 / 288.8 | 15.50 / 17.04 |
+| 15 s | SER alone | 2.79 / 2.91 | 0.186 / 0.194 | 406.8 / 422.4 | — |
+| 15 s | Separate | 3.17 / 3.45 | 0.211 / 0.230 | 278.2 / 291.1 | 16.25 / 17.21 |
+| 15 s | Shared | 3.36 / 3.76 | 0.224 / 0.251 | 278.0 / 291.8 | 16.57 / 18.53 |
+| 30 s | SER alone | 5.93 / 6.23 | 0.198 / 0.208 | 406.8 / 426.6 | — |
+| 30 s | Separate | 6.59 / 6.93 | 0.220 / 0.231 | 278.2 / 294.2 | 17.49 / 18.37 |
+| 30 s | Shared | 6.40 / 6.84 | 0.213 / 0.228 | 278.0 / 295.1 | 17.38 / 18.01 |
+| 60 s | SER alone | 11.83 / 12.52 | 0.197 / 0.209 | 406.8 / 434.7 | — |
+| 60 s | Separate | 13.30 / 14.07 | 0.222 / 0.234 | 278.2 / 303.8 | 50.54 / 51.43 |
+| 60 s | Shared | 13.44 / 14.50 | 0.224 / 0.242 | 278.0 / 303.9 | 51.12 / 53.20 |
+
+To repeat the run use `python -m perf.contention --model MODEL.ser --contender whisper
+--whisper-model SNAPSHOT --audio SPEECH.wav --output RESULTS.json` with the `transcript`
+extra installed. `SNAPSHOT` is the cached model directory containing the weights and
+tokenizer. The JSON records the model digest, CPU placement and measured overlap between
+each decode and SER call. Use `--contender cpu-burn` and `--burn-s` to set a fixed
+CPU load per call without a decoder.
+
+Set deadlines from measurements on your host. `AnalysisConfig.targets` gives the
+project's targets of p95 RTF 0.5, 20 s cold start and 1.0 GB steady memory (D13).
 
 ## Stored recordings: the batch command
 
