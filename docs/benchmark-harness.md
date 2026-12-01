@@ -24,6 +24,21 @@ must be the pinned legacy pickle (SHA-256 `90f925f1…68a0`). The default model 
 put the pinned pickle in the models folder (`SER_MODELS_DIR`) and set
 `SER_MODEL_FILE_NAME=ser_model.pkl`, or write a card for it and pass `--comparator CARD`.
 
+## A verified model
+
+A card reaches provenance level `verified` only when the model file itself records the list of rows it was
+trained on, and the card's inventory is that list:
+
+1. Train a `fast` model on a dataset manifest whose rows carry the bundle's `sample_id`s, with
+   `SER_TRAINING_INVENTORY_FILE` set to a path: `ser --train` writes the inventory of the rows it fitted there and
+   records its SHA-256 in the model file.
+2. Name that inventory in the card (`provenance.inventory`, with its SHA-256), unchanged: the same rows in the same
+   order. Set `provenance.level` to `verified` and list the stage `fit`.
+
+The run reads the digest from the file whose SHA-256 the card pins. The level stays `declared` (or `unknown` without
+a publisher list) when the file records no digest, the inventory differs from the recorded list, or an entry is not a
+row of the bundle's identity ledger.
+
 ## Output
 
 On success a command prints its result on stdout and exits 0. When the leakage audit fails,

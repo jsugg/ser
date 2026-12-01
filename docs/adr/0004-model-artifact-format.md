@@ -128,6 +128,20 @@ the digest, so a caller that pins one must take the new one. Every refusal,
 including a path that cannot be resolved or inspected, exits with code 2 and one
 line on stderr.
 
+## Training rows
+
+With `SER_TRAINING_INVENTORY_FILE=PATH`, fast training writes the inventory of the rows it fitted to `PATH`, then
+publishes the model with that file's SHA-256 as `provenance.training_rows_sha256`. The inventory holds one line per
+distinct `sample_id`, in code-point order: the UTF-8 bytes of `json.dumps({"audio_sha256": None, "sample_id": ID,
+"stage": "fit"}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF on every platform. That
+is a `ser.bench.training-inventory/v1` file, which a model card can name to reach the `verified` level (ADR 0003,
+decision 3). Without the variable, or with it blank, the key is absent and nothing else changes.
+
+The key records what the model was fitted on, not how it reads audio, so it takes no `required` entry and the format
+version stays 1. Every reader ignores `provenance` keys it does not read, so older readers load these files; a reader
+that knows the key refuses a value that is not 64 lowercase hexadecimal characters. `ser models set-policy` keeps it.
+`ModelProvenance.training_rows_sha256` reports it, `None` when the file has none.
+
 ## Dataset licence classes
 
 Each dataset record has one class: `open`, `non-commercial`, `research-only`,
