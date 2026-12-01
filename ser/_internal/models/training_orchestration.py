@@ -35,7 +35,11 @@ from ..repr import FeatureBackend  # noqa: TID251
 from ..utils.audio_utils import read_audio_file  # noqa: TID251
 from ..utils.feature_version import PORTABLE_FEATURE_VERSION  # noqa: TID251
 from ..utils.logger import get_logger  # noqa: TID251
-from .feature_runtime_encoding import encode_sequence_with_cache  # noqa: TID251
+from .feature_runtime_encoding import (  # noqa: TID251
+    MEDIUM_AUDIO_FORM,
+    encode_sequence_with_cache,
+    read_canonical_audio,
+)
 from .profile_runtime import (  # noqa: TID251
     ACCURATE_BACKEND_ID,
     ACCURATE_RESEARCH_BACKEND_ID,
@@ -404,6 +408,12 @@ def _run_selected_backend_smoke_unbounded(
             current_sample: Utterance = sample,
         ) -> tuple[NDArray[np.float32], int]:
             del file_path
+            if profile == "medium":
+                return read_canonical_audio(
+                    str(current_sample.audio_path),
+                    start_seconds=start_seconds,
+                    duration_seconds=duration_seconds,
+                )
             return read_audio_file(
                 str(current_sample.audio_path),
                 start_seconds=start_seconds,
@@ -424,6 +434,7 @@ def _run_selected_backend_smoke_unbounded(
             log_prefix="Readiness smoke",
             logger=logger,
             read_audio=_read_probe,
+            audio_form=MEDIUM_AUDIO_FORM if profile == "medium" else None,
         )
         windows = temporal_pooling_windows(
             encoded,
@@ -447,6 +458,7 @@ def _run_selected_backend_smoke_unbounded(
             log_prefix="Readiness smoke round-trip",
             logger=logger,
             read_audio=_read_probe,
+            audio_form=MEDIUM_AUDIO_FORM if profile == "medium" else None,
         )
         cache_round_trip = cache_round_trip and np.array_equal(
             encoded.embeddings, second.embeddings
@@ -578,6 +590,9 @@ def ensure_entrypoint_readiness(
         )
         logger.info("CHECK %-25s %s", phase.replace("_", " "), status)
     if not report.ready:
+        for finding in report.findings:
+            if finding.blocking:
+                logger.error("%s", " ".join(finding.message.split()))
         raise TrainingReadinessError(report)
     logger.info(
         "READY profile=%s plan=%s",

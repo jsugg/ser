@@ -481,7 +481,8 @@ brief M5-1's seam. It is frames-first, never guesses the layout, and raises `Val
 
 `ser._internal.analysis.audio_input` calls it as `audio_utils.to_canonical_audio`, and re-exports
 `CanonicalAudio` and `CANONICAL_SAMPLE_RATE` from the same module. Nothing mixes down or resamples
-before it. Training uses the same function.
+before it. Training uses the same function: fast and medium training decode the file, cut the segment
+at the native rate, then convert ([ADR 0008](0008-encoder-weights.md)).
 
 It is called exactly once for each call that passes step 2 of the input order in D11, and not at all
 otherwise (decision D-e).
@@ -499,6 +500,7 @@ would make it something other than the shared train and inference conversion.
 | A signal-sensitive backend agrees within 0.05 across 8, 16, 44.1 and 48 kHz, for arrays and files | `test_every_input_rate_is_resampled_to_the_same_scores` |
 | Unequal stereo channels give the mix, not one channel | `test_stereo_is_mixed_by_the_canonical_conversion_not_by_dropping_a_channel` |
 | Empty and out-of-range sources never reach the seam | `test_out_of_range_sources_are_classified_before_conversion` |
+| Medium training feeds the encoder the seam's output for a 48 kHz stereo file, segment cut first | `test_encode_medium_sequence_feeds_canonical_16khz_audio_from_a_48khz_file`, `test_medium_segment_is_cut_before_canonical_conversion` (`test_medium_feature_dataset.py`) |
 
 ### D8. Inputs and misuse
 
@@ -726,7 +728,9 @@ below the configured threshold. Exact equality is an acceptance item (below).
 
 `AnalysisConfig` holds the enforced limits. Their defaults are:
 - `min_duration_s=0.3` and `max_duration_s=120.0`, both inclusive;
-- `timeout_floor_s=10.0` and `timeout_per_audio_second=2.0`;
+- `timeout_floor_s=10.0` seconds and `timeout_per_audio_second=2.0` seconds per second of audio.
+  Both must be above 0 and at most 86400. `load` raises `AnalysisUsageError` naming the field
+  and its bound for any other value.
 - `silence_rms_dbfs=-60.0`;
 - `isolation="worker"`;
 - `max_threads=2`;
@@ -850,7 +854,8 @@ Memory growth of under 5% across many calls is measured by the C7 harness, not h
 only the parent. The worker's load count, I/O, network and logs are acceptance items (below).
 
 The parent-pipe watcher needs the Python interpreter lock. On POSIX, a job also arms a kernel
-alarm through its deadline, rounded up to a whole second, plus one second of grace. This bounds
+alarm through its deadline, rounded up to a whole second, plus one second of grace, when that
+value fits the alarm's signed integer argument. This bounds
 a job that holds the lock after its parent dies without changing the caller's deadline. Linux
 also has a kernel parent-death signal. On other platforms, a lock-holding hang outside an active
 job (for example during warm-up or shutdown), or on a platform without `signal.alarm`, has no

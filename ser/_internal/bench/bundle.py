@@ -72,6 +72,11 @@ from ser._internal.bench.identity import (
     serialise_split_ledger,
 )
 from ser._internal.bench.schemas import SchemaValidationError, json_equal, validate
+from ser.runtime.contracts import (
+    MAX_TIMEOUT_FLOOR_S,
+    MAX_TIMEOUT_PER_AUDIO_SECOND,
+    MAX_WORKER_START_TIMEOUT_S,
+)
 
 _EXCLUDED_ANY_ROLE: Final[frozenset[LedgerReason]] = frozenset(
     {
@@ -489,6 +494,13 @@ def _check_call(manifest: BundleManifest) -> None:
     for field in ANALYSIS_CONFIG_POSITIVE:
         if number(field) <= 0:
             raise _invalid("L2", f"{field} is not above 0")
+    for field, limit in (
+        ("timeout_floor_s", MAX_TIMEOUT_FLOOR_S),
+        ("timeout_per_audio_second", MAX_TIMEOUT_PER_AUDIO_SECOND),
+        ("worker_start_timeout_s", MAX_WORKER_START_TIMEOUT_S),
+    ):
+        if number(field) > limit:
+            raise _invalid("L2", f"{field} is above the analyser's bound of {limit:g}")
     if number("silence_rms_dbfs") > ANALYSIS_CONFIG_SILENCE_MAX_DBFS:
         raise _invalid("L2", "silence_rms_dbfs is above the analyser's bound")
     for field, (low, high) in ANALYSIS_CONFIG_INTEGER_RANGES.items():
