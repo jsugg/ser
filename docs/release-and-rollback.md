@@ -46,7 +46,8 @@ are `disabled_manually` and both variables are unset; see
    gh run list --repo github.com/jsugg/ser --workflow ci.yml --commit <commit-sha> \
      --branch main --json databaseId,status,conclusion,headSha
    ```
-   Confirm a run with `status: "completed"`, `conclusion: "success"`, and matching `headSha`.
+   If the command fails, stop. After it exits 0, confirm a run with `status: "completed"`,
+   `conclusion: "success"`, and matching `headSha`.
 3. Verify `project.version` in `pyproject.toml`, the installed `ser.__version__`, and the target
    tag `vX.Y.Z` (without the leading `v`) agree, and that `CHANGELOG.md` has a `## [X.Y.Z]`
    section. When bumping the version, update `pyproject.toml` and
@@ -74,81 +75,95 @@ are `disabled_manually` and both variables are unset; see
 
 ## Publishing a Release page
 
-Run every step in one shell, from a checkout of `jsugg/ser` with `vX.Y.Z` already pushed. Every
-`gh` command names `github.com` explicitly, so it does not depend on the host `gh` or the checkout
-defaults to. Each block ends by printing a line such as `PRECONDITION OK`; if that line is missing,
-a command in the block failed: stop there.
+Run every step in one shell, from a checkout of `jsugg/ser` with `vX.Y.Z` already pushed. Each
+block in steps 1–5 prints a line ending in `OK` on success. If that line is missing, stop there.
 
 1. Precondition. Both package-index workflows must be disabled and neither variable that allows
    publishing may be set. Listing Actions variables needs a `gh` login with collaborator access to
-   `jsugg/ser` (a classic token with `repo` scope, or a fine-grained token with Variables: read);
-   without it `gh variable list` exits with HTTP 401, and the block stops instead of reading the
-   empty output as "no variables":
+   `jsugg/ser` and either a classic token with `repo` scope or a fine-grained token with the
+   repository permission Variables: read. The block checks command exit status before interpreting
+   any output.
    ```bash
    pypi_state="$(gh api --hostname github.com repos/jsugg/ser/actions/workflows/python-publish.yml --jq .state)" &&
    testpypi_state="$(gh api --hostname github.com repos/jsugg/ser/actions/workflows/python-publish-testpypi.yml --jq .state)" &&
-   allow_vars="$(gh variable list --repo github.com/jsugg/ser --json name \
-     --jq '.[].name | select(. == "SER_ALLOW_PYPI_PUBLISH" or . == "SER_ALLOW_TESTPYPI_PUBLISH")')" &&
    test "$pypi_state" = disabled_manually &&
    test "$testpypi_state" = disabled_manually &&
+   allow_vars="$(gh variable list --repo github.com/jsugg/ser --json name \
+     --jq '.[].name | select(. == "SER_ALLOW_PYPI_PUBLISH" or . == "SER_ALLOW_TESTPYPI_PUBLISH")')" &&
    test -z "$allow_vars" &&
    echo "PRECONDITION OK"
    ```
 2. Build the wheel and source archive from the tagged commit in a fresh clone, into a fresh output
    directory:
    ```bash
+   tag=vX.Y.Z &&
    work="$(mktemp -d)" &&
-   git -c advice.detachedHead=false clone --quiet --branch vX.Y.Z --depth 1 \
+   git -c advice.detachedHead=false clone --quiet --branch "$tag" --depth 1 \
      https://github.com/jsugg/ser.git "$work/src" &&
-   test "$(git -C "$work/src" rev-parse HEAD)" = "$(git rev-parse 'vX.Y.Z^{commit}')" &&
-   test -z "$(git -C "$work/src" status --porcelain)" &&
+   commit="$(git rev-parse "refs/tags/$tag^{commit}")" &&
+   checked_out="$(git -C "$work/src" rev-parse HEAD)" &&
+   test "$checked_out" = "$commit" &&
+   checkout_status="$(git -C "$work/src" status --porcelain)" &&
+   test -z "$checkout_status" &&
    uv build --out-dir "$work/dist" "$work/src" &&
-   test "$(cd "$work/dist" && LC_ALL=C ls)" = "$(printf '%s\n' ser-X.Y.Z-py3-none-any.whl ser-X.Y.Z.tar.gz)" &&
+   assets="$(cd "$work/dist" && LC_ALL=C ls)" &&
+   test "$assets" = "$(printf '%s\n' ser-X.Y.Z-py3-none-any.whl ser-X.Y.Z.tar.gz)" &&
    echo "BUILD OK"
    ```
 3. Write the notes: the `## [X.Y.Z]` section of the tag's `CHANGELOG.md` verbatim (without its
    heading line), followed by the SHA-256 of both files. The block stops if that section is missing
-   or empty. `v1.1.0` was tagged before its `## [1.1.0]` section was written: for that tag only,
-   first run `git show v1.2.0:CHANGELOG.md > "$work/src/CHANGELOG.md"` (the same section as on
-   `main`). Every later tag must have its section committed before it is tagged.
+   or empty. `v1.1.0` was tagged before its `## [1.1.0]` section was written. For that tag only,
+   make sure `v1.2.0` is available locally and replace `notes_ref="$commit"` with
+   `notes_ref=refs/tags/v1.2.0`. Every later tag must have its section committed before tagging.
    ```bash
-   awk -v v=X.Y.Z '/^\[[^]]*\]: /{f = 0} index($0, "## [") == 1 {f = index($0, "## [" v "]") == 1; next} f' \
-     "$work/src/CHANGELOG.md" > "$work/notes.md" &&
+   notes_ref="$commit" &&
+   git show "$notes_ref:CHANGELOG.md" > "$work/changelog.md" &&
+   awk -v v="${tag#v}" '/^\[[^]]*\]: /{f = 0} index($0, "## [") == 1 {f = index($0, "## [" v "]") == 1; next} f' \
+     "$work/changelog.md" > "$work/notes.md" &&
    grep -q '[^[:space:]]' "$work/notes.md" &&
-   (cd "$work/dist" && sha256sum ser-X.Y.Z-py3-none-any.whl ser-X.Y.Z.tar.gz) > "$work/sha256.txt" &&
-   printf '\n## SHA-256\n\n```text\n%s\n```\n' "$(cat "$work/sha256.txt")" >> "$work/notes.md" &&
+   checksums="$(cd "$work/dist" && sha256sum ser-X.Y.Z-py3-none-any.whl ser-X.Y.Z.tar.gz)" &&
+   printf '\n## SHA-256\n\n```text\n%s\n```\n' "$checksums" >> "$work/notes.md" &&
    echo "NOTES OK"
    ```
    Read `"$work/notes.md"` before going on.
-4. Record the time and the tag's commit, then create the Release page for the existing tag, not as
-   a prerelease. Pass `--latest` only when `vX.Y.Z` is the newest version tag; for an older tag pass
-   `--latest=false`:
+4. Record the start time and use the tag and commit verified in step 2. Create a stable Release
+   page for the existing tag. Pass `--latest` for the newest version tag and `--latest=false` for
+   an older tag.
    ```bash
    started="$(date -u +%Y-%m-%dT%H:%M:%SZ)" &&
-   commit="$(git rev-parse 'vX.Y.Z^{commit}')" &&
-   gh release create vX.Y.Z --repo github.com/jsugg/ser --verify-tag --prerelease=false --latest \
-     --title vX.Y.Z --notes-file "$work/notes.md" \
+   gh release create "$tag" --repo github.com/jsugg/ser --verify-tag --prerelease=false --latest \
+     --title "$tag" --notes-file "$work/notes.md" \
      "$work/dist/ser-X.Y.Z-py3-none-any.whl" "$work/dist/ser-X.Y.Z.tar.gz" &&
    echo "RELEASE OK"
    ```
    `gh` uploads the assets to a draft and publishes it afterwards. If the block fails, look for a
-   leftover draft with `gh release view vX.Y.Z --repo github.com/jsugg/ser --json isDraft`, delete
-   it as in [Removing a Release page](#removing-a-release-page), and start again from step 1.
+   leftover draft with `gh release view vX.Y.Z --repo github.com/jsugg/ser --json isDraft`. If
+   the command succeeds and `isDraft` is `true`, delete the draft as in
+   [Removing a Release page](#removing-a-release-page) and start again from step 1.
 5. Check that the release event started no workflow run for this tag. The loop looks six times,
-   ten seconds apart, for release-event runs on the tag's commit created since `started`:
+   ten seconds apart, for release-event runs matching the tag and commit and created at or after
+   `started`.
    ```bash
    runs_ok=yes
    for attempt in 1 2 3 4 5 6; do
      sleep 10
-     runs="$(gh run list --repo github.com/jsugg/ser --event release --commit "$commit" \
-       --created ">=$started" --json databaseId,workflowName,status,createdAt)" &&
-       test "$runs" = "[]" || { runs_ok=no; echo "STOP: ${runs:-run list failed}"; break; }
+     if ! runs="$(gh run list --repo github.com/jsugg/ser --event release --branch "$tag" --commit "$commit" \
+       --created ">=$started" --json databaseId,workflowName,status,createdAt)"; then
+       runs_ok=no
+       echo "STOP: run list failed" >&2
+       break
+     fi
+     if [ "$runs" != "[]" ]; then
+       runs_ok=no
+       printf 'STOP: %s\n' "$runs"
+       break
+     fi
    done
    test "$runs_ok" = yes && echo "RUNS OK"
    ```
-   If it prints runs, cancel each listed one, and only those, with
-   `gh run cancel --repo github.com/jsugg/ser <databaseId>`, and treat it as an incident. If
-   `gh run list` failed, run the loop again.
+   If it prints runs, cancel the listed runs that are still queued or in progress with
+   `gh run cancel --repo github.com/jsugg/ser <databaseId>` and treat any matching run as an
+   incident. If the query failed, fix the error and rerun step 5 with the same values.
 6. Remove the build directory: `rm -rf "$work"`.
 
 Re-enabling either workflow (`gh workflow enable --repo github.com/jsugg/ser python-publish.yml`
@@ -255,8 +270,9 @@ required, update the publish workflow and the workflow contract tests in the sam
 ## Emergency bypass
 
 Use environment or ruleset bypass only for urgent security fixes when the normal path is unavailable.
-Publish no Release page unless both publish workflows are `disabled_manually`, as checked in
-step 1 of [Publishing a Release page](#publishing-a-release-page). Record:
+Publish no Release page unless both publish workflows are `disabled_manually` and both publishing
+variables are unset, as checked in step 1 of [Publishing a Release page](#publishing-a-release-page).
+Record:
 
 - reason for bypass;
 - actor approving and performing the bypass;

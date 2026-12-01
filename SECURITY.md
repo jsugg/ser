@@ -22,10 +22,10 @@ impact, and any relevant logs or proof-of-concept artifacts that do not expose s
 ## Handling and disclosure
 
 The maintainer triages reports, prepares a fix on a private branch when needed, and ships it as a
-new patch tag with its Release page, following the tagging and Release page procedures in
-[`docs/release-and-rollback.md`](docs/release-and-rollback.md); a Release page goes out only after
-that runbook's check that both package-index workflows are disabled. The TestPyPI rehearsal and
-release evidence controls apply only once package-index publication is authorized.
+new patch tag with its Release page. Follow the tagging and Release page procedures in
+[`docs/release-and-rollback.md`](docs/release-and-rollback.md), including the checks that both
+package-index workflows are disabled and both publishing variables are unset. The TestPyPI
+rehearsal and release evidence controls apply only once package-index publication is authorized.
 
 If a released tag is unsafe, follow the bad-tag rollback in
 [`docs/release-and-rollback.md`](docs/release-and-rollback.md); once packages are published to an
