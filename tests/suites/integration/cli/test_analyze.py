@@ -362,7 +362,7 @@ def test_batch_rejects_a_model_change_on_partial_resume(
 def refused_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
     from tests.suites.unit.analysis.test_analyzer_inputs import contrast_model
 
-    directory = tmp_path_factory.mktemp("refused-models")
+    directory: Path = tmp_path_factory.mktemp("refused-models")
     safe = contrast_model(directory / "safe.ser", 2).read_bytes()
     manifest_end = 18 + int.from_bytes(safe[14:18], "big")
     manifest = json.loads(safe[18:manifest_end])
