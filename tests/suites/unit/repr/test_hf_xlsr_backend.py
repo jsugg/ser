@@ -1224,3 +1224,19 @@ def test_load_verified_encoder_follows_the_cache_link_to_its_blob(
     encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
 
     assert encoder.revision == TINY_COMMIT
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs and devices need a POSIX system")
+@pytest.mark.parametrize("kind", ["fifo", "directory", "device"])
+def test_read_once_refuses_anything_but_a_regular_file_before_reading(
+    tmp_path: Path, kind: str
+) -> None:
+    path = tmp_path / "model.safetensors"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to("/dev/null")
+    with pytest.raises(OSError, match="is not a regular file"):
+        hf_xlsr_module._read_once(path)  # pyright: ignore[reportPrivateUsage]

@@ -156,10 +156,15 @@ def _read_once(path: Path) -> bytearray:
     its blob. The open does not block, so a FIFO or device is refused instead of waited on.
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    with open(os.open(path, flags), "rb", buffering=0) as stream:
-        info = os.fstat(stream.fileno())
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"{path.name} is not a regular file.")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with open(descriptor, "rb", buffering=0) as stream:
         data = bytearray(info.st_size)
         view = memoryview(data)
         filled = 0
