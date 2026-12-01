@@ -82,7 +82,7 @@ def installed_preprocessing() -> dict[str, Any]:
         "resampler": {
             "components": {"soxr": metadata.version("soxr")},
             "name": "librosa",
-            "options": {"fix": True, "res_type": "soxr_hq", "scale": False},
+            "options": {"axis": -1, "fix": True, "res_type": "soxr_hq", "scale": False},
             "version": metadata.version("librosa"),
         },
         "target_sample_rate_hz": RATE,
@@ -133,7 +133,7 @@ def pcm16k(data: bytes, segment: tuple[int, int] | None = None) -> np.ndarray:
     if rate == RATE:
         return mono
     resampled: np.ndarray = librosa.resample(
-        mono, orig_sr=rate, target_sr=RATE, res_type="soxr_hq", fix=True, scale=False
+        mono, orig_sr=rate, target_sr=RATE, axis=-1, res_type="soxr_hq", fix=True, scale=False
     )
     return resampled
 

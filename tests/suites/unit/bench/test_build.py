@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import wave
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +24,13 @@ from ser._internal.bench.build import (
     SourceChangedError,
     SourcePolicy,
     build_bundle,
+    content_revision,
+    crema_d,
     hash_sources,
     load_source_policy,
     mesd,
     qualification_record,
+    ravdess,
 )
 from ser._internal.bench.bundle import load_bundle
 from ser._internal.bench.errors import BundleError
@@ -159,17 +164,24 @@ def _source(root: Path, dataset: str = "synth-alpha", **changes: object) -> Data
         "licence_id": "cc0-1.0",
         "catalogue_policy": "open",
         "source_url": f"https://example.invalid/{dataset}",
-        "revision": "sha256:" + "0" * 64,
         "source_collection": dataset,
-        "files": lambda r: [p.relative_to(r).as_posix() for p in r.rglob("*.wav")],
+        "files": _wav_paths,
         "raw_category": lambda p: Path(p).stem.split("_")[1],
         "speaker": lambda p: None if Path(p).stem.startswith("x") else Path(p).stem.split("_")[0],
     }
     fields.update(changes)
+    if "revision" not in fields:
+        files = fields["files"]
+        fields["revision"] = content_revision(root, files(root))  # type: ignore[operator]
     return DatasetSource(**fields)  # type: ignore[arg-type]
 
 
+def _wav_paths(root: Path) -> Sequence[str]:
+    return [os.fsdecode(p.relative_to(root)) for p in root.rglob("*.wav")]
+
+
 def _gamma(root: Path, record: Path | None = None) -> DatasetSource:
+    """``synth-gamma``, its record pinned to the digest the record file has now."""
     return _source(
         root,
         "synth-gamma",
@@ -177,7 +189,12 @@ def _gamma(root: Path, record: Path | None = None) -> DatasetSource:
         language="es",
         speaker_identity=False,
         qualification_record=record,
+        qualification_record_sha256=None if record is None else _sha256(record),
     )
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _gamma_files(root: Path) -> None:
@@ -222,7 +239,9 @@ def test_a_built_bundle_loads_and_passes_the_audit(tmp_path: Path, policy: Sourc
     assert render_audit(result).splitlines()[-1] == "result=PASS"
     manifest = json.loads((out / "manifest.json").read_bytes())
     assert manifest["source_policy_sha256"] == hashlib.sha256(policy.data).hexdigest()
-    assert manifest["datasets"][0]["source_revision"] == "sha256:" + "0" * 64
+    assert manifest["datasets"][0]["source_revision"] == content_revision(
+        tmp_path / "src", _wav_paths(tmp_path / "src")
+    )
     entries = _ledger(out)
     groups = [f"synth-alpha:speaker:s{s}" for s in range(1, 6)]
     counts = generated_split_counts(5)
@@ -526,16 +545,26 @@ def _fake_mesd(root: Path) -> None:
     _write(root, "cy34mh68j9-5/README.txt", b"readme\n")
 
 
+def _fake_mesd_source(root: Path, record: Path | None) -> DatasetSource:
+    """``mesd`` on a generated tree: a content revision, not the release's."""
+    source = mesd(root, record)
+    return replace(
+        source,
+        revision=content_revision(root, source.files(root)),
+        qualification_record_sha256=None if record is None else _sha256(record),
+    )
+
+
 def _mesd_bundle(tmp_path: Path, policy: SourcePolicy, **record_changes: object) -> Path:
     root = tmp_path / "mesd"
     _fake_mesd(root)
     record = qualification_record(
-        hash_sources([mesd(root, None)]), "mesd", "first '_'-separated field", False
+        hash_sources([_fake_mesd_source(root, None)]), "mesd", "first '_'-separated field", False
     )
     path = tmp_path / "mesd-record.json"
     path.write_bytes(_canonical(json.loads(record) | record_changes))
     out = tmp_path / "bundle"
-    result = build_bundle(hash_sources([mesd(root, path)]), out, "synth-v1", policy)
+    result = build_bundle(hash_sources([_fake_mesd_source(root, path)]), out, "synth-v1", policy)
     assert result.not_admitted == (() if not record_changes else ("mesd",))
     return out
 
@@ -561,7 +590,7 @@ def test_a_qualified_mesd_builds_loads_and_keeps_one_of_two_copies(
     assert (copy["split"], copy["reason"]) == ("excluded", "duplicate_same_label")
     manifest = json.loads((out / "manifest.json").read_bytes())
     assert manifest["datasets"][0]["role"] == "test_only"
-    assert manifest["datasets"][0]["source_revision"] == MESD_DATASET_REVISION
+    assert manifest["datasets"][0]["source_revision"].startswith("sha256:")
     assert run_audit(load_bundle(out), None).passed
 
 
@@ -642,6 +671,7 @@ def test_the_committed_mesd_record_is_a_canonical_record_of_862_recordings() -> 
     record = json.loads(data)
     validate("ser.bench.qualification-record/v1", record)
     assert _canonical(record) == data
+    assert mesd(Path("."), MESD_RECORD).qualification_record_sha256 == _sha256(MESD_RECORD)
     assert (record["dataset"], record["source_revision"], record["files"]) == (
         "mesd",
         MESD_DATASET_REVISION,
@@ -683,3 +713,116 @@ def test_the_loader_refuses_a_record_whose_inventory_is_not_the_map(
     with pytest.raises(BundleError) as caught:
         load_bundle(out)
     assert (caught.value.code, caught.value.check) == ("bundle_invalid", "L5")
+
+
+# Fix round 2.
+
+
+@pytest.mark.parametrize("make", [ravdess, crema_d, lambda root: mesd(root, MESD_RECORD)])
+def test_a_tree_other_than_the_pinned_release_is_refused(tmp_path: Path, make: Any) -> None:
+    for relative in (
+        "Actor_01/03-01-01-01-01-01-01.wav",
+        "AudioWAV/1001_DFA_ANG_XX.wav",
+        f"{HUMAN}/Anger_F_A_abajo.wav",
+    ):
+        _write(tmp_path / "src", relative, _tone(440.0))
+    with pytest.raises(BuildError, match="release"):
+        hash_sources([make(tmp_path / "src")])
+
+
+def test_a_synthetic_revision_other_than_the_trees_is_refused(tmp_path: Path) -> None:
+    _five_speakers(tmp_path / "src")
+    with pytest.raises(BuildError, match="revision"):
+        hash_sources([_source(tmp_path / "src", revision="sha256:" + "0" * 64)])
+    source = _source(tmp_path / "src")
+    _write(tmp_path / "src", "s1/s1_ANG_9.wav", _tone(1234.0))
+    with pytest.raises(BuildError, match="revision"):
+        hash_sources([source])
+
+
+def test_an_unwritable_path_is_a_source_row_and_decode_invalid(
+    tmp_path: Path, policy: SourcePolicy
+) -> None:
+    src = tmp_path / "src"
+    _five_speakers(src)
+    _write(src, "s1/s1_ANG_#7.wav", _tone(1700.0))
+    (src / "s1").joinpath(os.fsdecode(b"s1_HAP_\xff.wav")).write_bytes(_tone(1800.0))
+    out = _build(tmp_path, policy, _source(src))
+    listing = (out / "listings" / "synth-alpha.txt").read_bytes()
+    assert b"\xff".hex().encode() in listing
+    source_rows = {k: e for k, e in _ledger(out).items() if "!" in k}
+    assert len(source_rows) == 2
+    for entry in source_rows.values():
+        assert (entry["split"], entry["reason"], entry["audio_sha256"]) == (
+            "excluded",
+            "decode_invalid",
+            None,
+        )
+    rows = [json.loads(line) for line in (out / "manifest-rows.jsonl").read_bytes().splitlines()]
+    for row in rows:
+        if "!" in row["sample_id"]:
+            assert (row["audio_path"], row["source_sha256"], row["native_sample_rate_hz"]) == (
+                None,
+                None,
+                None,
+            )
+    assert not any("#" in p.name or not p.name.isascii() for p in (out / "audio").rglob("*"))
+    assert run_audit(load_bundle(out), None).passed
+
+
+def test_a_record_other_than_the_pinned_one_does_not_admit(
+    tmp_path: Path, policy: SourcePolicy
+) -> None:
+    _five_speakers(tmp_path / "a")
+    _gamma_files(tmp_path / "g")
+    record = _record(tmp_path, _gamma(tmp_path / "g"))
+    gamma = _gamma(tmp_path / "g", record)
+    changed = json.loads(record.read_bytes()) | {"source_url": "https://example.invalid/other"}
+    record.write_bytes(_canonical(changed))
+    result = build_bundle(
+        hash_sources([_source(tmp_path / "a"), gamma]), tmp_path / "out", "synth-v1", policy
+    )
+    assert result.not_admitted == ("synth-gamma",)
+
+
+def test_a_missing_record_file_does_not_admit(tmp_path: Path, policy: SourcePolicy) -> None:
+    _five_speakers(tmp_path / "a")
+    _gamma_files(tmp_path / "g")
+    gamma = replace(
+        _gamma(tmp_path / "g"),
+        qualification_record=tmp_path / "absent.json",
+        qualification_record_sha256="0" * 64,
+    )
+    result = build_bundle(
+        hash_sources([_source(tmp_path / "a"), gamma]), tmp_path / "out", "synth-v1", policy
+    )
+    assert result.not_admitted == ("synth-gamma",)
+    assert run_audit(load_bundle(tmp_path / "out"), None).passed
+
+
+def test_a_build_that_admits_no_dataset_is_refused_before_writing(
+    tmp_path: Path, policy: SourcePolicy
+) -> None:
+    _gamma_files(tmp_path / "g")
+    with pytest.raises(BuildError, match="no dataset"):
+        build_bundle(hash_sources([_gamma(tmp_path / "g")]), tmp_path / "out", "synth-v1", policy)
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_resampler_pin_names_its_axis(tmp_path: Path, policy: SourcePolicy) -> None:
+    _five_speakers(tmp_path / "src")
+    out = _build(tmp_path, policy, _source(tmp_path / "src"))
+    resampler = json.loads((out / "manifest.json").read_bytes())["preprocessing"]["resampler"]
+    assert resampler["options"] == {"axis": -1, "fix": True, "res_type": "soxr_hq", "scale": False}
+
+
+def test_non_finite_resampled_audio_is_decode_invalid(tmp_path: Path, policy: SourcePolicy) -> None:
+    src = tmp_path / "src"
+    _five_speakers(src)
+    buffer = io.BytesIO()
+    soundfile.write(buffer, np.full(512, 1.6e308), 24_000, format="WAV", subtype="DOUBLE")
+    _write(src, "s1/s1_SAD_big.wav", buffer.getvalue())
+    out = _build(tmp_path, policy, _source(src))
+    entry = _ledger(out)["synth-alpha:s1/s1_SAD_big.wav"]
+    assert (entry["reason"], entry["audio_sha256"]) == ("decode_invalid", None)
+    assert run_audit(load_bundle(out), None).passed

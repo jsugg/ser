@@ -84,12 +84,13 @@ DECODER_NAME: Final = "soundfile"
 DECODER_OPTIONS: Final[dict[str, str | bool]] = {"always_2d": True, "dtype": "float64"}
 """``soundfile.read(path, always_2d=True, dtype="float64")``; the manifest pins these."""
 RESAMPLER_NAME: Final = "librosa"
-RESAMPLER_OPTIONS: Final[dict[str, str | bool]] = {
+RESAMPLER_OPTIONS: Final[dict[str, str | int | bool]] = {
+    "axis": -1,
     "fix": True,
     "res_type": "soxr_hq",
     "scale": False,
 }
-"""``librosa.resample(y, orig_sr=r, target_sr=16000, res_type="soxr_hq", fix=True,
+"""``librosa.resample(y, orig_sr=r, target_sr=16000, axis=-1, res_type="soxr_hq", fix=True,
 scale=False)``; the manifest pins these."""
 NATIVE_PROBE_SECONDS: Final = 1
 NATIVE_PROBE_FREQUENCY_HZ: Final = 440

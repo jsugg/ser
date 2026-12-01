@@ -26,9 +26,10 @@ python scripts/build_bench_bundle.py --source-policy FILE --ravdess DIR --crema-
 ```
 
 `--source-policy` is the private source policy file of protocol section 3; the build refuses a
-file other than the pinned one and a dataset its entry does not bind. MESD enters only with
-its qualification record (`benchmarks/datasets/records/mesd.json`); without it, or when the record
-fails a check, MESD is left out and the script prints it under `not_admitted`. The same sources
+file other than the pinned one, a dataset its entry does not bind, and a dataset tree that is not
+the pinned release. MESD enters only with
+its qualification record (`benchmarks/datasets/records/mesd.json`, whose digest the builder pins);
+without it, or when the record fails a check, MESD is left out and the script prints it under `not_admitted`. The same sources
 give the same bytes.
 
 ## The comparator

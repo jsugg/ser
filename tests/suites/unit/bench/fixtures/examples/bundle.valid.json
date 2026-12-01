@@ -94,6 +94,7 @@
       },
       "name": "librosa",
       "options": {
+        "axis": -1,
         "fix": true,
         "res_type": "soxr_hq",
         "scale": false

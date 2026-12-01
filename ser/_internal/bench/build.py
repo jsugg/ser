@@ -13,12 +13,15 @@ import hashlib
 import io
 import json
 import multiprocessing
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
+
+import numpy as np
 
 from ser._internal.bench.canonical_json import dumps_document, dumps_line, sha256_hex
 from ser._internal.bench.contracts import (
@@ -125,6 +128,8 @@ class DatasetSource:
     speaker: Callable[[str], str | None]
     """Speaker id of a row's path, ``None`` without one."""
     qualification_record: Path | None = None
+    qualification_record_sha256: str | None = None
+    """The digest the record must have, pinned apart from the record file."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,9 +280,14 @@ def _admitted(source: DatasetSource, inventory: SourceInventory) -> bytes | None
     """
     from ser._internal.bench.schemas import SchemaValidationError, validate
 
-    if source.qualification_record is None:
+    if source.qualification_record is None or source.qualification_record_sha256 is None:
         return None
-    data = source.qualification_record.read_bytes()
+    try:
+        data = source.qualification_record.read_bytes()
+    except OSError:
+        return None
+    if sha256_hex(data) != source.qualification_record_sha256:
+        return None
     try:
         record = json.loads(data)
         validate(SCHEMA_QUALIFICATION_RECORD, record)
@@ -303,8 +313,13 @@ def _admitted(source: DatasetSource, inventory: SourceInventory) -> bytes | None
 def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
     """Lists each dataset's source rows and hashes every file (the pinned listing, 2.1).
 
+    Each dataset's tree is then checked against its ``revision`` (``_verify_revision``),
+    after its files are hashed, so a file changed after the check fails the build when
+    it is read again (``SourceChangedError``).
+
     Raises:
-        BuildError: Two datasets share an id, or two rows a ``sample_id``.
+        BuildError: Two datasets share an id, two rows a ``sample_id``, or a tree is not
+            its revision.
     """
     ordered = tuple(sorted(datasets, key=lambda d: d.id))
     if len({d.id for d in ordered}) != len(ordered):
@@ -313,13 +328,14 @@ def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
     listings: dict[str, bytes] = {}
     for dataset in ordered:
         lines = sorted(
-            (f"{p.encode().hex()}\t{LISTING_WHOLE_FILE}\n".encode(), p)
+            (os.fsencode(p).hex().encode() + f"\t{LISTING_WHOLE_FILE}\n".encode(), p)
             for p in dataset.files(dataset.root)
         )
         listings[dataset.id] = b"".join(line for line, _ in lines)
+        own: list[SourceRow] = []
         for index, (_, path) in enumerate(lines):
-            sample_id = listing_sample_id(dataset.id, ListingRecord(path.encode(), None))
-            rows.append(
+            sample_id = listing_sample_id(dataset.id, ListingRecord(os.fsencode(path), None))
+            own.append(
                 SourceRow(
                     dataset.id,
                     sample_id or f"{dataset.id}!{index}",
@@ -327,11 +343,82 @@ def hash_sources(datasets: Iterable[DatasetSource]) -> SourceInventory:
                     _file_sha256(dataset.root / path),
                 )
             )
+        _verify_revision(dataset, own)
+        rows.extend(own)
     keys = [(r.dataset, r.sample_id) for r in rows]
     if len(set(keys)) != len(keys):
         raise BuildError("two rows share a sample_id")
     return SourceInventory(
         ordered, tuple(sorted(rows, key=lambda r: (r.dataset, r.sample_id))), listings
+    )
+
+
+def _content_digest(lines: Iterable[tuple[bytes, str]]) -> str:
+    text = b"".join(f"{digest}  ".encode() + path + b"\n" for path, digest in sorted(lines))
+    return "sha256:" + sha256_hex(text)
+
+
+def content_revision(root: Path, paths: Iterable[str]) -> str:
+    """``sha256:`` of the lines ``<sha256>  <path>`` LF of ``paths`` under ``root``, in
+    the byte order of the paths: the revision of a tree that has no release pin."""
+    return _content_digest((os.fsencode(p), _file_sha256(root / p)) for p in paths)
+
+
+def _verify_revision(dataset: DatasetSource, rows: Sequence[SourceRow]) -> None:
+    """Refuses a tree that is not ``dataset.revision``: a release revision is checked
+    with the release's own pin, any other must be the tree's ``content_revision``."""
+    verify = _release_verifiers().get(dataset.revision)
+    if verify is not None:
+        if not verify(dataset.root):
+            raise BuildError(f"the {dataset.id} tree is not the pinned release {dataset.revision}")
+        return
+    actual = _content_digest((os.fsencode(r.path), r.source_sha256) for r in rows)
+    if dataset.revision != actual:
+        raise BuildError(f"the {dataset.id} tree is not its revision {dataset.revision}")
+
+
+def _release_verifiers() -> dict[str, Callable[[Path], bool]]:
+    from ser._internal.data.adapters.crema_d import (
+        CREMA_D_DATASET_REVISION,
+        _verified_crema_d_revision,
+    )
+    from ser._internal.data.adapters.ravdess import (
+        RAVDESS_DATASET_REVISION,
+        _verified_ravdess_revision,
+    )
+    from ser._internal.data.catalog.public_datasets import MESD_DATASET_REVISION
+
+    def ravdess_tree(root: Path) -> bool:
+        pattern = str(root / "Actor_*" / "*.wav")
+        return _verified_ravdess_revision(root, pattern, required=False) is not None
+
+    def crema_d_tree(root: Path) -> bool:
+        return _verified_crema_d_revision(root, "AudioWAV/*.wav", required=False) is not None
+
+    return {
+        CREMA_D_DATASET_REVISION: crema_d_tree,
+        MESD_DATASET_REVISION: _mesd_release_tree,
+        RAVDESS_DATASET_REVISION: ravdess_tree,
+    }
+
+
+def _mesd_release_tree(root: Path) -> bool:
+    """The extracted release's files hash to ``MESD_SOURCE_INVENTORY_SHA256``, computed as
+    the MESD adapter computes it (``mesd-SHA256SUMS`` lines, extraction marker left out)."""
+    from ser._internal.data.catalog.public_datasets import (
+        MESD_DEFAULT_VERSION,
+        MESD_MENDELEY_DATASET_ID,
+        MESD_SOURCE_INVENTORY_SHA256,
+    )
+
+    marker = root / f".extract-ok-{MESD_MENDELEY_DATASET_ID}-{MESD_DEFAULT_VERSION}.zip.json"
+    lines = "".join(
+        f"{_file_sha256(path)}  {path.relative_to(root).as_posix()}\n"
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path != marker
+    )
+    return (
+        sha256_hex(lines.encode("utf-8", errors="surrogateescape")) == MESD_SOURCE_INVENTORY_SHA256
     )
 
 
@@ -348,11 +435,17 @@ def observe(data: bytes, decoder: Decoder, resampler: Resampler) -> Observed:
         decoded = decode_mono(io.BytesIO(data), None, decoder)
     except ValueError:
         return Observed(None, None)
-    return Observed(pcm16k_sha256(resample_16k(decoded, resampler)), decoded.sample_rate_hz)
+    samples = resample_16k(decoded, resampler)
+    if not np.isfinite(samples).all():
+        return Observed(None, None)
+    return Observed(pcm16k_sha256(samples), decoded.sample_rate_hz)
 
 
-def _observe_row(task: tuple[Path, str, Path, Decoder, Resampler]) -> Observed:
+def _observe_row(task: tuple[Path, str, Path | None, Decoder, Resampler]) -> Observed:
+    """A source row (``copy_to`` ``None``) is ``decode_invalid`` and never read (2.1)."""
     source, expected, copy_to, decoder, resampler = task
+    if copy_to is None:
+        return Observed(None, None)
     data = source.read_bytes()
     if sha256_hex(data) != expected:
         raise SourceChangedError("a source file changed after it was hashed")
@@ -574,6 +667,8 @@ def build_bundle(
                 not_admitted.append(dataset.id)
             else:
                 records[dataset.id] = record
+    if len(not_admitted) == len(inventory.datasets):
+        raise BuildError("no dataset is admitted, so there is no bundle to write")
     inventory = SourceInventory(
         tuple(d for d in inventory.datasets if d.id not in not_admitted),
         tuple(r for r in inventory.rows if r.dataset not in not_admitted),
@@ -585,7 +680,7 @@ def build_bundle(
         (
             sources[r.dataset].root / r.path,
             r.source_sha256,
-            out / AUDIO_DIR / r.dataset / r.path,
+            None if "!" in r.sample_id else out / AUDIO_DIR / r.dataset / r.path,
             preprocessing["decoder"],
             preprocessing["resampler"],
         )
@@ -603,8 +698,8 @@ def build_bundle(
     identity: list[IdentityLedgerEntry] = []
     for row, seen in zip(inventory.rows, observed, strict=True):
         source = sources[row.dataset]
-        raw = source.raw_category(row.path)
-        speaker = source.speaker(row.path) if source.speaker_identity else None
+        raw = _text(source.raw_category(row.path))
+        speaker = _text(source.speaker(row.path)) if source.speaker_identity else None
         nodes = (f"{row.dataset}:speaker:{speaker}",) if speaker is not None else ()
         kept = seen.audio_sha256 is not None
         bundle_rows.append(
@@ -703,6 +798,17 @@ def build_bundle(
         identity_ledger_sha256=sha256_hex(files[IDENTITY_LEDGER_FILE]),
         not_admitted=tuple(not_admitted),
     )
+
+
+def _text(value: str | None) -> str | None:
+    """``value`` if it can be written as UTF-8; a name field of an undecodable path is not."""
+    if value is None:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
 
 
 def _card(dataset: DatasetSource, rows: Sequence[BundleRow]) -> DatasetCard:
@@ -829,6 +935,12 @@ release's naturalness-reduced files are derived from them by processing: they ar
 source recordings of the dataset and not rows."""
 
 
+MESD_QUALIFICATION_RECORD_SHA256: Final = (
+    "6f39c7f8341eb7b9fc25a671141ca907cbdfedbd1864c80252f6c9d96b949c40"
+)
+"""SHA-256 of ``benchmarks/datasets/records/mesd.json``; any other record is refused."""
+
+
 def mesd(root: Path, qualification_record: Path | None) -> DatasetSource:
     """``mesd`` (protocol 3, 4.1) as test-only, its root the extracted release: the WAV
     files of the human recordings; the category is the first ``_``-separated field of
@@ -867,12 +979,15 @@ def mesd(root: Path, qualification_record: Path | None) -> DatasetSource:
         raw_category=_field("_", 0, casefold=True),
         speaker=lambda _: None,
         qualification_record=qualification_record,
+        qualification_record_sha256=MESD_QUALIFICATION_RECORD_SHA256,
     )
 
 
 __all__ = [
     "CALL_CONFIG",
     "MESD_HUMAN_RECORDINGS",
+    "MESD_QUALIFICATION_RECORD_SHA256",
+    "content_revision",
     "SourcePolicy",
     "load_source_policy",
     "qualification_record",

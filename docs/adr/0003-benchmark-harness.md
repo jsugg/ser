@@ -62,7 +62,7 @@ A bundle is one directory with fixed names (`contracts.py`):
 | `protocol` | `{id, version, document_sha256}` | must equal the harness's constants (L1) |
 | `contracts` | object of six ids | `ser-preproc-v1`, `pcm16k-s16le-v1` and the four file schema ids; all `const` |
 | `preprocessing.decoder` | `{name, version, components, options}` | `name` `soundfile`, `options` `{"always_2d": true, "dtype": "float64"}` (both `const`); `version` and `components.libsndfile` as installed |
-| `preprocessing.resampler` | `{name, version, components, options}` | `name` `librosa`, `options` `{"fix": true, "res_type": "soxr_hq", "scale": false}` (both `const`); `version` and `components.soxr` as installed |
+| `preprocessing.resampler` | `{name, version, components, options}` | `name` `librosa`, `options` `{"axis": -1, "fix": true, "res_type": "soxr_hq", "scale": false}` (both `const`); `version` and `components.soxr` as installed |
 | `preprocessing.target_sample_rate_hz`, `timeout_seconds` | `16000`, `120` | both `const`: protocol 2.2 fixes `timeout_seconds` at 120 in bench-v1 |
 | `preprocessing.call` | `{language: null, analysis_config}` | every `AnalysisConfig` field the harness sets (`AnalysisCallConfig`); `isolation: "worker"`; the call rules of L2 |
 | `split_seed` | `17` | protocol 5.3 |
@@ -76,7 +76,7 @@ A bundle is one directory with fixed names (`contracts.py`):
 The decoder is called as `soundfile.read(path, always_2d=True, dtype="float64")` (frames on axis 0; protocol 2.1
 step 1 divides integer PCM by `2^(b−1)`, which soundfile's float64 read does, checked for 16-bit PCM) and the
 resampler as
-`librosa.resample(y, orig_sr=r, target_sr=16000, res_type="soxr_hq", fix=True, scale=False)`. The platform is not
+`librosa.resample(y, orig_sr=r, target_sr=16000, axis=-1, res_type="soxr_hq", fix=True, scale=False)`. The platform is not
 pinned: it is recorded in `replay.json` (D5), and every scored row's 16 kHz hash is checked against the ledger
 during a run, which catches any platform difference that changes audio.
 
@@ -179,10 +179,24 @@ A candidate's admission record, `ser.bench.qualification-record/v1`, is canonica
 `raw_category_source` (where the category is read, and which files are the dataset's source recordings),
 `raw_category_inventory` (normalised raw category to count), `speaker_id_per_row`, `files` (the source files the
 inventory covers) and `listing_sha256` (the source listing the bundle pins). The record for `mesd` is committed at
-`benchmarks/datasets/records/mesd.json`. The builder copies the record's bytes into `records/<id>.json` and admits the
+`benchmarks/datasets/records/mesd.json`, and its SHA-256 is pinned apart from the file
+(`build.MESD_QUALIFICATION_RECORD_SHA256`): a record with other bytes, or a missing record file, does not admit the
+candidate. The builder copies the record's bytes into `records/<id>.json` and admits the
 candidate only if the checks of L5 hold and `speaker_id_per_row` gives the role its definition has (false: test-only,
 protocol 5.4); otherwise the candidate is absent from the bundle and the build reports it. The loader repeats every
 record check, since the record is in the bundle.
+
+**The source tree is its revision.** The builder writes a dataset's `source_revision` only for a tree it has checked
+against it, after hashing every file: a release revision against the release's own pin (the RAVDESS and CREMA-D audio
+tree hashes of the curation adapters, the MESD release inventory `MESD_SOURCE_INVENTORY_SHA256`); any other revision
+must be the tree's content revision, `sha256:` of the lines `<sha256>  <path>` LF of its listed files in path-byte
+order, which is what generated test trees carry. A tree that is not its revision fails the build. A build that admits
+no dataset is refused before anything is written.
+
+**Rows the builder does not read.** A source row whose path or bounds cannot be written in the `sample_id` grammar
+(`<dataset>!<n>`, protocol 2.1) is `decode_invalid` without being decoded or copied; its listing record holds the path
+bytes as they are on disk. A row whose resampled samples are not all finite is `decode_invalid` too (protocol 2.1,
+2.3).
 
 **What `bench-v1` pins for the call.** `preprocessing.call.analysis_config` is `AnalysisConfig`'s defaults except the
 two values L2 forces: `timeout_floor_s` 120 (equal to `timeout_seconds`) and `timeout_per_audio_second` 1.0 (so that
