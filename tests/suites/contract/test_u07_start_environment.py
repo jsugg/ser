@@ -2,7 +2,7 @@
 
 The worker never writes bytecode (ADR 0001, D14), so an environment installed without it
 (``uv sync`` without ``--compile-bytecode``) compiles every installed module from source on
-each start: measured once on an 8-core Linux machine, 5.7 s instead of 2.9 s with a prepared
+each start: measured on one 8-core Linux machine, 5.6 s instead of 2.6 s with a prepared
 compile cache. The release numbers would then depend on how the environment was made.
 """
 

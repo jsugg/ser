@@ -37,6 +37,8 @@ The example test does not run this command, because it needs network access.
 pip install "ser @ git+https://github.com/jsugg/ser.git@<commit>"
 ```
 
+The analysis worker never writes bytecode, so it uses what the installer compiled: `pip` compiles it at install, while `uv` needs `--compile-bytecode`. Without it each start compiles the installed modules again; on one 8-core Linux machine, a start with a prepared compile cache took 5.6 s instead of 2.6 s, and a first start 30.4 s instead of 24.7 s.
+
 The base install contains the CPU-only `fast` profile and the utterance analyser. It does not install
 PyTorch or speech-to-text, and the analyser needs neither ([ADR 0006](adr/0006-core-install-and-extras.md)).
 For this integration, import SER's analysis functions and types from `ser.api`; see the API stability
