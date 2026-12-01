@@ -1039,3 +1039,37 @@ def test_safetensors_parser_counts_elements_without_overflow(shape: list[int]) -
 
     with pytest.raises(ValueError):
         hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_safetensors_dtypes_are_read_as_explicit_little_endian() -> None:
+    codes = [
+        code for code, _ in hf_xlsr_module._SAFETENSORS_DTYPES.values()
+    ]  # pyright: ignore[reportPrivateUsage]
+    assert codes and all(code.startswith("<") for code in codes)
+
+
+@pytest.mark.parametrize("little_endian_host", [True, False])
+def test_safetensors_parser_reads_every_dtype_in_file_order(
+    monkeypatch: pytest.MonkeyPatch, little_endian_host: bool
+) -> None:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    monkeypatch.setattr(hf_xlsr_module, "_HOST_IS_LITTLE_ENDIAN", little_endian_host)
+    values = torch.tensor([1.5, -2.25, 3.0, 0.125])
+    tensors = {
+        "f64": values.to(torch.float64),
+        "f32": values.reshape(2, 2),
+        "f16": values.to(torch.float16),
+        "bf16": values.to(torch.bfloat16),
+        "empty": torch.zeros(0, 3),
+    }
+
+    parsed = hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
+        bytearray(safetensors_torch.save(tensors))
+    )
+
+    assert set(parsed) == set(tensors)
+    for name, expected in tensors.items():
+        actual = cast(Any, parsed[name])
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual, expected)

@@ -10,6 +10,7 @@ import math
 import os
 import re
 import stat
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -195,12 +196,14 @@ def read_verified_weights(
     return data, digest, path.parent.name
 
 
-_SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
-    "F64": ("float64", 8),
-    "F32": ("float32", 4),
-    "F16": ("float16", 2),
-    "BF16": ("bfloat16", 2),
+# Safetensors stores tensor data little-endian; bfloat16 is read as its 16-bit pattern.
+_SAFETENSORS_DTYPES: Final[dict[str, tuple[str, str]]] = {
+    "F64": ("<f8", "float64"),
+    "F32": ("<f4", "float32"),
+    "F16": ("<f2", "float16"),
+    "BF16": ("<i2", "bfloat16"),
 }
+_HOST_IS_LITTLE_ENDIAN: Final[bool] = sys.byteorder == "little"
 
 
 _MAX_DIMENSION: Final[int] = 2**63 - 1
@@ -218,7 +221,12 @@ def _object_without_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str,
 
 
 def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
-    """Tensors as views over one safetensors buffer, every offset and length checked."""
+    """Tensors over one safetensors buffer, every offset and length checked.
+
+    Tensor data is read as little-endian, as the format stores it. On a little-endian host
+    each tensor is a view over the buffer; on a big-endian host each is converted to the
+    host's order, which copies it.
+    """
     torch = importlib.import_module("torch")
     if len(buffer) < 8:
         raise ValueError("model.safetensors is shorter than its header length.")
@@ -236,12 +244,13 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
         isinstance(value, str) for value in metadata.values()
     ):
         raise ValueError("model.safetensors metadata is not an object of strings.")
-    entries: list[tuple[str, str, int, list[int], int, int]] = []
+    entries: list[tuple[str, str, str, int, list[int], int, int]] = []
     for name, entry in header.items():
         dtype = entry.get("dtype") if isinstance(entry, dict) else None
         if dtype not in _SAFETENSORS_DTYPES:
             raise ValueError(f"model.safetensors tensor {name!r} has no supported dtype.")
-        dtype_name, itemsize = _SAFETENSORS_DTYPES[dtype]
+        code, dtype_name = _SAFETENSORS_DTYPES[dtype]
+        itemsize = np.dtype(code).itemsize
         shape, offsets = entry.get("shape"), entry.get("data_offsets")
         if not isinstance(shape, list) or not all(
             type(size) is int and 0 <= size <= _MAX_DIMENSION for size in shape
@@ -257,23 +266,23 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
         count = math.prod(shape)
         if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
             raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
-        entries.append((name, dtype_name, count, shape, offsets[0], offsets[1]))
+        entries.append((name, code, dtype_name, count, shape, offsets[0], offsets[1]))
     position = 0
-    for _, _, _, _, begin, end in sorted(entries, key=lambda item: (item[4], item[5])):
+    for *_, begin, end in sorted(entries, key=lambda item: (item[5], item[6])):
         if begin != position:
             raise ValueError("model.safetensors tensors overlap or leave a gap.")
         position = end
     if position != len(buffer) - base:
         raise ValueError("model.safetensors has bytes after its last tensor.")
     tensors: dict[str, object] = {}
-    for name, dtype_name, count, shape, begin, _ in entries:
-        tensors[name] = (
-            torch.frombuffer(
-                buffer, dtype=getattr(torch, dtype_name), count=count, offset=base + begin
-            ).reshape(shape)
-            if count
-            else torch.empty(shape, dtype=getattr(torch, dtype_name))
-        )
+    for name, code, dtype_name, count, shape, begin, _ in entries:
+        if not count:
+            tensors[name] = torch.empty(shape, dtype=getattr(torch, dtype_name))
+            continue
+        array = np.frombuffer(buffer, dtype=np.dtype(code), count=count, offset=base + begin)
+        if not _HOST_IS_LITTLE_ENDIAN:
+            array = array.astype(array.dtype.newbyteorder("="))
+        tensors[name] = torch.from_numpy(array).view(getattr(torch, dtype_name)).reshape(shape)
     return tensors
 
 
