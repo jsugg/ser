@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -956,3 +958,57 @@ def test_safetensors_parser_refuses_layouts_the_format_forbids(case: str) -> Non
         hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
             bytearray(LAYOUT_CASES[case])
         )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs need a POSIX system")
+@pytest.mark.parametrize("name", ["model.safetensors", "config.json"])
+def test_load_verified_encoder_refuses_a_fifo_without_waiting_for_a_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    snapshot = tmp_path / "models--unit-test--xlsr-tiny" / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for file_name, data in tiny_encoder_files().items():
+        if file_name != name:
+            (snapshot / file_name).write_bytes(data)
+    os.mkfifo(snapshot / name)
+    outcome: list[BaseException] = []
+
+    def load() -> None:
+        try:
+            hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
+        except BaseException as err:
+            outcome.append(err)
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+    worker.join(30)
+
+    assert not worker.is_alive(), "the loader blocked on a FIFO"
+    [error] = outcome
+    assert isinstance(error, RuntimeError)
+    assert "\n" not in str(error)
+
+
+@pytest.mark.parametrize(("size_change", "message"), [(4, "became shorter"), (-4, "grew")])
+def test_read_once_refuses_a_file_whose_size_changes_while_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size_change: int, message: str
+) -> None:
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(b"x" * 64)
+    inode = path.stat().st_ino
+    original_fstat = os.fstat
+
+    def fstat_with_another_size(fd: int) -> os.stat_result:
+        info = original_fstat(fd)
+        if info.st_ino != inode:
+            return info
+        values = list(info)
+        values[6] = info.st_size + size_change
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", fstat_with_another_size)
+
+    with pytest.raises(OSError, match=message):
+        hf_xlsr_module._read_once(path)  # pyright: ignore[reportPrivateUsage]

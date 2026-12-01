@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -147,8 +148,17 @@ def _check_digest(label: str, filename: str, digest: str, expected: str | None) 
 
 
 def _read_once(path: Path) -> bytearray:
-    with path.open("rb") as stream:
-        data = bytearray(os.fstat(stream.fileno()).st_size)
+    """Reads a regular file once, refusing anything else before a byte is read.
+
+    A final symbolic link is followed, because the hub cache links each snapshot file to
+    its blob. The open does not block, so a FIFO or device is refused instead of waited on.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    with open(os.open(path, flags), "rb", buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{path.name} is not a regular file.")
+        data = bytearray(info.st_size)
         view = memoryview(data)
         filled = 0
         while filled < len(data):
@@ -349,7 +359,9 @@ class VerifiedEncoder:
 def _read_json_file(
     repo_id: str, revision: str, filename: str, cache_dir: Path | None, expected: str | None
 ) -> tuple[dict[str, object], str]:
-    raw = _resolve_hub_file(repo_id, filename, revision=revision, cache_dir=cache_dir).read_bytes()
+    raw = bytes(
+        _read_once(_resolve_hub_file(repo_id, filename, revision=revision, cache_dir=cache_dir))
+    )
     digest = hashlib.sha256(raw).hexdigest()
     _check_digest(f"{repo_id}@{revision}", filename, digest, expected)
     data = json.loads(raw)
