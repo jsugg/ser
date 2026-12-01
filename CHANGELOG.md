@@ -59,6 +59,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `<tmp_folder>/medium_embeddings/hf_xlsr/facebook__wav2vec2-xls-r-300m/` are no
   longer read and can be deleted. Prepared plans from earlier versions are
   refused as stale; prepare again.
+- Fresh CREMA-D downloads verify the pinned v1.0 commit before fetching audio, and dataset
+  discovery treats glob characters in configured folder names literally.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
   `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
 
