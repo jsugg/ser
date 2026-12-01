@@ -6,13 +6,14 @@ import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tests.suites.unit.bench import _runs
 from tests.suites.unit.bench import _synthetic_bundle as synth
 
 from ser._internal.bench.bundle import load_bundle
+from ser._internal.bench.contracts import TrainingInventoryEntry
 from ser._internal.bench.provenance import (
     LoadedModelCard,
     assess_provenance,
@@ -71,7 +72,8 @@ def test_the_inventory_digest_is_the_one_training_records(written: synth.Written
     entries = _rows(written, "train")
     ids = [e["sample_id"] for e in entries]
     expected = hashlib.sha256(training_inventory_bytes(ids)).hexdigest()
-    assert inventory_rows_sha256(sorted(entries, key=lambda e: e["sample_id"])) == expected
+    ordered = sorted(entries, key=lambda e: str(e["sample_id"]))
+    assert inventory_rows_sha256(cast(list[TrainingInventoryEntry], ordered)) == expected
 
 
 def _added(entries: list[Entry], written: synth.WrittenBundle) -> list[Entry]:
@@ -206,4 +208,8 @@ def test_the_digest_is_independent_of_dict_ordering(written: synth.WrittenBundle
     shuffled = [
         {"stage": e["stage"], "audio_sha256": None, "sample_id": e["sample_id"]} for e in entries
     ]
-    assert inventory_rows_sha256(shuffled) == inventory_rows_sha256(entries) == _digest(entries)
+    digests = {
+        inventory_rows_sha256(cast(list[TrainingInventoryEntry], listed))
+        for listed in (shuffled, entries)
+    }
+    assert digests == {_digest(entries)}
