@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -12,6 +13,9 @@ import pytest
 import ser._internal.models.medium_training_preparation as mtp
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
+from ser._internal.models.training_orchestration import training_operation_scope
+from ser._internal.models.training_readiness import TrainingOperation
+from ser._internal.repr import FeatureBackend
 from ser.config import AppConfig
 
 
@@ -213,6 +217,55 @@ def test_run_medium_profile_training_from_prepared_delegates_to_orchestration(
     assert captured["backend_id"] == "hf_xlsr"
     assert captured["profile_id"] == "medium"
     assert captured["pooling_strategy"] == "mean_std"
+
+
+def test_medium_training_provenance_records_the_checked_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    encoder = {"model_id": "unit/xlsr", "revision": "c" * 40, "files": {"model.safetensors": "d"}}
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        mtp, "run_medium_profile_training", lambda **kwargs: captured.update(kwargs) or {}
+    )
+    unused = cast(object, None)
+
+    with training_operation_scope(TrainingOperation()) as state:
+        state.checked_backend = cast(FeatureBackend, SimpleNamespace(encoder_provenance=encoder))
+        mtp.run_medium_profile_training_from_prepared(
+            prepared=cast(
+                mtp.MediumTrainingPreparation[Utterance, MediumSplitMetadata, object, object],
+                unused,
+            ),
+            utterances=[],
+            settings=_settings_stub(tmp_path),
+            logger=mtp.logging.getLogger("tests.medium_training_preparation.encoder"),
+            profile_label="Medium",
+            backend_id="hf_xlsr",
+            profile_id="medium",
+            pooling_strategy="mean_std",
+            create_classifier=lambda: object(),
+            min_support=3,
+            evaluate_predictions=lambda **_kwargs: cast(mtp.TrainingEvaluation, unused),
+            attach_grouped_metrics=lambda **_kwargs: {},
+            build_model_artifact=lambda **_kwargs: {},
+            extract_artifact_metadata=lambda _artifact: {},
+            persist_model_artifacts=lambda _model, _artifact: cast(
+                mtp.PersistedArtifactsLike, unused
+            ),
+            build_provenance_metadata=lambda **_kwargs: {"source": "unit-test"},
+            build_dataset_controls=lambda _utterances: {},
+            build_medium_noise_controls=lambda **_kwargs: {},
+            build_grouped_evaluation_controls=lambda _split: {},
+            build_training_report=lambda **_kwargs: {},
+            persist_training_report=lambda _report, _path: None,
+        )
+
+    build_provenance = cast(Callable[..., dict[str, object]], captured["build_provenance_metadata"])
+    assert build_provenance(settings=None, backend_id="hf_xlsr", profile="medium") == {
+        "source": "unit-test",
+        "encoder": encoder,
+    }
 
 
 def test_train_medium_profile_model_delegates_to_prepare_and_run(

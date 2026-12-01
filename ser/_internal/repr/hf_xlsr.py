@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
+import json
+import os
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast
+from types import ModuleType
+from typing import Final, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +25,7 @@ from ser._internal.repr.backend import (
     PoolingWindow,
     overlap_frame_mask,
 )
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser._internal.utils.logger import get_logger
 from ser._internal.utils.torch_inference import (
     TorchRuntime,
@@ -30,6 +37,227 @@ from ser._internal.utils.torch_inference import (
 )
 
 logger = get_logger(__name__)
+
+WEIGHTS_FILE: Final[str] = "model.safetensors"
+_FULL_COMMIT: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{40}")
+PINNED_FILE_SHA256: Final[dict[tuple[str, str], dict[str, str]]] = {
+    ("facebook/wav2vec2-xls-r-300m", "13c621bf60edceade45b15915ef17bfbe73e4979"): {
+        "config.json": "0bffa0d0e98153e883b828d86491f3c6062cb563dc9d7a9cfd1790da30c286ac",
+        "preprocessor_config.json": (
+            "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"
+        ),
+        WEIGHTS_FILE: "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+    },
+}
+# The fields of the pinned XLS-R files; any other field is refused, so no field can name
+# a second checkpoint, backbone, repository or path.
+CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "activation_dropout",
+        "apply_spec_augment",
+        "architectures",
+        "attention_dropout",
+        "bos_token_id",
+        "codevector_dim",
+        "contrastive_logits_temperature",
+        "conv_bias",
+        "conv_dim",
+        "conv_kernel",
+        "conv_stride",
+        "ctc_loss_reduction",
+        "ctc_zero_infinity",
+        "diversity_loss_weight",
+        "do_stable_layer_norm",
+        "eos_token_id",
+        "feat_extract_activation",
+        "feat_extract_dropout",
+        "feat_extract_norm",
+        "feat_proj_dropout",
+        "feat_quantizer_dropout",
+        "final_dropout",
+        "gradient_checkpointing",
+        "hidden_act",
+        "hidden_dropout",
+        "hidden_size",
+        "initializer_range",
+        "intermediate_size",
+        "layer_norm_eps",
+        "layerdrop",
+        "mask_feature_length",
+        "mask_feature_prob",
+        "mask_time_length",
+        "mask_time_prob",
+        "model_type",
+        "num_attention_heads",
+        "num_codevector_groups",
+        "num_codevectors_per_group",
+        "num_conv_pos_embedding_groups",
+        "num_conv_pos_embeddings",
+        "num_feat_extract_layers",
+        "num_hidden_layers",
+        "num_negatives",
+        "pad_token_id",
+        "proj_codevector_dim",
+        "torch_dtype",
+        "transformers_version",
+        "use_weighted_layer_sum",
+    }
+)
+PREPROCESSOR_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "do_normalize",
+        "feature_extractor_type",
+        "feature_size",
+        "padding_side",
+        "padding_value",
+        "return_attention_mask",
+        "sampling_rate",
+    }
+)
+_PRETRAINING_HEADS: Final[tuple[str, ...]] = ("project_hid.", "project_q.", "quantizer.")
+_WEIGHT_NORM_KEYS: Final[dict[str, str]] = {
+    "encoder.pos_conv_embed.conv.weight_g": (
+        "encoder.pos_conv_embed.conv.parametrizations.weight.original0"
+    ),
+    "encoder.pos_conv_embed.conv.weight_v": (
+        "encoder.pos_conv_embed.conv.parametrizations.weight.original1"
+    ),
+}
+
+
+def _resolve_hub_file(
+    repo_id: str, filename: str, *, revision: str | None, cache_dir: Path | None
+) -> Path:
+    hub = importlib.import_module("huggingface_hub")
+    return Path(
+        hub.hf_hub_download(
+            repo_id,
+            filename,
+            revision=revision,
+            cache_dir=None if cache_dir is None else str(cache_dir),
+        )
+    )
+
+
+def _check_digest(label: str, filename: str, digest: str, expected: str | None) -> None:
+    if expected is not None and digest != expected:
+        raise RuntimeError(
+            f"{label}: {filename} has SHA-256 digest {digest}, not the pinned {expected}."
+        )
+
+
+def _read_once(path: Path) -> bytearray:
+    with path.open("rb") as stream:
+        data = bytearray(os.fstat(stream.fileno()).st_size)
+        view = memoryview(data)
+        filled = 0
+        while filled < len(data):
+            count = stream.readinto(view[filled:])
+            if not count:
+                raise OSError(f"{path.name} became shorter while it was read.")
+            filled += count
+        view.release()
+        if stream.read(1):
+            raise OSError(f"{path.name} grew while it was read.")
+    return data
+
+
+def read_verified_weights(
+    repo_id: str, revision: str | None, *, cache_dir: Path | None = None
+) -> tuple[bytearray, str, str]:
+    """Reads an encoder's safetensors weights once and checks them against the pinned digest.
+
+    Returns the bytes, their SHA-256 and the commit they came from. The caller must build
+    the model from this buffer, never from the file again.
+    """
+    label = f"{repo_id}@{revision or 'main'}"
+    try:
+        path = _resolve_hub_file(repo_id, WEIGHTS_FILE, revision=revision, cache_dir=cache_dir)
+        data = _read_once(path)
+    except Exception as err:
+        raise RuntimeError(
+            f"{label}: {WEIGHTS_FILE} is not available at this commit ({type(err).__name__})."
+        ) from err
+    digest = hashlib.sha256(data).hexdigest()
+    pinned = PINNED_FILE_SHA256.get((repo_id, revision or ""), {})
+    _check_digest(label, WEIGHTS_FILE, digest, pinned.get(WEIGHTS_FILE))
+    return data, digest, path.parent.name
+
+
+_SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
+    "F64": ("float64", 8),
+    "F32": ("float32", 4),
+    "F16": ("float16", 2),
+    "BF16": ("bfloat16", 2),
+}
+
+
+def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
+    """Tensors as views over one safetensors buffer, every offset and length checked."""
+    torch = importlib.import_module("torch")
+    if len(buffer) < 8:
+        raise ValueError("model.safetensors is shorter than its header length.")
+    header_size = int.from_bytes(buffer[:8], "little")
+    base = 8 + header_size
+    if base > len(buffer):
+        raise ValueError("model.safetensors header runs past the end of the file.")
+    header = json.loads(bytes(buffer[8:base]))
+    if not isinstance(header, dict):
+        raise ValueError("model.safetensors header is not a JSON object.")
+    tensors: dict[str, object] = {}
+    for name, entry in header.items():
+        if name == "__metadata__":
+            continue
+        dtype = entry.get("dtype") if isinstance(entry, dict) else None
+        if dtype not in _SAFETENSORS_DTYPES:
+            raise ValueError(f"model.safetensors tensor {name!r} has no supported dtype.")
+        dtype_name, itemsize = _SAFETENSORS_DTYPES[dtype]
+        shape, offsets = entry.get("shape"), entry.get("data_offsets")
+        if not isinstance(shape, list) or not all(
+            type(size) is int and size >= 0 for size in shape
+        ):
+            raise ValueError(f"model.safetensors tensor {name!r} has an invalid shape.")
+        if not (
+            isinstance(offsets, list)
+            and len(offsets) == 2
+            and all(type(offset) is int for offset in offsets)
+            and 0 <= offsets[0] <= offsets[1] <= len(buffer) - base
+        ):
+            raise ValueError(f"model.safetensors tensor {name!r} has invalid offsets.")
+        count = int(np.prod(shape, dtype=np.int64))
+        if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
+            raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
+        tensors[name] = (
+            torch.frombuffer(
+                buffer, dtype=getattr(torch, dtype_name), count=count, offset=base + offsets[0]
+            ).reshape(shape)
+            if count
+            else torch.empty(shape, dtype=getattr(torch, dtype_name))
+        )
+    return tensors
+
+
+def _encoder_state_dict(tensors: Mapping[str, object]) -> dict[str, object]:
+    state: dict[str, object] = {}
+    for name, tensor in tensors.items():
+        key = name.removeprefix("wav2vec2.")
+        if key.startswith(_PRETRAINING_HEADS):
+            continue
+        state[_WEIGHT_NORM_KEYS.get(key, key)] = tensor
+    return state
+
+
+def _model_from_weights(
+    transformers_module: ModuleType, config: object, weights: bytearray
+) -> _EncoderModel:
+    torch = importlib.import_module("torch")
+    state = _encoder_state_dict(_tensors_from_safetensors(weights))
+    with torch.device("meta"):
+        model = transformers_module.Wav2Vec2Model(config)
+    model.load_state_dict(state, strict=True, assign=True)
+    if any(tensor.is_meta for tensor in (*model.parameters(), *model.buffers())):
+        raise ValueError("the weights do not cover every encoder tensor.")
+    return cast(_EncoderModel, model)
 
 
 class _FeatureExtractor(Protocol):
@@ -82,13 +310,129 @@ class _EncoderModel(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class VerifiedEncoder:
+    """An encoder and its preprocessor, built from weights whose digest was checked."""
+
+    feature_extractor: _FeatureExtractor
+    model: _EncoderModel
+    model_id: str
+    revision: str
+    file_digests: Mapping[str, str]
+
+
+def _read_json_file(
+    repo_id: str, revision: str, filename: str, cache_dir: Path | None, expected: str | None
+) -> tuple[dict[str, object], str]:
+    raw = _resolve_hub_file(repo_id, filename, revision=revision, cache_dir=cache_dir).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    _check_digest(f"{repo_id}@{revision}", filename, digest, expected)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{repo_id}@{revision}: {filename} does not hold a JSON object.")
+    return cast(dict[str, object], data), digest
+
+
+def _allowed_fields(
+    label: str,
+    filename: str,
+    data: Mapping[str, object],
+    allowed: frozenset[str],
+    kind: tuple[str, str],
+) -> dict[str, object]:
+    key, value = kind
+    if data.get(key) != value:
+        raise ValueError(f"{label}: {filename} {key} is {data.get(key)!r}, not {value!r}.")
+    extra = sorted(set(data) - allowed)
+    if extra:
+        raise ValueError(f"{label}: {filename} field {extra[0]!r} is not allowed for XLS-R.")
+    return {name: field for name, field in data.items() if name != key}
+
+
+def load_verified_encoder(
+    repo_id: str, revision: str | None, *, cache_dir: Path | None = None
+) -> VerifiedEncoder:
+    """Loads an XLS-R encoder pinned to a full commit from its digest-checked files.
+
+    The weights are read once, checked, and the model is built from those bytes. Only the
+    wav2vec2 configuration, model and feature-extractor classes are built, from allow-listed
+    fields; nothing but ``model.safetensors`` is loaded, and every failure is one
+    ``RuntimeError`` line. A pair without pinned digests is trusted by whoever configured it.
+    """
+    if revision is None or not _FULL_COMMIT.fullmatch(revision):
+        raise RuntimeError(
+            f"{repo_id}@{revision or ''}: the encoder is not pinned to a commit; "
+            f"set it as {repo_id}@<40-character commit hash>."
+        )
+    transformers_module = importlib.import_module("transformers")
+    pinned = PINNED_FILE_SHA256.get((repo_id, revision), {})
+    weights, weights_digest, weights_revision = read_verified_weights(
+        repo_id, revision, cache_dir=cache_dir
+    )
+    label = f"{repo_id}@{weights_revision}"
+    try:
+        config_data, config_digest = _read_json_file(
+            repo_id, weights_revision, "config.json", cache_dir, pinned.get("config.json")
+        )
+        extractor_data, extractor_digest = _read_json_file(
+            repo_id,
+            weights_revision,
+            "preprocessor_config.json",
+            cache_dir,
+            pinned.get("preprocessor_config.json"),
+        )
+        config_fields = _allowed_fields(
+            label, "config.json", config_data, CONFIG_FIELDS, ("model_type", "wav2vec2")
+        )
+        extractor_fields = _allowed_fields(
+            label,
+            "preprocessor_config.json",
+            extractor_data,
+            PREPROCESSOR_FIELDS,
+            ("feature_extractor_type", "Wav2Vec2FeatureExtractor"),
+        )
+    except Exception as err:
+        del weights
+        message = str(err)
+        if not message.startswith(f"{label}:"):
+            message = (
+                f"{label}: the encoder configuration could not be read ({type(err).__name__})."
+            )
+        raise RuntimeError(message) from err
+    try:
+        config = transformers_module.Wav2Vec2Config(**config_fields)
+        feature_extractor = cast(
+            _FeatureExtractor, transformers_module.Wav2Vec2FeatureExtractor(**extractor_fields)
+        )
+        model = _model_from_weights(transformers_module, config, weights)
+    except Exception as err:
+        raise RuntimeError(
+            f"{label}: the encoder could not be loaded from "
+            f"{WEIGHTS_FILE} ({type(err).__name__}); no other weight file is tried."
+        ) from err
+    finally:
+        del weights
+    model.eval()
+    return VerifiedEncoder(
+        feature_extractor=feature_extractor,
+        model=model,
+        model_id=repo_id,
+        revision=weights_revision,
+        file_digests={
+            "config.json": config_digest,
+            "preprocessor_config.json": extractor_digest,
+            WEIGHTS_FILE: weights_digest,
+        },
+    )
+
+
 class XLSRBackend:
     """XLS-R backend with bounded chunked encoding and deterministic pooling."""
 
     def __init__(
         self,
         *,
-        model_id: str = "facebook/wav2vec2-xls-r-300m",
+        model_id: str = "facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979",
         max_chunk_seconds: float = 30.0,
         cache_dir: Path | None = None,
         device: str = "auto",
@@ -131,6 +475,8 @@ class XLSRBackend:
         self._model = model
         self._uses_injected_components = feature_extractor is not None and model is not None
         self._torch_runtime: TorchRuntime | None = None
+        self._weights_revision: str | None = None
+        self._file_digests: dict[str, str] = {}
 
     @property
     def backend_id(self) -> str:
@@ -141,8 +487,20 @@ class XLSRBackend:
     def model_revision(self) -> str | None:
         """Returns the exact Hugging Face commit resolved by the loaded model."""
         _, model = self._ensure_runtime_components()
+        if self._weights_revision is not None:
+            return self._weights_revision
         revision = getattr(model.config, "_commit_hash", None)
         return revision.strip() if isinstance(revision, str) and revision.strip() else None
+
+    @property
+    def encoder_provenance(self) -> dict[str, object]:
+        """Returns the loaded encoder's repository, weights commit and file digests."""
+        _ = self.model_revision
+        return {
+            "model_id": self._model_id,
+            "revision": self.model_revision,
+            "files": dict(sorted(self._file_digests.items())),
+        }
 
     @property
     def feature_dim(self) -> int:
@@ -177,6 +535,11 @@ class XLSRBackend:
         """
         if sample_rate <= 0:
             raise ValueError("sample_rate must be a positive integer.")
+        if sample_rate != CANONICAL_SAMPLE_RATE:
+            raise ValueError(
+                f"XLS-R expects audio sampled at {CANONICAL_SAMPLE_RATE} Hz, not {sample_rate} Hz; "
+                "convert it with audio_utils.to_canonical_audio."
+            )
         if audio.ndim != 1:
             raise ValueError("audio must be mono (1D array).")
         if audio.size == 0:
@@ -308,46 +671,12 @@ class XLSRBackend:
             return self._feature_extractor, self._model
 
         self._ensure_dependencies_available()
-        transformers_module = importlib.import_module("transformers")
-        auto_feature_extractor = getattr(transformers_module, "AutoFeatureExtractor", None)
-        auto_model = getattr(transformers_module, "AutoModel", None)
-        if auto_feature_extractor is None or auto_model is None:
-            raise RuntimeError(
-                "transformers package does not expose AutoFeatureExtractor/AutoModel."
-            )
-
-        cache_kwargs: dict[str, str] = {}
-        if self._cache_dir is not None:
-            self._cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_kwargs["cache_dir"] = str(self._cache_dir)
-        if self._requested_revision is not None:
-            cache_kwargs["revision"] = self._requested_revision
-
-        feature_extractor = cast(
-            _FeatureExtractor,
-            auto_feature_extractor.from_pretrained(self._model_id, **cache_kwargs),
+        encoder = load_verified_encoder(
+            self._model_id, self._requested_revision, cache_dir=self._cache_dir
         )
-        try:
-            model = cast(
-                _EncoderModel,
-                auto_model.from_pretrained(
-                    self._model_id,
-                    use_safetensors=True,
-                    **cache_kwargs,
-                ),
-            )
-        except TypeError:
-            model = cast(
-                _EncoderModel,
-                auto_model.from_pretrained(self._model_id, **cache_kwargs),
-            )
-        except Exception as err:
-            raise RuntimeError(
-                "Failed to load XLSR model with safetensors-only policy. "
-                "Use a model revision that publishes safetensors weights, or "
-                "upgrade torch to >=2.6 for legacy checkpoint loading."
-            ) from err
-        model.eval()
+        feature_extractor, model = encoder.feature_extractor, encoder.model
+        self._weights_revision = encoder.revision
+        self._file_digests = dict(encoder.file_digests)
         runtime = self._get_torch_runtime()
         if runtime is not None:
             move_model_to_runtime(model, runtime)

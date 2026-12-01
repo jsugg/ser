@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
-from dataclasses import dataclass
+import json
+import socket
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -29,7 +35,12 @@ class _FakeModelOutput:
 
 
 class _FakeFeatureExtractor:
-    """Deterministic extractor stub that returns the raw chunk as model input."""
+    """Deterministic 16 kHz extractor stub that returns the raw chunk as model input.
+
+    Like the hub preprocessor, it rejects any other sampling rate.
+    """
+
+    sampling_rate = 16_000
 
     def __call__(
         self,
@@ -39,16 +50,22 @@ class _FakeFeatureExtractor:
         return_tensors: str,
         padding: bool,
     ) -> dict[str, object]:
-        del sampling_rate, return_tensors, padding
+        del return_tensors, padding
+        if sampling_rate != self.sampling_rate:
+            raise ValueError(
+                "Please make sure that the provided `raw_speech` input was sampled with "
+                f"{self.sampling_rate} and not {sampling_rate}."
+            )
         return {"input_values": np.asarray(audio, dtype=np.float32)}
 
 
 class _FakeModel:
     """Deterministic encoder stub producing chunk-size dependent frame outputs."""
 
-    def __init__(self, hidden_size: int) -> None:
+    def __init__(self, hidden_size: int, samples_per_frame: int = 4) -> None:
         self.config = _FakeModelConfig(hidden_size=hidden_size)
         self.call_sizes: list[int] = []
+        self._samples_per_frame = samples_per_frame
 
     def eval(self) -> None:
         """No-op eval mode for protocol compatibility."""
@@ -56,7 +73,7 @@ class _FakeModel:
     def __call__(self, **kwargs: object) -> _FakeModelOutput:
         input_values = np.asarray(kwargs["input_values"], dtype=np.float32)
         self.call_sizes.append(int(input_values.size))
-        frame_count = max(1, int(np.ceil(input_values.size / 4.0)))
+        frame_count = max(1, int(np.ceil(input_values.size / self._samples_per_frame)))
         base = np.arange(
             frame_count * self.config.hidden_size,
             dtype=np.float32,
@@ -104,11 +121,11 @@ def test_xlsr_backend_encode_sequence_preserves_shape_and_chunk_timestamps() -> 
     backend = XLSRBackend(
         max_chunk_seconds=1.5,
         feature_extractor=_FakeFeatureExtractor(),
-        model=_FakeModel(hidden_size=3),
+        model=_FakeModel(hidden_size=3, samples_per_frame=12_000),
     )
-    audio = np.arange(12, dtype=np.float32)  # 3.0s at 4 Hz
+    audio = np.arange(48_000, dtype=np.float32)  # 3.0s at 16 kHz
 
-    encoded = backend.encode_sequence(audio, sample_rate=4)
+    encoded = backend.encode_sequence(audio, sample_rate=16_000)
 
     assert encoded.embeddings.shape == (4, 3)
     np.testing.assert_allclose(
@@ -182,11 +199,11 @@ def test_xlsr_backend_chunked_encoding_is_bounded_and_monotonic() -> None:
         feature_extractor=_FakeFeatureExtractor(),
         model=model,
     )
-    audio = np.linspace(0.0, 1.0, 12, dtype=np.float32)  # 3 chunks at 4 Hz
+    audio = np.linspace(0.0, 1.0, 48_000, dtype=np.float32)  # 3 chunks at 16 kHz
 
-    encoded = backend.encode_sequence(audio, sample_rate=4)
+    encoded = backend.encode_sequence(audio, sample_rate=16_000)
 
-    assert model.call_sizes == [4, 4, 4]
+    assert model.call_sizes == [16_000, 16_000, 16_000]
     assert np.all(np.diff(encoded.frame_start_seconds) >= 0.0)
     assert np.all(np.diff(encoded.frame_end_seconds) >= 0.0)
     assert float(encoded.frame_start_seconds[0]) == pytest.approx(0.0)
@@ -203,9 +220,9 @@ def test_xlsr_backend_rejects_invalid_audio_contracts() -> None:
     with pytest.raises(ValueError, match="sample_rate"):
         backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=0)
     with pytest.raises(ValueError, match="mono"):
-        backend.encode_sequence(np.ones((2, 2), dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.ones((2, 2), dtype=np.float32), sample_rate=16_000)
     with pytest.raises(ValueError, match="at least one sample"):
-        backend.encode_sequence(np.asarray([], dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.asarray([], dtype=np.float32), sample_rate=16_000)
 
 
 def test_xlsr_backend_retries_non_finite_chunk_in_float32(
@@ -257,7 +274,7 @@ def test_xlsr_backend_retries_non_finite_chunk_in_float32(
         model=_NaNThenFiniteModel(hidden_size=2),
     )
 
-    encoded = backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=4)
+    encoded = backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=16_000)
 
     assert np.all(np.isfinite(encoded.embeddings))
     assert model_move_dtypes == ["float32"]
@@ -312,8 +329,537 @@ def test_xlsr_backend_resets_runtime_state_when_float32_fallback_fails(
     backend._uses_injected_components = False  # pyright: ignore[reportPrivateUsage]
 
     with pytest.raises(RuntimeError, match="runtime state was reset"):
-        backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=16_000)
 
     assert backend._torch_runtime is None  # pyright: ignore[reportPrivateUsage]
     assert backend._feature_extractor is None  # pyright: ignore[reportPrivateUsage]
     assert backend._model is None  # pyright: ignore[reportPrivateUsage]
+
+
+TINY_REPO = "unit-test/xlsr-tiny"
+TINY_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+TINY_MODEL_ID = f"{TINY_REPO}@{TINY_COMMIT}"
+
+
+def tiny_encoder_files() -> dict[str, bytes]:
+    """Config, 16 kHz preprocessor and safetensors weights of a real, tiny Wav2Vec2 encoder."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    torch.manual_seed(0)
+    config = transformers.Wav2Vec2Config(
+        hidden_size=8,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=16,
+        conv_dim=(8,),
+        conv_stride=(320,),
+        conv_kernel=(400,),
+        num_feat_extract_layers=1,
+        num_conv_pos_embeddings=4,
+        num_conv_pos_embedding_groups=2,
+    )
+    model = transformers.Wav2Vec2Model(config)
+    extractor = transformers.Wav2Vec2FeatureExtractor(sampling_rate=16_000)
+    config_fields = {
+        key: value for key, value in config.to_dict().items() if key in hf_xlsr_module.CONFIG_FIELDS
+    }
+    extractor_fields = {
+        key: value
+        for key, value in extractor.to_dict().items()
+        if key in hf_xlsr_module.PREPROCESSOR_FIELDS
+    }
+    return {
+        "config.json": json.dumps(config_fields).encode(),
+        "preprocessor_config.json": json.dumps(extractor_fields).encode(),
+        "model.safetensors": safetensors_torch.save(
+            {name: tensor.contiguous() for name, tensor in model.state_dict().items()}
+        ),
+    }
+
+
+@dataclass
+class HubStandIn:
+    """Serves files from a snapshot layout like the hub client's cache, with its errors."""
+
+    root: Path
+    requests: list[tuple[str, str, str | None]] = field(default_factory=list)
+
+    def publish(
+        self, repo_id: str, commit: str, files: dict[str, bytes], *, refs: tuple[str, ...] = ()
+    ) -> None:
+        snapshot = self.root / repo_id / "snapshots" / commit
+        snapshot.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (snapshot / name).write_bytes(data)
+        for ref in refs:
+            ref_path = self.root / repo_id / "refs" / ref
+            ref_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_path.write_text(commit)
+
+    def resolve(
+        self, repo_id: str, filename: str, *, revision: str | None, cache_dir: Path | None
+    ) -> Path:
+        del cache_dir
+        errors = pytest.importorskip("huggingface_hub.errors")
+        self.requests.append((repo_id, filename, revision))
+        ref_path = self.root / repo_id / "refs" / (revision or "main")
+        commit = ref_path.read_text() if ref_path.is_file() else (revision or "main")
+        snapshot = self.root / repo_id / "snapshots" / commit
+        if not snapshot.is_dir():
+            raise errors.RevisionNotFoundError(f"Revision Not Found for {repo_id}@{revision}.")
+        if not (snapshot / filename).is_file():
+            raise errors.EntryNotFoundError(f"{filename} not found in {repo_id}@{revision}.")
+        return snapshot / filename
+
+
+@pytest.fixture
+def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[HubStandIn]:
+    """Replaces the hub download with a local stand-in and forbids network access."""
+
+    def refuse_connection(*args: object, **kwargs: object) -> None:
+        raise OSError("network access is not allowed in unit tests")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse_connection)
+    stand_in = HubStandIn(tmp_path / "hub")
+    monkeypatch.setattr(hf_xlsr_module, "_resolve_hub_file", stand_in.resolve)
+    yield stand_in
+
+
+def _pin(monkeypatch: pytest.MonkeyPatch, repo_id: str, commit: str, digest: str) -> None:
+    monkeypatch.setitem(
+        hf_xlsr_module.PINNED_FILE_SHA256, (repo_id, commit), {"model.safetensors": digest}
+    )
+
+
+def _pin_all(monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
+    monkeypatch.setitem(
+        hf_xlsr_module.PINNED_FILE_SHA256,
+        (TINY_REPO, TINY_COMMIT),
+        {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    )
+
+
+@dataclass
+class LoaderSpies:
+    """Records class construction and any pickle-based load during one encoder load."""
+
+    constructed: list[str] = field(default_factory=list)
+    pickle_calls: list[str] = field(default_factory=list)
+
+
+@pytest.fixture
+def spies(monkeypatch: pytest.MonkeyPatch) -> LoaderSpies:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    import pickle
+
+    recorded = LoaderSpies()
+    for owner in (transformers.PretrainedConfig, transformers.PreTrainedModel):
+        original = owner.__init__
+
+        def recording_init(
+            self: object, *args: object, _original: object = original, **kwargs: object
+        ) -> None:
+            recorded.constructed.append(type(self).__name__)
+            _original(self, *args, **kwargs)  # type: ignore[operator]
+
+        monkeypatch.setattr(owner, "__init__", recording_init)
+
+    def refuse(name: str) -> object:
+        def call(*args: object, **kwargs: object) -> object:
+            recorded.pickle_calls.append(name)
+            raise AssertionError(f"{name} must not be called")
+
+        return call
+
+    monkeypatch.setattr(torch, "load", refuse("torch.load"))
+    for name in ("load", "loads", "Unpickler"):
+        monkeypatch.setattr(pickle, name, refuse(f"pickle.{name}"))
+    return recorded
+
+
+def test_medium_default_encoder_weights_digest_is_recorded() -> None:
+    assert hf_xlsr_module.PINNED_FILE_SHA256[
+        ("facebook/wav2vec2-xls-r-300m", "13c621bf60edceade45b15915ef17bfbe73e4979")
+    ] == {
+        "config.json": "0bffa0d0e98153e883b828d86491f3c6062cb563dc9d7a9cfd1790da30c286ac",
+        "preprocessor_config.json": (
+            "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"
+        ),
+        "model.safetensors": "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+    }
+
+
+def test_xlsr_backend_loads_weights_with_the_recorded_digest(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+    digest = hashlib.sha256(files["model.safetensors"]).hexdigest()
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, digest)
+    loaded_digests: list[str] = []
+    original_parse = hf_xlsr_module._tensors_from_safetensors  # pyright: ignore[reportPrivateUsage]
+
+    def recording_parse(data: bytearray) -> dict[str, object]:
+        loaded_digests.append(hashlib.sha256(data).hexdigest())
+        return original_parse(data)
+
+    monkeypatch.setattr(hf_xlsr_module, "_tensors_from_safetensors", recording_parse)
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+
+    encoded = backend.encode_sequence(np.zeros(16_000, dtype=np.float32), sample_rate=16_000)
+
+    assert loaded_digests == [digest]
+    assert backend.feature_dim == 8
+    assert backend.model_revision == TINY_COMMIT
+    assert encoded.embeddings.shape == (49, 8)
+    assert [(repo, name) for repo, name, _ in hub.requests if name == "model.safetensors"] == [
+        (TINY_REPO, "model.safetensors")
+    ]
+
+
+def test_xlsr_backend_refuses_weights_whose_digest_differs(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    pinned_digest = hashlib.sha256(files["model.safetensors"]).hexdigest()
+    tampered = bytearray(files["model.safetensors"])
+    tampered[-1] ^= 0x01
+    hub.publish(TINY_REPO, TINY_COMMIT, {**files, "model.safetensors": bytes(tampered)})
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, pinned_digest)
+    built: list[object] = []
+    monkeypatch.setattr(
+        hf_xlsr_module, "_model_from_weights", lambda *args, **kwargs: built.append(args)
+    )
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+    with pytest.raises(RuntimeError, match="digest") as raised:
+        backend.prepare_runtime()
+
+    assert "\n" not in str(raised.value)
+    assert built == []
+
+
+def test_xlsr_backend_fails_closed_when_the_pinned_commit_is_unavailable(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, "0" * 64)
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+    with pytest.raises(RuntimeError, match=TINY_COMMIT) as raised:
+        backend.prepare_runtime()
+
+    assert "\n" not in str(raised.value)
+    assert hub.requests == [(TINY_REPO, "model.safetensors", TINY_COMMIT)]
+
+
+def test_xlsr_backend_does_not_retry_a_failed_weights_load(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed safetensors load must fail closed instead of loading other weight files."""
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+    _pin(
+        monkeypatch, TINY_REPO, TINY_COMMIT, hashlib.sha256(files["model.safetensors"]).hexdigest()
+    )
+    attempts: list[object] = []
+
+    def failing_build(*args: object, **kwargs: object) -> object:
+        attempts.append(args)
+        raise TypeError("unexpected keyword argument")
+
+    monkeypatch.setattr(hf_xlsr_module, "_model_from_weights", failing_build)
+    transformers = pytest.importorskip("transformers")
+    other_loads: list[object] = []
+
+    def recording_from_pretrained(*args: object, **kwargs: object) -> object:
+        other_loads.append(args)
+        raise OSError("no other weight file may be loaded")
+
+    for loader in (transformers.AutoModel, transformers.PreTrainedModel):
+        monkeypatch.setattr(loader, "from_pretrained", recording_from_pretrained)
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+    with pytest.raises(RuntimeError, match="no other weight file is tried"):
+        backend.prepare_runtime()
+
+    assert len(attempts) == 1
+    assert other_loads == []
+    assert {name for _, name, _ in hub.requests} == {
+        "model.safetensors",
+        "config.json",
+        "preprocessor_config.json",
+    }
+
+
+@pytest.mark.parametrize(
+    "model_id", [TINY_REPO, f"{TINY_REPO}@main", f"{TINY_REPO}@{TINY_COMMIT[:7]}"]
+)
+def test_xlsr_backend_refuses_an_encoder_id_without_a_full_commit(
+    hub: HubStandIn, model_id: str
+) -> None:
+    backend = XLSRBackend(model_id=model_id, device="cpu", dtype="float32")
+
+    with pytest.raises(RuntimeError, match=f"{TINY_REPO}@<") as raised:
+        backend.prepare_runtime()
+
+    assert "\n" not in str(raised.value)
+    assert hub.requests == []
+
+
+def test_xlsr_backend_records_the_digest_of_every_file_it_loads(hub: HubStandIn) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+
+    assert backend.encoder_provenance == {
+        "model_id": TINY_REPO,
+        "revision": TINY_COMMIT,
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    }
+
+
+def test_xlsr_backend_refuses_a_pinned_encoder_without_safetensors_weights(
+    hub: HubStandIn,
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(
+        TINY_REPO,
+        TINY_COMMIT,
+        {
+            "config.json": files["config.json"],
+            "preprocessor_config.json": files["preprocessor_config.json"],
+            "pytorch_model.bin": b"not loaded",
+        },
+    )
+
+    backend = XLSRBackend(model_id=TINY_MODEL_ID, device="cpu", dtype="float32")
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        backend.prepare_runtime()
+
+    assert hub.requests == [(TINY_REPO, "model.safetensors", TINY_COMMIT)]
+
+
+def test_load_verified_encoder_returns_the_encoder_only_after_its_digest_matched(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, digests["model.safetensors"])
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert encoder.revision == TINY_COMMIT
+    assert dict(encoder.file_digests) == digests
+    assert encoder.model.config.hidden_size == 8
+    with pytest.raises(ValueError, match="sampled with 16000 and not 48000"):
+        encoder.feature_extractor(
+            np.zeros(48_000, dtype=np.float32),
+            sampling_rate=48_000,
+            return_tensors="pt",
+            padding=False,
+        )
+    _pin(monkeypatch, TINY_REPO, TINY_COMMIT, "0" * 64)
+    with pytest.raises(RuntimeError, match="not the pinned") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+    assert "\n" not in str(raised.value)
+
+
+def test_load_verified_encoder_reads_an_offline_cache_without_the_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    files = tiny_encoder_files()
+    snapshot = tmp_path / "models--unit-test--xlsr-tiny" / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for name, data in files.items():
+        (snapshot / name).write_bytes(data)
+    _pin(
+        monkeypatch, TINY_REPO, TINY_COMMIT, hashlib.sha256(files["model.safetensors"]).hexdigest()
+    )
+    connections: list[object] = []
+
+    def refuse_connection(*args: object, **kwargs: object) -> None:
+        connections.append(args)
+        raise OSError("network access is not allowed in unit tests")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse_connection)
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
+
+    assert encoder.revision == TINY_COMMIT
+    assert connections == []
+    other = "f" * 40
+    with pytest.raises(RuntimeError, match=f"{TINY_REPO}@{other}: model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, other, cache_dir=tmp_path)
+    assert connections == []
+
+
+def _with_json(files: dict[str, bytes], name: str, **changes: object) -> dict[str, bytes]:
+    data = json.loads(files[name])
+    data.update(changes)
+    return {**files, name: json.dumps(data).encode()}
+
+
+def test_load_verified_encoder_builds_only_the_xls_r_classes_without_pickle(
+    hub: HubStandIn, spies: LoaderSpies
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, tiny_encoder_files())
+    spies.constructed.clear()
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert type(encoder.model).__name__ == "Wav2Vec2Model"
+    assert type(encoder.feature_extractor).__name__ == "Wav2Vec2FeatureExtractor"
+    assert set(spies.constructed) == {"Wav2Vec2Config", "Wav2Vec2Model"}
+    assert spies.pickle_calls == []
+
+
+def test_load_verified_encoder_refuses_a_config_for_another_model_type(
+    hub: HubStandIn, spies: LoaderSpies
+) -> None:
+    hub.publish(
+        TINY_REPO, TINY_COMMIT, _with_json(tiny_encoder_files(), "config.json", model_type="detr")
+    )
+    spies.constructed.clear()
+
+    with pytest.raises(RuntimeError, match="model_type") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+    assert spies.constructed == []
+    assert spies.pickle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "changes"),
+    [
+        ("config.json", {"backbone": "org/backbone", "use_pretrained_backbone": True}),
+        ("config.json", {"backbone_config": {"model_type": "resnet"}}),
+        ("preprocessor_config.json", {"feature_extractor_type": "WhisperFeatureExtractor"}),
+        ("preprocessor_config.json", {"processor_class": "Wav2Vec2Processor"}),
+    ],
+)
+def test_load_verified_encoder_refuses_fields_outside_the_allow_list(
+    hub: HubStandIn, spies: LoaderSpies, name: str, changes: dict[str, object]
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, _with_json(tiny_encoder_files(), name, **changes))
+    spies.constructed.clear()
+
+    with pytest.raises(RuntimeError, match=name) as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+    assert spies.constructed == []
+    assert spies.pickle_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "changes"),
+    [
+        ("config.json", {"layer_norm_eps": 0.002}),
+        ("preprocessor_config.json", {"do_normalize": False}),
+    ],
+)
+def test_pinned_encoder_refuses_a_changed_config_file(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch, name: str, changes: dict[str, object]
+) -> None:
+    files = tiny_encoder_files()
+    _pin_all(monkeypatch, files)
+    hub.publish(TINY_REPO, TINY_COMMIT, _with_json(files, name, **changes))
+
+    with pytest.raises(RuntimeError, match=f"{name} has SHA-256 digest") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+
+
+def test_encoder_tensors_are_views_over_the_verified_buffer(
+    hub: HubStandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    hub.publish(TINY_REPO, TINY_COMMIT, files)
+    _pin_all(monkeypatch, files)
+    parsed: list[tuple[bytearray, dict[str, object]]] = []
+    original = hf_xlsr_module._tensors_from_safetensors  # pyright: ignore[reportPrivateUsage]
+
+    def recording(buffer: bytearray) -> dict[str, object]:
+        tensors = original(buffer)
+        parsed.append((buffer, tensors))
+        return tensors
+
+    monkeypatch.setattr(hf_xlsr_module, "_tensors_from_safetensors", recording)
+
+    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    [(buffer, _)] = parsed
+    assert hashlib.sha256(buffer).hexdigest() == encoder.file_digests["model.safetensors"]
+    start = np.frombuffer(buffer, dtype=np.uint8).ctypes.data
+    model = cast(Any, encoder.model)
+    for tensor in (*model.parameters(), *model.buffers()):
+        address = tensor.data_ptr()
+        assert start <= address < start + len(buffer)
+
+
+def _safetensors(header: dict[str, object], data: bytes) -> bytearray:
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    return bytearray(len(encoded).to_bytes(8, "little") + encoded + data)
+
+
+@pytest.mark.parametrize(
+    "buffer",
+    [
+        bytearray(b"\x00" * 4),
+        bytearray((10**9).to_bytes(8, "little") + b"{}"),
+        _safetensors({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [3], "data_offsets": [0, 8]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [1], "data_offsets": [2, 6]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [-2], "data_offsets": [0, 8]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "PICKLE", "shape": [8], "data_offsets": [0, 8]}}, b"\x00" * 8),
+        _safetensors({"w": {"dtype": "F32", "shape": [2], "data_offsets": [8, 0]}}, b"\x00" * 8),
+    ],
+)
+def test_safetensors_parser_refuses_a_malformed_buffer(buffer: bytearray) -> None:
+    pytest.importorskip("torch")
+    with pytest.raises(ValueError):
+        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_safetensors_parser_reads_what_the_reference_writer_wrote() -> None:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    tensors = {"a": torch.arange(6, dtype=torch.float32).reshape(2, 3), "b": torch.ones(4)}
+
+    parsed = hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
+        bytearray(safetensors_torch.save(tensors))
+    )
+
+    assert set(parsed) == {"a", "b"}
+    assert all(torch.equal(cast(Any, parsed[name]), tensors[name]) for name in tensors)
+
+
+def test_load_verified_encoder_creates_nothing_in_the_cache_root_it_only_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constants = pytest.importorskip("huggingface_hub.constants")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    files = tiny_encoder_files()
+    populated = tmp_path / "populated"
+    snapshot = populated / "models--unit-test--xlsr-tiny" / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for name, data in files.items():
+        (snapshot / name).write_bytes(data)
+    before = sorted(populated.rglob("*"))
+    missing = tmp_path / "missing"
+
+    hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=populated)
+    with pytest.raises(RuntimeError, match="not available"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=missing)
+
+    assert sorted(populated.rglob("*")) == before
+    assert not missing.exists()

@@ -27,6 +27,7 @@ from ser._internal.models.training_readiness import (  # noqa: TID251
 )
 from ser._internal.pool import mean_std_pool, temporal_pooling_windows  # noqa: TID251
 from ser._internal.repr import EncodedSequence, PoolingWindow  # noqa: TID251
+from ser._internal.utils.audio_utils import to_canonical_audio  # noqa: TID251
 from ser.config import AppConfig
 
 
@@ -254,3 +255,55 @@ def test_temporal_pooling_and_noise_controls_preserve_final_feature_dimension() 
     assert stats.kept_windows == 2
     assert stats.dropped_low_std_windows >= 1
     assert stats.dropped_cap_windows >= 1
+
+
+def test_medium_smoke_reads_48khz_probe_as_canonical_audio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "probe.wav"
+    t = np.arange(48_000, dtype=np.float32) / 48_000
+    stereo = np.column_stack((0.6 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 330 * t)))
+    sf.write(path, stereo, 48_000, subtype="FLOAT")
+    decoded, _ = sf.read(path, dtype="float32")
+    rates: list[int] = []
+
+    class _RateRecordingBackend(_StubBackend):
+        def encode_sequence(self, audio: NDArray[np.float32], sample_rate: int) -> EncodedSequence:
+            rates.append(sample_rate)
+            return super().encode_sequence(audio, sample_rate)
+
+    backend = _RateRecordingBackend()
+    settings = AppConfig(
+        emotions={"01": "calm", "02": "happy"},
+        tmp_folder=tmp_path / "tmp",
+        runtime_flags=RuntimeFlags(profile_pipeline=True, medium_profile=True),
+        audio_read=AudioReadConfig(max_retries=1, retry_delay_seconds=0.0),
+        medium_runtime=MediumRuntimeConfig(
+            pool_window_size_seconds=0.25,
+            pool_window_stride_seconds=0.25,
+        ),
+    )
+    monkeypatch.setattr(
+        training_orchestration,
+        "_profile_smoke_runtime",
+        lambda _settings: (backend.backend_id, "stub/model@revision", "cpu", "float32", backend),
+    )
+    sample = Utterance(
+        schema_version=1,
+        sample_id="probe",
+        corpus="fixture",
+        audio_path=path,
+        label="calm",
+        language="en",
+    )
+
+    with training_orchestration.training_operation_scope(TrainingOperation()):
+        training_orchestration.run_selected_backend_smoke(
+            settings=settings, samples=(sample,), probe_cache_dir=tmp_path / "smoke-cache"
+        )
+
+    assert rates == [16_000]
+    np.testing.assert_array_equal(
+        backend.decoded_inputs[0], to_canonical_audio(decoded, 48_000).samples
+    )

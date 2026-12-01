@@ -150,3 +150,30 @@ def test_embedding_cache_key_changes_when_segment_bounds_change(tmp_path: Path) 
 
     assert full.cache_key != segment.cache_key
     assert full.cache_path != segment.cache_path
+
+
+def test_embedding_cache_key_changes_when_audio_form_changes(tmp_path: Path) -> None:
+    audio_path = tmp_path / "sample.wav"
+    audio_path.write_bytes(b"deterministic-audio")
+    cache = EmbeddingCache(tmp_path / "cache")
+    calls = {"count": 0}
+
+    def compute() -> EncodedSequence:
+        calls["count"] += 1
+        return _encoded_sequence()
+
+    def lookup(audio_form: str | None) -> str:
+        return cache.get_or_compute(
+            audio_path=str(audio_path),
+            backend_id="hf_xlsr",
+            model_id="facebook/wav2vec2-xls-r-300m",
+            frame_size_seconds=1.0,
+            frame_stride_seconds=1.0,
+            audio_form=audio_form,
+            compute=compute,
+        ).cache_key
+
+    keys = {lookup(None), lookup("canonical-16k-mono"), lookup("native")}
+
+    assert len(keys) == 3
+    assert calls["count"] == 3
