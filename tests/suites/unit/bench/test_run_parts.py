@@ -178,6 +178,59 @@ def test_an_ignore_file_under_a_directory_a_committed_rule_ignores_changes_nothi
     assert code_version()["clean_tree"] is True
 
 
+def _ignoring(monkeypatch: pytest.MonkeyPatch, root: Path, rules: str) -> None:
+    _git(root, "init", "-q")
+    _fake_package(monkeypatch, root)
+    (root / ".gitignore").write_text(rules)
+    _git(root, "add", "-A")
+    _git(root, "add", "--force", ".gitignore")
+    _git(root, "commit", "-qm", "source")
+    assert code_version()["clean_tree"] is True
+
+
+def _shelter(directory: Path) -> None:
+    """An untracked ignore file in ``directory`` and a file only its rule hides."""
+    directory.mkdir(parents=True)
+    (directory / ".gitignore").write_text("payload\n")
+    (directory / "payload").write_text("")
+
+
+@pytest.mark.parametrize("name", [":alias", ":(top)alias", ":/alias"])
+def test_a_directory_named_like_a_pathspec_is_not_taken_for_the_one_it_spells(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    _ignoring(monkeypatch, tmp_path, "/alias\n**/.gitignore\n")
+    _shelter(tmp_path / name)
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is False
+
+
+@pytest.mark.parametrize("name", [":cache", ":(literal)cache", "-cache"])
+def test_an_ignored_directory_with_an_awkward_name_shelters_like_any_other(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    _ignoring(monkeypatch, tmp_path, f"{name}/\n")
+    _shelter(tmp_path / name)
+    assert code_version()["clean_tree"] is True
+
+
+def test_an_ignored_directory_with_a_tracked_file_still_shelters_an_ignore_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _git(tmp_path, "init", "-q")
+    _fake_package(monkeypatch, tmp_path)
+    (tmp_path / ".gitignore").write_text("other/\n")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "tracked").write_text("")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "add", "--force", "other/tracked")
+    _git(tmp_path, "commit", "-qm", "source")
+    (tmp_path / "other" / ".gitignore").write_text("payload\n")
+    (tmp_path / "other" / "payload").write_text("")
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert code_version()["clean_tree"] is True
+
+
 def test_a_clean_filter_does_not_hide_an_edited_ignore_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

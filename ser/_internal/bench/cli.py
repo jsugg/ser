@@ -240,9 +240,9 @@ def run_bench_command(
         from ser._internal.analysis.artifact import LEGACY_MODEL_NOTICE
 
         with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=re.escape(LEGACY_MODEL_NOTICE) + r"\Z", category=FutureWarning
-            )
+            # The filter's pattern is compiled ignoring case; the group restores it.
+            exact = f"(?-i:{re.escape(LEGACY_MODEL_NOTICE)})" + r"\Z"
+            warnings.filterwarnings("ignore", message=exact, category=FutureWarning)
             status = _execute(arguments, buffered, repository)
     except BenchUsageError:
         stderr.write(USAGE + "ser-bench: error: usage\n")

@@ -511,6 +511,17 @@ def test_a_refusal_leaves_no_parent_it_created(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 
+def test_a_refusal_keeps_an_empty_directory_that_was_already_there(tmp_path: Path) -> None:
+    (tmp_path / "already-here").mkdir()
+    out = "missing/../already-here/out"
+    assert _ser_bench(tmp_path, "replay", "--bundle", "absent", "--run", "absent", "--out", out) == (
+        1,
+        "",
+        "ser-bench: error: run_invalid\n",
+    )
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["already-here"]
+
+
 @pytest.mark.parametrize(
     ("command", "out"),
     [
@@ -518,37 +529,53 @@ def test_a_refusal_leaves_no_parent_it_created(tmp_path: Path) -> None:
         ("replay", "."),
         ("run", "a-file/out"),
         ("replay", "locked/out"),
+        ("replay", "sealed/out"),
+        ("replay", "n" * 300),
     ],
-    ids=["replay-below-a-file", "replay-nameless", "run-below-a-file", "permission-denied"],
+    ids=[
+        "replay-below-a-file",
+        "replay-nameless",
+        "run-below-a-file",
+        "permission-denied",
+        "no-search-permission",
+        "name-too-long",
+    ],
 )
 def test_an_output_that_cannot_be_created_is_one_error_line(
     tmp_path: Path, command: str, out: str
 ) -> None:
     (tmp_path / "a-file").write_bytes(b"not a directory\n")
     (tmp_path / "locked").mkdir()
-    (tmp_path / "locked").chmod(0o555)
+    (tmp_path / "sealed").mkdir()
     argv = {
         "replay": ("--bundle", "absent", "--run", "absent"),
         "run": ("--bundle", "absent", "--model", "absent"),
     }[command]
     before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    (tmp_path / "locked").chmod(0o555)
+    (tmp_path / "sealed").chmod(0o000)
     try:
         result = _ser_bench(tmp_path, command, *argv, "--out", out)
     finally:
         (tmp_path / "locked").chmod(0o755)
+        (tmp_path / "sealed").chmod(0o755)
     assert result == (1, "", "ser-bench: error: output_unwritable\n")
     assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before
 
 
-def test_a_warning_that_only_starts_with_the_legacy_model_notice_is_shown(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    "other",
+    [LEGACY_MODEL_NOTICE + " unrelated suffix", LEGACY_MODEL_NOTICE.swapcase()],
+    ids=["suffixed", "case-changed"],
+)
+def test_a_warning_that_only_resembles_the_legacy_model_notice_is_shown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, other: str
 ) -> None:
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
     comparator = _runs.write_model(
         tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
     )
-    other = LEGACY_MODEL_NOTICE + " unrelated suffix"
 
     def resolver(settings: AppConfig) -> LoadedModelCard:
         warnings.warn(other, FutureWarning, stacklevel=2)

@@ -19,46 +19,49 @@ from ser._internal.bench.errors import BenchError, BundleError, OutputExistsErro
 def staged_output(out: Path) -> Iterator[Path]:
     """Yields ``<out>.incomplete``, created empty, and renames it to ``out`` on success.
 
-    Missing parents of ``out`` are created once both names are known to be free. On any
-    exception the staging directory and every parent this call created are removed, and
-    ``out`` is never created.
+    Missing parents of ``out`` are created once both names are seen to be free. On any
+    exception, an interrupt included, the staging directory and every parent this call
+    made are removed, a directory that was already there is left alone, and ``out`` is
+    never created.
 
     Raises:
         OutputExistsError: ``out`` or ``<out>.incomplete`` exists (nothing is touched).
         BenchError: ``output_unwritable`` if ``out`` has no name of its own (``.``,
-            ``..``, a root) or the filesystem refuses to create, write or rename it
-            (a parent that is a file, permission, a read-only or full filesystem).
+            ``..``, a root) or the filesystem refuses to look up, create, write or
+            rename it (a parent that is a file, permission, a name too long, a
+            read-only or full filesystem).
     """
     if out.name in ("", ".", ".."):
         raise BenchError("output_unwritable")
     staging = out.with_name(out.name + ".incomplete")
-    if any(path.exists() or path.is_symlink() for path in (out, staging)):
+    if os.path.lexists(out) or os.path.lexists(staging):
         raise OutputExistsError
-    created = _missing_directories(out.parent)
+    parents: list[Path] = []
+    staged: list[Path] = []
     try:
+        for parent in reversed((out.parent, *out.parent.parents)):
+            try:
+                _make_directory(parent, parents)
+            except OSError:
+                if not os.path.isdir(parent):
+                    raise BenchError("output_unwritable") from None
         try:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            staging.mkdir()
+            _make_directory(staging, staged)
         except FileExistsError:
-            if staging.exists() or staging.is_symlink():
-                created = []
-                raise OutputExistsError from None
-            raise BenchError("output_unwritable") from None
+            raise OutputExistsError from None
         except OSError:
             raise BenchError("output_unwritable") from None
+        yield staging
+        if os.path.lexists(out):
+            raise OutputExistsError
         try:
-            yield staging
-            if out.exists() or out.is_symlink():
-                raise OutputExistsError
-            try:
-                staging.rename(out)
-            except OSError:
-                raise BenchError("output_unwritable") from None
-        except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
+            staging.rename(out)
+        except OSError:
+            raise BenchError("output_unwritable") from None
     except BaseException:
-        for directory in created:
+        for directory in staged:
+            shutil.rmtree(directory, ignore_errors=True)
+        for directory in reversed(parents):
             try:
                 directory.rmdir()
             except OSError:
@@ -66,13 +69,18 @@ def staged_output(out: Path) -> Iterator[Path]:
         raise
 
 
-def _missing_directories(directory: Path) -> list[Path]:
-    """``directory`` and its ancestors that do not exist yet, deepest first."""
-    missing: list[Path] = []
-    while not (directory.exists() or directory.is_symlink()) and directory != directory.parent:
-        missing.append(directory)
-        directory = directory.parent
-    return missing
+def _make_directory(path: Path, made: list[Path]) -> None:
+    """Creates ``path`` and lists it in ``made``; raises ``OSError`` if it cannot.
+
+    The path is listed before it is created and unlisted only when the creation fails,
+    so an interrupt that lands between the two still finds it in ``made``.
+    """
+    made.append(path)
+    try:
+        os.mkdir(path)
+    except OSError:
+        made.pop()
+        raise
 
 
 def write_files(directory: Path, files: Mapping[str, bytes]) -> None:

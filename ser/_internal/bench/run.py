@@ -215,9 +215,13 @@ def _ignore_rules_are_committed(package: Path) -> bool:
         return True
     if b"" in directories:
         return False
+    # "./" keeps a name that starts with ":" from being read as pathspec magic, and
+    # --no-index a tracked file below the directory from silencing the rule.
     # Fields per directory: the rule's file (from the top), its line, the rule, the path.
     reasons = _run_git(
-        root, "check-ignore", "-v", "-z", "--stdin", stdin=b"\0".join(sorted(directories)) + b"\0"
+        root,
+        *("check-ignore", "--no-index", "-v", "-z", "--stdin"),
+        stdin=b"".join(b"./" + directory + b"\0" for directory in sorted(directories)),
     )
     fields = reasons.stdout.split(b"\0")[:-1]
     committed = {entry.partition(b"\t")[2] for entry in entries}

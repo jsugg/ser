@@ -12,8 +12,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser bench` runs the benchmark of `docs/benchmark-protocol.md` on a bundle: `audit` (the
   leakage audit alone), `run` (audit, observe a model through the public analyser, archive
   the predictions, report), `replay` (the report again from a run's archives, byte for byte),
-  `compare` and `select`. A refusal prints one line with a stable code;
-  `docs/benchmark-harness.md` lists the codes and what to do about each. The harness takes
+  `compare` and `select`. A failed audit prints the audit block and exits 2; any other
+  refusal exits 1 with one `ser-bench: error: <code>` line, and the troubleshooting table
+  of `docs/benchmark-harness.md` says what to do about the common codes. The harness takes
   model cards, not model files, and refuses a model that declares a reading policy.
 - `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
   another digest before anything in it is deserialised, as `load` does.
