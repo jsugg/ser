@@ -38,7 +38,11 @@ from ser._internal.models.training_orchestration import (
 )
 from ser._internal.models.training_readiness import TrainingMode, TrainingOperation
 from ser._internal.runtime.phase_timing import format_duration
-from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION
+from ser._internal.utils.feature_version import (
+    CURRENT_FEATURE_VERSION,
+    DEFAULT_TRAINING_FEATURE_VERSION,
+    PORTABLE_FEATURE_VERSION,
+)
 from ser._internal.utils.logger import configure_logging, get_logger
 from ser._internal.utils.numerical import silence_fnv_hashing_warning
 from ser._internal.utils.subtitles import SUPPORTED_SUBTITLE_FORMATS
@@ -166,8 +170,8 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
         type=int,
         choices=(CURRENT_FEATURE_VERSION, PORTABLE_FEATURE_VERSION),
         help=(
-            "Handcrafted feature version of the new fast model (default: 2; "
-            "3 agrees within 1e-9 across the tested platforms at any input sample rate)"
+            "Handcrafted feature version of the new fast model (default: 3, which agrees "
+            "within 1e-9 across the tested platforms at any input sample rate)"
         ),
     )
     training_mode = parser.add_mutually_exclusive_group()
@@ -368,6 +372,14 @@ def _run_preflight_gate(
     """Runs startup preflight gate when a concrete config is available."""
     if not isinstance(active_settings, AppConfig):
         return None
+    if args.train and resolve_profile_name(active_settings) == "fast":
+        from ser._internal.models.fast_training import training_inventory_destination
+
+        try:
+            training_inventory_destination(settings=active_settings)
+        except ValueError as error:
+            logger.error("%s", error)
+            return 2
     preflight_logs, preflight_exit_code = run_startup_preflight_cli_gate(
         settings=active_settings,
         mode=preflight_mode,
@@ -448,7 +460,7 @@ def _training_operation_from_args(args: argparse.Namespace) -> TrainingOperation
         mode=mode,
         repair=bool(args.repair),
         prepared_plan=prepared_plan,
-        fast_feature_version=args.fast_feature_version or CURRENT_FEATURE_VERSION,
+        fast_feature_version=args.fast_feature_version or DEFAULT_TRAINING_FEATURE_VERSION,
     )
 
 

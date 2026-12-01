@@ -95,7 +95,7 @@ without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
 the ADR 0001 three-second frames and one-second stride. The manifest's
 `features.version` selects the computation described in ADR 0007. The reader
-accepts feature versions 1 and 2 and rejects unknown feature versions. The
+accepts feature versions 1, 2 and 3 and rejects unknown feature versions. The
 file format version is independent of the feature version.
 
 Training writes no reading policy; its values are chosen afterwards from the
@@ -128,6 +128,32 @@ the digest, so a caller that pins one must take the new one. Every refusal,
 including a path that cannot be resolved or inspected, exits with code 2 and one
 line on stderr.
 
+## Training rows
+
+With `SER_TRAINING_INVENTORY_FILE=PATH`, fast training records the SHA-256 of the inventory of the rows it fitted as
+`provenance.training_rows_sha256` and writes that inventory to `PATH`. The rows are the included `train` windows that
+entered the fit, never a dropped window of a prepared plan; training refuses to publish when their count differs from
+the fitted windows or when they name a sample outside the fitted train partition. The inventory holds one line per
+distinct `sample_id`, in code-point order: the UTF-8 bytes of `json.dumps({"audio_sha256": None, "sample_id": ID,
+"stage": "fit"}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF on every platform. That
+is a `ser.bench.training-inventory/v1` file, which a model card can name to reach the `verified` level (ADR 0003,
+decision 3). Without the variable, or with it blank, the key is absent and nothing else changes.
+
+`PATH`, with its parent directory resolved, may not be the model file or the training report; training refuses
+before it reads any data. The inventory is staged beside `PATH`, the model is published, and only then does the
+inventory replace `PATH`. If publishing the model fails, the staged file is removed and an existing inventory at
+`PATH` is left as it was.
+
+The digest binds the model to the list of `sample_id`s fitted from its training manifest, and to nothing else.
+Training does not read a benchmark bundle: a manifest row's audio file and segment are trusted to be what its
+`sample_id` says. Making a manifest's audio and segment bounds match a bundle's rows is the job of whatever produces
+the manifest from the bundle.
+
+The key records what the model was fitted on, not how it reads audio, so it takes no `required` entry and the format
+version stays 1. Every reader ignores `provenance` keys it does not read, so older readers load these files; a reader
+that knows the key refuses a value that is not 64 lowercase hexadecimal characters. `ser models set-policy` keeps it.
+`ModelProvenance.training_rows_sha256` reports it, `None` when the file has none.
+
 ## Dataset licence classes
 
 Each dataset record has one class: `open`, `non-commercial`, `research-only`,
@@ -151,7 +177,8 @@ Fast training publishes `ser_model.ser` atomically in the configured model
 directory. The manifest takes its feature subset from the extractor settings
 and its split digest from the run's split ledger, including for prepared runs.
 It records canonical mono 16 kHz audio after the training feature contract has
-been checked. Dataset provenance comes from the utterances used for fitting,
+been checked. Since 2026-11-30 it writes feature version 3 unless
+`--fast-feature-version 2` is given (ADR 0007). Dataset provenance comes from the utterances used for fitting,
 with known catalogue records as defaults. Missing or conflicting licence
 information stops publication. The encoder is `none`. Fast training emits
 the safe artifact and training report. Medium, accurate and accurate-research

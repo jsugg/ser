@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import logging
+import os
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,7 +23,11 @@ from ser._internal.data.data_loader import CheckedFastData
 from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
 from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.models.artifact_persistence import atomic_write_bytes
-from ser._internal.models.artifact_safe import encode_model, verify_artifact
+from ser._internal.models.artifact_safe import (
+    encode_model,
+    training_inventory_bytes,
+    verify_artifact,
+)
 from ser._internal.models.dataset_splitting import (
     fast_split_digest,
     split_utterances,
@@ -42,6 +50,8 @@ from ser.config import AppConfig, FeatureFlags
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
+
+TRAINING_INVENTORY_ENV = "SER_TRAINING_INVENTORY_FILE"
 
 # The fit's matrix products sum in an order set by the native thread count.
 FIT_THREAD_LIMIT = 1
@@ -170,6 +180,82 @@ def _training_licences(utterances: Sequence[Utterance]) -> tuple[LicenceRecord, 
     return tuple(licences[name] for name in sorted(licences))
 
 
+def training_inventory_destination(
+    *outputs: Path, settings: AppConfig | None = None
+) -> Path | None:
+    """The path ``SER_TRAINING_INVENTORY_FILE`` names, or ``None`` when it is unset or blank.
+
+    Raises:
+        ValueError: The path is a directory or, with its parent resolved, matches an output.
+    """
+    named = os.environ.get(TRAINING_INVENTORY_ENV, "").strip()
+    if not named:
+        return None
+    destination = Path(named)
+    if settings is not None:
+        outputs = (*outputs, settings.models.model_file, settings.models.training_report_file)
+
+    def resolved(path: Path) -> Path:
+        return Path(os.path.realpath(path.parent)) / path.name
+
+    if resolved(destination) in {resolved(output) for output in outputs}:
+        raise ValueError(
+            f"{TRAINING_INVENTORY_ENV} names a file training also writes; choose another path."
+        )
+    if destination.is_dir():
+        raise ValueError(f"{TRAINING_INVENTORY_ENV} names a directory. Choose a file path.")
+    return destination
+
+
+def prepared_train_ids(window_ledger: Sequence[Mapping[str, object]]) -> list[str]:
+    """Sample ids of a prepared plan's included ``train`` windows, one per window."""
+    return training_meta_sample_ids(
+        [
+            row
+            for row in window_ledger
+            if row.get("partition") == "train" and row.get("disposition") == "included"
+        ]
+    )
+
+
+def check_fitted_rows(
+    train_ids: Sequence[str], fitted_windows: int, fit_utterances: Sequence[Utterance]
+) -> None:
+    """The fitted windows are exactly the windows of ``fit_utterances``.
+
+    Raises:
+        ValueError: The window ids do not number the fitted windows, or name a sample
+            that is not among ``fit_utterances``.
+    """
+    if len(train_ids) != fitted_windows or set(train_ids) != {
+        item.sample_id for item in fit_utterances
+    }:
+        raise ValueError("The fitted windows do not match the fitted samples.")
+
+
+def _publish(path: Path, data: bytes, inventory_path: Path | None, inventory: bytes | None) -> None:
+    """Publishes the model, then the inventory; a failed model write leaves the old inventory."""
+    if inventory_path is None or inventory is None:
+        atomic_write_bytes(path, data)
+        return
+    descriptor, staged_name = tempfile.mkstemp(
+        prefix=f".{inventory_path.name}.", suffix=".partial", dir=inventory_path.parent
+    )
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(inventory)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if inventory_path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(inventory_path))
+        atomic_write_bytes(path, data)
+        os.replace(staged, inventory_path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
 def persist_fast_model(
     model: EmotionClassifier,
     *,
@@ -180,7 +266,19 @@ def persist_fast_model(
     fit_utterances: Sequence[Utterance],
     split_ledger_digest: str,
 ) -> dict[str, object]:
-    """Write fitted fast weights and the training feature and data contract."""
+    """Write fitted fast weights and the training feature and data contract.
+
+    With ``SER_TRAINING_INVENTORY_FILE`` set, the inventory of the fitted rows
+    (``training_inventory_bytes``) is staged beside its destination, the model is
+    published with its SHA-256 as ``provenance.training_rows_sha256``, and then the
+    inventory replaces its destination.
+    """
+    inventory_path = training_inventory_destination(path)
+    inventory = (
+        training_inventory_bytes(item.sample_id for item in fit_utterances)
+        if inventory_path
+        else None
+    )
     data = encode_model(
         model,
         model_id=model_revision,
@@ -190,15 +288,19 @@ def persist_fast_model(
         datasets=_training_licences(fit_utterances),
         split_ledger_digest=split_ledger_digest,
         ser_version=__version__,
+        training_rows_sha256=(
+            hashlib.sha256(inventory).hexdigest() if inventory is not None else None
+        ),
     )
     manifest = verify_artifact(data).manifest
-    atomic_write_bytes(path, data)
+    _publish(path, data, inventory_path, inventory)
     return manifest
 
 
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     """Runs the fast-profile training workflow via injected dependencies."""
     settings = hooks.settings
+    inventory_requested = training_inventory_destination(settings=settings) is not None
     utterances_for_consent = hooks.load_utterances()
     if not utterances_for_consent:
         raise RuntimeError(
@@ -226,9 +328,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         )
         x_train, x_test = payload.x_train, payload.x_test
         y_train, y_test = payload.y_train, payload.y_test
-        train_ids = training_meta_sample_ids(
-            [row for row in plan.window_ledger if row.get("partition") == "train"]
-        )
+        train_ids = prepared_train_ids(plan.window_ledger)
     else:
         checked_loader = hooks.load_checked_data
         if checked_loader is None:
@@ -314,13 +414,16 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     }
     model_path = settings.models.model_file
     fitted_ids = set(train_ids)
+    fit_utterances = [item for item in partitions["train"] if item.sample_id in fitted_ids]
+    if inventory_requested:
+        check_fitted_rows(train_ids, int(np.asarray(x_train).shape[0]), fit_utterances)
     artifact_metadata = hooks.persist_fast_model(
         model,
         path=model_path,
         model_revision=revision,
         feature_version=feature_version,
         feature_flags=settings.feature_flags,
-        fit_utterances=[item for item in partitions["train"] if item.sample_id in fitted_ids],
+        fit_utterances=fit_utterances,
         split_ledger_digest=split_digest,
     )
     hooks.logger.info("Model saved (safe).")

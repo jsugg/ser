@@ -165,6 +165,15 @@ def model_identity(card: LoadedModelCard) -> ModelIdentityRef:
     }
 
 
+def archive_model(card: LoadedModelCard) -> ModelIdentityRef:
+    """The ``model`` of an archive header: ``model_identity`` plus, when the run read
+    one, the ``training_rows_sha256`` of the artifact the card pins."""
+    identity = model_identity(card)
+    if card.artifact_training_rows_sha256 is not None:
+        identity["training_rows_sha256"] = card.artifact_training_rows_sha256
+    return identity
+
+
 def _decimal(value: Fraction | None) -> str | None:
     return None if value is None else canonical_json.format_decimal(value)
 
@@ -872,6 +881,7 @@ def serialise_report(report: Report) -> bytes:
 
 __all__ = [
     "ScoringInputs",
+    "archive_model",
     "build_replay_manifest",
     "build_report",
     "mean_per_resample",

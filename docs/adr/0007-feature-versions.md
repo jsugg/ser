@@ -10,7 +10,7 @@ environment. Version 1 still depends on the NumPy major version. Moving a
 version 1 model between NumPy majors changed 39 of 791 held-out window labels
 in the measured RAVDESS fit. Retrain to move to version 2.
 
-Training writes a version 2 safe model by default. Spectral contrast uses the STFT
+In version 2, spectral contrast uses the STFT
 magnitude. Mel and chroma use fixed-order filter-bank reductions. MFCC uses
 the same mel spectrogram and performs decibel conversion and the DCT in
 float64. Tonnetz uses float64 for harmonic separation and the constant-Q
@@ -62,7 +62,8 @@ difference was 2.3e-13. The fixture test and `--verify` use an absolute toleranc
 of 1e-9 per group. Verification prints the largest difference for each group.
 Writing the fixture requires the pinned platform and dependency set.
 
-Use `ser --train --fast-feature-version 3` to opt in. Specify the same version
+Training writes a version 3 safe model by default. Use
+`ser --train --fast-feature-version 2` to train version 2. Specify the same version
 when preparing and reusing a training plan. The opened artifact selects
 canonical conversion and extraction for all scoring paths. Versions 1 and 2
 keep their existing conversion and extraction byte for byte in the same environment.
@@ -80,6 +81,13 @@ version. Training reports record `data_controls.feature_version` and
 `data_controls.feature_contract`. Older reports use the contract prefix.
 Readers refuse unknown versions. Training feature cache keys include the version,
 and version 3 keys also include the resampler distribution version.
+
+2026-11-30: version 3 replaced version 2 as the training default. Over 25
+speaker-disjoint splits of the RAVDESS and CREMA-D fast model, the mean clip
+UAR difference (version 3 minus version 2) was -0.0003, with a 95% interval of
+-0.007 to +0.007. Version 3 also removes the sample-rate marker in the seventh
+contrast slot. Inference still takes the version from the model, so models
+of every version keep scoring as before.
 
 ## Reason
 

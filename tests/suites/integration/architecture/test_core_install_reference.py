@@ -63,7 +63,7 @@ def _compare(
     )
 
 
-def test_the_reference_model_uses_the_feature_version_training_writes(repo_root: Path) -> None:
+def test_the_reference_model_is_a_version_2_model(repo_root: Path) -> None:
     manifest = verify_artifact((_reference(repo_root) / "model.ser").read_bytes()).manifest
     features = manifest["features"]
     assert isinstance(features, dict)

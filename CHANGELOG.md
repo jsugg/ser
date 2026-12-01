@@ -29,6 +29,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The benchmark protocol (section 5.1) says that rows in no speaker group have the same
   speaker group when duplicate audio is resolved, so byte-identical rows of a dataset without
   speaker identity keep one copy.
+- `SER_TRAINING_INVENTORY_FILE=PATH` makes fast training write the list of rows it fitted to
+  `PATH` and record its SHA-256 in the model as `provenance.training_rows_sha256`
+  (`ModelProvenance.training_rows_sha256`). A model card whose inventory is that list, every
+  row a bundle row, gets provenance level `verified` in `ser bench`.
 - `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
   another digest before anything in it is deserialised, as `load` does.
 - `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to
@@ -38,6 +42,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Fast training writes feature version 3 by default. `ser --train --fast-feature-version 2`
+  still trains version 2. Existing models keep the feature version they were trained with,
+  and analysis takes it from the model.
 - A medium encoder set with `SER_MEDIUM_MODEL_ID` must name a full commit, as
   `repository@<40-character commit hash>`; without one, loading is refused with a
   line that says how to pin it. A local directory is no longer accepted. The

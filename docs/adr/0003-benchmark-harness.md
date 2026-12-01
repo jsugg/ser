@@ -287,12 +287,20 @@ declares a confidence floor or a proven-language set is refused (`model_reading_
 policy, not the classifier. The policy-free copy of the same weights is what is benchmarked; scoring a policy is a
 later protocol version.
 
-**Effective level (open question O2, decided).** A level is never `verified` from a card's claim, only from
-evidence the harness checks. `verified` needs the inventory's SHA-256 recorded in the artifact's own metadata, and
-the public `ModelManifest` exposes none, so `provenance.effective_level` gives `declared` to a `verified` or
-`declared` claim with a publisher list and `unknown` otherwise. A `verified` claim is neither refused nor
-run-stopping. When the manifest gains that binding, `verified` will also need every inventory entry to be a bundle
-`sample_id` present in the identity ledger; any external entry keeps the model at `declared` (protocol 6.1).
+**Effective level (open question O2, closed).** A level is never `verified` from a card's claim, only from
+evidence the harness checks. A fast model trained with `SER_TRAINING_INVENTORY_FILE` records
+`provenance.training_rows_sha256`, the SHA-256 of the inventory its training wrote (ADR 0004). For a card that claims
+`verified` and has an inventory, model or explicit comparator alike, `run` reads that digest through
+`UtteranceAnalyzer.inspect_model` with the card's `artifact.sha256` (`observe.bind_training_rows`), so it is the digest
+of the file the card pins, and writes it into that card's archive headers; replay takes it from there (the comparator's
+from `fast@16k`) and never opens the artifact. A `fast@native` fallback archive from the pinned revision carries no
+digest. `provenance.effective_level(card,
+bundle)` is `verified` when the card claims it, every inventory entry is a `sample_id` present in the identity ledger
+(an external entry keeps the model at `declared`, protocol 6.1), and `inventory_rows_sha256` of the inventory (each
+entry's `canonical_json.dumps_line`, in the listed order) equals that digest. Order counts: the same rows in another
+order, or one row twice, do not match; key order and line ends in the card's file do not count, since the entries are
+serialised again. Otherwise a `verified` or `declared` claim is `declared` with a publisher list and `unknown`
+without. A `verified` claim is neither refused nor run-stopping.
 
 A6 (`provenance.assess_provenance`) runs whatever the level, on every known row of every stage, and never stops a
 run:
@@ -549,7 +557,8 @@ Every array has a fixed order:
 | ties inside scoring | argmax to the first label in code point (`score_row`); majority to the first label (protocol 9) |
 
 `ser.bench.predictions/v1` is one file per configuration: a header line (`schema`, `configuration`, `bundle_id`,
-`manifest_sha256`, `split_ledger_sha256`, `model` with both label-set ids, `input_rate`, `call`,
+`manifest_sha256`, `split_ledger_sha256`, `model` with both label-set ids and, when the run read one from the artifact,
+its `training_rows_sha256` (D3), `input_rate`, `call`,
 `timeout_seconds`, `code`, `rows`), then one line per scored row (every `test` row with a label, whatever the
 model's `K`, so the comparator can be rescored on `K*_d`): `{dataset, sample_id, outcome, status, error,
 probabilities}`.
@@ -987,8 +996,9 @@ O16 is decided by the lead.
 
 - **O1** (protocol 9, `fast@native`). Decided (D4): probe the loaded artifact at every native rate; no flag when
   it takes them, the fallback archive and `confounded_code_revision` when it does not.
-- **O2** (6.1, `verified`). Decided (D3): never `verified` from a card's claim; effective level `declared` with a
-  publisher list, else `unknown`; never refused, never run-stopping.
+- **O2** (6.1, `verified`). Closed (D3): `verified` when the card's inventory is the list whose digest the artifact
+  records and every entry is an identity-ledger row; never from a card's claim; otherwise `declared` with a publisher
+  list, else `unknown`; never refused, never run-stopping.
 - **O3** (10.2, `M`). Decided (D5): unordered pairs with fixed orientation, `M = C(n, 2) × c`, no floor; `M = 0`
   computes no confirmatory interval.
 - **O4** (4.3, 9, comparator label outside its artifact). Decided (D5): probability 0 after the vector is checked;
