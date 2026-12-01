@@ -23,6 +23,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   start that runs out of time now prints a message naming the option instead of
   `analysis could not complete; check the model and settings.`
 
+### Changed
+
+- `docs/release-and-rollback.md`: each tag may have a GitHub Release page carrying its changelog
+  section, wheel and source archive with their SHA-256, published only after checking that both
+  package-index workflows are `disabled_manually` and both `SER_ALLOW_*_PUBLISH` variables are
+  unset. Re-enabling a workflow is for the owner alone. A Release page can be deleted without
+  touching its tag.
+
 ### Fixed
 
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
