@@ -437,7 +437,9 @@ whose `audio_sha256` (2.3) the card lists. Demotion to `declared` never drops th
 part that can be audited. The flag `test_overlap` is set on a dataset's results when a known row is
 in that dataset's test partition, shares its speaker group with a test row, or has the
 `audio_sha256` of a test row, or when the card or publisher list names that dataset, its source
-collection, or a speaker or recording of its test partition. A result on a test-only dataset without
+collection, or a speaker or recording of its test partition. At `verified`, naming a dataset or its
+source collection does not by itself set the flag on that dataset when every listed row of it is a
+train or dev row of the split ledger. A result on a test-only dataset without
 speaker identity (5.4) also needs auditable separation: every stage's data is listed by source
 collection, none is that dataset's, and every training row is a known row; otherwise it carries
 `separation_unverified`. The flag `overlap_unverified` is set on a test dataset's results when the

@@ -35,11 +35,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `make test-release-gate` syncs with `--compile-bytecode` before pytest and clears inherited
   `UV_NO_SYNC`. `scripts/setup_compatible_env.sh` (`make setup`) also installs with
   `--compile-bytecode`.
+- `ser analyze` returns exit status 2 with one `ser: error: <reason>` line on stderr when
+  it refuses a model. Unexpected failures still exit 1.
 
 ### Fixed
 
 - The cold-start timing tool reports a child failure in one line with the exit status and
   the final stderr line, with private paths and user names removed.
+- `ser bench`: at provenance level `verified`, a card naming a dataset or its source collection
+  no longer sets `test_overlap` on it when every listed row of that dataset is a train or dev row
+  of the bundle (protocol 6.1). A model trained by protocol 5.6 could never be selected there.
 - Fresh CREMA-D downloads verify the pinned v1.0 commit before fetching audio, and dataset
   discovery treats glob characters in configured folder names literally.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
