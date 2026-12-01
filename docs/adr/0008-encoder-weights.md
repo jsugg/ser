@@ -44,8 +44,9 @@ a supported dtype, a shape of non-negative 64-bit integers whose product, times
 the dtype's size, is the tensor's byte length, an aligned start, and byte ranges
 that, sorted, tile the data section from its first byte to its last with no
 overlap, gap or trailing byte. No two tensors may give the same encoder name
-once the `wav2vec2.` prefix and the weight-norm names are normalised, and the
-names must be exactly the encoder's. Tensor data is read as little-endian; on a
+once the `wav2vec2.` prefix and the weight-norm names are normalised;
+pretraining-head tensors under `project_hid.`, `project_q.` and `quantizer.` are
+discarded, and the remaining names must be exactly the encoder's. Tensor data is read as little-endian; on a
 big-endian host it is converted, which copies it.
 
 For the default encoder all three files are checked against recorded digests

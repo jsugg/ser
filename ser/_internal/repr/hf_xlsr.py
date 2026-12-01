@@ -225,6 +225,16 @@ def _object_without_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str,
     return result
 
 
+def _refuse_constant(token: str) -> object:
+    raise ValueError(f"model.safetensors header uses the non-JSON token {token}.")
+
+
+def _strict_int(token: str) -> int:
+    if token == "-0":
+        raise ValueError("model.safetensors header has the number -0.")
+    return int(token)
+
+
 def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
     """Tensors over one safetensors buffer, every offset and length checked.
 
@@ -237,7 +247,13 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
     if header_size > _MAX_HEADER_SIZE:
         raise ValueError("model.safetensors header is larger than the format allows.")
     base = 8 + header_size
-    header = json.loads(bytes(buffer[8:base]), object_pairs_hook=_object_without_duplicate_keys)
+    header = json.loads(
+        bytes(buffer[8:base]).decode("utf-8"),
+        object_pairs_hook=_object_without_duplicate_keys,
+        parse_constant=_refuse_constant,
+        parse_int=_strict_int,
+    )
+    json.dumps(header, ensure_ascii=False).encode("utf-8")
     if not isinstance(header, dict):
         raise ValueError("model.safetensors header is not a JSON object.")
     metadata = header.pop("__metadata__", {})

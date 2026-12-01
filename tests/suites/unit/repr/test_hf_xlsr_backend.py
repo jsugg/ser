@@ -1068,6 +1068,40 @@ MALFORMED: dict[str, bytearray] = {
     # the header JSON
     "not-json": _raw_safetensors("{not json", b""),
     "not-utf-8": bytearray(b"\x08\x00\x00\x00\x00\x00\x00\x00" + b'{"\xff": 1}'),
+    "utf8-bom": bytearray((3 + len(b"{}")).to_bytes(8, "little") + b"\xef\xbb\xbf{}"),
+    "utf16-le": bytearray(len("{}".encode("utf-16")).to_bytes(8, "little") + "{}".encode("utf-16")),
+    "escaped-lone-surrogate-key": _raw_safetensors(
+        '{"\\ud800": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "escaped-lone-surrogate-metadata": _raw_safetensors(
+        '{"__metadata__": {"k": "\\ud800"}, "w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "raw-lone-surrogate": bytearray(
+        len(b'{"__metadata__": {"k": "\xed\xa0\x80"}}').to_bytes(8, "little")
+        + b'{"__metadata__": {"k": "\xed\xa0\x80"}}'
+    ),
+    "non-json-nan": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8], "extra": NaN}}',
+        b"\x00" * 8,
+    ),
+    "non-json-infinity": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8], "extra": Infinity}}',
+        b"\x00" * 8,
+    ),
+    "non-json-neg-infinity": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8], "extra": -Infinity}}',
+        b"\x00" * 8,
+    ),
+    "negative-zero-shape": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [-0], "data_offsets": [0, 0]}}',
+        b"",
+    ),
+    "negative-zero-offset": _raw_safetensors(
+        '{"w": {"dtype": "F32", "shape": [2], "data_offsets": [-0, 8]}}',
+        b"\x00" * 8,
+    ),
     "not-an-object": _raw_safetensors("[]", b""),
     "entry-not-an-object": _safetensors({"w": [1]}, b""),
     "dtype-missing": _one_tensor({"shape": [2], "data_offsets": [0, 8]}),
