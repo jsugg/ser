@@ -166,9 +166,12 @@ def node_groups(entries: Iterable[IdentityLedgerEntry]) -> dict[str, str]:
             parent[max(ra, rb)] = min(ra, rb)
 
     for entry in entries:
-        if entry["kind"] not in ("row", "alias"):
+        if entry["kind"] == "row":
+            nodes: Sequence[str] = entry["nodes"]
+        elif entry["kind"] == "alias":
+            nodes = entry["nodes"]
+        else:
             continue
-        nodes = entry["nodes"]
         for node in nodes:
             find(node)
         for a, b in zip(nodes, nodes[1:], strict=False):
