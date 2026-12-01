@@ -7,6 +7,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-01
+
 ### Added
 
 - `ser bench` runs the benchmark of `docs/benchmark-protocol.md` on a bundle: `audit` (the
@@ -324,6 +326,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/jsugg/ser/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0
