@@ -1,6 +1,6 @@
 # SER benchmark report: toy-v1
 
-- protocol: ser-bench-protocol version 1, document `1fbb1d1b0389f98ae308b680bdbf827f7ab2aac8872a98daa0c457582adee0e3`
+- protocol: ser-bench-protocol version 1, document `c80d640226d1f659feb3bd3b2a4076c6e887552916b7bdfc9d309e9d1c145141`
 - bundle manifest: `a86209a1bf1943d82952346bfbd28ab10edc93b02ffdd37fe009da8d80fbfc6e`
 - split ledger: `ec120a9d63135996aaf48d7004f3fe11de24b64f7548441d181869fec9d7b66b`
 - identity ledger: `c62907d207560e079bc1a1bb6d5255e5b658b7fa4d85a3827277b28bd52e17f2`
