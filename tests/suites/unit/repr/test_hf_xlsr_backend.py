@@ -863,3 +863,96 @@ def test_load_verified_encoder_creates_nothing_in_the_cache_root_it_only_reads(
 
     assert sorted(populated.rglob("*")) == before
     assert not missing.exists()
+
+
+def _header_and_data(blob: bytes) -> tuple[dict[str, Any], bytes]:
+    size = int.from_bytes(blob[:8], "little")
+    return json.loads(blob[8 : 8 + size]), blob[8 + size :]
+
+
+def _raw_safetensors(header_text: str, data: bytes, *, pad: bool = True) -> bytearray:
+    encoded = header_text.encode()
+    if pad:
+        encoded += b" " * (-len(encoded) % 8)
+    return bytearray(len(encoded).to_bytes(8, "little") + encoded + data)
+
+
+def _tiny_weights_rewritten(rewrite: Any) -> dict[str, bytes]:
+    """The tiny encoder with its weights header rewritten; the data section is unchanged."""
+    files = tiny_encoder_files()
+    header, data = _header_and_data(files["model.safetensors"])
+    same_shape = next(
+        name
+        for name, entry in header.items()
+        if name not in ("__metadata__", "masked_spec_embed")
+        and entry["shape"] == header["masked_spec_embed"]["shape"]
+    )
+    return {
+        **files,
+        "model.safetensors": bytes(_raw_safetensors(rewrite(header, same_shape), data)),
+    }
+
+
+def _alias_masked_spec_embed(header: dict[str, Any], same_shape: str) -> str:
+    header["masked_spec_embed"] = dict(header[same_shape])
+    return json.dumps(header)
+
+
+def _masked_spec_embed_twice(header: dict[str, Any], same_shape: str) -> str:
+    second = json.dumps({"masked_spec_embed": header[same_shape]})[1:-1]
+    return "{" + json.dumps(header)[1:-1] + ", " + second + "}"
+
+
+def _prefixed_masked_spec_embed(header: dict[str, Any], same_shape: str) -> str:
+    header["wav2vec2.masked_spec_embed"] = dict(header[same_shape])
+    return json.dumps(header)
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [_alias_masked_spec_embed, _masked_spec_embed_twice, _prefixed_masked_spec_embed],
+    ids=["two-names-one-range", "same-name-twice", "prefix-collision"],
+)
+def test_load_verified_encoder_refuses_weights_that_would_load_another_tensors_values(
+    hub: HubStandIn, rewrite: Any
+) -> None:
+    hub.publish(TINY_REPO, TINY_COMMIT, _tiny_weights_rewritten(rewrite))
+
+    with pytest.raises(RuntimeError, match="model.safetensors") as raised:
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
+
+    assert "\n" not in str(raised.value)
+
+
+def _f32(begin: int, end: int, count: int | None = None) -> dict[str, object]:
+    size = (end - begin) // 4 if count is None else count
+    return {"dtype": "F32", "shape": [size], "data_offsets": [begin, end]}
+
+
+_W = json.dumps({"w": _f32(0, 8)})[1:-1]
+LAYOUT_CASES: dict[str, bytearray] = {
+    "overlap": _safetensors({"a": _f32(0, 8), "b": _f32(4, 12)}, b"\x00" * 12),
+    "alias": _safetensors({"a": _f32(0, 8), "b": _f32(0, 8)}, b"\x00" * 8),
+    "gap": _safetensors({"a": _f32(0, 4), "b": _f32(8, 12)}, b"\x00" * 12),
+    "leading-gap": _safetensors({"a": _f32(4, 8)}, b"\x00" * 8),
+    "trailing-bytes": _safetensors({"a": _f32(0, 8)}, b"\x00" * 16),
+    "no-tensors-but-data": _safetensors({}, b"\x00" * 8),
+    "duplicate-key": _raw_safetensors("{" + _W + ", " + _W + "}", b"\x00" * 8),
+    "duplicate-nested-key": _raw_safetensors(
+        '{"w": {"dtype": "F32", "dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}',
+        b"\x00" * 8,
+    ),
+    "metadata-not-object": _safetensors({"__metadata__": ["pt"], "w": _f32(0, 8)}, b"\x00" * 8),
+    "metadata-not-string": _safetensors(
+        {"__metadata__": {"format": "pt", "n": 3}, "w": _f32(0, 8)}, b"\x00" * 8
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(LAYOUT_CASES))
+def test_safetensors_parser_refuses_layouts_the_format_forbids(case: str) -> None:
+    pytest.importorskip("torch")
+    with pytest.raises(ValueError):
+        hf_xlsr_module._tensors_from_safetensors(  # pyright: ignore[reportPrivateUsage]
+            bytearray(LAYOUT_CASES[case])
+        )

@@ -192,6 +192,15 @@ _SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
 }
 
 
+def _object_without_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"model.safetensors header repeats the key {key!r}.")
+        result[key] = value
+    return result
+
+
 def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
     """Tensors as views over one safetensors buffer, every offset and length checked."""
     torch = importlib.import_module("torch")
@@ -201,13 +210,16 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
     base = 8 + header_size
     if base > len(buffer):
         raise ValueError("model.safetensors header runs past the end of the file.")
-    header = json.loads(bytes(buffer[8:base]))
+    header = json.loads(bytes(buffer[8:base]), object_pairs_hook=_object_without_duplicate_keys)
     if not isinstance(header, dict):
         raise ValueError("model.safetensors header is not a JSON object.")
-    tensors: dict[str, object] = {}
+    metadata = header.pop("__metadata__", {})
+    if not isinstance(metadata, dict) or not all(
+        isinstance(value, str) for value in metadata.values()
+    ):
+        raise ValueError("model.safetensors metadata is not an object of strings.")
+    entries: list[tuple[str, str, int, list[int], int, int]] = []
     for name, entry in header.items():
-        if name == "__metadata__":
-            continue
         dtype = entry.get("dtype") if isinstance(entry, dict) else None
         if dtype not in _SAFETENSORS_DTYPES:
             raise ValueError(f"model.safetensors tensor {name!r} has no supported dtype.")
@@ -227,9 +239,19 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
         count = int(np.prod(shape, dtype=np.int64))
         if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
             raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
+        entries.append((name, dtype_name, count, shape, offsets[0], offsets[1]))
+    position = 0
+    for _, _, _, _, begin, end in sorted(entries, key=lambda item: (item[4], item[5])):
+        if begin != position:
+            raise ValueError("model.safetensors tensors overlap or leave a gap.")
+        position = end
+    if position != len(buffer) - base:
+        raise ValueError("model.safetensors has bytes after its last tensor.")
+    tensors: dict[str, object] = {}
+    for name, dtype_name, count, shape, begin, _ in entries:
         tensors[name] = (
             torch.frombuffer(
-                buffer, dtype=getattr(torch, dtype_name), count=count, offset=base + offsets[0]
+                buffer, dtype=getattr(torch, dtype_name), count=count, offset=base + begin
             ).reshape(shape)
             if count
             else torch.empty(shape, dtype=getattr(torch, dtype_name))
@@ -243,7 +265,10 @@ def _encoder_state_dict(tensors: Mapping[str, object]) -> dict[str, object]:
         key = name.removeprefix("wav2vec2.")
         if key.startswith(_PRETRAINING_HEADS):
             continue
-        state[_WEIGHT_NORM_KEYS.get(key, key)] = tensor
+        key = _WEIGHT_NORM_KEYS.get(key, key)
+        if key in state:
+            raise ValueError(f"model.safetensors names the encoder tensor {key!r} twice.")
+        state[key] = tensor
     return state
 
 
