@@ -892,10 +892,15 @@ def test_a_node_known_only_through_an_alias_is_no_unnamed_source(
 
 
 def _own_rows_bundle(
-    *, speaker_of_train: str = "a", audio_of_train: str | None = None, node: str | None = None
+    *,
+    speaker_of_train: str = "a",
+    audio_of_train: str | None = None,
+    node: str | None = None,
+    alias: str | None = None,
 ) -> LoadedBundle:
-    """``synth-alpha`` and ``synth-beta``, each with train and test rows and ``synth-alpha``
-    with a dev row; ``synth-alpha:tr`` may share a speaker group, audio or a test node."""
+    """``synth-alpha`` and ``synth-beta``, each with train and test rows, ``synth-alpha``
+    with a dev row and ``synth-beta`` with an excluded one; ``synth-alpha:tr`` may share a
+    speaker group, audio or a test node, and ``alias`` is a second name of ``node``."""
     bundle = _bundle(
         manifest={
             "datasets": [
@@ -909,6 +914,7 @@ def _own_rows_bundle(
             ("synth-alpha", "te", "test", "c"),
             ("synth-beta", "tr", "train", "d"),
             ("synth-beta", "te", "test", "e"),
+            ("synth-beta", "ex", "excluded", "f"),
         ],
         cards={
             "synth-alpha": _dataset_card("synth-alpha-studio"),
@@ -921,6 +927,8 @@ def _own_rows_bundle(
     identity_ledger = [dict(e) for e in bundle.identity_ledger]
     if node is not None:
         identity_ledger[2]["nodes"] = [node]
+    if alias is not None:
+        identity_ledger.append({"kind": "alias", "card": "synth-alpha", "nodes": [node, alias]})
     return replace(
         bundle,
         split_ledger=cast(Any, tuple(split_ledger)),
@@ -991,6 +999,51 @@ def test_a_verified_model_naming_a_test_speaker_or_recording_overlaps(
     bundle = _own_rows_bundle(node=node)
     assessment = _own_rows_assess(monkeypatch, bundle, named=sorted(["synth-alpha", node]))
     assert assessment.test_overlap == frozenset({"synth-alpha"})
+
+
+@pytest.mark.parametrize(
+    "node",
+    ["synth-alpha:speaker:c", "source:synth-alpha-studio/te.wav"],
+    ids=["speaker", "recording"],
+)
+def test_a_verified_model_naming_a_test_speaker_or_recording_by_its_alias_overlaps(
+    monkeypatch: pytest.MonkeyPatch, node: str
+) -> None:
+    """Protocol 5.2: an alias record says two nodes are the same person or recording, so
+    the second name of a test row's node names that speaker or recording too."""
+    alias = node + "-also-known-as"
+    bundle = _own_rows_bundle(node=node, alias=alias)
+    assessment = _own_rows_assess(monkeypatch, bundle, named=sorted(["synth-alpha", alias]))
+    assert assessment.test_overlap == frozenset({"synth-alpha"})
+
+
+def test_a_verified_model_naming_an_alias_of_no_test_row_has_no_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _own_rows_bundle(node="synth-alpha:speaker:c", alias="synth-alpha:speaker:c-aka")
+    named = ["synth-alpha", "synth-alpha:speaker:someone-else"]
+    assert _own_rows_assess(monkeypatch, bundle, named=named).test_overlap == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("named", "rows", "flagged"),
+    [
+        (["synth-beta"], ("synth-beta:ex", "synth-beta:tr"), {"synth-beta"}),
+        (
+            ["synth-alpha", "synth-beta"],
+            ("synth-alpha:tr", "synth-beta:ex"),
+            {"synth-beta"},
+        ),
+    ],
+    ids=["one-dataset", "beside-a-dataset-of-own-rows"],
+)
+def test_a_verified_model_listing_an_excluded_row_of_a_dataset_it_names_overlaps(
+    monkeypatch: pytest.MonkeyPatch, named: list[str], rows: tuple[str, ...], flagged: set[str]
+) -> None:
+    """An excluded row is no train or dev row, and only the name can flag it: the row
+    shares no group or audio with a test row. The exemption is per dataset."""
+    assessment = _own_rows_assess(monkeypatch, _own_rows_bundle(), named=named, rows=rows)
+    assert assessment.test_overlap == frozenset(flagged)
 
 
 @pytest.mark.parametrize("level", ["declared", "unknown"])
