@@ -95,7 +95,7 @@ without this file preserves weights for inspection. The legacy feature
 dimension identifies the enabled handcrafted subset. Fast analysis uses
 the ADR 0001 three-second frames and one-second stride. The manifest's
 `features.version` selects the computation described in ADR 0007. The reader
-accepts feature versions 1 and 2 and rejects unknown feature versions. The
+accepts feature versions 1, 2 and 3 and rejects unknown feature versions. The
 file format version is independent of the feature version.
 
 Training writes no reading policy; its values are chosen afterwards from the
@@ -151,7 +151,8 @@ Fast training publishes `ser_model.ser` atomically in the configured model
 directory. The manifest takes its feature subset from the extractor settings
 and its split digest from the run's split ledger, including for prepared runs.
 It records canonical mono 16 kHz audio after the training feature contract has
-been checked. Dataset provenance comes from the utterances used for fitting,
+been checked. Since 2026-11-30 it writes feature version 3 unless
+`--fast-feature-version 2` is given (ADR 0007). Dataset provenance comes from the utterances used for fitting,
 with known catalogue records as defaults. Missing or conflicting licence
 information stops publication. The encoder is `none`. Fast training emits
 the safe artifact and training report. Medium, accurate and accurate-research

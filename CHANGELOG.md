@@ -23,6 +23,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   start that runs out of time now prints a message naming the option instead of
   `analysis could not complete; check the model and settings.`
 
+### Changed
+
+- Fast training writes feature version 3 by default. `ser --train --fast-feature-version 2`
+  still trains version 2. Existing models keep the feature version they were trained with,
+  and analysis takes it from the model.
+
 ### Fixed
 
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with

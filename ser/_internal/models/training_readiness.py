@@ -44,6 +44,7 @@ from ..utils.audio_utils import (  # noqa: TID251
 )
 from ..utils.feature_version import (  # noqa: TID251
     CURRENT_FEATURE_VERSION,
+    DEFAULT_TRAINING_FEATURE_VERSION,
     PORTABLE_FEATURE_VERSION,
     require_feature_version,
 )
@@ -194,7 +195,7 @@ class TrainingOperation:
     mode: TrainingMode = TrainingMode.TRAIN
     repair: bool = False
     prepared_plan: Path | None = None
-    fast_feature_version: int = CURRENT_FEATURE_VERSION
+    fast_feature_version: int = DEFAULT_TRAINING_FEATURE_VERSION
 
     def validate(self) -> None:
         """Validates mutually compatible operation flags."""
