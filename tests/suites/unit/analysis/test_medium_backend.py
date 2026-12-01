@@ -294,6 +294,16 @@ def test_medium_keeps_the_final_overlapping_window(
     assert (frames[1]["start_s"], frames[1]["end_s"]) == pytest.approx((0.2, 1.2))
 
 
+def test_medium_clamps_final_window_to_source_duration() -> None:
+    from ser._internal.analysis.medium import _clamp_window_spans
+
+    duration_s = 1.25001
+    assert _clamp_window_spans([(0.0, 1.0), (0.25, 1.25)], duration_s) == (
+        (0.0, 1.0),
+        (0.25, duration_s),
+    )
+
+
 @pytest.mark.parametrize("probe", ["threads", "offline"])
 def test_medium_worker_configures_encoder_runtime(
     probe: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -443,6 +453,7 @@ def test_medium_checks_the_cached_encoder_before_scoring(
     )
 
     hub = tmp_path / "hub"
+    monkeypatch.delenv("SER_MODEL_CACHE_DIR", raising=False)
     monkeypatch.setenv("HF_HUB_CACHE", str(hub))
     repo = hub / f"models--{TINY_REPO.replace('/', '--')}"
     requested_revision = TINY_COMMIT
@@ -484,6 +495,34 @@ def test_medium_checks_the_cached_encoder_before_scoring(
         ):
             UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config)
         assert guard.network == []
+
+
+@pytest.mark.parametrize("config", [INLINE, UNHURRIED], ids=["inline", "worker"])
+def test_medium_loads_encoder_from_configured_model_cache(
+    config: AnalysisConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = tiny_encoder_files()
+    model_cache = tmp_path / "model-cache"
+    repo = model_cache / "huggingface" / f"models--{TINY_REPO.replace('/', '--')}"
+    snapshot = repo / "snapshots" / TINY_COMMIT
+    snapshot.mkdir(parents=True)
+    for name, data in files.items():
+        (snapshot / name).write_bytes(data)
+    empty_hub_cache = tmp_path / "empty-hub-cache"
+    empty_hub_cache.mkdir()
+    monkeypatch.setenv("SER_MODEL_CACHE_DIR", str(model_cache))
+    monkeypatch.setenv("HF_HUB_CACHE", str(empty_hub_cache))
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    model_path = _write_medium_safe_artifact(
+        tmp_path / "medium.ser", encoder_model_id=f"{TINY_REPO}@{TINY_COMMIT}"
+    )
+
+    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config) as analyzer:
+        record = analyzer.analyze(tone(1.0), sample_rate_hz=CANONICAL_RATE_HZ)
+
+    assert record["status"] == "ok"
+    assert_valid_record(record, analyzer.model_manifest)
+    assert list(empty_hub_cache.iterdir()) == []
 
 
 def test_medium_contract_with_fitted_torch_head_and_stand_in_encoder(
@@ -649,6 +688,7 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
 
     empty_cache = tmp_path / "empty-hf-cache"
     empty_cache.mkdir()
+    monkeypatch.delenv("SER_MODEL_CACHE_DIR", raising=False)
     monkeypatch.setenv("HF_HUB_CACHE", str(empty_cache))
     monkeypatch.setenv("HF_HOME", str(empty_cache))
     monkeypatch.setenv("XDG_CACHE_HOME", str(empty_cache))

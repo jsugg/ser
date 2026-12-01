@@ -28,6 +28,7 @@ from ser._internal.pool import mean_std_pool, temporal_pooling_windows
 from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
+from ser.config import reload_settings
 from ser.runtime.contracts import LanguageHint
 
 if TYPE_CHECKING:
@@ -49,8 +50,10 @@ class _ConvolutionConfig(Protocol):
     conv_stride: Sequence[int]
 
 
-def _default_hf_hub_cache_dir() -> Path:
+def _default_encoder_cache_dir() -> Path:
     """Resolves the active local checkpoint cache directory."""
+    if os.environ.get("SER_MODEL_CACHE_DIR"):
+        return reload_settings().models.huggingface_cache_root
     hub_cache = os.environ.get("HF_HUB_CACHE")
     if hub_cache:
         return Path(hub_cache)
@@ -83,7 +86,7 @@ def build_offline_xlsr_encoder(
     verified = load_verified_encoder(
         repo_id if separator else model_id,
         revision or None,
-        cache_dir=cache_dir if cache_dir is not None else _default_hf_hub_cache_dir(),
+        cache_dir=cache_dir if cache_dir is not None else _default_encoder_cache_dir(),
         local_files_only=True,
     )
     config = cast(_ConvolutionConfig, verified.model.config)

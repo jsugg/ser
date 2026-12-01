@@ -27,10 +27,12 @@ _LABELS: tuple[str, ...] = ("angry", "happy", "neutral", "sad")
 
 
 def _cached_xlsr_available() -> bool:
+    from ser._internal.analysis.medium import _default_encoder_cache_dir
+
     hub = pytest.importorskip("huggingface_hub")
     repo_id, _, revision = _XLSR_MODEL_ID.rpartition("@")
     found = hub.try_to_load_from_cache(
-        repo_id, "model.safetensors", revision=revision, cache_dir=os.environ.get("HF_HUB_CACHE")
+        repo_id, "model.safetensors", revision=revision, cache_dir=str(_default_encoder_cache_dir())
     )
     return isinstance(found, str)
 
