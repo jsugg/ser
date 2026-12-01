@@ -149,7 +149,8 @@ class MediumBackend:
             raise ValueError("Medium analysis backend is closed.")
         if time.monotonic() >= deadline_monotonic_s:
             raise TimeoutError
-        encoded = self._encoder.encode_sequence(audio.samples, audio.sample_rate)
+        samples = np.asarray(audio.samples, dtype=np.float32)
+        encoded = self._encoder.encode_sequence(samples, audio.sample_rate)
         if time.monotonic() >= deadline_monotonic_s:
             raise TimeoutError
         windows = temporal_pooling_windows(
