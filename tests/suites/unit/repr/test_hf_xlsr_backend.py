@@ -1240,3 +1240,29 @@ def test_read_once_refuses_anything_but_a_regular_file_before_reading(
         path.symlink_to("/dev/null")
     with pytest.raises(OSError, match="is not a regular file"):
         hf_xlsr_module._read_once(path)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "extra_name",
+    ["wav2vec2.masked_spec_embed", "encoder.pos_conv_embed.conv.weight_g"],
+    ids=["prefixed-name", "weight-norm-name"],
+)
+def test_load_verified_encoder_refuses_two_tensors_for_one_encoder_name(
+    hub: HubStandIn, extra_name: str
+) -> None:
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    files = tiny_encoder_files()
+    tensors = safetensors_torch.load(files["model.safetensors"])
+    target = (
+        "masked_spec_embed"
+        if extra_name.endswith("masked_spec_embed")
+        else "encoder.pos_conv_embed.conv.parametrizations.weight.original0"
+    )
+    hub.publish(
+        TINY_REPO,
+        TINY_COMMIT,
+        _tiny_weights_with({extra_name: tensors[target] + 1.0}),
+    )
+
+    with pytest.raises(RuntimeError, match="model.safetensors"):
+        hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT)
