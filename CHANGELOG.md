@@ -25,6 +25,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `ser bench`: at provenance level `verified`, a card naming a dataset or its source collection
+  no longer sets `test_overlap` on it when every listed row of that dataset is a train or dev row
+  of the bundle (protocol 6.1). A model trained by protocol 5.6 could never be selected there.
 - `AnalysisConfig.worker_start_timeout_s` above 86400 seconds is refused with
   `AnalysisUsageError`; such a value made `load` raise `OverflowError`.
 

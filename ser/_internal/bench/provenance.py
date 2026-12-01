@@ -378,6 +378,10 @@ def assess_provenance(
     - a stage's ``source_collections`` holds ``d`` or one of ``d``'s card
       ``source_collections``, compared as exact strings.
 
+    At ``level`` ``verified`` the last two do not apply to ``d`` when every known row of
+    ``d`` is a ``train`` or ``dev`` row of the split ledger; a ``named`` identity node
+    still applies.
+
     ``separation_unverified`` holds a test-only dataset ``d`` without speaker identity
     unless every one of these holds: the card has an inventory and none of its entries
     is unresolved; it lists at least one stage; every stage has ``all_rows_known`` true,
@@ -456,8 +460,20 @@ def assess_provenance(
     def names(dataset: str) -> frozenset[str]:
         return frozenset({dataset}) | collections.get(dataset, frozenset())
 
+    level = effective_level(described)
+    unledgered_datasets = frozenset(dataset for dataset, _ in unledgered)
+    own_rows_only = frozenset(
+        d
+        for d in test_datasets
+        if level == "verified"
+        and card.inventory is not None
+        and d not in unledgered_datasets
+        and all(row["split"] in ("train", "dev") for row in known_rows if row["dataset"] == d)
+    )
     test_overlap = {
-        d for d in test_datasets if not (named | stage_collections).isdisjoint(names(d))
+        d
+        for d in test_datasets - own_rows_only
+        if not (named | stage_collections).isdisjoint(names(d))
     }
     for row in bundle.split_ledger:
         if row["split"] == "test" and (
@@ -516,7 +532,7 @@ def assess_provenance(
             shares = frozenset(share["dataset"] for share in dataset_card["may_share"])
         overlap_unverified |= test_datasets & shares
     return ProvenanceAssessment(
-        level=effective_level(described),
+        level=level,
         test_overlap=frozenset(test_overlap),
         separation_unverified=separation_unverified,
         overlap_unverified=frozenset(overlap_unverified),
