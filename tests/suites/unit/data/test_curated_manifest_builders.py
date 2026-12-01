@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -387,10 +388,21 @@ def test_unverified_tree_message_names_a_fresh_download(tmp_path: Path, corpus: 
     )
 
 
-@pytest.mark.parametrize("entry", ["directory", "dangling symlink"])
+@pytest.mark.parametrize(
+    ("entry", "cause_type", "error_number"),
+    [
+        ("directory", IsADirectoryError, errno.EISDIR),
+        ("dangling symlink", FileNotFoundError, errno.ENOENT),
+    ],
+)
 @pytest.mark.parametrize("classes", [1, 2])
 def test_ravdess_curated_build_with_a_non_regular_wav_gets_the_release_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, classes: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    cause_type: type[OSError],
+    error_number: int,
+    classes: int,
 ) -> None:
     root = tmp_path / "ravdess"
     ledger, tree = _ravdess_tree(root)
@@ -408,9 +420,15 @@ def test_ravdess_curated_build_with_a_non_regular_wav_gets_the_release_diagnosti
     with pytest.raises(CurationLedgerError, match="does not match Zenodo record 1188976") as error:
         _build_ravdess(root, output, ledger)
 
-    assert isinstance(error.value.__cause__, OSError)
-    assert str(error.value.__cause__) in str(error.value)
-    assert str(odd) in str(error.value)
+    cause = error.value.__cause__
+    assert isinstance(cause, cause_type)
+    assert cause.errno == error_number
+    assert cause.filename == str(odd)
+    diagnostic = str(error.value)
+    assert str(cause) in diagnostic
+    assert str(odd) in diagnostic
+    contains_wav_header = "RIFF" in diagnostic
+    assert not contains_wav_header, "The unreadable-tree diagnostic contains a WAV header"
     assert not output.exists() and not source_manifest_path(output).exists()
 
 

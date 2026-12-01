@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
@@ -43,6 +46,93 @@ def _download_crema_d(strategy: CremaDDatasetStrategy, dataset_root: Path) -> No
         source_repo_id=None,
         source_revision=None,
     )
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def crema_d_checkout_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("Git is required for the local checkout test")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-b", "main")
+    _git(upstream, "config", "user.name", "Fixture")
+    _git(upstream, "config", "user.email", "fixture@example.invalid")
+    audio = _write_crema_wav(upstream)
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "Release")
+    pinned_commit = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "tag", "v1.0")
+    sf.write(audio, np.asarray([0.0, -0.25], dtype=np.float32), 16_000)
+    _git(upstream, "commit", "-am", "Change audio on the default branch")
+
+    monkeypatch.setattr(default_strategies, "CREMA_D_RELEASE_COMMIT", pinned_commit)
+    monkeypatch.setattr(default_strategies, "_require_crema_d_git_tools", lambda: git)
+    run = default_strategies._run_crema_d_git_command
+
+    def run_without_lfs(
+        command: list[str],
+        *,
+        operation: str,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        if command[1] == "lfs":
+            return ""
+        return run(command, operation=operation, cwd=cwd, env=env)
+
+    monkeypatch.setattr(default_strategies, "_run_crema_d_git_command", run_without_lfs)
+    return upstream, pinned_commit
+
+
+def test_crema_d_fresh_download_checks_out_the_pinned_release(
+    crema_d_checkout_source: tuple[Path, str], tmp_path: Path
+) -> None:
+    upstream, pinned_commit = crema_d_checkout_source
+    dataset_root = tmp_path / "crema-d"
+    descriptor = replace(
+        dataset_prepare.SUPPORTED_DATASETS["crema-d"], source_url=upstream.as_uri()
+    )
+
+    CremaDDatasetStrategy().download(
+        descriptor=descriptor, dataset_root=dataset_root, source_repo_id=None, source_revision=None
+    )
+
+    assert _git(dataset_root, "rev-parse", "HEAD") == pinned_commit
+    samples, _ = sf.read(dataset_root / "AudioWAV" / "1001_IEO_HAP_LO.wav")
+    np.testing.assert_array_equal(samples, [0.0, 0.25])
+    assert not list(tmp_path.glob(".crema-d.staging-*"))
+
+
+def test_crema_d_fresh_download_rejects_a_moved_release_tag(
+    crema_d_checkout_source: tuple[Path, str], tmp_path: Path
+) -> None:
+    upstream, _ = crema_d_checkout_source
+    _git(upstream, "tag", "-f", "v1.0")
+    dataset_root = tmp_path / "crema-d"
+    descriptor = replace(
+        dataset_prepare.SUPPORTED_DATASETS["crema-d"], source_url=upstream.as_uri()
+    )
+
+    with pytest.raises(RuntimeError, match="CREMA-D release v1.0 checkout"):
+        CremaDDatasetStrategy().download(
+            descriptor=descriptor,
+            dataset_root=dataset_root,
+            source_repo_id=None,
+            source_revision=None,
+        )
+
+    assert not any(dataset_root.iterdir())
+    assert not list(tmp_path.glob(".crema-d.staging-*"))
 
 
 def test_build_default_dataset_strategies_contains_expected_ids() -> None:
@@ -151,6 +241,11 @@ def test_crema_d_download_requires_git_lfs_before_clone(
     assert not any(dataset_root.iterdir())
 
 
+def _successful_crema_d_git_command(command: list[str]) -> subprocess.CompletedProcess[str]:
+    stdout = default_strategies.CREMA_D_RELEASE_COMMIT if command[1] == "rev-parse" else ""
+    return subprocess.CompletedProcess(command, 0, stdout, "")
+
+
 def test_crema_d_lfs_pull_failure_is_fatal_and_cleans_staging(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -169,7 +264,7 @@ def test_crema_d_lfs_pull_failure_is_fatal_and_cleans_staging(
                 cmd=command,
                 stderr="quota exceeded",
             )
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return _successful_crema_d_git_command(command)
 
     monkeypatch.setattr(default_strategies.subprocess, "run", _run)
     dataset_root = tmp_path / "crema-d"
@@ -196,7 +291,7 @@ def test_crema_d_pointer_checkout_is_not_published(
             audio_path = staging_root / "AudioWAV" / "1077_WSI_ANG_XX.wav"
             audio_path.parent.mkdir(parents=True)
             audio_path.write_bytes(b"version https://git-lfs.github.com/spec/v1\nsize 85462\n")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return _successful_crema_d_git_command(command)
 
     monkeypatch.setattr(default_strategies.subprocess, "run", _run)
     dataset_root = tmp_path / "crema-d"
@@ -222,7 +317,7 @@ def test_crema_d_download_publishes_only_validated_staging_tree(
             staging_root = Path(command[-1])
             (staging_root / ".git").mkdir(parents=True)
             _write_crema_wav(staging_root)
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return _successful_crema_d_git_command(command)
 
     monkeypatch.setattr(default_strategies.subprocess, "run", _run)
     dataset_root = tmp_path / "crema-d"
@@ -230,6 +325,7 @@ def test_crema_d_download_publishes_only_validated_staging_tree(
     _download_crema_d(CremaDDatasetStrategy(), dataset_root)
 
     assert [command[1:] for command in commands[1:]] == [
+        ["rev-parse", "--verify", "HEAD"],
         ["lfs", "install", "--local", "--skip-repo"],
         ["lfs", "pull"],
         ["lfs", "checkout"],

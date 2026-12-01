@@ -230,6 +230,39 @@ def test_load_utterances_prefers_manifest_when_configured(
     assert all(item.audio_path.is_absolute() for item in utterances)
 
 
+@pytest.mark.parametrize(
+    ("folder", "sibling"),
+    [
+        ("br[ab]", "bra"),
+        ("close]here", "closeXhere"),
+        ("star*here", "starXhere"),
+        ("que?here", "queXhere"),
+    ],
+)
+def test_load_utterances_treats_configured_folder_as_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, sibling: str
+) -> None:
+    root = tmp_path / folder
+    expected = {
+        root / "Actor_01" / "03-01-03-01-01-01-01.wav",
+        root / "Actor_02" / "03-01-04-01-01-01-02.wav",
+    }
+    for path in expected | {
+        tmp_path / sibling / "Actor_03" / "03-01-03-01-01-01-03.wav",
+        tmp_path / sibling / "Actor_04" / "03-01-04-01-01-01-04.wav",
+    }:
+        path.parent.mkdir(parents=True)
+        path.touch()
+    settings = _build_settings()
+    settings.dataset = config.DatasetConfig(folder=root)
+    monkeypatch.setattr(dl, "load_dataset_registry", lambda **_kwargs: {})
+
+    utterances = dl.load_utterances(settings=cast(AppConfig, settings), allow_prepare=False)
+
+    assert utterances is not None
+    assert {row.audio_path for row in utterances} == expected
+
+
 def test_training_loader_excludes_mesd_even_from_an_explicit_manifest(tmp_path: Path) -> None:
     manifest_path = tmp_path / "combined.jsonl"
     manifest_path.write_text(

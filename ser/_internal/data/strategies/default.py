@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 from ser._internal.data.adapters.biic_podcast import build_biic_podcast_manifest_jsonl
 from ser._internal.data.adapters.crema_d import (
+    CREMA_D_RELEASE_COMMIT,
+    CREMA_D_RELEASE_TAG,
     CremaDDatasetIntegrityError,
     build_crema_d_manifest_jsonl,
     validate_crema_d_audio_files,
@@ -83,16 +85,18 @@ def _run_crema_d_git_command(
     *,
     operation: str,
     cwd: Path | None = None,
-) -> None:
-    """Runs one mandatory CREMA-D Git command with bounded diagnostics."""
+    env: dict[str, str] | None = None,
+) -> str:
+    """Runs one mandatory CREMA-D Git command and returns its stdout."""
     try:
-        subprocess.run(
+        return subprocess.run(
             command,
             check=True,
             capture_output=True,
             text=True,
             cwd=str(cwd) if cwd is not None else None,
-        )
+            env=env,
+        ).stdout
     except (OSError, subprocess.CalledProcessError) as err:
         stderr = getattr(err, "stderr", None)
         detail = stderr.strip() if isinstance(stderr, str) else str(err)
@@ -242,11 +246,24 @@ class CremaDDatasetStrategy:
                     "clone",
                     "--depth",
                     "1",
+                    "--branch",
+                    CREMA_D_RELEASE_TAG,
                     descriptor.source_url,
                     str(staging_root),
                 ],
                 operation="clone",
+                env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"},
             )
+            checked_out_commit = _run_crema_d_git_command(
+                [git_bin, "rev-parse", "--verify", "HEAD"],
+                operation="revision verification",
+                cwd=staging_root,
+            ).strip()
+            if checked_out_commit != CREMA_D_RELEASE_COMMIT:
+                raise RuntimeError(
+                    f"CREMA-D release {CREMA_D_RELEASE_TAG} checkout is at {checked_out_commit}, "
+                    f"expected {CREMA_D_RELEASE_COMMIT}."
+                )
             for args, operation in (
                 (("lfs", "install", "--local", "--skip-repo"), "Git LFS initialization"),
                 (("lfs", "pull"), "Git LFS pull"),
