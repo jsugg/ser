@@ -983,11 +983,18 @@ def read_prepared_feature_payload(plan: PreparedPlan) -> PreparedFeaturePayload:
     current_ids = {item.sample_id for item in _effective_state_utterances()}
     if included_ids != current_ids:
         raise PreparedPlanError("Prepared sample ledger differs from current effective utterances.")
-    planned_labels = [
-        str(row["class"]) for row in plan.window_ledger if row.get("disposition") == "included"
+    planned_windows = [
+        (row.get("window_id"), row.get("partition"), row.get("class"))
+        for row in plan.window_ledger
+        if row.get("disposition") == "included"
     ]
-    if planned_labels != [*y_train, *y_dev, *y_test]:
-        raise PreparedPlanError("Prepared window ledger labels differ from payload labels.")
+    payload_windows = [
+        (f"{partition}:{index}", partition, label)
+        for partition, labels in (("train", y_train), ("dev", y_dev), ("test", y_test))
+        for index, label in enumerate(labels)
+    ]
+    if planned_windows != payload_windows:
+        raise PreparedPlanError("Prepared window ledger differs from ordered payload partitions.")
     return PreparedFeaturePayload(x_train, x_dev, x_test, y_train, y_dev, y_test, parsed)
 
 

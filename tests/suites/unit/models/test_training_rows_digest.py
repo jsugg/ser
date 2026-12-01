@@ -14,8 +14,9 @@ import pytest
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.neural_network import MLPClassifier
 
-from ser._internal.data import Utterance
-from ser._internal.models import artifact_persistence, fast_training
+import ser.__main__ as cli
+from ser._internal.data import Utterance, data_loader
+from ser._internal.models import artifact_persistence, fast_training, training_entrypoints
 from ser._internal.models.artifact_safe import (
     ReadingPolicy,
     declare_reading_policy,
@@ -277,3 +278,93 @@ def test_opted_in_training_refuses_fitted_rows_that_do_not_match_its_samples(
     with pytest.raises(ValueError, match="fitted"):
         fast_training.check_fitted_rows(train_ids, windows, rows)
     fast_training.check_fitted_rows(["a:1.wav", "a:1.wav", "a:2.wav"], 3, rows)
+
+
+def test_inventory_directory_preserves_the_previous_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inventory = tmp_path / "rows.jsonl"
+    inventory.mkdir()
+    monkeypatch.setenv(VARIABLE, str(inventory))
+    path = tmp_path / "ser_model.ser"
+    path.write_bytes(b"previous model")
+
+    with pytest.raises((ValueError, OSError)) as error:
+        _persist(path)
+
+    assert path.read_bytes() == b"previous model"
+    assert inventory.is_dir()
+    assert VARIABLE in str(error.value)
+
+
+def test_publication_refuses_an_inventory_directory_before_replacing_the_model(
+    tmp_path: Path,
+) -> None:
+    inventory = tmp_path / "rows.jsonl"
+    inventory.mkdir()
+    path = tmp_path / "ser_model.ser"
+    path.write_bytes(b"previous model")
+
+    with pytest.raises(IsADirectoryError):
+        fast_training._publish(path, b"new model", inventory, b"new inventory")
+
+    assert path.read_bytes() == b"previous model"
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["rows.jsonl", "ser_model.ser"]
+
+
+def _invalid_inventory_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination: str
+) -> AppConfig:
+    settings = AppConfig(
+        emotions={"01": "calm"},
+        models=ModelsConfig(folder=tmp_path / "models", model_cache_dir=tmp_path / "c"),
+    )
+    settings.models.folder.mkdir()
+    alias = tmp_path / "link"
+    alias.symlink_to(settings.models.folder, target_is_directory=True)
+    paths = {
+        "model": settings.models.model_file,
+        "report": settings.models.training_report_file,
+        "directory": settings.models.folder / "rows.jsonl",
+    }
+    paths["directory"].mkdir()
+    monkeypatch.setenv(VARIABLE, str(alias / paths[destination].name))
+    return settings
+
+
+@pytest.mark.parametrize("destination", ["model", "report", "directory"])
+def test_fast_entrypoint_refuses_invalid_inventory_before_manifest_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination: str
+) -> None:
+    settings = _invalid_inventory_settings(tmp_path, monkeypatch, destination)
+
+    def unexpected_manifest_load(**_kwargs: object) -> None:
+        pytest.fail("Fast readiness loaded the manifest with an invalid inventory destination")
+
+    monkeypatch.setattr(data_loader, "load_utterances", unexpected_manifest_load)
+    with pytest.raises(ValueError, match=VARIABLE):
+        training_entrypoints.train_model(settings=settings)
+
+
+@pytest.mark.parametrize("destination", ["model", "report", "directory"])
+def test_cli_refuses_invalid_fast_inventory_before_training_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    destination: str,
+) -> None:
+    settings = _invalid_inventory_settings(tmp_path, monkeypatch, destination)
+    monkeypatch.setattr(cli, "load_dotenv", lambda: None)
+    monkeypatch.setattr(cli, "reload_settings", lambda: settings)
+    monkeypatch.setattr(cli.sys, "argv", ["ser", "--train", "--preflight", "strict"])
+    monkeypatch.setattr(cli, "run_restricted_backend_cli_gate", lambda **_kwargs: ((), None))
+
+    def unexpected_preflight(**_kwargs: object) -> None:
+        pytest.fail("Startup preflight ran with an invalid inventory destination")
+
+    monkeypatch.setattr(cli, "run_startup_preflight_cli_gate", unexpected_preflight)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 2
+    assert VARIABLE in caplog.text

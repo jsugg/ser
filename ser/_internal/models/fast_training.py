@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -179,16 +180,20 @@ def _training_licences(utterances: Sequence[Utterance]) -> tuple[LicenceRecord, 
     return tuple(licences[name] for name in sorted(licences))
 
 
-def training_inventory_destination(*outputs: Path) -> Path | None:
+def training_inventory_destination(
+    *outputs: Path, settings: AppConfig | None = None
+) -> Path | None:
     """The path ``SER_TRAINING_INVENTORY_FILE`` names, or ``None`` when it is unset or blank.
 
     Raises:
-        ValueError: The path, with its parent directory resolved, is one of ``outputs``.
+        ValueError: The path is a directory or, with its parent resolved, matches an output.
     """
     named = os.environ.get(TRAINING_INVENTORY_ENV, "").strip()
     if not named:
         return None
     destination = Path(named)
+    if settings is not None:
+        outputs = (*outputs, settings.models.model_file, settings.models.training_report_file)
 
     def resolved(path: Path) -> Path:
         return Path(os.path.realpath(path.parent)) / path.name
@@ -197,6 +202,8 @@ def training_inventory_destination(*outputs: Path) -> Path | None:
         raise ValueError(
             f"{TRAINING_INVENTORY_ENV} names a file training also writes; choose another path."
         )
+    if destination.is_dir():
+        raise ValueError(f"{TRAINING_INVENTORY_ENV} names a directory. Choose a file path.")
     return destination
 
 
@@ -240,6 +247,8 @@ def _publish(path: Path, data: bytes, inventory_path: Path | None, inventory: by
             handle.write(inventory)
             handle.flush()
             os.fsync(handle.fileno())
+        if inventory_path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(inventory_path))
         atomic_write_bytes(path, data)
         os.replace(staged, inventory_path)
     except BaseException:
@@ -291,12 +300,7 @@ def persist_fast_model(
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     """Runs the fast-profile training workflow via injected dependencies."""
     settings = hooks.settings
-    inventory_requested = (
-        training_inventory_destination(
-            settings.models.model_file, settings.models.training_report_file
-        )
-        is not None
-    )
+    inventory_requested = training_inventory_destination(settings=settings) is not None
     utterances_for_consent = hooks.load_utterances()
     if not utterances_for_consent:
         raise RuntimeError(
