@@ -26,6 +26,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A bundle manifest records `source_policy_sha256` and each dataset's `source_revision`;
   `ser bench` refuses a bundle naming another source policy or whose qualification record
   does not admit its dataset.
+- The benchmark protocol (section 5.1) says that rows in no speaker group have the same
+  speaker group when duplicate audio is resolved, so byte-identical rows of a dataset without
+  speaker identity keep one copy.
 - `UtteranceAnalyzer.inspect_model(expected_sha256=...)` refuses a file with
   another digest before anything in it is deserialised, as `load` does.
 - `ser analyze --worker-start-timeout SECONDS` sets how long the analysis worker may take to

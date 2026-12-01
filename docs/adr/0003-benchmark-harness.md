@@ -204,8 +204,8 @@ two values L2 forces: `timeout_floor_s` 120 (equal to `timeout_seconds`) and `ti
 `silence_rms_dbfs` −60, `isolation` `worker`, `max_threads` 2, `worker_nice` 5, `worker_start_timeout_s` 60, and
 `language` null (O5). A change to any of them is a new bundle id.
 
-**Duplicates without a speaker group.** For protocol 5.1 the builder treats two rows that are in no speaker group as
-having the same (absent) group: byte-identical audio of one dataset with one non-null label keeps the smallest
+**Duplicates without a speaker group.** Protocol 5.1 gives rows that are in no speaker group the same group, so the
+builder treats them alike: byte-identical audio of one dataset with one non-null label keeps the smallest
 `sample_id` and excludes the others as `duplicate_same_label`.
 
 **Reason**
@@ -997,7 +997,7 @@ O16 is decided by the lead.
 - **O7** `docs/adr` is listed in `.gitignore`; this record is force-added as ADR 0001 was. Narrowing that ignore is
   a separate change.
 - **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of `docs/benchmark-protocol.md` as committed
-  (`c80d6402…5141`, the document since the sentence of O16), and `test_protocol_document.py` hashes the file
+  (`04c1c6a9…e062`, the document since the protocol 5.1 sentence on rows in no speaker group), and `test_protocol_document.py` hashes the file
   against it. When the protocol bytes change, that change updates the constant and every copy of the digest
   (`_synthetic_bundle.PROTOCOL`, and the `bundle`, `replay-manifest`, `report`, `selection-plan` examples and
   `report.md`) in one commit; a difference that changes a rule also needs a new protocol version (protocol 1, first
