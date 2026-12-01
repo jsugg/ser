@@ -92,7 +92,7 @@ def read_canonical_audio(
     first = round((start_seconds or 0.0) * rate)
     stop = None if duration_seconds is None else first + round(duration_seconds * rate)
     canonical = canonicalize(DecodedAudio(decoded.samples[first:stop], rate))
-    return canonical.samples, CANONICAL_SAMPLE_RATE
+    return np.asarray(canonical.samples, dtype=np.float32), CANONICAL_SAMPLE_RATE
 
 
 class RuntimePolicyLike(Protocol):
