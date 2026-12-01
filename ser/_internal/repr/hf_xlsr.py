@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 import re
 import stat
@@ -202,6 +203,7 @@ _SAFETENSORS_DTYPES: Final[dict[str, tuple[str, int]]] = {
 }
 
 
+_MAX_DIMENSION: Final[int] = 2**63 - 1
 # The reference reader (safetensors 0.7.0) refuses a header longer than 100,000,000 bytes.
 _MAX_HEADER_SIZE: Final[int] = 100_000_000
 
@@ -242,7 +244,7 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
         dtype_name, itemsize = _SAFETENSORS_DTYPES[dtype]
         shape, offsets = entry.get("shape"), entry.get("data_offsets")
         if not isinstance(shape, list) or not all(
-            type(size) is int and size >= 0 for size in shape
+            type(size) is int and 0 <= size <= _MAX_DIMENSION for size in shape
         ):
             raise ValueError(f"model.safetensors tensor {name!r} has an invalid shape.")
         if not (
@@ -252,7 +254,7 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
             and 0 <= offsets[0] <= offsets[1] <= len(buffer) - base
         ):
             raise ValueError(f"model.safetensors tensor {name!r} has invalid offsets.")
-        count = int(np.prod(shape, dtype=np.int64))
+        count = math.prod(shape)
         if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
             raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
         entries.append((name, dtype_name, count, shape, offsets[0], offsets[1]))

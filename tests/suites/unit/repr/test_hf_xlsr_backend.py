@@ -1024,3 +1024,18 @@ def test_safetensors_parser_refuses_a_header_above_the_reference_limit() -> None
 
     with pytest.raises(ValueError, match="header"):
         hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [[3, 6148914691236517206], [2**64, 0], [2**63, 0]],
+    ids=["product-wraps-to-match", "dimension-beyond-64-bits", "dimension-beyond-int64"],
+)
+def test_safetensors_parser_counts_elements_without_overflow(shape: list[int]) -> None:
+    pytest.importorskip("torch")
+    data = b"\x00" * 8 if shape[-1] else b""
+    end = len(data)
+    buffer = _safetensors({"w": {"dtype": "F32", "shape": shape, "data_offsets": [0, end]}}, data)
+
+    with pytest.raises(ValueError):
+        hf_xlsr_module._tensors_from_safetensors(buffer)  # pyright: ignore[reportPrivateUsage]
