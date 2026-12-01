@@ -20,9 +20,11 @@ from numpy.typing import NDArray
 from ser import __version__
 from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
+    _MEDIUM_EXTRA_MESSAGE,
     AnalysisClosedError,
     AnalysisModelLoadError,
     AnalysisUsageError,
+    _MediumExtraRequired,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -156,6 +158,8 @@ class _InlineSession:
     ) -> None:
         try:
             self._backend = loader(request)
+        except _MediumExtraRequired:
+            raise AnalysisModelLoadError(_MEDIUM_EXTRA_MESSAGE) from None
         except MemoryError:
             raise
         except Exception:

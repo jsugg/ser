@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import tempfile
+from importlib import util
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from tests.suites.unit.analysis._contract import INLINE, UNHURRIED, IoGuard
-from tests.suites.unit.analysis._synthetic_artifacts import SyntheticSafeFormat
+from tests.suites.unit.analysis._synthetic_artifacts import SyntheticSafeFormat, write_artifact
 from tests.suites.unit.analysis.test_medium_backend import (
     _TinyEncoderModel,
     _TinyFeatureExtractor,
@@ -20,7 +21,7 @@ import ser._internal.analysis.artifact as artifact_module
 import ser._internal.analysis.backend as backend_module
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoadRequest
 from ser._internal.repr.hf_xlsr import XLSRBackend
-from ser.api import AnalysisConfig, UtteranceAnalyzer
+from ser.api import AnalysisConfig, AnalysisModelLoadError, UtteranceAnalyzer
 
 _COMPILER_CACHE_VAR = "TORCHINDUCTOR_CACHE_DIR"
 
@@ -43,6 +44,8 @@ def _load_medium_with_compiler_probe(request: BackendLoadRequest) -> AnalysisBac
         return XLSRBackend(
             model_id=model_id,
             max_chunk_seconds=max_chunk_seconds,
+            device="cpu",
+            dtype="float32",
             feature_extractor=_TinyFeatureExtractor(),
             model=_TinyEncoderModel(),
         )
@@ -105,3 +108,25 @@ def test_medium_startup_keeps_compiler_files_in_private_cache(
     assert tempfile.tempdir is None
     assert list(caller_tmp.iterdir()) == listing_before == []
     assert all(str(caller_tmp) not in event for event in guard.writes)
+
+
+def _load_medium_without_torch(request: BackendLoadRequest) -> AnalysisBackend:
+    find_spec = util.find_spec
+    with patch.object(util, "find_spec", lambda name: None if name == "torch" else find_spec(name)):
+        return backend_module._load_medium(request)
+
+
+@pytest.mark.parametrize("config", [INLINE, UNHURRIED], ids=["inline", "worker"])
+def test_medium_startup_names_the_extra_when_dependencies_are_missing(
+    config: AnalysisConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": _load_medium_without_torch}
+    )
+    model_path = write_artifact(tmp_path / "medium.ser", profile="medium", backend_id="hf_xlsr")
+    with pytest.raises(AnalysisModelLoadError) as refused:
+        UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config)
+
+    assert str(refused.value) == "Install `ser[medium]` to use medium analysis."
+    assert refused.value.__cause__ is None

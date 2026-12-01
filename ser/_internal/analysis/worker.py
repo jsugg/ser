@@ -30,7 +30,12 @@ from threadpoolctl import threadpool_limits
 
 from ser._internal.analysis import cache_policy
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoader, BackendLoadRequest
-from ser._internal.analysis.errors import AnalysisClosedError, AnalysisModelLoadError
+from ser._internal.analysis.errors import (
+    _MEDIUM_EXTRA_MESSAGE,
+    AnalysisClosedError,
+    AnalysisModelLoadError,
+    _MediumExtraRequired,
+)
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
     PipelineOutcome,
@@ -64,8 +69,7 @@ class WorkerEvent:
     """One message from the child about the job in flight.
 
     ``ready``: started; ``notices`` says why a compile-cache location was not used.
-    ``refused``: not started, because the compiler is not one the cache policy supports;
-    ``notices`` says so.
+    ``refused``: not started; ``notices`` carries the public startup refusal.
     ``source``: the source duration and rate, sent as soon as the child knows them.
     ``features``: decode, conversion and extraction finished. ``outcome``: the result.
     """
@@ -154,7 +158,11 @@ def _worker_main(
                 connection.send(WorkerEvent("refused", notices=(str(error),)))
                 return
             cache_policy.disable_audio_cache(os.environ)
-            backend = loader(replace(request, compile_cache_root=compile_cache.root))
+            try:
+                backend = loader(replace(request, compile_cache_root=compile_cache.root))
+            except _MediumExtraRequired:
+                connection.send(WorkerEvent("refused", notices=(_MEDIUM_EXTRA_MESSAGE,)))
+                return
             try:
                 warm_up = getattr(backend, "warm_up", None)
                 if callable(warm_up):

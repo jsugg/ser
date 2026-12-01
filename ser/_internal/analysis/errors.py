@@ -34,6 +34,13 @@ class AnalysisModelLoadError(AnalysisError):
     """
 
 
+_MEDIUM_EXTRA_MESSAGE = "Install `ser[medium]` to use medium analysis."
+
+
+class _MediumExtraRequired(AnalysisModelLoadError):
+    """The medium backend's optional dependencies are absent."""
+
+
 class AnalysisFeatureVersionError(AnalysisModelLoadError):
     """The model declares a feature version this reader cannot compute."""
 

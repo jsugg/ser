@@ -766,7 +766,7 @@ the MB/MiB ambiguity. `worker_start_timeout_s` is new here and proposed.
   does not need the file.
 - **Network.** No network access, during `load` or `analyze`.
 - **Output.** Nothing goes to stdout or stderr, and no file is created or deleted, including temporary
-  files, with two exceptions at `load`: numba's compile cache, in the private namespace D3 states,
+  files, with two exceptions at `load`: the private compile cache described in D3 and D16,
   and in worker mode the named semaphore that multiprocessing creates and removes again in shared
   memory while the worker starts (`/dev/shm/sem.*`, mode 0600, on Linux). `analyze` writes nothing.
   The tests observe writes made through Python (an audit hook in the caller and in the worker) and
@@ -888,13 +888,17 @@ into the worker. `fast` and `medium` are registered; `accurate` and `accurate-re
 
 **Rule: the `medium` backend**
 
-- **Encoder loading and offline guarantees.** `load_medium` loads the frozen XLS-R encoder once per
-  backend instance strictly from local cache (`local_files_only=True`; in worker mode it also sets
-  `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` and caps `torch` CPU threads to `max_threads`;
-  inline mode leaves process-wide environment and thread settings untouched per D3). A missing
-  cached encoder fails at `load` with `AnalysisModelLoadError` and makes no network request. The
-  configuration and checkpoint must come from the same local snapshot. Medium requires
-  `ser[medium]`.
+- **Encoder loading.** The shared verified loader (ADR 0008) loads the frozen XLS-R encoder once per
+  backend instance from the model's recorded repository and commit in the local cache. It reads
+  `model.safetensors` and checks the default encoder's weights and configuration against their
+  pinned digests. The files come from one snapshot. A missing or refused encoder raises
+  `AnalysisModelLoadError` during `load` without network access. Medium requires `ser[medium]`.
+- **Startup isolation.** Before importing the model libraries, the worker sets `TMPDIR`,
+  Python's temporary directory and `TORCHINDUCTOR_CACHE_DIR` inside the private compile cache.
+  It sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` and caps the Torch CPU threads to
+  `max_threads`. Inline startup uses the same private cache for `TORCHINDUCTOR_CACHE_DIR` and
+  Python's temporary directory, then restores their previous values or absence. The caller's
+  `TMPDIR` is untouched in both modes, and inline keeps the caller's Torch thread settings.
 - **Audio and long clips.** Input enters through the canonical 16 kHz mono seam (D7) before reaching
   the encoder. Utterances above `max_duration_s` return `too_long` before conversion (D11). Within
   `[min_duration_s, max_duration_s]`, audio longer than the encoder's chunk window (default 30 s) is
@@ -921,9 +925,11 @@ medium contract tests supply a verified data-only head payload through a test fo
 - `test_a_second_backend_serves_its_own_profile`
 - `test_profile_without_an_analysis_backend_is_a_usage_error`
 - `test_medium_backend.py`: stand-in encoder contract, 48 kHz to 16 kHz conversion, chunking and
-  record duration limits, missing-cache failure at `load` with no network, inline environment
-  isolation, worker mode, and subprocess proof that `import ser.api` loads neither `torch` nor
+  record duration limits, missing-cache failure at `load` with no network, worker mode, and
+  subprocess proof that `import ser.api` loads neither `torch` nor
   `transformers`
+- `test_medium_startup.py`: private compiler-cache placement in both modes, restored inline
+  environment and startup with an unwritable caller `TMPDIR`
 - `test_medium_analyzer_offline.py`: opt-in integration test with the real cached XLS-R encoder and
   all socket operations blocked via `sys.addaudithook`
 

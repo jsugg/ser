@@ -18,7 +18,7 @@ from ser._internal.analysis.backend import (
     BackendScores,
     coverage_weighted_mean,
 )
-from ser._internal.analysis.errors import AnalysisModelLoadError
+from ser._internal.analysis.errors import _MediumExtraRequired
 from ser._internal.analysis.medium_head import (
     DEFAULT_MEDIUM_MAX_CHUNK_S,
     LoadedMediumHead,
@@ -66,23 +66,9 @@ def _default_hf_hub_cache_dir() -> Path:
 def _require_medium_dependencies() -> None:
     missing = [name for name in ("torch", "transformers") if importlib.util.find_spec(name) is None]
     if missing:
-        raise AnalysisModelLoadError(
+        raise _MediumExtraRequired(
             f"Medium analysis requires {', '.join(missing)}. Install `ser[medium]`."
         )
-
-
-@contextmanager
-def _offline_hub_requests() -> Iterator[None]:
-    # The shared loader uses the Hub client, whose session is cached per thread.
-    # A cache miss must fail even if other host code has already imported the Hub.
-    hub = import_numerical("huggingface_hub")
-    session = hub.get_session()
-    adapters = session.adapters
-    session.adapters = type(adapters)()
-    try:
-        yield
-    finally:
-        session.adapters = adapters
 
 
 def build_offline_xlsr_encoder(
@@ -94,12 +80,12 @@ def build_offline_xlsr_encoder(
     """Adapts the shared verified encoder to the analyser's CPU and framing rules."""
     _require_medium_dependencies()
     repo_id, separator, revision = model_id.rpartition("@")
-    with _offline_hub_requests():
-        verified = load_verified_encoder(
-            repo_id if separator else model_id,
-            revision or None,
-            cache_dir=cache_dir if cache_dir is not None else _default_hf_hub_cache_dir(),
-        )
+    verified = load_verified_encoder(
+        repo_id if separator else model_id,
+        revision or None,
+        cache_dir=cache_dir if cache_dir is not None else _default_hf_hub_cache_dir(),
+        local_files_only=True,
+    )
     config = cast(_ConvolutionConfig, verified.model.config)
     minimum_samples = 1
     for kernel, stride in reversed(tuple(zip(config.conv_kernel, config.conv_stride, strict=True))):

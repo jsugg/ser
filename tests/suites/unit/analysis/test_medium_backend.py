@@ -7,7 +7,6 @@ import os
 import pickle
 import subprocess
 import sys
-from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -146,7 +145,6 @@ def _stand_in_artifact(
     encoder = VerifiedEncoder(extractor, _TinyEncoderModel(), TINY_REPO, TINY_COMMIT, {})
     monkeypatch.setattr(artifact_module, "artifact_formats", lambda: (SyntheticSafeFormat(),))
     monkeypatch.setattr(medium_module, "_require_medium_dependencies", lambda: None)
-    monkeypatch.setattr(medium_module, "_offline_hub_requests", nullcontext)
     monkeypatch.setattr(medium_module, "load_medium_head", lambda _: head)
     monkeypatch.setattr(medium_module, "load_verified_encoder", lambda *_args, **_kwargs: encoder)
     return (
@@ -336,6 +334,8 @@ def test_medium_checks_deadline_after_encoding(monkeypatch: pytest.MonkeyPatch) 
     head = LoadedMediumHead(_ConstantScorer(), MEDIUM_LABELS, None, model_id, 1.0, 1.0, 1.0)
     encoder = XLSRBackend(
         model_id=model_id,
+        device="cpu",
+        dtype="float32",
         feature_extractor=_TinyFeatureExtractor(),
         model=_TinyEncoderModel(),
     )
@@ -630,8 +630,14 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
     )
     hub = pytest.importorskip("huggingface_hub")
     attempts: list[object] = []
+    cache_only_calls: list[bool] = []
+    download = hub.hf_hub_download
     session = hub.get_session()
     adapters = session.adapters
+
+    def watch_download(repo_id: str, filename: str, **kwargs: object) -> str:
+        cache_only_calls.append(kwargs.get("local_files_only") is True)
+        return cast(str, download(repo_id, filename, **kwargs))
 
     def refuse_send(request: object, **kwargs: object) -> None:
         attempts.append(request)
@@ -639,6 +645,7 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
 
     for adapter in adapters.values():
         monkeypatch.setattr(adapter, "send", refuse_send)
+    monkeypatch.setattr(hub, "hf_hub_download", watch_download)
 
     empty_cache = tmp_path / "empty-hf-cache"
     empty_cache.mkdir()
@@ -653,6 +660,7 @@ def test_medium_missing_encoder_in_cache_fails_at_load_without_network(
     with guard.watching(), pytest.raises(AnalysisModelLoadError):
         UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=INLINE)
 
+    assert cache_only_calls == [True]
     assert attempts == []
     assert session.adapters is adapters
     assert guard.network == []
@@ -710,7 +718,7 @@ def test_medium_worker_mode_with_stand_in_loader(
         lambda: {"medium": _load_stand_in_medium_worker},
     )
     model_path = _write_medium_safe_artifact(tmp_path / "medium.ser")
-    config = replace(UNHURRIED, max_threads=2)
+    config = replace(UNHURRIED, max_threads=2, timeout_floor_s=120.0)
 
     with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config) as analyzer:
         first = analyzer.analyze(tone(1.5, sample_rate_hz=48_000), sample_rate_hz=48_000)
