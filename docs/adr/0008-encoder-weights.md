@@ -64,10 +64,10 @@ encoder it loaded, in process and in the isolated worker:
 
 > The medium model was trained with encoder revision '1a640f32…', but '13c621bf…' is loaded.
 
-The one loading path is `load_verified_encoder(repo_id, revision, *, cache_dir=None)`
+The one loading path is `load_verified_encoder(repo_id, revision, *, cache_dir=None, local_files_only=False)`
 in `ser/_internal/repr/hf_xlsr.py`; it returns the model, its preprocessor, the
-weights' commit and the file digests. With the hub offline it reads a populated
-cache and opens no connection.
+weights' commit and the file digests. With `local_files_only=True`, all three files
+must already be in the cache. The analyser uses this option for every load.
 
 ### The medium encoder
 

@@ -215,7 +215,10 @@ else:
         def close(self):
             pass
 
-    request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
+    from ser._internal.analysis.backend import BackendLoadRequest
+
+    manifest = SimpleNamespace(identity=SimpleNamespace(labels=()))
+    request = BackendLoadRequest("safe", b"", manifest, None)
     analyzer._InlineSession(request, lambda request: Backend(), 600.0)
     if mode == "after-load":
         out["host"] = host()
@@ -315,7 +318,10 @@ class Backend:
         pass
 
 
-request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
+from ser._internal.analysis.backend import BackendLoadRequest
+
+manifest = SimpleNamespace(identity=SimpleNamespace(labels=()))
+request = BackendLoadRequest("safe", b"", manifest, None)
 try:
     analyzer._InlineSession(request, lambda request: Backend(), 600.0)
 except AnalysisModelLoadError as error:

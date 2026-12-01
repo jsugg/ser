@@ -129,7 +129,12 @@ _WEIGHT_NORM_KEYS: Final[dict[str, str]] = {
 
 
 def _resolve_hub_file(
-    repo_id: str, filename: str, *, revision: str | None, cache_dir: Path | None
+    repo_id: str,
+    filename: str,
+    *,
+    revision: str | None,
+    cache_dir: Path | None,
+    local_files_only: bool,
 ) -> Path:
     hub = importlib.import_module("huggingface_hub")
     return Path(
@@ -138,6 +143,7 @@ def _resolve_hub_file(
             filename,
             revision=revision,
             cache_dir=None if cache_dir is None else str(cache_dir),
+            local_files_only=local_files_only,
         )
     )
 
@@ -180,7 +186,11 @@ def _read_once(path: Path) -> bytearray:
 
 
 def read_verified_weights(
-    repo_id: str, revision: str | None, *, cache_dir: Path | None = None
+    repo_id: str,
+    revision: str | None,
+    *,
+    cache_dir: Path | None = None,
+    local_files_only: bool = False,
 ) -> tuple[bytearray, str, str]:
     """Reads an encoder's safetensors weights once and checks them against the pinned digest.
 
@@ -189,7 +199,13 @@ def read_verified_weights(
     """
     label = f"{repo_id}@{revision or 'main'}"
     try:
-        path = _resolve_hub_file(repo_id, WEIGHTS_FILE, revision=revision, cache_dir=cache_dir)
+        path = _resolve_hub_file(
+            repo_id,
+            WEIGHTS_FILE,
+            revision=revision,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+        )
         data = _read_once(path)
     except Exception as err:
         raise RuntimeError(
@@ -390,11 +406,22 @@ class VerifiedEncoder:
 
 
 def _read_json_file(
-    repo_id: str, revision: str, filename: str, cache_dir: Path | None, expected: str | None
+    repo_id: str,
+    revision: str,
+    filename: str,
+    cache_dir: Path | None,
+    expected: str | None,
+    *,
+    local_files_only: bool,
 ) -> tuple[dict[str, object], str]:
-    raw = bytes(
-        _read_once(_resolve_hub_file(repo_id, filename, revision=revision, cache_dir=cache_dir))
+    path = _resolve_hub_file(
+        repo_id,
+        filename,
+        revision=revision,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
     )
+    raw = bytes(_read_once(path))
     digest = hashlib.sha256(raw).hexdigest()
     _check_digest(f"{repo_id}@{revision}", filename, digest, expected)
     data = json.loads(raw)
@@ -420,7 +447,11 @@ def _allowed_fields(
 
 
 def load_verified_encoder(
-    repo_id: str, revision: str | None, *, cache_dir: Path | None = None
+    repo_id: str,
+    revision: str | None,
+    *,
+    cache_dir: Path | None = None,
+    local_files_only: bool = False,
 ) -> VerifiedEncoder:
     """Loads an XLS-R encoder pinned to a full commit from its digest-checked files.
 
@@ -428,6 +459,7 @@ def load_verified_encoder(
     wav2vec2 configuration, model and feature-extractor classes are built, from allow-listed
     fields; nothing but ``model.safetensors`` is loaded, and every failure is one
     ``RuntimeError`` line. A pair without pinned digests is trusted by whoever configured it.
+    With ``local_files_only``, every file must already be in the local cache.
     """
     if revision is None or not _FULL_COMMIT.fullmatch(revision):
         raise RuntimeError(
@@ -437,12 +469,17 @@ def load_verified_encoder(
     transformers_module = importlib.import_module("transformers")
     pinned = PINNED_FILE_SHA256.get((repo_id, revision), {})
     weights, weights_digest, weights_revision = read_verified_weights(
-        repo_id, revision, cache_dir=cache_dir
+        repo_id, revision, cache_dir=cache_dir, local_files_only=local_files_only
     )
     label = f"{repo_id}@{weights_revision}"
     try:
         config_data, config_digest = _read_json_file(
-            repo_id, weights_revision, "config.json", cache_dir, pinned.get("config.json")
+            repo_id,
+            weights_revision,
+            "config.json",
+            cache_dir,
+            pinned.get("config.json"),
+            local_files_only=local_files_only,
         )
         extractor_data, extractor_digest = _read_json_file(
             repo_id,
@@ -450,6 +487,7 @@ def load_verified_encoder(
             "preprocessor_config.json",
             cache_dir,
             pinned.get("preprocessor_config.json"),
+            local_files_only=local_files_only,
         )
         config_fields = _allowed_fields(
             label, "config.json", config_data, CONFIG_FIELDS, ("model_type", "wav2vec2")

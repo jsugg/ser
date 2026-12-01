@@ -400,9 +400,15 @@ class HubStandIn:
             ref_path.write_text(commit)
 
     def resolve(
-        self, repo_id: str, filename: str, *, revision: str | None, cache_dir: Path | None
+        self,
+        repo_id: str,
+        filename: str,
+        *,
+        revision: str | None,
+        cache_dir: Path | None,
+        local_files_only: bool,
     ) -> Path:
-        del cache_dir
+        del cache_dir, local_files_only
         errors = pytest.importorskip("huggingface_hub.errors")
         self.requests.append((repo_id, filename, revision))
         ref_path = self.root / repo_id / "refs" / (revision or "main")
@@ -689,15 +695,28 @@ def test_load_verified_encoder_reads_an_offline_cache_without_the_network(
         raise OSError("network access is not allowed in unit tests")
 
     monkeypatch.setattr(socket.socket, "connect", refuse_connection)
-    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
 
-    encoder = hf_xlsr_module.load_verified_encoder(TINY_REPO, TINY_COMMIT, cache_dir=tmp_path)
+    encoder = hf_xlsr_module.load_verified_encoder(
+        TINY_REPO, TINY_COMMIT, cache_dir=tmp_path, local_files_only=True
+    )
 
     assert encoder.revision == TINY_COMMIT
     assert connections == []
     other = "f" * 40
     with pytest.raises(RuntimeError, match=f"{TINY_REPO}@{other}: model.safetensors"):
-        hf_xlsr_module.load_verified_encoder(TINY_REPO, other, cache_dir=tmp_path)
+        hf_xlsr_module.load_verified_encoder(
+            TINY_REPO, other, cache_dir=tmp_path, local_files_only=True
+        )
+    for name in ("config.json", "preprocessor_config.json"):
+        (snapshot / name).unlink()
+        try:
+            with pytest.raises(RuntimeError, match="the encoder configuration could not be read"):
+                hf_xlsr_module.load_verified_encoder(
+                    TINY_REPO, TINY_COMMIT, cache_dir=tmp_path, local_files_only=True
+                )
+        finally:
+            (snapshot / name).write_bytes(files[name])
     assert connections == []
 
 

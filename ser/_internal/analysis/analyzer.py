@@ -9,7 +9,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Condition
 from types import TracebackType
 from typing import Self, TypeVar, overload
@@ -20,9 +20,11 @@ from numpy.typing import NDArray
 from ser import __version__
 from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
+    _MEDIUM_EXTRA_MESSAGE,
     AnalysisClosedError,
     AnalysisModelLoadError,
     AnalysisUsageError,
+    _MediumExtraRequired,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -140,7 +142,9 @@ class _InlineSession:
             raise AnalysisModelLoadError(str(error)) from None
         try:
             with cache_policy.installed(compile_cache):
-                self._start(request, loader, deadline)
+                self._start(
+                    replace(request, compile_cache_root=compile_cache.root), loader, deadline
+                )
         except cache_policy.UnsupportedCompiler as error:
             raise AnalysisModelLoadError(str(error)) from None
         except (AnalysisModelLoadError, MemoryError):
@@ -160,6 +164,8 @@ class _InlineSession:
     ) -> None:
         try:
             self._backend = loader(request)
+        except _MediumExtraRequired:
+            raise AnalysisModelLoadError(_MEDIUM_EXTRA_MESSAGE) from None
         except MemoryError:
             raise
         except Exception:

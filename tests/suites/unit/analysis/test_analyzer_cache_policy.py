@@ -549,7 +549,10 @@ else:
 
         return Backend()
 
-    request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
+    from ser._internal.analysis.backend import BackendLoadRequest
+
+    manifest = SimpleNamespace(identity=SimpleNamespace(labels=()))
+    request = BackendLoadRequest("safe", b"", manifest, None)
     session = analyzer._InlineSession(request, loader, 600.0)
     value = session._backend.value
     if os.environ.get("SER_TEST_DECORATE_AFTER"):
@@ -1004,9 +1007,9 @@ def test_the_worker_places_the_caches_after_priority_and_limits_and_before_the_l
         calls.append(f"limits({limits})")
         yield
 
-    def place() -> SimpleNamespace:
+    def place() -> cache_policy.CompileCache:
         calls.append("compile-cache")
-        return SimpleNamespace(notices=lambda: ("a notice",))
+        return cache_policy.CompileCache("private", 1, ("a notice",))
 
     class Backend:
         def warm_up(self, *, deadline_monotonic_s: float) -> None:
@@ -1015,7 +1018,8 @@ def test_the_worker_places_the_caches_after_priority_and_limits_and_before_the_l
         def close(self) -> None:
             calls.append("close")
 
-    def loader(request: object) -> Backend:
+    def loader(request: BackendLoadRequest) -> Backend:
+        assert request.compile_cache_root == "private"
         calls.append("loader")
         return Backend()
 
@@ -1025,11 +1029,9 @@ def test_the_worker_places_the_caches_after_priority_and_limits_and_before_the_l
         worker_module.cache_policy, "disable_audio_cache", lambda env: calls.append("audio-cache")
     )
     connection = _Connection()
-    request = SimpleNamespace(manifest=SimpleNamespace(identity=SimpleNamespace(labels=())))
-
     worker_module._worker_main(
         connection,  # type: ignore[arg-type]
-        request,  # type: ignore[arg-type]
+        _request(),
         loader,  # type: ignore[arg-type]
         worker_module.WorkerSettings(max_threads=1, nice=19, start_timeout_s=60.0),
         time.monotonic() + 60.0,
