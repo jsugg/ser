@@ -44,7 +44,6 @@ def _settings_stub(tmp_path: Path) -> AppConfig:
             folder=tmp_path / "models",
             model_cache_dir=tmp_path / "model-cache",
             training_report_file_name="training_report_accurate.json",
-            accurate_model_id="openai/whisper-large-v3",
             accurate_research_model_id="iic/emotion2vec_plus_large",
         ),
         runtime_flags=RuntimeFlags(restricted_backends=True),

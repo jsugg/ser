@@ -7,6 +7,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
+  encoder. Custom encoders require a repository and full commit hash. The loader
+  verifies the safetensors digest before loading encoder weights.
+- Accurate and medium training reports omit dataset paths and globs and identify
+  model files by name.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

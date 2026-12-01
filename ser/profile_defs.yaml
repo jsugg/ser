@@ -100,7 +100,7 @@ profiles:
     enabled_by_default: false
     model:
       env_var: SER_ACCURATE_MODEL_ID
-      default_model_id: openai/whisper-large-v3
+      default_model_id: openai/whisper-large-v3@06f233fe06e710322aca913c1bc4249a0d71fce1
     transcription_defaults:
       backend_id: stable_whisper
       model_name: large
