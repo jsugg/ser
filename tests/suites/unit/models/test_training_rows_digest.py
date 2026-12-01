@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -13,7 +15,7 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.neural_network import MLPClassifier
 
 from ser._internal.data import Utterance
-from ser._internal.models import fast_training
+from ser._internal.models import artifact_persistence, fast_training
 from ser._internal.models.artifact_safe import (
     ReadingPolicy,
     declare_reading_policy,
@@ -22,7 +24,7 @@ from ser._internal.models.artifact_safe import (
     verify_artifact,
 )
 from ser.api import UtteranceAnalyzer
-from ser.config import FeatureFlags
+from ser.config import AppConfig, FeatureFlags, ModelsConfig
 
 VARIABLE = "SER_TRAINING_INVENTORY_FILE"
 IDS = ("ravdess:Actor_02/b.wav", "ravdess:Actor_01/a.wav", "ravdess:Actor_02/b.wav")
@@ -141,3 +143,122 @@ def test_declaring_a_reading_policy_keeps_the_rows_digest() -> None:
     )
     assert declared.training_rows_sha256 == "a" * 64
     assert verify_artifact(data).training_rows_sha256 == "a" * 64
+
+
+def test_an_inventory_that_names_the_model_file_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    path = real / "ser_model.ser"
+    path.write_bytes(b"previous model")
+    for named in (path, tmp_path / "link" / "ser_model.ser"):
+        monkeypatch.setenv(VARIABLE, str(named))
+        with pytest.raises(ValueError, match=VARIABLE):
+            _persist(path)
+        assert path.read_bytes() == b"previous model"
+        assert sorted(p.name for p in real.iterdir()) == ["ser_model.ser"]
+
+
+def test_an_inventory_that_names_the_training_report_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    report = real / "training_report.json"
+    monkeypatch.setenv(VARIABLE, str(tmp_path / "link" / "training_report.json"))
+    with pytest.raises(ValueError, match=VARIABLE):
+        fast_training.training_inventory_destination(real / "ser_model.ser", report)
+    monkeypatch.setenv(VARIABLE, str(real / "rows.jsonl"))
+    assert fast_training.training_inventory_destination(real / "ser_model.ser", report) == (
+        real / "rows.jsonl"
+    )
+    monkeypatch.delenv(VARIABLE)
+    assert fast_training.training_inventory_destination(real / "ser_model.ser", report) is None
+
+
+def test_training_refuses_a_colliding_inventory_before_it_loads_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = AppConfig(
+        emotions={"01": "calm"},
+        models=ModelsConfig(folder=tmp_path, model_cache_dir=tmp_path / "c"),
+    )
+    monkeypatch.setenv(VARIABLE, str(settings.models.training_report_file))
+
+    def _unexpected(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("training went ahead")
+
+    hooks = fast_training.FastTrainingHooks(
+        logger=logging.getLogger("test"),
+        settings=settings,
+        load_utterances=_unexpected,
+        ensure_dataset_consents_for_training=_unexpected,
+        create_classifier=_unexpected,
+        evaluate_training_predictions=_unexpected,
+        build_provenance_metadata=_unexpected,
+        persist_fast_model=_unexpected,
+        build_training_report=_unexpected,
+        persist_training_report=_unexpected,
+        default_backend_id="handcrafted",
+        default_profile_id="fast",
+    )
+    with pytest.raises(ValueError, match=VARIABLE):
+        fast_training.train_fast_model(hooks=hooks)
+
+
+@pytest.mark.parametrize("failure", ["replace", "directory"])
+def test_a_failed_model_publication_keeps_the_previous_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    inventory = tmp_path / "rows.jsonl"
+    inventory.write_bytes(b"previous inventory\n")
+    monkeypatch.setenv(VARIABLE, str(inventory))
+    path = tmp_path / "ser_model.ser"
+    if failure == "directory":
+        path.mkdir()
+        expected: type[BaseException] = OSError
+    else:
+
+        def interrupted(_source: object, _target: object) -> None:
+            raise OSError("interrupted")
+
+        monkeypatch.setattr(artifact_persistence.os, "replace", interrupted)
+        expected = OSError
+    with pytest.raises(expected):
+        _persist(path)
+    monkeypatch.undo()
+    assert inventory.read_bytes() == b"previous inventory\n"
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert left == (["rows.jsonl", "ser_model.ser"] if failure == "directory" else ["rows.jsonl"])
+
+
+def test_a_prepared_plan_fits_only_its_included_train_windows() -> None:
+    ledger = [
+        {"window_id": "train:0", "sample_id": "a:1.wav", "partition": "train",
+         "class": "calm", "disposition": "included"},
+        {"window_id": "train:1", "sample_id": "a:2.wav", "partition": "train",
+         "class": "sad", "disposition": "dropped"},
+        {"window_id": "dev:0", "sample_id": "a:3.wav", "partition": "dev",
+         "class": "calm", "disposition": "included"},
+    ]
+    assert fast_training.prepared_train_ids(ledger) == ["a:1.wav"]
+
+
+@pytest.mark.parametrize("case", ["count", "outside"])
+def test_opted_in_training_refuses_fitted_rows_that_do_not_match_its_samples(
+    case: str,
+) -> None:
+    rows = _fit_rows(["a:1.wav", "a:2.wav"])
+    train_ids = ["a:1.wav", "a:1.wav", "a:2.wav"]
+    windows = 3
+    if case == "count":
+        windows = 2
+    else:
+        train_ids = [*train_ids, "a:9.wav"]
+        windows = 4
+    with pytest.raises(ValueError, match="fitted"):
+        fast_training.check_fitted_rows(train_ids, windows, rows)
+    fast_training.check_fitted_rows(["a:1.wav", "a:1.wav", "a:2.wav"], 3, rows)
