@@ -305,6 +305,8 @@ two or more rows:
 - otherwise, if the labels differ: all rows are excluded, reason `duplicate_conflicting_label`;
 - otherwise: all rows are excluded, reason `duplicate_identity_conflict`.
 
+Rows that are in no speaker group (5.2) have the same speaker group for this rule.
+
 So a training-only row whose audio equals a dev or test row removes both. The three CREMA-D pairs
 of identical audio with different labels fall under the second case.
 

@@ -49,6 +49,7 @@ A bundle is one directory with fixed names (`contracts.py`):
   identity-ledger.jsonl      ser.bench.identity-ledger/v1  protocol 5.2
   cards/<dataset>.json       ser.bench.dataset-card/v1     protocol 3
   listings/<dataset>.txt     the pinned source listing of protocol 2.1
+  records/<dataset>.json     ser.bench.qualification-record/v1, a candidate's admission record
   audio/<dataset>/<path>     source files, byte copies
 ```
 
@@ -61,20 +62,21 @@ A bundle is one directory with fixed names (`contracts.py`):
 | `protocol` | `{id, version, document_sha256}` | must equal the harness's constants (L1) |
 | `contracts` | object of six ids | `ser-preproc-v1`, `pcm16k-s16le-v1` and the four file schema ids; all `const` |
 | `preprocessing.decoder` | `{name, version, components, options}` | `name` `soundfile`, `options` `{"always_2d": true, "dtype": "float64"}` (both `const`); `version` and `components.libsndfile` as installed |
-| `preprocessing.resampler` | `{name, version, components, options}` | `name` `librosa`, `options` `{"fix": true, "res_type": "soxr_hq", "scale": false}` (both `const`); `version` and `components.soxr` as installed |
+| `preprocessing.resampler` | `{name, version, components, options}` | `name` `librosa`, `options` `{"axis": -1, "fix": true, "res_type": "soxr_hq", "scale": false}` (both `const`); `version` and `components.soxr` as installed |
 | `preprocessing.target_sample_rate_hz`, `timeout_seconds` | `16000`, `120` | both `const`: protocol 2.2 fixes `timeout_seconds` at 120 in bench-v1 |
 | `preprocessing.call` | `{language: null, analysis_config}` | every `AnalysisConfig` field the harness sets (`AnalysisCallConfig`); `isolation: "worker"`; the call rules of L2 |
 | `split_seed` | `17` | protocol 5.3 |
 | `rows_sha256` | hex | SHA-256 of `manifest-rows.jsonl` |
 | `split_ledger_sha256` | hex | the digest of protocol 5.5 as the builder recorded it |
 | `identity_ledger_sha256` | hex | likewise for the identity ledger |
+| `source_policy_sha256` | hex | SHA-256 of the source policy file (protocol 3); must equal `contracts.SOURCE_POLICY_SHA256` (L5) |
 | `label_sets` | `{id: [labels]}` | every label set a dataset uses, labels in code-point order, plus `ser-8-v1` equal to `REFERENCE_LABELS` |
-| `datasets` | list, code-point order of `id` | `id`, `language`, `role` (`train_dev_test`, `test_only`, `training_only`), `label_set_id` (`null` exactly for `training_only`), `speaker_identity`, `card_sha256`, `qualification_record_sha256` (hex or `null`, rule in L5), `source_listing_sha256` |
+| `datasets` | list, code-point order of `id` | `id`, `language`, `role` (`train_dev_test`, `test_only`, `training_only`), `label_set_id` (`null` exactly for `training_only`), `speaker_identity`, `card_sha256`, `qualification_record_sha256` (hex or `null`, rule in L5), `source_listing_sha256`, `source_revision` (the source revision the dataset is built from, equal to its card's `revision`, L4) |
 
 The decoder is called as `soundfile.read(path, always_2d=True, dtype="float64")` (frames on axis 0; protocol 2.1
 step 1 divides integer PCM by `2^(b−1)`, which soundfile's float64 read does, checked for 16-bit PCM) and the
 resampler as
-`librosa.resample(y, orig_sr=r, target_sr=16000, res_type="soxr_hq", fix=True, scale=False)`. The platform is not
+`librosa.resample(y, orig_sr=r, target_sr=16000, axis=-1, res_type="soxr_hq", fix=True, scale=False)`. The platform is not
 pinned: it is recorded in `replay.json` (D5), and every scored row's 16 kHz hash is checked against the ledger
 during a run, which catches any platform difference that changes audio.
 
@@ -133,8 +135,8 @@ What `bundle.load_bundle` verifies, in this order; the first failure refuses the
 | L1 | the protocol id and digest match the pins, and its version is a JSON number exactly equal to the pinned version, never a boolean: `1`, `1.0` and `1e0` are version 1, `1.00000000000000001` is not (`schemas.json_equal` on the loaded values, and no number of `protocol` may be a `canonical_json.InexactFloat`) | `protocol_mismatch` |
 | L2 | no number in a fixed file or card only rounds to the value it loads as: a token with a fraction part or an exponent whose decimal value is not that of the float's shortest round-trip representation (`canonical_json.InexactFloat`, decided on the significant digits and decimal exponent of the token and of that representation, so no value is built from the token's exponent; an integer token of more than 4300 digits is refused at the files check) is refused wherever it is, so a count, rate, seed, segment bound or setting compared with a pinned or expected value is compared at its exact value. An exact float spelling where the schema has an integer (`8000.0`, `1.6e4`) is accepted, as JSON Schema's own integer rule has it; only `max_threads` and `worker_nice` require an integer token (below); every fixed file and card validates against its schema; then the call rules. First the public analyser's own bounds on every setting the call carries (`AnalysisConfig`, ADR 0001 decision 13; `contracts.ANALYSIS_CONFIG_*`), so that `load` with the pinned call cannot refuse it (protocol 2.2, lines 78 to 80): `min_duration_s`, `max_duration_s`, `timeout_floor_s`, `timeout_per_audio_second` and `worker_start_timeout_s` above 0; `silence_rms_dbfs` at most 0; `max_threads` and `worker_nice` integers in the JSON (a number written with a fraction part or an exponent, `1.0` included, is refused, since the public call takes no float there and the harness converts nothing), `max_threads ≥ 1`, `0 ≤ worker_nice ≤ 19`. Then, compared as exact rationals of the JSON numbers: `timeout_floor_s == timeout_seconds`, `timeout_per_audio_second × max_duration_s ≤ timeout_seconds` (so the analyser's own deadline never exceeds the pinned timeout, protocol 2.2) and `min_duration_s ≤ NATIVE_PROBE_SECONDS ≤ max_duration_s` (so a probe is never too short or too long, D4). Each float setting and `timeout_seconds` is the JSON number exactly: for a token with a fraction part or an exponent, its decimal value equals the decimal value of the parsed float's shortest round-trip representation (the rule above); an integer token for a float setting is exactly representable in binary64; so no rounding, underflow or overflow changes what the analyser receives. The timeout pin is exactly 120 (`contracts.PROTOCOL_TIMEOUT_SECONDS`, protocol 2.2) | `bundle_invalid` |
 | L3 | rows hash to `rows_sha256`; sorted, `sample_id` unique and prefixed by its dataset; the rules of the rows above (path, segment, audio fields); each listing hashes to its `source_listing_sha256` and parses; listing records and rows of the dataset correspond one to one: a record with an id is the one row with that `sample_id` (so that id occurs on one record only), a record without one is the row `<dataset>!<n>` of its index, and no row is left over | `bundle_invalid` |
-| L4 | each card hashes to its `card_sha256`; one card per dataset; `dataset`, `speaker_identity` equal the manifest's; `row_count` and `native_sample_rates_hz` equal the rows'; lists sorted and unique; `may_share` symmetric (both cards, same `shares`); `category_map` values in the dataset's label set | `bundle_invalid` |
-| L5 | dataset rules: `train_dev_test` has speaker identity; `training_only` has none and `label_set_id: null`; a scored role has a benchmark language (`en`, `es`); `label_sets["ser-8-v1"]` is `REFERENCE_LABELS`; every label set in code-point order without duplicates; `bundle.protocol_dataset_rule(id)` allows the role, the qualification record (non-null exactly when required) and the card's `category_map` | `bundle_invalid` |
+| L4 | each card hashes to its `card_sha256`; one card per dataset; `dataset`, `speaker_identity` equal the manifest's, `revision` the manifest's `source_revision`; `row_count` and `native_sample_rates_hz` equal the rows'; lists sorted and unique; `may_share` symmetric (both cards, same `shares`); `category_map` values in the dataset's label set | `bundle_invalid` |
+| L5 | dataset rules: `train_dev_test` has speaker identity; `training_only` has none and `label_set_id: null`; a scored role has a benchmark language (`en`, `es`); `label_sets["ser-8-v1"]` is `REFERENCE_LABELS`; every label set in code-point order without duplicates; `source_policy_sha256` is `contracts.SOURCE_POLICY_SHA256`; `bundle.protocol_dataset_rule(id)` allows the role, the qualification record (non-null exactly when required) and the card's `category_map`, and gives the dataset's language, label set, licence id and catalogue policy; each qualification record (`records/<id>.json`) hashes to its `qualification_record_sha256`, is canonical, names the dataset, its `source_revision` and its `source_listing_sha256`, counts its rows in `files`, has the card's `category_map` keys as the keys of `raw_category_inventory` and the rows' `raw_category` counts as its values, and has `speaker_id_per_row` true exactly for `train_dev_test` | `bundle_invalid` |
 | L6 | both ledgers re-serialise to their own bytes (canonical lines, sorted) | `bundle_invalid` |
 | L7 | identity ledger structure, then groups (`identity.check_identity_ledger`): one `row` entry per manifest row; the node vocabulary above; each `alias` stated by its card's `same_identity` and each statement aliased once; exactly one `pair` per `may_share` pair; every `speaker_group` the smallest node of its row's component (excluded rows included); no speaker node in a dataset without speaker identity | `bundle_invalid` |
 | L8 | for each ledger row the manifest also lists, joined with its manifest row and dataset: `language` equals the dataset's; `audio_sha256`, the manifest row's audio fields and reason `decode_invalid` agree (all null exactly for `decode_invalid`, protocol 2.1, 2.3); `label` equals `category_map[raw_category]` when `raw_category` is a key, else `null`, and is always `null` for a training-only dataset; in a scored role a row whose `raw_category` is not a key (`null` included) is `excluded` with reason `label_not_scored`, or `decode_invalid`, which precedes it (protocol 4.1, 5.5), and a row whose `raw_category` is a key never has `label_not_scored`, so every kept row of a scored role has a mapped gold label and every excluded row keeps a known one (O10); every `(split, reason)` allowed for the dataset's role (table below); a `train_dev_test` row in `train`, `dev` or `test` has a `speaker_group` | `bundle_invalid` |
@@ -162,6 +164,51 @@ the duplicate groups of 5.1 (A4 and A5 check what leaks), the generated order of
 versus `training_only_dataset` (both are train rows without a label). Reproducing those is the builder's test:
 protocol 5.5 requires the same digest from the same sources, and `identity.generated_split_order` and
 `generated_split_counts` are the reference implementation of rule 3 a builder can call.
+
+**The source policy and the qualification record.** The source policy (protocol 3) is private: it names
+datasets the repository does not, so it is never in a bundle. The builder (`ser/_internal/bench/build.py`, run as
+`scripts/build_bench_bundle.py --source-policy FILE`) reads it and checks everything section 3 asks of it: its bytes
+hash to `SOURCE_POLICY_SHA256` and are the canonical serialisation of the object they decode to, every entry has
+exactly the keys its role requires, and each dataset it builds has its entry's language, role, label set and labels,
+raw category source, normalisation, raw map, licence id and catalogue policy. The loader cannot repeat those checks
+without the file; it checks the recorded digest and, through `protocol_dataset_rule`, what the protocol's own tables
+fix (L5).
+
+A candidate's admission record, `ser.bench.qualification-record/v1`, is canonical JSON written as the policy file is
+(sorted keys, no spaces, one trailing LF) with exactly the keys `schema`, `dataset`, `source_url`, `source_revision`,
+`raw_category_source` (where the category is read, and which files are the dataset's source recordings),
+`raw_category_inventory` (normalised raw category to count), `speaker_id_per_row`, `files` (the source files the
+inventory covers) and `listing_sha256` (the source listing the bundle pins). The record for `mesd` is committed at
+`benchmarks/datasets/records/mesd.json`, and its SHA-256 is pinned apart from the file
+(`build.MESD_QUALIFICATION_RECORD_SHA256`): a record with other bytes, or a missing record file, does not admit the
+candidate. The builder copies the record's bytes into `records/<id>.json` and admits the
+candidate only if the checks of L5 hold and `speaker_id_per_row` gives the role its definition has (false: test-only,
+protocol 5.4); otherwise the candidate is absent from the bundle and the build reports it. The loader repeats every
+record check, since the record is in the bundle.
+
+**The source tree is its revision.** The builder writes a dataset's `source_revision` only for a tree it has checked
+against it, on the digests of the one read of each file that also gives the rows their `source_sha256`, never on a
+second walk of the tree (a root given with `~` is expanded once): a release revision against the release's own pin (the
+RAVDESS and CREMA-D audio tree hashes the curation adapters pin, computed over exactly the listed files; for MESD the
+release inventory `MESD_SOURCE_INVENTORY_SHA256`, with the listing exactly the release's human recordings); any other revision
+must be the tree's content revision, `sha256:` of the lines `<sha256>  <path>` LF of its listed files in path-byte
+order, which is what generated test trees carry. A tree that is not its revision fails the build. A build that admits
+no dataset is refused before anything is written.
+
+**Rows the builder does not read.** A source row whose path or bounds cannot be written in the `sample_id` grammar
+(`<dataset>!<n>`, protocol 2.1) is `decode_invalid` without being decoded or copied; its listing record holds the path
+bytes as they are on disk. A row whose resampled samples are not all finite is `decode_invalid` too (protocol 2.1,
+2.3).
+
+**What `bench-v1` pins for the call.** `preprocessing.call.analysis_config` is `AnalysisConfig`'s defaults except the
+two values L2 forces: `timeout_floor_s` 120 (equal to `timeout_seconds`) and `timeout_per_audio_second` 1.0 (so that
+`timeout_per_audio_second × max_duration_s` stays within 120). So `min_duration_s` 0.3, `max_duration_s` 120,
+`silence_rms_dbfs` −60, `isolation` `worker`, `max_threads` 2, `worker_nice` 5, `worker_start_timeout_s` 60, and
+`language` null (O5). A change to any of them is a new bundle id.
+
+**Duplicates without a speaker group.** Protocol 5.1 gives rows that are in no speaker group the same group, so the
+builder treats them alike: byte-identical audio of one dataset with one non-null label keeps the smallest
+`sample_id` and excludes the others as `duplicate_same_label`.
 
 **Reason**
 
@@ -962,7 +1009,7 @@ O16 is decided by the lead.
 - **O7** `docs/adr` is listed in `.gitignore`; this record is force-added as ADR 0001 was. Narrowing that ignore is
   a separate change.
 - **O8** `PROTOCOL_DOCUMENT_SHA256` is the SHA-256 of `docs/benchmark-protocol.md` as committed
-  (`c80d6402…5141`, the document since the sentence of O16), and `test_protocol_document.py` hashes the file
+  (`04c1c6a9…e062`, the document since the protocol 5.1 sentence on rows in no speaker group), and `test_protocol_document.py` hashes the file
   against it. When the protocol bytes change, that change updates the constant and every copy of the digest
   (`_synthetic_bundle.PROTOCOL`, and the `bundle`, `replay-manifest`, `report`, `selection-plan` examples and
   `report.md`) in one commit; a difference that changes a rule also needs a new protocol version (protocol 1, first

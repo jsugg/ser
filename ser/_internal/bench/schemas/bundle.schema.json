@@ -87,6 +87,11 @@
             "pattern": "^[0-9a-f]{64}$(?!\\n)",
             "type": "string"
           },
+          "source_revision": {
+            "minLength": 1,
+            "pattern": "^[^\\n]+$(?!\\n)",
+            "type": "string"
+          },
           "speaker_identity": {
             "type": "boolean"
           }
@@ -99,7 +104,8 @@
           "speaker_identity",
           "card_sha256",
           "qualification_record_sha256",
-          "source_listing_sha256"
+          "source_listing_sha256",
+          "source_revision"
         ],
         "type": "object"
       },
@@ -254,6 +260,7 @@
             },
             "options": {
               "const": {
+                "axis": -1,
                 "fix": true,
                 "res_type": "soxr_hq",
                 "scale": false
@@ -321,6 +328,12 @@
     "schema": {
       "const": "ser.bench.bundle/v1"
     },
+    "source_policy_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": "string"
+    },
     "split_ledger_sha256": {
       "maxLength": 64,
       "minLength": 64,
@@ -342,7 +355,8 @@
     "split_ledger_sha256",
     "identity_ledger_sha256",
     "label_sets",
-    "datasets"
+    "datasets",
+    "source_policy_sha256"
   ],
   "title": "Benchmark bundle manifest",
   "type": "object"

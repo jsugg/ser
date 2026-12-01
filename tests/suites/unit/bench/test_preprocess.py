@@ -194,6 +194,7 @@ def test_the_resampler_gets_float64_and_every_pinned_option(
             {
                 "orig_sr": 44_100,
                 "target_sr": 16_000,
+                "axis": -1,
                 "res_type": "soxr_hq",
                 "fix": True,
                 "scale": False,

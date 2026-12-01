@@ -22,6 +22,22 @@ API requires. A value above its bound yields `bundle_invalid` at load (L2).
 The protocol also pins the floor to 120 seconds and caps the deadline at 120 seconds for audio
 within the bundle's duration range.
 
+## Building a bundle
+
+`scripts/build_bench_bundle.py` builds a bundle from the dataset roots:
+
+```text
+python scripts/build_bench_bundle.py --source-policy FILE --ravdess DIR --crema-d DIR
+                                     [--mesd DIR --mesd-record FILE] [--workers N] --out DIR
+```
+
+`--source-policy` is the private source policy file of protocol section 3; the build refuses a
+file other than the pinned one, a dataset its entry does not bind, and a dataset tree that is not
+the pinned release. MESD enters only with
+its qualification record (`benchmarks/datasets/records/mesd.json`, whose digest the builder pins);
+without it, or when the record fails a check, MESD is left out and the script prints it under `not_admitted`. The same sources
+give the same bytes.
+
 ## The comparator
 
 Without `--comparator`, `run` derives the comparator from the installed `fast` model file, which

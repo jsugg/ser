@@ -16,6 +16,19 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refusal exits 1 with one `ser-bench: error: <code>` line, and the troubleshooting table
   of `docs/benchmark-harness.md` says what to do about the common codes. The harness takes
   model cards, not model files, and refuses a model that declares a reading policy.
+- `scripts/build_bench_bundle.py` builds a benchmark bundle from the RAVDESS, CREMA-D and
+  MESD roots: canonical audio hashes, the exclusions and the speaker split of the protocol,
+  both ledgers, the dataset cards and listings. The same sources give the same bytes. It
+  refuses a dataset tree that is not its pinned release, a source file whose bytes change
+  between listing and reading, and a source policy (`--source-policy`, required) other than
+  the pinned one. MESD enters through its
+  qualification record, `benchmarks/datasets/records/mesd.json`.
+- A bundle manifest records `source_policy_sha256` and each dataset's `source_revision`;
+  `ser bench` refuses a bundle naming another source policy or whose qualification record
+  does not admit its dataset.
+- The benchmark protocol (section 5.1) says that rows in no speaker group have the same
+  speaker group when duplicate audio is resolved, so byte-identical rows of a dataset without
+  speaker identity keep one copy.
 - `SER_TRAINING_INVENTORY_FILE=PATH` makes fast training write the list of rows it fitted to
   `PATH` and record its SHA-256 in the model as `provenance.training_rows_sha256`
   (`ModelProvenance.training_rows_sha256`). A model card whose inventory is that list, every

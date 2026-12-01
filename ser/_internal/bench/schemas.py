@@ -33,6 +33,7 @@ SCHEMA_FILES: Final[dict[SchemaId, str]] = {
     "ser.bench.model-card/v1": "model-card.schema.json",
     "ser.bench.own-recordings/v1": "own-recordings.schema.json",
     "ser.bench.predictions/v1": "predictions.schema.json",
+    "ser.bench.qualification-record/v1": "qualification-record.schema.json",
     "ser.bench.replay-manifest/v1": "replay-manifest.schema.json",
     "ser.bench.report/v1": "report.schema.json",
     "ser.bench.run-log/v1": "run-log.schema.json",

@@ -1044,3 +1044,21 @@ def test_an_empty_bound_record_is_a_source_row(tmp_path: Path) -> None:
     (entry,) = (e for e in bundle.split_ledger if e["sample_id"] == source.sample_id)
     assert entry["reason"] == "decode_invalid"
     assert any(r.bounds == b"" for r in bundle.source_listings["synth-beta"])
+
+
+def test_another_source_policy_digest_is_refused_at_l5(tmp_path: Path) -> None:
+    def change(manifest: dict[str, object]) -> None:
+        manifest["source_policy_sha256"] = "0" * 64
+
+    _expect(
+        "bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root, "L5"
+    )
+
+
+def test_a_source_revision_other_than_the_cards_is_refused_at_l4(tmp_path: Path) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        manifest["datasets"][0]["source_revision"] = "another"
+
+    _expect(
+        "bundle_invalid", _write(tmp_path, synth.clean_spec(), _edit_manifest(change)).root, "L4"
+    )
