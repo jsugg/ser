@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -94,6 +95,34 @@ def inspect_fast_model(settings: AppConfig, expected_sha256: str) -> tuple[Model
     return manifest, path
 
 
+def bind_training_rows(card: LoadedModelCard, settings: AppConfig) -> LoadedModelCard:
+    """``card`` with ``artifact_training_rows_sha256`` read from the artifact it pins.
+
+    Only a card that claims ``verified`` and has an inventory is inspected, through
+    ``UtteranceAnalyzer.inspect_model`` with the card's ``artifact.sha256``, so the
+    digest is that of the file the card pins. A file that cannot be inspected or is
+    not that file gives no digest; the observer's load refuses it later.
+    """
+    from ser.api import AnalysisError, UtteranceAnalyzer
+
+    artifact = card.card["artifact"]
+    if card.card["provenance"]["level"] != "verified" or card.inventory is None:
+        return card
+    try:
+        manifest = UtteranceAnalyzer.inspect_model(
+            profile=artifact["profile"],
+            model_path=card.artifact_path,
+            allow_legacy_baseline=artifact["allow_legacy_baseline"],
+            settings=settings,
+            expected_sha256=artifact["sha256"],
+        )
+    except AnalysisError:
+        return card
+    if manifest.provenance is None:
+        return card
+    return replace(card, artifact_training_rows_sha256=manifest.provenance.training_rows_sha256)
+
+
 @contextmanager
 def open_observer(
     card: LoadedModelCard, call: CallOptions, settings: AppConfig
@@ -136,4 +165,10 @@ def open_observer(
         analyzer.close()
 
 
-__all__ = ["Observer", "inspect_fast_model", "open_observer", "refuse_reading_policy"]
+__all__ = [
+    "Observer",
+    "bind_training_rows",
+    "inspect_fast_model",
+    "open_observer",
+    "refuse_reading_policy",
+]

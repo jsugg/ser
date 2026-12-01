@@ -148,12 +148,14 @@ class ModelProvenance:
     states that no pretrained encoder was used; ``None`` means the artifact did not
     say. ``datasets`` lists every training dataset. A safe artifact with ``None``
     as ``encoder`` or no datasets is incomplete and does not load, so an inspected
-    or loaded manifest never carries either.
+    or loaded manifest never carries either. ``training_rows_sha256`` is the SHA-256
+    of the training inventory the model was fitted on, when its training recorded one.
     """
 
     payload_sha256: str
     encoder: LicenceRecord | Literal["none"] | None
     datasets: tuple[LicenceRecord, ...]
+    training_rows_sha256: str | None = None
 
 
 @dataclass(frozen=True)

@@ -782,10 +782,12 @@ def test_fast_prepare_only_publishes_three_way_plan_without_classifier(
     for artifact, report in zip(artifacts, reports, strict=True):
         controls = report["data_controls"]
         assert isinstance(controls, dict)
-        assert artifact["model_revision"] == fast_feature_contract(settings.feature_flags)
+        assert artifact["model_revision"] == fast_feature_contract(
+            settings.feature_flags, feature_version=3
+        )
         assert controls["feature_contract"] == artifact["model_revision"]
-        assert controls["feature_version"] == 2
-        assert str(artifact["model_revision"]).startswith("handcrafted-v2-")
+        assert controls["feature_version"] == 3
+        assert str(artifact["model_revision"]).startswith("handcrafted-v3-")
         assert artifact["split_ledger_digest"] == controls["split_digest"] == digest
         assert report["dataset_corpus_samples"] == len(utterances)
         assert report["dataset_effective_samples"] == len(utterances)
@@ -916,7 +918,10 @@ def test_prepared_plan_matches_full_fresh_partition_and_noise_provenance(
     assert any(message.startswith("PREPARED_PUBLISH_DONE") for message in messages)
 
 
-def test_prepared_payload_validation_rejects_semantic_shape_tampering(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tampering", ["shape", "partition", "partition_order", "window_id"])
+def test_prepared_payload_validation_rejects_semantic_tampering(
+    tmp_path: Path, tampering: str
+) -> None:
     settings = AppConfig(
         emotions={"01": "calm", "02": "happy"},
         tmp_folder=tmp_path / "tmp",
@@ -967,23 +972,46 @@ def test_prepared_payload_validation_rejects_semantic_shape_tampering(tmp_path: 
             noise_statistics={},
         )
         payload_path = Path(plan.payload_path)
-        with payload_path.open("wb") as handle:
-            np.savez_compressed(
-                handle,
-                x_train=np.ones((2, 4), dtype=np.float64),
-                x_dev=np.ones((2, 4), dtype=np.float64),
-                x_test=np.ones((2, 4), dtype=np.float64),
-                y_train=np.asarray(["calm", "happy"]),
-                y_dev=np.asarray(["calm", "happy"]),
-                y_test=np.asarray(["calm", "happy"]),
-                metadata_json=np.asarray("{}"),
+        payload = orchestration.read_prepared_feature_payload(plan)
+        metadata = payload.metadata
+        ledger = list(plan.window_ledger)
+        x_train = payload.x_train
+        match = "window ledger"
+        if tampering == "shape":
+            x_train = np.ones((2, 4), dtype=np.float64)
+            match = "planned shape"
+        elif tampering == "window_id":
+            ledger[0] = {**ledger[0], "window_id": "train:99"}
+        else:
+            test_index = next(
+                i
+                for i, row in enumerate(ledger)
+                if row["partition"] == "test" and row["class"] == ledger[0]["class"]
             )
-        tampered = replace(plan, payload_digest=orchestration.hash_file(payload_path))
+            if tampering == "partition":
+                ledger[0] = {**ledger[0], "partition": "test"}
+                ledger[test_index] = {**ledger[test_index], "partition": "train"}
+            else:
+                ledger[0], ledger[test_index] = ledger[test_index], ledger[0]
+        orchestration.write_prepared_feature_payload(
+            settings=settings,
+            x_train=x_train,
+            x_dev=payload.x_dev,
+            x_test=payload.x_test,
+            y_train=payload.y_train,
+            y_dev=payload.y_dev,
+            y_test=payload.y_test,
+            metadata={**metadata, "window_ledger": ledger},
+            path=payload_path,
+        )
+        tampered = replace(
+            plan, payload_digest=orchestration.hash_file(payload_path), window_ledger=tuple(ledger)
+        )
         tampered = replace(
             tampered,
             overall_digest=orchestration.digest_payload(tampered.unsigned_dict()),
         )
-        with pytest.raises(PreparedPlanError, match="planned shape"):
+        with pytest.raises(PreparedPlanError, match=match):
             orchestration.read_prepared_feature_payload(tampered)
 
 
@@ -1326,7 +1354,8 @@ def test_readiness_failure_prints_each_blocking_finding(
 @pytest.mark.parametrize(
     ("args", "version", "mode", "error"),
     [
-        (["--train"], 2, TrainingMode.TRAIN, None),
+        (["--train"], 3, TrainingMode.TRAIN, None),
+        (["--train", "--dry-run"], 3, TrainingMode.DRY_RUN, None),
         (["--train", "--fast-feature-version", "2"], 2, TrainingMode.TRAIN, None),
         (["--train", "--fast-feature-version", "3", "--dry-run"], 3, TrainingMode.DRY_RUN, None),
         (
@@ -1394,6 +1423,10 @@ def test_fast_feature_version_is_explicit_and_training_only(
         assert operations == [] and calls == []
 
 
+def test_fast_training_operation_defaults_to_feature_version_3() -> None:
+    assert TrainingOperation().fast_feature_version == 3
+
+
 @pytest.mark.parametrize("version", [1, 4, 2.0, True])
 def test_fast_training_operation_refuses_invalid_feature_version(version: object) -> None:
     with pytest.raises(ValueError, match="feature version"):
@@ -1433,7 +1466,7 @@ def test_v3_readiness_smoke_uses_checked_window_vectors(
     monkeypatch.setattr(orchestration, "_extract_feature_for_settings", legacy)
     legacy_probe = tmp_path / "legacy"
     legacy_probe.mkdir()
-    with training_operation_scope(TrainingOperation()):
+    with training_operation_scope(TrainingOperation(fast_feature_version=2)):
         orchestration._run_selected_backend_smoke_unbounded(
             settings=settings, samples=(sample,), probe_cache_dir=legacy_probe
         )

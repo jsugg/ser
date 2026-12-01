@@ -47,6 +47,9 @@ class LoadedModelCard:
     inventory: tuple[TrainingInventoryEntry, ...] | None
     inventory_bytes: bytes | None
     inventory_sha256: str | None
+    artifact_training_rows_sha256: str | None = None
+    """``training_rows_sha256`` of the artifact the card pins, as the public inspection
+    path reports it; ``None`` when the artifact records none or was not inspected."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,15 +213,40 @@ def load_model_card(path: Path, *, inventory_path: Path | None = None) -> Loaded
     )
 
 
-def effective_level(card: ModelCard) -> ProvenanceLevel:
+def inventory_rows_sha256(entries: Iterable[TrainingInventoryEntry]) -> str:
+    """SHA-256 of ``entries`` serialised canonically in their order: ``dumps_line`` each.
+
+    For a list fast training wrote, this is ``training_rows_sha256`` (ADR 0004); line
+    ends and key order of the card's inventory file do not change it.
+    """
+    return _sha256(canonical_json.dumps_lines(entries))
+
+
+def _artifact_bound(card: LoadedModelCard, bundle: LoadedBundle) -> bool:
+    """The card's inventory is the list the artifact records, every entry a bundle row."""
+    recorded = card.artifact_training_rows_sha256
+    if recorded is None or card.inventory is None:
+        return False
+    rows = frozenset(e["sample_id"] for e in bundle.identity_ledger if e["kind"] == "row")
+    return (
+        all(e["sample_id"] in rows and e["audio_sha256"] is None for e in card.inventory)
+        and inventory_rows_sha256(card.inventory) == recorded
+    )
+
+
+def effective_level(card: LoadedModelCard, bundle: LoadedBundle) -> ProvenanceLevel:
     """The level the harness reports and selection uses (protocol 6.1, decision 3).
 
-    ``verified`` needs an inventory digest recorded in the artifact's own metadata, and
-    the public ``ModelManifest`` exposes none, so no card is ``verified`` yet: a card
-    claiming ``verified`` or ``declared`` is ``declared`` if ``publisher_list`` is set and
-    ``unknown`` otherwise; a card claiming ``unknown`` is ``unknown``.
+    ``verified`` when the card claims it, has an inventory whose every entry is a
+    ``sample_id`` of the bundle's identity ledger, and ``inventory_rows_sha256`` of that
+    inventory equals ``artifact_training_rows_sha256``, the digest recorded in the
+    artifact the card pins. Otherwise a card claiming ``verified`` or ``declared`` is
+    ``declared`` if ``publisher_list`` is set and ``unknown`` otherwise; a card claiming
+    ``unknown`` is ``unknown``.
     """
-    provenance = card["provenance"]
+    provenance = card.card["provenance"]
+    if provenance["level"] == "verified" and _artifact_bound(card, bundle):
+        return "verified"
     if provenance["level"] == "unknown" or provenance["publisher_list"] is None:
         return "unknown"
     return "declared"
@@ -358,7 +386,7 @@ def assess_provenance(
 ) -> ProvenanceAssessment:
     """A6: every known row of every stage checked against every test partition.
 
-    ``level`` is ``effective_level(card.card)``. A known row is an inventory entry that
+    ``level`` is ``effective_level(card, bundle)``. A known row is an inventory entry that
     resolves (protocol 6.1): a ``sample_id`` that is a row of the bundle's identity
     ledger, or an external file given by ``audio_sha256``. An entry whose ``sample_id``
     is not a bundle row is unresolved: it is no known row, it is not refused and does
@@ -461,7 +489,7 @@ def assess_provenance(
     def names(dataset: str) -> frozenset[str]:
         return frozenset({dataset}) | collections.get(dataset, frozenset())
 
-    level = effective_level(described)
+    level = effective_level(card, bundle)
     unledgered_datasets = frozenset(dataset for dataset, _ in unledgered)
     own_rows_only = frozenset(
         d

@@ -296,6 +296,12 @@
           "public_label_set_id": {
             "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",
             "type": "string"
+          },
+          "training_rows_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$(?!\\n)",
+            "type": "string"
           }
         },
         "required": [

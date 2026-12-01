@@ -65,8 +65,8 @@ export EXPECTED_MODEL_SHA256=<publisher-digest>
   real dataset licences and training audio. Follow the rest of this section. The demonstration of a
   legacy model in the [batch section](#stored-recordings-the-batch-command) also applies only to you.
 
-Fast training writes feature version 2 by default. Use `ser --train --fast-feature-version 3`
-to opt in. Pass the same flag when preparing features and when reusing the prepared plan.
+Fast training writes feature version 3 by default. Use `ser --train --fast-feature-version 2`
+to train version 2. Pass the same flag when preparing features and when reusing the prepared plan.
 Run `ser models show MODEL.ser` and read `manifest.features.version`.
 Existing version 1 and 2 models keep their feature calculations and scores in the same environment.
 

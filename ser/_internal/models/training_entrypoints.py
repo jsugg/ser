@@ -40,6 +40,7 @@ def train_model(*, settings: AppConfig) -> None:
             train_model(settings=settings)
         return
 
+    _fast_training.training_inventory_destination(settings=settings)
     _training_orchestration.ensure_entrypoint_readiness(
         settings=settings,
         load_utterances=partial(

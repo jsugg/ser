@@ -171,7 +171,7 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
         "canonical_conversion": True,
     }
     assert set(manifest["features"]["enabled"]) == {"mfcc", "chroma", "mel", "contrast", "tonnetz"}
-    assert manifest["features"]["version"] == report["data_controls"]["feature_version"] == 2
+    assert manifest["features"]["version"] == report["data_controls"]["feature_version"] == 3
     assert manifest["required"] == []
     with UtteranceAnalyzer.load(
         profile="fast", model_path=path, config=AnalysisConfig(isolation="inline")
@@ -180,11 +180,11 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
 
     assert record["status"] == "ok"
     assert record["frames"] is not None and len(record["frames"]) == 1
-    decoded = decode_file(sample, max_duration_s=3.0)
+    decoded = decode_file(sample, max_duration_s=3.0, feature_version=3)
     assert isinstance(decoded, DecodedAudio)
-    canonical = canonicalize(decoded)
+    canonical = canonicalize(decoded, feature_version=3)
     features = extract_feature_from_signal(
-        canonical.samples, canonical.sample_rate, feature_version=2
+        canonical.samples, canonical.sample_rate, feature_version=3
     )
     verified = verify_artifact(path.read_bytes())
     expected = verified.classifier.predict_proba(features[np.newaxis, :])[0]
@@ -1307,9 +1307,14 @@ def test_v3_single_file_and_quality_gate_use_the_analyzers_scores(
     assert record["labels"] == pytest.approx(expected, abs=1e-12, rel=0)
 
 
-@pytest.mark.parametrize("version", [2, 3], ids=["default", "opt-in"])
+@pytest.mark.parametrize(
+    ("opts", "version"),
+    [((), 3), (("--fast-feature-version", "2"), 2), (("--fast-feature-version", "3"), 3)],
+    ids=["default", "explicit-2", "explicit-3"],
+)
 def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
     tmp_path: Path,
+    opts: tuple[str, ...],
     version: int,
 ) -> None:
     from ser._internal.models.training_orchestration import training_operation_scope
@@ -1330,7 +1335,6 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
         "Pipeline.fit = observe_fit\n"
         "Pipeline.predict = observe_predict\n"
     )
-    opts = ("--fast-feature-version", "3") if version == 3 else ()
     trained = _cli(tmp_path, "--train", "--preflight", "off", *opts)
     assert trained.returncode == 0, trained.stderr
     path = tmp_path / "models" / "ser_model.ser"
