@@ -26,13 +26,14 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import cast
 
 _PARTS = ("imports_s", "load_before_spawn_s", "spawn_to_ready_s", "first_call_s", "interval_s")
 
 
-def _once(model: Path) -> None:
+def _once(model: Path, language: str | None) -> None:
     started = time.monotonic()
-    from ser.api import AnalysisConfig, UtteranceAnalyzer
+    from ser.api import AnalysisConfig, LanguageHint, UtteranceAnalyzer
 
     imported = time.monotonic()
     import numpy as np
@@ -58,7 +59,9 @@ def _once(model: Path) -> None:
     load_started = time.monotonic()
     with UtteranceAnalyzer.load(profile="fast", model_path=model, config=AnalysisConfig()) as an:
         loaded = time.monotonic()
-        record = an.analyze(tone, sample_rate_hz=16_000)
+        record = an.analyze(
+            tone, sample_rate_hz=16_000, language=cast(LanguageHint | None, language)
+        )
         done = time.monotonic()
     assert record["status"] == "ok", record["status"]
     spawn_begun, spawn_ready = spans[0]
@@ -85,15 +88,16 @@ def _summary(values: list[float]) -> dict[str, float]:
     }
 
 
-def _run(model: Path, cpus: str, cache_home: Path) -> dict[str, float]:
+def _run(model: Path, cpus: str, cache_home: Path, language: str | None) -> dict[str, float]:
     env = {**os.environ, "XDG_CACHE_HOME": str(cache_home)}
     for key in [k for k in env if k.endswith("_NUM_THREADS") or k == "NUMBA_CACHE_DIR"]:
         del env[key]
     command = ["taskset", "-c", cpus, sys.executable, "-B", "-m", "perf.cold_start"]
     try:
-        out = subprocess.run(
-            [*command, "--once", str(model)], env=env, check=True, capture_output=True, text=True
-        )
+        child = [*command, "--once", str(model)]
+        if language is not None:
+            child.extend(("--language", language))
+        out = subprocess.run(child, env=env, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as error:
         lines = (error.stderr or "").strip().splitlines()
         detail = lines[-1] if lines else "no stderr"
@@ -111,10 +115,13 @@ def main() -> None:
     parser.add_argument("--cpus", default="0-3")
     parser.add_argument("--cache", choices=("warm", "empty"), default="warm")
     parser.add_argument("--model", type=Path, help="a data-only fast model (default: generated)")
+    parser.add_argument(
+        "--language", choices=("en", "es", "pt"), help="language to use for a policy-bearing model"
+    )
     parser.add_argument("--json", type=Path, help="also write every run here")
     args = parser.parse_args()
     if args.once is not None:
-        _once(args.once)
+        _once(args.once, args.language)
         return
     with tempfile.TemporaryDirectory(prefix="ser-cold-start-") as scratch:
         root = Path(scratch)
@@ -123,17 +130,23 @@ def main() -> None:
             from tests.suites.contract._safe_model import write_safe_model
 
             model = write_safe_model(root / "model.ser").path
+        from ser._internal.models.artifact_safe import verify_artifact  # noqa: TID251
+
+        verified = verify_artifact(model.read_bytes()) if model.exists() else None
+        language = args.language
+        if language is None and verified is not None and verified.reading_policy.proven_languages:
+            language = verified.reading_policy.proven_languages[0]
         warm = root / "warm-cache"
         warm.mkdir(mode=0o700)
         if args.cache == "warm":
-            _run(model, args.cpus, warm)
+            _run(model, args.cpus, warm, language)
         runs = []
         for index in range(args.runs):
             home = warm
             if args.cache == "empty":
                 home = root / f"cache-{index}"
                 home.mkdir(mode=0o700)
-            runs.append(_run(model, args.cpus, home))
+            runs.append(_run(model, args.cpus, home, language))
             print(json.dumps({k: round(v, 3) for k, v in runs[-1].items()}), file=sys.stderr)
     summary = {part: _summary([run[part] for run in runs]) for part in _PARTS}
     for part, values in summary.items():
@@ -142,7 +155,22 @@ def main() -> None:
             f"  max {values['max']:7.3f}"
         )
     if args.json is not None:
-        args.json.write_text(json.dumps({"runs": runs, "summary": summary}, indent=2))
+        args.json.write_text(
+            json.dumps(
+                {
+                    "runs": runs,
+                    "summary": summary,
+                    "language": language,
+                    "feature_version": verified.feature_version if verified is not None else None,
+                    "calibration_temperature": (
+                        verified.calibration.temperature
+                        if verified is not None and verified.calibration is not None
+                        else None
+                    ),
+                },
+                indent=2,
+            )
+        )
 
 
 if __name__ == "__main__":

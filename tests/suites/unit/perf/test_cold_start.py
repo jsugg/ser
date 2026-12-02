@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from perf import cold_start
+from tests.suites.contract._safe_model import write_safe_model
 
 
 @pytest.mark.skipif(shutil.which("taskset") is None, reason="requires taskset")
@@ -55,3 +57,43 @@ def test_child_failure_prints_only_the_last_stderr_line_with_private_fields_remo
         cold_start.main()
     assert raised.value.code == 1
     assert capsys.readouterr().err == "cold start child exited 7: error at ~/model for <user>\n"
+
+
+@pytest.mark.parametrize(("override", "expected"), [(None, "en"), ("es", "es")])
+def test_summary_uses_explicit_or_first_proven_language(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: str | None, expected: str
+) -> None:
+    model = write_safe_model(tmp_path / "model.ser", proven_languages=("en", "es"))
+    output = tmp_path / "summary.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "cold_start",
+            "--model",
+            str(model.path),
+            "--runs",
+            "1",
+            "--cache",
+            "empty",
+            "--json",
+            str(output),
+        ]
+        + ([] if override is None else ["--language", override]),
+    )
+    observed: list[str | None] = []
+
+    def run(_model: Path, _cpus: str, _cache_home: Path, language: str | None) -> dict[str, float]:
+        observed.append(language)
+        return {key: 1.0 for key in cold_start._PARTS} | {
+            "load_after_ready_s": 1.0,
+            "spawn_begun_monotonic_s": 1.0,
+        }
+
+    monkeypatch.setattr(cold_start, "_run", run)
+    cold_start.main()
+    payload = json.loads(output.read_text())
+    assert observed == [expected]
+    assert payload["language"] == expected
+    assert payload["feature_version"] == 1
+    assert payload["calibration_temperature"] is None
