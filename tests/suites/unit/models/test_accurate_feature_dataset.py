@@ -10,10 +10,13 @@ from typing import cast
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 import ser._internal.models.accurate_feature_dataset as afd
 from ser._internal.data import EmbeddingCache
+from ser._internal.models.feature_runtime_encoding import ReadAudioFile
 from ser._internal.repr import EncodedSequence, FeatureBackend
+from ser._internal.utils.audio_utils import to_canonical_audio
 from ser.config import AppConfig, AudioReadConfig
 
 
@@ -47,6 +50,7 @@ def _settings_stub() -> AppConfig:
 
 def test_encode_accurate_sequence_uses_profile_specific_default_model_id(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Accurate encoder should resolve backend-specific default model id."""
     settings = _settings_stub()
@@ -77,6 +81,14 @@ def test_encode_accurate_sequence_uses_profile_specific_default_model_id(
         logger=logging.getLogger("ser.tests.accurate_feature_dataset"),
     )
 
+    path = tmp_path / "clip.wav"
+    stereo = np.column_stack((np.linspace(0, 0.5, 4800), np.zeros(4800))).astype(np.float32)
+    sf.write(path, stereo, 48_000, subtype="FLOAT")
+    reader = cast(ReadAudioFile, captured["read_audio"])
+    samples, rate = reader(str(path))
+    assert rate == 16_000
+    np.testing.assert_array_equal(samples, to_canonical_audio(stereo, 48_000).samples)
+    assert captured["audio_form"] == "canonical-16k-mono"
     assert encoded is expected_encoded
     assert captured["model_id"] == "resolved/whisper"
     assert captured["frame_size_seconds"] == 2.0

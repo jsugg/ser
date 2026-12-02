@@ -254,7 +254,10 @@ def load_medium_head(request: BackendLoadRequest) -> LoadedMediumHead:
         spec = request.medium
         labels = request.manifest.identity.labels
         classifier = load_classifier_payload(
-            request.payload, labels=labels, dimension=spec.expected_feature_dim
+            request.payload,
+            labels=labels,
+            dimension=spec.expected_feature_dim,
+            temperature=request.temperature,
         )
         loaded = LoadedMediumHead(
             classifier,

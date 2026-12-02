@@ -229,6 +229,7 @@ def _safe_medium_prediction_model(
         labels=opened.metadata.labels,
         dimension=spec.expected_feature_dim,
         medium=spec,
+        temperature=opened.metadata.temperature,
     )
     return LoadedModel(
         classifier,

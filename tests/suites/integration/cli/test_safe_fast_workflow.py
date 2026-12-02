@@ -23,6 +23,7 @@ from sklearn.preprocessing import StandardScaler
 
 import ser
 from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
+from ser._internal.analysis.fast import extract_fast_windows
 from ser._internal.data import Utterance
 from ser._internal.data.manifest import SplitName
 from ser._internal.features.feature_extractor import fast_feature_contract
@@ -98,9 +99,11 @@ def _tone(path: Path, frequency: int = 400, rate: int = 24_000, seconds: float =
     sf.write(path, 0.2 * np.sin(2 * np.pi * frequency * t), rate)
 
 
-def _generated_corpus(root: Path) -> Path:
+def _generated_corpus(root: Path, *, extra_dev_speakers: int = 0) -> Path:
     manifest = []
-    splits: tuple[SplitName, ...] = ("train", "train", "dev", "test")
+    splits: tuple[SplitName, ...] = ("train", "train", "dev", "test") + (
+        "dev",
+    ) * extra_dev_speakers
     for speaker, split in enumerate(splits):
         for index, label in enumerate(("happy", "sad")):
             path = root / f"{speaker}-{label}.wav"
@@ -212,6 +215,95 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
     print(f"other pickle audit classes={sorted(set(other_events))}")
     assert model_events == []
     assert "ser._internal.runtime.fast_public_boundary FastProcessPayload" in pickle_events
+
+
+def test_fast_training_calibrates_only_on_dev_and_delivers_calibrated_scores(
+    tmp_path: Path,
+) -> None:
+    sample = _generated_corpus(tmp_path, extra_dev_speakers=4)
+    _tone(tmp_path / "2-sad.wav", frequency=430, seconds=4.25)
+    _tone(sample, frequency=440, seconds=4.25)
+    enabled = _cli(tmp_path, "--train", "--preflight", "off")
+    assert enabled.returncode == 0, enabled.stderr
+    path = tmp_path / "models" / "ser_model.ser"
+    verified = verify_artifact(path.read_bytes())
+    shown = _cli(tmp_path, "models", "show", str(path))
+    assert shown.returncode == 0, shown.stderr
+    manifest = json.loads(shown.stdout)["manifest"]
+    assert manifest["required"] == ["calibration"]
+    calibration = manifest["calibration"]
+    assert calibration["method"] == "temperature_scaling"
+    assert calibration["fitted_on"] == "dev"
+    assert calibration["n_samples"] == 10
+    report = json.loads((path.parent / "training_report.json").read_text())
+    assert report["artifact_metadata"]["calibration"] == calibration
+    assert report["data_controls"]["clip_counts"] == {"train": 4, "dev": 10, "test": 2}
+    assert set(calibration) == {
+        "method",
+        "fitted_on",
+        "n_samples",
+        "temperature",
+        "pre_ece",
+        "post_ece",
+    }
+
+    decoded = decode_file(sample, max_duration_s=5.0, feature_version=3)
+    assert isinstance(decoded, DecodedAudio)
+    canonical = canonicalize(decoded, feature_version=3)
+    windows = extract_fast_windows(
+        canonical, HandcraftedBackend(feature_version=3), deadline_monotonic_s=float("inf")
+    )
+    assert windows.spans == ((0.0, 3.0), (1.0, 4.0), (2.0, 4.25))
+    calibrated = verified.classifier.predict_proba(windows.vectors)
+    pooled = np.average(calibrated, axis=0, weights=[22, 16, 13])
+    for isolation in ("inline", "worker"):
+        with UtteranceAnalyzer.load(
+            profile="fast", model_path=path, config=AnalysisConfig(isolation=isolation)
+        ) as analyzer:
+            record = analyzer.analyze(sample)
+        assert record["status"] == "ok"
+        assert record["labels"] == pytest.approx(
+            dict(zip(verified.labels, pooled, strict=True)), abs=1e-12, rel=0
+        )
+        assert record["frames"] is not None
+        for frame, scores in zip(record["frames"], calibrated, strict=True):
+            assert frame["labels"] == pytest.approx(
+                dict(zip(verified.labels, scores, strict=True)), abs=1e-12, rel=0
+            )
+
+    disabled = _cli(tmp_path, "--train", "--preflight", "off", SER_FAST_CALIBRATE="false")
+    assert disabled.returncode == 0, disabled.stderr
+    uncalibrated = verify_artifact(path.read_bytes())
+    assert uncalibrated.manifest["required"] == []
+    assert "calibration" not in uncalibrated.manifest
+    assert uncalibrated.payload == verified.payload
+    baseline = uncalibrated.classifier.predict_proba(windows.vectors)
+    assert not np.allclose(calibrated, baseline, rtol=1e-5, atol=1e-8)
+
+
+def test_fast_calibration_reuses_prepared_dev_windows(tmp_path: Path) -> None:
+    _generated_corpus(tmp_path, extra_dev_speakers=4)
+    _tone(tmp_path / "2-sad.wav", frequency=430, seconds=4.25)
+    prepared = _cli(tmp_path, "--train", "--prepare-only", "--preflight", "off")
+    assert prepared.returncode == 0, prepared.stderr
+    plan = tmp_path / "tmp" / "prepared-training-fast.json"
+    (tmp_path / "sitecustomize.py").write_text(
+        "from unittest.mock import patch\n"
+        "from ser._internal.models import fast_training\n"
+        "from ser._internal.repr import HandcraftedBackend\n"
+        "persist = fast_training.persist_fast_model\n"
+        "def without_extraction(*args, **kwargs):\n"
+        "    with patch.object(HandcraftedBackend, 'extract_vector',\n"
+        "                      side_effect=AssertionError('Re-extracted a prepared window')):\n"
+        "        return persist(*args, **kwargs)\n"
+        "fast_training.persist_fast_model = without_extraction\n"
+    )
+
+    trained = _cli(tmp_path, "--train", "--prepared-plan", str(plan), "--preflight", "off")
+    assert trained.returncode == 0, trained.stderr
+    verified = verify_artifact((tmp_path / "models" / "ser_model.ser").read_bytes())
+    assert verified.calibration is not None
+    assert verified.calibration.n_samples == 10
 
 
 @pytest.fixture

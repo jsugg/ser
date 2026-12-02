@@ -804,3 +804,103 @@ def test_fast_discovery_passes_over_medium_head(tmp_path: Path) -> None:
     )
     (tmp_path / "ser_model_medium.ser").write_bytes(data)
     assert choose_fast_model(settings).file is None
+
+
+_CALIBRATION = {
+    "method": "temperature_scaling",
+    "temperature": 2.0,
+    "fitted_on": "dev",
+    "n_samples": 10,
+    "pre_ece": 0.4,
+    "post_ece": 0.2,
+}
+
+
+def _calibration_artifact(
+    safe_bytes: bytes, extensions: dict[str, object], required: list[str]
+) -> bytes:
+    size = int.from_bytes(safe_bytes[14:18], "big")
+    manifest = json.loads(safe_bytes[18 : 18 + size])
+    header = json.dumps({**manifest, **extensions, "required": required}).encode()
+    header = header.replace(b'"temperature": "overflow"', b'"temperature": 1e400')
+    body = safe_bytes[:14] + len(header).to_bytes(4, "big") + header + safe_bytes[18 + size : -32]
+    return body + hashlib.sha256(body).digest()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"temperature": 0},
+        {"temperature": -1.0},
+        {"temperature": True},
+        {"temperature": "2.0"},
+        {"temperature": float("nan")},
+        {"temperature": float("inf")},
+        {"temperature": "overflow"},
+        {"temperature": 10**400},
+        {"method": "other"},
+        {"fitted_on": "train"},
+        {"fitted_on": "test"},
+        {"n_samples": 0},
+        {"n_samples": True},
+        {"n_samples": 10.0},
+        {"pre_ece": -0.01},
+        {"post_ece": 1.01},
+        {"post_ece": False},
+        {"extra": 0},
+    ],
+)
+def test_rejects_invalid_calibration_values(safe_bytes: bytes, change: dict[str, object]) -> None:
+    changed = _calibration_artifact(
+        safe_bytes, {"calibration": {**_CALIBRATION, **change}}, ["calibration"]
+    )
+    with pytest.raises(ValueError, match="calibration|manifest"):
+        artifact_safe.verify_artifact(changed)
+
+
+@pytest.mark.parametrize(
+    ("block", "required"),
+    [
+        ({}, ["calibration"]),
+        ({"calibration": None}, ["calibration"]),
+        ({"calibration": {}}, ["calibration"]),
+        ({"calibration": _CALIBRATION}, []),
+        ({"calibration": _CALIBRATION}, ["calibration", "calibration"]),
+    ],
+)
+def test_calibration_extension_must_be_complete_and_declared(
+    safe_bytes: bytes, block: dict[str, object], required: list[str]
+) -> None:
+    with pytest.raises(ValueError, match="calibration|required extensions"):
+        artifact_safe.verify_artifact(_calibration_artifact(safe_bytes, block, required))
+
+
+def test_reading_policy_keeps_calibration_and_its_required_entry(safe_bytes: bytes) -> None:
+    data = _calibration_artifact(safe_bytes, {"calibration": _CALIBRATION}, ["calibration"])
+    original = artifact_safe.verify_artifact(data)
+    updated = artifact_safe.verify_artifact(
+        artifact_safe.declare_reading_policy(original, artifact_safe.ReadingPolicy(0.8))
+    )
+    assert updated.manifest["calibration"] == _CALIBRATION
+    assert updated.manifest["required"] == ["confidence_floor", "calibration"]
+    assert updated.payload == original.payload
+
+
+@pytest.mark.parametrize("labels", [("a", "b"), ("a", "b", "c")])
+def test_calibrated_safe_classifier_scales_logits(
+    labels: tuple[str, ...],
+) -> None:
+    x = np.random.default_rng(52).normal(size=(30, 4))
+    model = MLPClassifier(hidden_layer_sizes=(), solver="lbfgs", random_state=52)
+    model.fit(x, [labels[index % len(labels)] for index in range(len(x))])
+    original = artifact_safe.encode_model(model, feature_version=1, model_id="fixture")
+    changed = _calibration_artifact(original, {"calibration": _CALIBRATION}, ["calibration"])
+    probe = x[:5]
+    baseline = model.predict_proba(probe)
+    np.testing.assert_array_equal(
+        artifact_safe.verify_artifact(original).classifier.predict_proba(probe), baseline
+    )
+    expected = np.sqrt(baseline)
+    expected /= expected.sum(axis=1, keepdims=True)
+    calibrated = artifact_safe.verify_artifact(changed).classifier
+    np.testing.assert_allclose(calibrated.predict_proba(probe), expected, rtol=1e-12, atol=1e-12)

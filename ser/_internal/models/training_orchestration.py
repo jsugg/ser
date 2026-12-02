@@ -408,7 +408,7 @@ def _run_selected_backend_smoke_unbounded(
             current_sample: Utterance = sample,
         ) -> tuple[NDArray[np.float32], int]:
             del file_path
-            if profile == "medium":
+            if profile in {"medium", "accurate"}:
                 return read_canonical_audio(
                     str(current_sample.audio_path),
                     start_seconds=start_seconds,
@@ -434,7 +434,7 @@ def _run_selected_backend_smoke_unbounded(
             log_prefix="Readiness smoke",
             logger=logger,
             read_audio=_read_probe,
-            audio_form=MEDIUM_AUDIO_FORM if profile == "medium" else None,
+            audio_form=MEDIUM_AUDIO_FORM if profile in {"medium", "accurate"} else None,
         )
         windows = temporal_pooling_windows(
             encoded,
@@ -458,7 +458,7 @@ def _run_selected_backend_smoke_unbounded(
             log_prefix="Readiness smoke round-trip",
             logger=logger,
             read_audio=_read_probe,
-            audio_form=MEDIUM_AUDIO_FORM if profile == "medium" else None,
+            audio_form=MEDIUM_AUDIO_FORM if profile in {"medium", "accurate"} else None,
         )
         cache_round_trip = cache_round_trip and np.array_equal(
             encoded.embeddings, second.embeddings

@@ -71,6 +71,7 @@ class BackendLoadRequest:
     feature_version: int = LEGACY_FEATURE_VERSION
     compile_cache_root: str | None = None
     medium: MediumEncoderSpec | None = None
+    temperature: float | None = None
 
 
 # Loaders must be module-level callables: they pickle by reference into the worker.

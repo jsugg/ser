@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import struct
 import sys
@@ -30,6 +31,7 @@ _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
 _READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
+_REQUIRED_EXTENSIONS = (*_READING_EXTENSIONS, "calibration")
 
 type _Float = np.float32 | np.float64
 type _Array = NDArray[_Float]
@@ -165,6 +167,23 @@ def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _W
     return _Weights(tuple(layers), activation, mean, scale)
 
 
+def scaled_probabilities(logits: _Array, temperature: float) -> NDArray[np.float64]:
+    """Scale binary logistic or multiclass softmax logits in float64."""
+    from scipy.special import expit
+
+    values = np.asarray(logits, dtype=np.float64)
+    with np.errstate(over="ignore"):
+        if values.shape[1] == 1:
+            positive = expit(values[:, 0] / temperature)
+            return np.column_stack((1 - positive, positive))
+        shifted = np.asarray(
+            (values - values.max(axis=1, keepdims=True)) / temperature, dtype=np.float64
+        )
+    np.exp(shifted, out=shifted)
+    shifted /= shifted.sum(axis=1, keepdims=True)
+    return shifted
+
+
 class SafeClassifier:
     """Inference-only classifier for dense floating-point feature matrices."""
 
@@ -173,14 +192,18 @@ class SafeClassifier:
         weights: _Weights,
         labels: tuple[str, ...],
         dimension: int,
+        *,
         medium: MediumEncoderSpec | None = None,
+        temperature: float | None = None,
     ) -> None:
         self.medium = medium
         self._weights = weights
+        self._temperature = temperature
         self.classes_ = np.asarray(labels, dtype=np.str_)
         self.n_features_in_ = dimension
 
-    def _scores(self, features: ArrayLike) -> _Array:
+    def logits(self, features: ArrayLike) -> _Array:
+        """Return the affine outputs before logistic or softmax activation."""
         from scipy.special import expit
 
         values = np.asarray(features)
@@ -211,15 +234,23 @@ class SafeClassifier:
                     np.tanh(values, out=values)
                 case "logistic":
                     expit(values, out=values)
+        return values
+
+    def _scores(self, features: ArrayLike) -> _Array:
+        from scipy.special import expit
+
+        values = self.logits(features)
         if self.classes_.size == 2:
             expit(values, out=values)
         else:
             shifted = values - values.max(axis=1, keepdims=True)
             np.exp(shifted, out=values)
-            values /= values.sum(axis=1, keepdims=True)
+            np.divide(values, values.sum(axis=1, keepdims=True), out=values)
         return values
 
     def predict_proba(self, features: ArrayLike) -> _Array:
+        if self._temperature is not None:
+            return scaled_probabilities(self.logits(features), self._temperature)
         values = self._scores(features)
         if self.classes_.size == 2:
             positive = values.ravel()
@@ -227,6 +258,10 @@ class SafeClassifier:
         return values
 
     def predict(self, features: ArrayLike) -> NDArray[np.str_]:
+        if self._temperature is not None:
+            return np.asarray(
+                self.classes_[self.predict_proba(features).argmax(axis=1)], dtype=np.str_
+            )
         values = self._scores(features)
         indices = (
             (values.ravel() > 0.5).astype(np.intp)
@@ -244,6 +279,16 @@ class ReadingPolicy:
 
 
 _NO_READING_POLICY = ReadingPolicy()
+
+
+@dataclass(frozen=True)
+class Calibration:
+    temperature: float
+    n_samples: int
+    pre_ece: float
+    post_ece: float
+    method: Literal["temperature_scaling"] = "temperature_scaling"
+    fitted_on: Literal["dev"] = "dev"
 
 
 @dataclass(frozen=True)
@@ -277,13 +322,19 @@ class VerifiedArtifact:
     reading_policy: ReadingPolicy
     _weights: _Weights
     training_rows_sha256: str | None = None
-
+    calibration: Calibration | None = None
     medium: MediumEncoderSpec | None = None
     encoder: LicenceRecord | Literal["none"] = "none"
 
     @property
     def classifier(self) -> SafeClassifier:
-        return SafeClassifier(self._weights, self.labels, self.dimension, self.medium)
+        return SafeClassifier(
+            self._weights,
+            self.labels,
+            self.dimension,
+            medium=self.medium,
+            temperature=self.calibration.temperature if self.calibration is not None else None,
+        )
 
 
 def _licence(value: object) -> LicenceRecord:
@@ -336,6 +387,35 @@ def _reading_policy(fields: dict[str, object]) -> ReadingPolicy:
     if not languages:
         raise _invalid("proven languages")
     return ReadingPolicy(floor, identifier, tuple(languages))
+
+
+def _calibration(value: object) -> Calibration:
+    block = _obj(value, "calibration")
+    if (
+        block.keys() != {"method", "temperature", "fitted_on", "n_samples", "pre_ece", "post_ece"}
+        or block["method"] != "temperature_scaling"
+        or block["fitted_on"] != "dev"
+    ):
+        raise _invalid("calibration")
+
+    def number(key: str) -> float:
+        value = block[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise _invalid("calibration")
+        try:
+            result = float(value)
+        except OverflowError:
+            raise _invalid("calibration") from None
+        if not math.isfinite(result):
+            raise _invalid("calibration")
+        return result
+
+    temperature, pre_ece, post_ece = map(number, ("temperature", "pre_ece", "post_ece"))
+    if temperature <= 0 or not (0 <= pre_ece <= 1 and 0 <= post_ece <= 1):
+        raise _invalid("calibration")
+    return Calibration(
+        temperature, _positive(block["n_samples"], "calibration sample count"), pre_ece, post_ece
+    )
 
 
 def read_conversion_provenance(data: bytes) -> ConversionProvenance:
@@ -462,15 +542,12 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     if type(manifest.get("format_version")) is not int or manifest["format_version"] != version:
         raise _invalid("manifest version")
 
-    extensions = [key for key in _READING_EXTENSIONS if key in manifest]
+    extensions = [key for key in _REQUIRED_EXTENSIONS if key in manifest]
     required = _items(manifest.get("required"), "required extensions")
-    if (
-        len(required) != len(extensions)
-        or any(key not in required for key in extensions)
-        or "calibration" in manifest
-    ):
+    if len(required) != len(extensions) or any(key not in required for key in extensions):
         raise _invalid("required extensions")
     reading_policy = _reading_policy(manifest)
+    calibration = _calibration(manifest["calibration"]) if "calibration" in manifest else None
     model_id = _text(manifest.get("model_id"), "model id")
     label_set_id = _text(manifest.get("label_set_id"), "label set id")
     if any(c.isspace() for c in model_id + label_set_id):
@@ -532,8 +609,9 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         reading_policy,
         weights,
         cast(str | None, rows),
-        medium,
-        encoder or "none",
+        calibration=calibration,
+        medium=medium,
+        encoder=encoder or "none",
     )
 
 
@@ -543,10 +621,15 @@ def load_classifier_payload(
     labels: tuple[str, ...],
     dimension: int,
     medium: MediumEncoderSpec | None = None,
+    temperature: float | None = None,
 ) -> SafeClassifier:
     """Rebuilds a classifier from the analyser's previously verified payload."""
     return SafeClassifier(
-        _read_weights(payload, dimension=dimension, labels=labels), labels, dimension, medium
+        _read_weights(payload, dimension=dimension, labels=labels),
+        labels,
+        dimension,
+        medium=medium,
+        temperature=temperature,
     )
 
 
@@ -589,7 +672,16 @@ def declare_reading_policy(verified: VerifiedArtifact, reading_policy: ReadingPo
         for key, value in verified.manifest.items()
         if key != "required" and key not in _READING_EXTENSIONS
     }
-    return _frame({**kept, "required": list(extensions), **extensions}, verified.payload)
+    manifest = {**kept, **extensions}
+    manifest["required"] = [key for key in _REQUIRED_EXTENSIONS if key in manifest]
+    return _frame(manifest, verified.payload)
+
+
+def declare_calibration(verified: VerifiedArtifact, calibration: Calibration) -> bytes:
+    """Attach calibration to verified weights."""
+    manifest = {**verified.manifest, "calibration": asdict(calibration)}
+    manifest["required"] = [key for key in _REQUIRED_EXTENSIONS if key in manifest]
+    return _frame(manifest, verified.payload)
 
 
 def encode_model(

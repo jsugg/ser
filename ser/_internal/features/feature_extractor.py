@@ -18,7 +18,7 @@ from threadpoolctl import threadpool_info
 import ser
 from ser._internal.repr import HandcraftedBackend
 from ser._internal.repr.backend import EncodedSequence
-from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, read_audio_file
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE, CanonicalAudio, read_audio_file
 from ser._internal.utils.dsp import extract_feature_from_signal as _extract_feature_from_signal
 from ser._internal.utils.feature_version import (
     CURRENT_FEATURE_VERSION,
@@ -52,6 +52,25 @@ def fast_feature_flags_for_revision(revision: object, *, feature_version: int) -
     return flags
 
 
+def decode_fast_training_audio(sample: Utterance, *, feature_version: int) -> CanonicalAudio:
+    """Read and canonicalize the utterance segment used for fast training."""
+    from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
+
+    decoded = decode_file(
+        sample.audio_path, max_duration_s=float("inf"), feature_version=feature_version
+    )
+    if not isinstance(decoded, DecodedAudio):
+        raise ValueError(f"Cannot decode fast training sample {sample.sample_id!r}.")
+    rate = decoded.sample_rate_hz
+    first = round((sample.start_seconds or 0) * rate)
+    stop = (
+        None if sample.duration_seconds is None else first + round(sample.duration_seconds * rate)
+    )
+    return canonicalize(
+        DecodedAudio(decoded.samples[first:stop], rate), feature_version=feature_version
+    )
+
+
 def fast_training_vectors(
     sample: Utterance,
     *,
@@ -60,7 +79,6 @@ def fast_training_vectors(
     feature_version: int = CURRENT_FEATURE_VERSION,
 ) -> NDArray[np.float64]:
     """Return one exact inference vector per analysis window, without peak normalization."""
-    from ser._internal.analysis.audio_input import DecodedAudio, canonicalize, decode_file
     from ser._internal.analysis.fast import extract_fast_windows
     from ser._internal.models.artifact_envelope import (
         DEFAULT_FRAME_SIZE_SECONDS,
@@ -126,19 +144,7 @@ def fast_training_vectors(
                 pass
             recomputed = True
 
-    decoded = decode_file(
-        sample.audio_path, max_duration_s=float("inf"), feature_version=feature_version
-    )
-    if not isinstance(decoded, DecodedAudio):
-        raise ValueError(f"Cannot decode fast training sample {sample.sample_id!r}.")
-    rate = decoded.sample_rate_hz
-    first = round((sample.start_seconds or 0) * rate)
-    stop = (
-        None if sample.duration_seconds is None else first + round(sample.duration_seconds * rate)
-    )
-    audio = canonicalize(
-        DecodedAudio(decoded.samples[first:stop], rate), feature_version=feature_version
-    )
+    audio = decode_fast_training_audio(sample, feature_version=feature_version)
     rows = extract_fast_windows(audio, backend, deadline_monotonic_s=float("inf")).vectors
     if cached is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)

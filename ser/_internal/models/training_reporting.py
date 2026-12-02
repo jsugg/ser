@@ -118,6 +118,22 @@ def build_medium_noise_controls(
     }
 
 
+def _report_provenance(provenance: dict[str, object]) -> dict[str, object]:
+    result = dict(provenance)
+    result.pop("dataset_glob_pattern", None)
+    robustness = result.get("training_robustness")
+    if isinstance(robustness, dict) and isinstance(ledger := robustness.get("quarantine"), list):
+        result["training_robustness"] = {
+            **robustness,
+            "quarantine": [
+                {key: value for key, value in record.items() if key != "diagnostic"}
+                for record in ledger
+                if isinstance(record, dict)
+            ],
+        }
+    return result
+
+
 def build_training_report(
     *,
     dataset_glob_pattern: str,
@@ -141,18 +157,34 @@ def build_training_report(
     corpus_samples = len(resolved_globber(dataset_glob_pattern))
     effective_samples = train_samples + test_samples
     label_distribution = dict(Counter(labels))
+    portable = artifact_metadata.get("profile") in ("accurate", "medium")
     if isinstance(artifacts, Path):
         model_artifacts = {"safe": artifacts.name}
     else:
-        model_artifacts = {"pickle": str(artifacts.pickle_path)}
+        model_artifacts = {
+            "pickle": artifacts.pickle_path.name if portable else str(artifacts.pickle_path)
+        }
         if artifacts.secure_path is not None:
-            model_artifacts["secure"] = str(artifacts.secure_path)
+            model_artifacts["secure"] = (
+                artifacts.secure_path.name if portable else str(artifacts.secure_path)
+            )
+
+    if portable:
+        if provenance is not None:
+            provenance = _report_provenance(provenance)
+        nested = artifact_metadata.get("provenance")
+        if isinstance(nested, dict):
+            artifact_metadata = {**artifact_metadata, "provenance": _report_provenance(nested)}
+        if data_controls and isinstance(dataset := data_controls.get("dataset"), dict):
+            data_controls = {
+                **data_controls,
+                "dataset": {k: v for k, v in dataset.items() if k != "manifest_paths"},
+            }
 
     report: dict[str, object] = {
         "artifact_version": artifact_version,
         "artifact_schema_version": artifact_schema_version,
         "created_at_utc": datetime.now(tz=UTC).isoformat(),
-        "dataset_glob_pattern": dataset_glob_pattern,
         "dataset_corpus_samples": corpus_samples,
         "dataset_effective_samples": effective_samples,
         "dataset_skipped_samples": max(0, corpus_samples - effective_samples),
@@ -167,6 +199,8 @@ def build_training_report(
         "artifact_metadata": artifact_metadata,
         "model_artifacts": model_artifacts,
     }
+    if not portable:
+        report["dataset_glob_pattern"] = dataset_glob_pattern
     if data_controls is not None:
         report["data_controls"] = data_controls
     if provenance is not None:

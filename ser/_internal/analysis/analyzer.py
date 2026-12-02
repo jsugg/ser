@@ -382,6 +382,7 @@ def _start(
         enabled_features=opened.metadata.enabled_features,
         feature_version=opened.metadata.feature_version,
         medium=opened.metadata.medium,
+        temperature=opened.metadata.temperature,
     )
     worker_runner: worker.WorkerSupervisor | None = None
     if config.isolation == "inline":
