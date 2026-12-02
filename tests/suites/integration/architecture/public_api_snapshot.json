@@ -1212,6 +1212,45 @@
           },
           "kind": "alias"
         },
+        "ModelCalibration": {
+          "contract": {
+            "bases": [],
+            "kind": "class",
+            "members": {
+              "fitted_on": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "method": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "n_samples": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "post_ece": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "pre_ece": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "temperature": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
         "ModelFormat": {
           "contract": {
             "annotation": null,
@@ -1268,6 +1307,11 @@
                 "annotation": "bool",
                 "kind": "attribute",
                 "value": null
+              },
+              "calibration": {
+                "annotation": "ModelCalibration | None",
+                "kind": "attribute",
+                "value": "None"
               },
               "confidence_floor": {
                 "annotation": "float | None",

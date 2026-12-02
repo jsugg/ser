@@ -120,7 +120,6 @@ def test_convert_refuses_unpinned_medium_encoder(tmp_path: Path) -> None:
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
     assert result.stderr.splitlines() == [
-        _TRUST_WARNING,
         "ser models convert: Invalid safe model pinned encoder model id.",
     ]
     assert not out.exists()
