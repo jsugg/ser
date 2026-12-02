@@ -69,6 +69,21 @@ class _Once(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _OnceFlag(argparse.Action):
+    """A no-value flag that may be given once."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest) is not None:
+            raise BenchUsageError(f"{option_string} given twice")
+        setattr(namespace, self.dest, True)
+
+
 def _plan_ref(text: str) -> PlanRef:
     try:
         return parse_plan_ref(text)
@@ -131,7 +146,7 @@ _COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """``ser bench {audit,run,replay,compare,select}`` with the flags of ``USAGE``.
+    """``ser bench {audit,run,replay,compare,select,make-card}`` with the flags of ``USAGE``.
 
     ``exit_on_error=False`` and ``add_help=False``: the command maps every parse error
     to ``BenchUsageError`` and handles ``--help`` itself. A flag given twice (other
@@ -149,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
             if name == "select" and flag == "--run":
                 sub.add_argument(flag, dest="runs", action="append", required=True, type=kind)
             elif name == "make-card" and flag == "--force":
-                sub.add_argument(flag, action="store_true", default=False)
+                sub.add_argument(flag, action=_OnceFlag, nargs=0, default=None)
             else:
                 sub.add_argument(flag, action=_Once, required=required, type=kind, default=None)
     return parser
@@ -179,7 +194,7 @@ def _execute(
             inventory_path=arguments.inventory,
             card_id=arguments.card_id,
             notes=arguments.notes,
-            force=arguments.force,
+            force=arguments.force is True,
         )
         return 0
 

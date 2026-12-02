@@ -12,7 +12,12 @@ from tests.suites.unit.bench import _synthetic_bundle as synth
 
 from ser._internal.bench.bundle import load_bundle
 from ser._internal.bench.cli import run_bench_command
-from ser._internal.bench.provenance import assess_provenance, effective_level, load_model_card
+from ser._internal.bench.provenance import (
+    assess_provenance,
+    check_against_bundle,
+    effective_level,
+    load_model_card,
+)
 from ser._internal.models.artifact_safe import training_inventory_bytes
 
 
@@ -44,6 +49,10 @@ def test_make_card_emits_a_loadable_card_for_a_safe_artifact(tmp_path: Path) -> 
     assert card.card["model_id"] == model.manifest["model_id"]
     assert card.card.get("card_id", "").endswith(model.sha256[:8])
     assert card.card.get("notes") == "reviewed"
+    check_against_bundle(
+        card, load_bundle(synth.write_bundle(synth.clean_spec(), tmp_path / "bundle").root)
+    )
+    assert card.card["label_set"]["id"] == "ser-8-v1"
 
 
 def test_make_card_refuses_existing_output_unless_forced(tmp_path: Path) -> None:
@@ -73,18 +82,90 @@ def test_make_card_refuses_policy_and_legacy_without_unpickling(tmp_path: Path) 
     assert not marker.exists()
 
 
-def test_make_card_inventory_must_match_artifact_digest(tmp_path: Path) -> None:
+@pytest.mark.parametrize("recorded_digest", [None, "0" * 64], ids=["missing", "mismatch"])
+def test_make_card_inventory_must_match_artifact_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded_digest: str | None
+) -> None:
+    from ser._internal.bench import make_card
+
     model = write_safe_model(tmp_path / "model.ser")
+    if recorded_digest is not None:
+        inspected = make_card.UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+        assert inspected.provenance is not None
+        patched = replace(
+            inspected,
+            provenance=replace(inspected.provenance, training_rows_sha256=recorded_digest),
+        )
+        monkeypatch.setattr(
+            make_card.UtteranceAnalyzer,
+            "inspect_model",
+            staticmethod(lambda **_kwargs: patched),
+        )
     inventory = tmp_path / "rows.jsonl"
-    inventory.write_text('{"audio_sha256":null,"sample_id":"x","stage":"fit"}\n')
+    inventory.write_bytes(training_inventory_bytes(["synth-alpha:s01/take-1.wav"]))
     out = tmp_path / "card.json"
     code, stdout, stderr = _call(
         "make-card", "--model", model.path, "--out", out, "--inventory", inventory
     )
     assert (code, stdout) == (1, "")
-    assert "training_rows" in stderr or "model_card_invalid" in stderr
+    assert stderr == "ser-bench: error: model_card_invalid\n"
     assert not out.exists()
-    assert len(hashlib.sha256(inventory.read_bytes()).hexdigest()) == 64
+
+
+def test_make_card_invalid_card_id_is_a_clean_refusal(tmp_path: Path) -> None:
+    model = write_safe_model(tmp_path / "model.ser")
+    out = tmp_path / "card.json"
+    code, stdout, stderr = _call(
+        "make-card", "--model", model.path, "--out", out, "--card-id", "BAD_ID"
+    )
+    assert (code, stdout, stderr) == (
+        1,
+        "",
+        "ser-bench: error: model_card_invalid\n",
+    )
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("failure", ["directory", "write"])
+def test_make_card_maps_output_os_errors_to_clean_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from ser._internal.bench import make_card
+
+    model = write_safe_model(tmp_path / "model.ser")
+    out = tmp_path / "card.json"
+    if failure == "directory":
+        out.mkdir()
+    else:
+        monkeypatch.setattr(
+            make_card.tempfile,
+            "mkstemp",
+            lambda **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+    code, stdout, stderr = _call("make-card", "--model", model.path, "--out", out, "--force")
+    assert (code, stdout, stderr) == (1, "", "ser-bench: error: output_unwritable\n")
+
+
+def test_make_card_rejects_repeated_force(tmp_path: Path) -> None:
+    model = write_safe_model(tmp_path / "model.ser")
+    code, stdout, stderr = _call(
+        "make-card", "--model", model.path, "--out", tmp_path / "card.json", "--force", "--force"
+    )
+    assert code == 1
+    assert stdout == ""
+    assert stderr.endswith("ser-bench: error: usage\n")
+
+
+def test_make_card_rejects_empty_notes_cleanly(tmp_path: Path) -> None:
+    model = write_safe_model(tmp_path / "model.ser")
+    out = tmp_path / "card.json"
+    code, stdout, stderr = _call("make-card", "--model", model.path, "--out", out, "--notes", "")
+    assert (code, stdout, stderr) == (
+        1,
+        "",
+        "ser-bench: error: model_card_invalid\n",
+    )
+    assert not out.exists()
 
 
 def test_matching_inventory_is_marked_verified(

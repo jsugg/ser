@@ -10,7 +10,8 @@ import tempfile
 from pathlib import Path
 
 from ser._internal.bench import canonical_json, schemas
-from ser._internal.bench.errors import ModelCardError, OutputExistsError
+from ser._internal.bench.contracts import REFERENCE_LABEL_SET_ID, REFERENCE_LABELS
+from ser._internal.bench.errors import BenchError, ModelCardError, OutputExistsError
 from ser._internal.bench.observe import refuse_reading_policy
 from ser._internal.bench.provenance import load_model_card
 from ser.api import AnalysisError, UtteranceAnalyzer
@@ -75,7 +76,11 @@ def make_model_card(
         json.dumps(sorted(set(labels)), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     public_id = manifest.identity.label_set_id
-    label_id = f"labels-{labels_hash}-{len(labels)}-v1"
+    label_id = (
+        REFERENCE_LABEL_SET_ID
+        if sorted(labels) == sorted(REFERENCE_LABELS)
+        else f"labels-{labels_hash}-{len(labels)}-v1"
+    )
     provenance = {
         "level": level,
         "inventory": inventory_ref,
@@ -91,12 +96,14 @@ def make_model_card(
     model_slug = (
         re.sub(r"[^a-z0-9]+", "-", manifest.identity.model_id.lower()).strip("-") or "model"
     )
-    identifier = card_id or f"{model_slug}-{manifest.identity.model_sha256[:8]}"
+    identifier = (
+        card_id if card_id is not None else f"{model_slug}-{manifest.identity.model_sha256[:8]}"
+    )
     card = {
         "schema": "ser.bench.model-card/v1",
         "model_id": manifest.identity.model_id,
         "card_id": identifier,
-        **({"notes": notes} if notes else {}),
+        **({"notes": notes} if notes is not None else {}),
         "artifact": {
             "path": artifact_rel,
             "sha256": manifest.identity.model_sha256,
@@ -107,13 +114,18 @@ def make_model_card(
         "distribution": "private",
         "provenance": provenance,
     }
-    schemas.validate("ser.bench.model-card/v1", card)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists() and not force:
-        raise OutputExistsError()
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{out_path.name}.", dir=out_path.parent)
-    temporary = Path(temporary_name)
     try:
+        schemas.validate("ser.bench.model-card/v1", card)
+    except schemas.SchemaValidationError as error:
+        raise ModelCardError("model_card_invalid", str(error)) from None
+
+    temporary: Path | None = None
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists() and not force:
+            raise OutputExistsError()
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{out_path.name}.", dir=out_path.parent)
+        temporary = Path(temporary_name)
         with os.fdopen(fd, "wb") as stream:
             stream.write(canonical_json.dumps_document(card))
             stream.flush()
@@ -127,8 +139,16 @@ def make_model_card(
             except FileExistsError:
                 raise OutputExistsError() from None
             temporary.unlink()
+    except OutputExistsError:
+        raise
+    except OSError:
+        raise BenchError("output_unwritable") from None
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 __all__ = ["make_model_card"]
