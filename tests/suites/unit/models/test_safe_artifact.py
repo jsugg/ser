@@ -27,7 +27,7 @@ from ser._internal.analysis.artifact import open_model, read_model_file
 from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelNotConformingError
 from ser._internal.models import artifact_safe
 from ser._internal.models.artifact_envelope import build_model_artifact
-from ser.api import AnalysisConfig, ModelManifest, UtteranceAnalyzer
+from ser.api import AnalysisConfig, ModelCalibration, ModelManifest, UtteranceAnalyzer
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 
@@ -401,6 +401,56 @@ def test_public_manifest_matches_snapshot(
     contract = json.loads(snapshot.read_text())["modules"]["ser.api"]["exports"]["ModelManifest"]
     assert type(manifest) is ModelManifest
     assert {field.name for field in fields(manifest)} == set(contract["contract"]["members"])
+
+
+def test_inspect_model_exposes_verified_calibration(safe_bytes: bytes, tmp_path: Path) -> None:
+    verified = artifact_safe.verify_artifact(safe_bytes)
+    calibration = artifact_safe.Calibration(
+        method="temperature_scaling",
+        temperature=1.25,
+        fitted_on="dev",
+        n_samples=42,
+        pre_ece=0.2,
+        post_ece=0.1,
+    )
+    path = tmp_path / "calibrated.ser"
+    path.write_bytes(artifact_safe.declare_calibration(verified, calibration))
+
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
+
+    assert manifest.calibration == ModelCalibration(
+        method="temperature_scaling",
+        temperature=1.25,
+        fitted_on="dev",
+        n_samples=42,
+        pre_ece=0.2,
+        post_ece=0.1,
+    )
+
+
+def test_inspect_model_has_no_calibration_when_not_declared(
+    safe_bytes: bytes, tmp_path: Path
+) -> None:
+    path = tmp_path / "uncalibrated.ser"
+    path.write_bytes(safe_bytes)
+
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
+
+    assert manifest.calibration is None
+
+
+def test_public_inspection_imports_no_torch_or_scipy(safe_bytes: bytes, tmp_path: Path) -> None:
+    path = tmp_path / "model.ser"
+    path.write_bytes(safe_bytes)
+    script = (
+        "import sys; from ser.api import UtteranceAnalyzer; "
+        f"UtteranceAnalyzer.inspect_model(profile='fast', model_path={str(path)!r}); "
+        "assert not {'torch', 'scipy'} & sys.modules.keys()"
+    )
+
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.parametrize("subset", [None, ["mfcc"]], ids=["missing", "wrong-width"])
