@@ -9,6 +9,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
+  dataset licences, split digest and optional fitted-row inventory digest.
+  `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
   training provenance. Inspect it with `ser models show`, declare its reading
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,

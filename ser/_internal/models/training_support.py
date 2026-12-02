@@ -71,6 +71,7 @@ class ModelCandidate(NamedTuple):
     path: Path
     artifact_format: ArtifactFormat
     sha256: str | None = None
+    encoder_profile: Literal["medium", "accurate"] = "medium"
 
 
 @dataclass(frozen=True)
@@ -215,38 +216,45 @@ def attach_grouped_training_metrics(
     )
 
 
-def _safe_medium_prediction_model(
+def _safe_encoder_prediction_model(
     data: bytes, candidate: ModelCandidate, digest: str
 ) -> LoadedModel:
     _, opened = open_model(
-        data, profile="medium", expected_sha256=digest, allow_legacy_baseline=False
+        data, profile=candidate.encoder_profile, expected_sha256=digest, allow_legacy_baseline=False
     )
-    spec = opened.metadata.medium
+    spec = opened.metadata.encoder_spec
     if spec is None:
-        raise ValueError("Missing medium encoder specification.")
+        raise ValueError("Missing encoder specification.")
     classifier = load_classifier_payload(
         opened.payload,
         labels=opened.metadata.labels,
         dimension=spec.expected_feature_dim,
-        medium=spec,
+        encoder_spec=spec,
         temperature=opened.metadata.temperature,
     )
     return LoadedModel(
         classifier,
         spec.expected_feature_dim,
-        {"profile": "medium", "backend_id": "hf_xlsr", "backend_model_id": spec.model_id},
+        {
+            "profile": opened.metadata.profile,
+            "backend_id": opened.metadata.backend_id,
+            "backend_model_id": spec.model_id,
+        },
         candidate.path.name,
         digest,
     )
 
 
-def load_secure_model(candidate: ModelCandidate, settings: AppConfig) -> LoadedModel:
+def load_secure_model(
+    candidate: ModelCandidate,
+    settings: AppConfig,
+) -> LoadedModel:
     """Loads a secure artifact when `skops` is available and trusted."""
 
     assert candidate.artifact_format == "skops"
     data, digest = read_model_bytes(candidate.path, candidate.sha256)
     if data.startswith(MAGIC):
-        return _safe_medium_prediction_model(data, candidate, digest)
+        return _safe_encoder_prediction_model(data, candidate, digest)
     loaded = load_secure_model_artifact(
         candidate_path=candidate.path,
         data=data,
@@ -267,7 +275,7 @@ def load_pickle_model(candidate: ModelCandidate) -> LoadedModel:
     assert candidate.artifact_format == "pickle"
     data, digest = read_model_bytes(candidate.path, candidate.sha256)
     if candidate.path.suffix == ".ser" or data.startswith(MAGIC):
-        return _safe_medium_prediction_model(data, candidate, digest)
+        return _safe_encoder_prediction_model(data, candidate, digest)
     loaded = load_pickle_model_artifact(
         candidate_path=candidate.path,
         deserialize_payload=_deserialize_model_artifact,

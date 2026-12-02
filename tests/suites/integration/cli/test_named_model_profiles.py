@@ -40,8 +40,8 @@ _PROFILES = ("medium", "accurate")
 _LABELS = ("Happy", "Sad")
 
 
-def _legacy_medium_bytes() -> bytes:
-    encoder = default_profile_model_id("medium")
+def _legacy_encoder_bytes(profile: ArtifactProfileName, backend: str) -> bytes:
+    encoder = default_profile_model_id(profile)
     labels = ["happy", "sad"] * 4
     model = make_pipeline(
         StandardScaler(), MLPClassifier(hidden_layer_sizes=(4,), solver="lbfgs", random_state=2)
@@ -52,8 +52,8 @@ def _legacy_medium_bytes() -> bytes:
         16,
         len(labels),
         labels,
-        "hf_xlsr",
-        "medium",
+        backend,
+        profile,
         backend_model_id=encoder,
         frame_size_seconds=1.0,
         pooling_strategy="mean_std",
@@ -69,23 +69,11 @@ def _legacy_medium_bytes() -> bytes:
 
 
 @pytest.fixture(scope="module")
-def trained(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes]:
-    root = tmp_path_factory.mktemp("train-accurate")
-    _generated_corpus(root)
-    (root / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
-    result = _cli(
-        root,
-        "--train",
-        "--profile",
-        "accurate",
-        "--preflight",
-        "off",
-        use_worker=False,
-        **_OFFLINE,
-    )
-    assert result.returncode == 0, result.stderr
-    accurate = (root / "models" / _default_name("accurate")).read_bytes()
-    return {"medium": _legacy_medium_bytes(), "accurate": accurate}
+def trained() -> dict[str, bytes]:
+    return {
+        "medium": _legacy_encoder_bytes("medium", "hf_xlsr"),
+        "accurate": _legacy_encoder_bytes("accurate", "hf_whisper"),
+    }
 
 
 def _default_name(profile: str) -> str:
@@ -148,7 +136,7 @@ def _failure(way: str, profile: str, content: bytes) -> tuple[str, bytes | None,
             _one_hot_bytes(1, _CANONICAL),
             (
                 "The model does not match the requested profile."
-                if profile == "medium"
+                if profile in {"medium", "accurate"}
                 else f"The {profile} profile has no safe model format yet; name a pickle trained for it."
             ),
         )

@@ -87,9 +87,6 @@ def test_show_refuses_a_missing_file_with_exit_code_2(tmp_path: Path) -> None:
     assert missing.stderr.startswith("ser models show: ")
 
 
-_TRUST_WARNING = "Conversion unpickles and can execute code. Only convert files you trust."
-
-
 def _legacy(path: Path) -> Path:
     x = np.random.default_rng(20).normal(size=(24, 3))
     labels = ["calm", "happy"] * 12
@@ -98,7 +95,10 @@ def _legacy(path: Path) -> Path:
     return path
 
 
-def test_convert_refuses_unpinned_medium_encoder(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("profile", "backend"), [("medium", "hf_xlsr"), ("accurate", "hf_whisper")]
+)
+def test_convert_refuses_unpinned_encoder(tmp_path: Path, profile: str, backend: str) -> None:
     source, out = tmp_path / "legacy.pkl", tmp_path / "medium.ser"
     x = np.random.default_rng(20).normal(size=(24, 4))
     labels = ["calm", "happy"] * 12
@@ -108,19 +108,24 @@ def test_convert_refuses_unpinned_medium_encoder(tmp_path: Path) -> None:
         4,
         len(x),
         labels,
-        "hf_xlsr",
-        "medium",
+        backend,
+        profile,
         backend_model_id="speech/encoder",
         pooling_strategy="mean_std",
         frame_size_seconds=1.5,
         frame_stride_seconds=0.75,
     )
-    source.write_bytes(pickle.dumps(envelope))
+    data = pickle.dumps(envelope)
+    if profile == "accurate":
+        import sklearn
+
+        version = sklearn.__version__.encode()
+        data = data.replace(version, b"x" * len(version))
+    source.write_bytes(data)
     result = _models("convert", "--trust-pickle", str(source), str(out))
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
     assert result.stderr.splitlines() == [
-        _TRUST_WARNING,
         "ser models convert: Invalid safe model pinned encoder model id.",
     ]
     assert not out.exists()

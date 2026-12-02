@@ -213,8 +213,8 @@ def ensure_model_matches_loaded_encoder(
     if not isinstance(loaded, dict):
         return
     model = getattr(loaded_model, "model", None)
-    if isinstance(model, SafeClassifier) and model.medium is not None:
-        if model.medium.model_id != f"{loaded.get('model_id')}@{loaded.get('revision')}":
+    if isinstance(model, SafeClassifier) and model.encoder_spec is not None:
+        if model.encoder_spec.model_id != f"{loaded.get('model_id')}@{loaded.get('revision')}":
             raise unavailable_error_factory(
                 "The loaded encoder does not match the safe medium model."
             )

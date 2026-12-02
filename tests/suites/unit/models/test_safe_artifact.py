@@ -14,6 +14,7 @@ from contextlib import nullcontext
 from dataclasses import fields
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Literal
 
 import joblib
 import numpy as np
@@ -690,21 +691,27 @@ def test_safe_encoder_requires_the_feature_version() -> None:
     assert version.default is inspect.Parameter.empty
 
 
-def test_medium_conversion_policy_and_exact_scores(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("profile", "backend"), [("medium", "hf_xlsr"), ("accurate", "hf_whisper")]
+)
+def test_encoder_conversion_policy_and_exact_scores(
+    profile: Literal["medium", "accurate"],
+    backend: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from ser._internal.config.schema import default_profile_model_id
     from ser._internal.models.artifact_cli import run_models_command
 
     model = _fit(16)
-    encoder = default_profile_model_id("medium")
+    encoder = default_profile_model_id(profile)
     envelope = build_model_artifact(
         model,
         16,
         48,
         list(model.classes_),
-        "hf_xlsr",
-        "medium",
+        backend,
+        profile,
         backend_model_id=encoder,
         pooling_strategy="mean_std",
         frame_size_seconds=1.5,
@@ -713,7 +720,32 @@ def test_medium_conversion_policy_and_exact_scores(
     source = tmp_path / "old.pkl"
     source.write_bytes(pickle.dumps(envelope))
     safe = tmp_path / "head.ser"
-    assert run_models_command(["convert", "--trust-pickle", str(source), str(safe)]) == 0
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text(
+        json.dumps(
+            {
+                "training_audio": {
+                    "sample_rate_hz": 16000,
+                    "channels": 1,
+                    "canonical_conversion": True,
+                },
+                "datasets": [
+                    {
+                        "name": "fixture",
+                        "licence": "MIT",
+                        "licence_class": "open",
+                        "source": "fixture",
+                    }
+                ],
+            }
+        )
+    )
+    assert (
+        run_models_command(
+            ["convert", "--trust-pickle", "--provenance", str(provenance), str(source), str(safe)]
+        )
+        == 0
+    )
     policy = tmp_path / "policy.json"
     policy.write_text(
         '{"confidence_floor":0.6,"proven_language_set":{"id":"v1","languages":["en","es"]}}'
@@ -725,7 +757,14 @@ def test_medium_conversion_policy_and_exact_scores(
     capsys.readouterr()
     assert run_models_command(["show", str(declared)]) == 0
     manifest = json.loads(capsys.readouterr().out)["manifest"]
-    assert manifest["profile"] == "medium"
+    assert manifest["profile"] == profile
+    assert manifest["features"]["backend_id"] == backend
+    assert (
+        UtteranceAnalyzer.inspect_model(profile=profile, model_path=declared).identity.profile
+        == profile
+    )
+    with pytest.raises(artifact.ModelProfileMismatch):
+        UtteranceAnalyzer.inspect_model(profile="fast", model_path=declared)
     assert manifest["features"]["model_id"] == encoder
     assert manifest["features"]["expected_feature_dim"] == 16
     assert manifest["features"]["pooling_strategy"] == "mean_std"
@@ -741,12 +780,21 @@ def test_medium_conversion_policy_and_exact_scores(
         ("model_id", encoder.split("@")[0]),
         ("pooling_strategy", "mean"),
         ("expected_feature_dim", 18),
+        ("expected_feature_dim", 15),
+        ("backend_id", "handcrafted"),
         ("frame_stride_seconds", False),
+        ("frame_stride_seconds", 0.00001),
         ("frame_stride_seconds", 2.0),
     ):
         broken = {**manifest, "features": {**manifest["features"], field: invalid}}
         with pytest.raises(ValueError):
             artifact_safe._frame(broken, verified.payload)
+
+    if profile == "accurate":
+        for audio in (None, {"sample_rate_hz": 44100, "channels": 1, "canonical_conversion": True}):
+            broken = {**manifest, "features": {**manifest["features"], "training_audio": audio}}
+            with pytest.raises(ValueError, match="training audio"):
+                artifact_safe._frame(broken, verified.payload)
 
 
 def test_mean_std_medium_head_refuses_an_odd_feature_dimension() -> None:
@@ -762,14 +810,15 @@ def test_mean_std_medium_head_refuses_an_odd_feature_dimension() -> None:
         )
 
 
-def test_medium_training_publishes_fitted_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+def test_encoder_training_publishes_fitted_rows(
+    profile: Literal["medium", "accurate"], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dataclasses import replace
 
     from ser._internal.config.schema import default_profile_model_id
     from ser._internal.data import Utterance
-    from ser._internal.models.medium_training_preparation import persist_medium_model
+    from ser._internal.models.medium_training_preparation import persist_encoder_model
     from ser.config import reload_settings
 
     monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
@@ -778,20 +827,21 @@ def test_medium_training_publishes_fitted_rows(
     inventory = tmp_path / "inventory"
     monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(inventory))
     sample = Utterance(1, "fitted", "crema-d", tmp_path / "x.wav", "happy")
-    result = persist_medium_model(
+    result = persist_encoder_model(
         _fit(16),
+        profile=profile,
         settings=settings,
-        encoder_model_id=default_profile_model_id("medium"),
+        encoder_model_id=default_profile_model_id(profile),
         train_windows=["fitted", "fitted"],
         fitted_count=2,
         train_utterances=[sample, replace(sample, sample_id="dropped")],
         split_digest="b" * 64,
     )
     assert result.suffix == ".ser"
-    manifest = UtteranceAnalyzer.inspect_model(profile="medium", settings=settings)
+    manifest = UtteranceAnalyzer.inspect_model(profile=profile, settings=settings)
     assert manifest.identity.model_sha256 == hashlib.sha256(result.read_bytes()).hexdigest()
     artifact = artifact_safe.verify_artifact(result.read_bytes())
-    assert artifact.manifest["profile"] == "medium"
+    assert artifact.manifest["profile"] == profile
     assert artifact.datasets[0].licence_class == "share-alike"
     assert artifact.training_rows_sha256 == hashlib.sha256(inventory.read_bytes()).hexdigest()
     assert json.loads(inventory.read_bytes())["sample_id"] == "fitted"

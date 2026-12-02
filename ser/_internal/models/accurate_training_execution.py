@@ -19,7 +19,12 @@ from ser._internal.models.artifact_persistence import (
     persist_training_report,
 )
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
+from ser._internal.models.medium_training_preparation import persist_encoder_model
 from ser._internal.models.training_execution import run_accurate_profile_training
+from ser._internal.models.training_orchestration import (
+    current_split_digest,
+    training_meta_sample_ids,
+)
 from ser._internal.models.training_reporting import build_grouped_evaluation_controls
 from ser._internal.models.training_types import (
     AccurateTrainingPreparation,
@@ -68,7 +73,7 @@ def run_accurate_profile_training_from_prepared(
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
     persist_model_artifacts: Callable[
         [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
+        PersistedArtifactsLike | Path,
     ],
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[Utterance]], dict[str, object]],
@@ -120,7 +125,7 @@ def build_prepared_accurate_training_runner(
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
     persist_model_artifacts: Callable[
         [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
+        PersistedArtifactsLike | Path,
     ],
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[Utterance]], dict[str, object]],
@@ -144,6 +149,18 @@ def build_prepared_accurate_training_runner(
         frame_size_seconds: float,
         frame_stride_seconds: float,
     ) -> None:
+        def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
+            return persist_encoder_model(
+                model,
+                profile="accurate",
+                settings=settings,
+                encoder_model_id=prepared.model_id,
+                train_windows=training_meta_sample_ids(prepared.train_meta),
+                fitted_count=len(prepared.x_train),
+                train_utterances=prepared.train_utterances,
+                split_digest=current_split_digest(settings),
+            )
+
         _ = run_accurate_profile_training_from_prepared(
             prepared=prepared,
             utterances=utterances,
@@ -161,7 +178,9 @@ def build_prepared_accurate_training_runner(
             attach_grouped_metrics=attach_grouped_metrics,
             build_model_artifact=build_model_artifact,
             extract_artifact_metadata=extract_artifact_metadata,
-            persist_model_artifacts=persist_model_artifacts,
+            persist_model_artifacts=(
+                persist_safe if profile_id == "accurate" else persist_model_artifacts
+            ),
             build_provenance_metadata=build_provenance_metadata,
             build_dataset_controls=build_dataset_controls,
             build_grouped_evaluation_controls=build_grouped_evaluation_controls,

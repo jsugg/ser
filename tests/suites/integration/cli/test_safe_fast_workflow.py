@@ -12,6 +12,7 @@ import sys
 import warnings
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -572,7 +573,7 @@ _patch("ser._internal.repr.hf_whisper", "WhisperBackend")
 @pytest.mark.parametrize("secure", ["installed", "absent"])
 @pytest.mark.parametrize("profile", ["medium", "accurate"])
 def test_profiles_train_and_predict_without_opt_in(
-    tmp_path: Path, profile: str, secure: str
+    tmp_path: Path, profile: Literal["medium", "accurate"], secure: str
 ) -> None:
     if secure == "installed":
         pytest.importorskip("skops.io")
@@ -581,17 +582,29 @@ def test_profiles_train_and_predict_without_opt_in(
     (tmp_path / "sitecustomize.py").write_text(hide + _ENCODER_STAND_INS)
     offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
     trained = _cli(
-        tmp_path, "--train", "--profile", profile, "--preflight", "off", use_worker=False, **offline
+        tmp_path,
+        "--train",
+        "--profile",
+        profile,
+        "--preflight",
+        "off",
+        use_worker=False,
+        SER_TRAINING_INVENTORY_FILE=str(tmp_path / "inventory"),
+        **offline,
     )
     assert trained.returncode == 0, trained.stderr
     suffixes = sorted(path.suffix for path in (tmp_path / "models").glob("ser_model*"))
+    assert suffixes == [".ser"]
+    (model_path,) = (tmp_path / "models").glob("ser_model*.ser")
+    manifest = UtteranceAnalyzer.inspect_model(profile=profile, model_path=model_path)
+    assert manifest.baseline is False
+    assert manifest.provenance is not None
+    assert [record.name for record in manifest.provenance.datasets] == ["generated"]
+    assert (
+        manifest.provenance.training_rows_sha256
+        == hashlib.sha256((tmp_path / "inventory").read_bytes()).hexdigest()
+    )
     if profile == "medium":
-        assert suffixes == [".ser"]
-        (model_path,) = (tmp_path / "models").glob("ser_model*.ser")
-        manifest = UtteranceAnalyzer.inspect_model(profile="medium", model_path=model_path)
-        assert manifest.baseline is False
-        assert manifest.provenance is not None
-        assert [record.name for record in manifest.provenance.datasets] == ["generated"]
         probe = tmp_path / "probe.wav"
         _tone(probe, rate=16000)
         subprocess.run(
@@ -631,8 +644,6 @@ assert predict(sys.argv[2])
             cwd=tmp_path,
             env={**os.environ, "PYTHONPATH": str(tmp_path), **offline},
         )
-    else:
-        assert suffixes == ([".pkl", ".skops"] if secure == "installed" else [".pkl"])
     isolation = f"SER_{profile.upper()}_PROCESS_ISOLATION"
     for isolated in ("true", "false"):
         predicted = _cli(
