@@ -22,6 +22,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verifies the safetensors digest before loading encoder weights.
 - Accurate and medium training reports omit dataset paths and globs and identify
   model files by name.
+- `ser models convert` now prints its trust warning only after a successful conversion, so
+  refusals across `ser models show`, `convert` and `set-policy` consistently exit 2 with one
+  stderr line.
 
 ## [1.3.0] - 2026-12-01
 
