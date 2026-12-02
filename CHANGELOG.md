@@ -7,6 +7,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- Package a strict Draft 2020-12 schema for `ser.utterance/v2` records.
+
 ### Added
 
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
