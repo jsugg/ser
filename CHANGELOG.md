@@ -9,6 +9,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
+  checked analyser loading, no-reading statuses and re-analysis with another model.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
