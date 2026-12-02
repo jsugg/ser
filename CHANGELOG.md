@@ -9,6 +9,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
+  a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
+  replaces an existing card.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.

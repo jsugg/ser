@@ -460,6 +460,8 @@ class ModelCard(TypedDict):
 
     schema: Literal["ser.bench.model-card/v1"]
     model_id: str
+    card_id: NotRequired[str]
+    notes: NotRequired[str]
     artifact: ArtifactRef
     label_set: LabelSetRef
     distribution: Distribution

@@ -28,6 +28,7 @@ USAGE: Final = (
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
     "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
     " --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR\n"
+    "       ser bench make-card --model PATH --out PATH [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]\n"
 )
 """Printed to stderr before a usage error line, and first by ``--help``."""
 
@@ -38,6 +39,7 @@ HELP: Final = USAGE + (
     "(comparator_invalid): put that artifact in the models folder and set\n"
     "SER_MODEL_FILE_NAME=ser_model.pkl, or pass --comparator CARD.\n"
     "A refusal is one line, ser-bench: error: <code>; docs/benchmark-harness.md lists the codes.\n"
+    "make-card inspects a safe .ser artifact without loading it and writes a validated model card.\n"
 )
 """Printed to stdout by ``--help`` (exit 0): the usage, then how to name the comparator."""
 
@@ -117,6 +119,14 @@ _COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
         ("--run", True, Path),
         ("--out", True, Path),
     ),
+    "make-card": (
+        ("--model", True, Path),
+        ("--out", True, Path),
+        ("--inventory", False, Path),
+        ("--card-id", False, str),
+        ("--notes", False, str),
+        ("--force", False, bool),
+    ),
 }
 
 
@@ -138,6 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
         for flag, required, kind in flags:
             if name == "select" and flag == "--run":
                 sub.add_argument(flag, dest="runs", action="append", required=True, type=kind)
+            elif name == "make-card" and flag == "--force":
+                sub.add_argument(flag, action="store_true", default=False)
             else:
                 sub.add_argument(flag, action=_Once, required=required, type=kind, default=None)
     return parser
@@ -157,6 +169,19 @@ def _execute(
     from ser._internal.bench import replay, run
     from ser._internal.bench.audit import render_audit, run_audit
     from ser._internal.bench.bundle import load_bundle
+
+    if arguments.command == "make-card":
+        from ser._internal.bench.make_card import make_model_card
+
+        make_model_card(
+            arguments.model,
+            arguments.out,
+            inventory_path=arguments.inventory,
+            card_id=arguments.card_id,
+            notes=arguments.notes,
+            force=arguments.force,
+        )
+        return 0
 
     if arguments.command == "audit":
         audit = run_audit(load_bundle(arguments.bundle), None)

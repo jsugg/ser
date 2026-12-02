@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import pickle
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from tests.suites.contract._safe_model import write_safe_model
+from tests.suites.unit.bench import _synthetic_bundle as synth
+
+from ser._internal.bench.bundle import load_bundle
+from ser._internal.bench.cli import run_bench_command
+from ser._internal.bench.provenance import assess_provenance, effective_level, load_model_card
+from ser._internal.models.artifact_safe import training_inventory_bytes
+
+
+def _call(*args: str | Path) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = run_bench_command([str(value) for value in args], stdout=out, stderr=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def _mark_unpickled(path: str) -> None:
+    Path(path).write_text("loaded")
+
+
+class _PickleTripwire:
+    def __init__(self, marker: Path) -> None:
+        self.marker = marker
+
+    def __reduce__(self) -> tuple[object, tuple[str]]:
+        return _mark_unpickled, (str(self.marker),)
+
+
+def test_make_card_emits_a_loadable_card_for_a_safe_artifact(tmp_path: Path) -> None:
+    model = write_safe_model(tmp_path / "model.ser")
+    out = tmp_path / "candidate.card.json"
+    assert _call("make-card", "--model", model.path, "--out", out, "--notes", "reviewed")[0] == 0
+    card = load_model_card(out)
+    assert card.card["artifact"]["sha256"] == model.sha256
+    assert card.card["provenance"]["level"] in ("declared", "unknown")
+    assert card.card["model_id"] == model.manifest["model_id"]
+    assert card.card.get("card_id", "").endswith(model.sha256[:8])
+    assert card.card.get("notes") == "reviewed"
+
+
+def test_make_card_refuses_existing_output_unless_forced(tmp_path: Path) -> None:
+    model = write_safe_model(tmp_path / "model.ser")
+    out = tmp_path / "card.json"
+    out.write_text("old")
+    assert _call("make-card", "--model", model.path, "--out", out)[0] == 1
+    assert out.read_text() == "old"
+    assert _call("make-card", "--model", model.path, "--out", out, "--force")[0] == 0
+    load_model_card(out)
+
+
+def test_make_card_refuses_policy_and_legacy_without_unpickling(tmp_path: Path) -> None:
+    policy = write_safe_model(tmp_path / "policy.ser", confidence_floor=0.5)
+    out = tmp_path / "card.json"
+    code, stdout, stderr = _call("make-card", "--model", policy.path, "--out", out)
+    assert (code, stdout) == (1, "")
+    assert "model_reading_policy" in stderr
+    assert not out.exists()
+    legacy = tmp_path / "legacy.pkl"
+    marker = tmp_path / "unpickled"
+    legacy.write_bytes(pickle.dumps(_PickleTripwire(marker)))
+    code, stdout, stderr = _call("make-card", "--model", legacy, "--out", out)
+    assert (code, stdout) == (1, "")
+    assert "comparator_invalid" in stderr
+    assert not out.exists()
+    assert not marker.exists()
+
+
+def test_make_card_inventory_must_match_artifact_digest(tmp_path: Path) -> None:
+    model = write_safe_model(tmp_path / "model.ser")
+    inventory = tmp_path / "rows.jsonl"
+    inventory.write_text('{"audio_sha256":null,"sample_id":"x","stage":"fit"}\n')
+    out = tmp_path / "card.json"
+    code, stdout, stderr = _call(
+        "make-card", "--model", model.path, "--out", out, "--inventory", inventory
+    )
+    assert (code, stdout) == (1, "")
+    assert "training_rows" in stderr or "model_card_invalid" in stderr
+    assert not out.exists()
+    assert len(hashlib.sha256(inventory.read_bytes()).hexdigest()) == 64
+
+
+def test_matching_inventory_is_marked_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    sample_ids = sorted(
+        row.sample_id
+        for row in written.rows
+        if row.dataset == "synth-alpha" and row.split == "train"
+    )
+    inventory = training_inventory_bytes(sample_ids)
+    inventory_path = tmp_path / "rows.jsonl"
+    inventory_path.write_bytes(inventory)
+    model = write_safe_model(tmp_path / "model.ser")
+    from ser._internal.bench import make_card
+
+    inspected = make_card.UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+    assert inspected.provenance is not None
+    patched = replace(
+        inspected,
+        provenance=replace(
+            inspected.provenance, training_rows_sha256=hashlib.sha256(inventory).hexdigest()
+        ),
+    )
+    monkeypatch.setattr(
+        make_card.UtteranceAnalyzer,
+        "inspect_model",
+        staticmethod(lambda **_kwargs: patched),
+    )
+    out = tmp_path / "card.json"
+    assert (
+        _call("make-card", "--model", model.path, "--out", out, "--inventory", inventory_path)[0]
+        == 0
+    )
+    loaded = load_model_card(out)
+    loaded = replace(loaded, artifact_training_rows_sha256=hashlib.sha256(inventory).hexdigest())
+    assert loaded.card["provenance"]["level"] == "verified"
+    bundle = load_bundle(written.root)
+    assert effective_level(loaded, bundle) == "verified"
+    assert assess_provenance(loaded, bundle).level == "verified"

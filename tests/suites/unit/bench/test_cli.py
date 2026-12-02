@@ -39,6 +39,7 @@ USAGE_TEXT = (
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
     "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
     " --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR\n"
+    "       ser bench make-card --model PATH --out PATH [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]\n"
 )
 
 
@@ -148,6 +149,7 @@ HELP_TEXT = USAGE_TEXT + (
     "(comparator_invalid): put that artifact in the models folder and set\n"
     "SER_MODEL_FILE_NAME=ser_model.pkl, or pass --comparator CARD.\n"
     "A refusal is one line, ser-bench: error: <code>; docs/benchmark-harness.md lists the codes.\n"
+    "make-card inspects a safe .ser artifact without loading it and writes a validated model card.\n"
 )
 
 
