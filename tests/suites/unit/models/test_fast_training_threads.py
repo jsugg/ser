@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_info, threadpool_limits
@@ -56,7 +57,7 @@ def _hooks(
         )
         for index in range(32)
     )
-    x_train, x_test, _, _ = rows
+    _, x_test, y_train, _ = rows
 
     def _evaluate(*, y_true: list[str], y_pred: list[str]) -> _Evaluation:
         run.predictions.append(y_pred)
@@ -77,7 +78,10 @@ def _hooks(
         ensure_dataset_consents_for_training=lambda *, utterances: None,
         load_checked_data=lambda _utterances: CheckedFastData(
             rows,
-            [f"clip-{index % 32}" for index in range(len(x_train))],
+            [
+                f"clip-{8 * (index % 4) + _LABELS.index(label)}"
+                for index, label in enumerate(y_train)
+            ],
             [f"clip-{index % 32}" for index in range(len(x_test))],
         ),
         create_classifier=create_classifier,  # type: ignore[arg-type]
@@ -128,6 +132,56 @@ def test_fast_fit_is_identical_at_one_two_and_four_native_threads(tmp_path: Path
     assert len(others) == 2
     assert all(other == first for other in others)
     assert run.predictions[1] == run.predictions[0] == run.predictions[2]
+    model = run.models[0]
+    assert isinstance(model, Pipeline)
+    _, classifier = model.steps[-1]
+    assert isinstance(classifier, MLPClassifier)
+    assert classifier.hidden_layer_sizes == (256,)
+    assert classifier.alpha == 1.0
+    assert classifier.early_stopping is True
+    assert classifier.n_iter_no_change == 10
+    assert classifier.random_state == 42
+    assert classifier.batch_size == 256
+    assert classifier.solver == "adam"
+
+
+@pytest.mark.parametrize("long_windows", [1, 3, 7])
+def test_fast_weights_balance_classes_and_utterances(long_windows: int) -> None:
+    sample_ids = ["a", "b", "c", *(["d"] * long_windows)]
+    labels = ["happy", "happy", "happy", *(["sad"] * long_windows)]
+    weights = fast_training._utterance_balanced_weights(sample_ids, labels)
+    assert weights.mean() == pytest.approx(1.0)
+    assert weights[:3].sum() == pytest.approx(weights[3:].sum())
+    np.testing.assert_allclose(
+        weights / len(weights), [1 / 6] * 3 + [1 / (2 * long_windows)] * long_windows
+    )
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["happy", "sad"] * 3,
+        ["happy"] * 29 + ["sad"],
+        list(_LABELS) * 3,
+    ],
+)
+def test_fast_fit_disables_early_stopping_when_validation_cannot_stratify(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, labels: list[str]
+) -> None:
+    run = _Run()
+    settings = AppConfig(emotions={})
+    rng = np.random.default_rng(3)
+    y_test: list[str] = list(_LABELS[:4])
+    rows = (rng.normal(size=(len(labels), 3)), rng.normal(size=(4, 3)), labels, y_test)
+    hooks = _hooks(tmp_path, run, lambda: training_support.create_classifier(settings), rows)
+    with caplog.at_level(logging.INFO):
+        _train(hooks)
+    [model] = run.models
+    assert isinstance(model, Pipeline)
+    _, classifier = model.steps[-1]
+    assert isinstance(classifier, MLPClassifier)
+    assert classifier.early_stopping is False
+    assert "Skipping fast MLP early stopping" in caplog.text
 
 
 class _ThreadRecorder:
@@ -172,6 +226,7 @@ class _RecordingScaler(StandardScaler):
     seen: list[set[int]] = []
 
     def fit(self, X: object, y: object = None, sample_weight: object = None) -> _RecordingScaler:
+        assert sample_weight is None
         type(self).seen.append(_thread_counts())
         fitted: _RecordingScaler = super().fit(X, y, sample_weight)
         return fitted

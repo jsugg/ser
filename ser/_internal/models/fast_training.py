@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -57,7 +58,7 @@ from ser._internal.models.training_orchestration import (
 from ser._internal.models.training_readiness import TrainingMode
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
-from ser.config import AppConfig, FeatureFlags
+from ser.config import AppConfig, FeatureFlags, NeuralNetConfig
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
@@ -433,6 +434,77 @@ def persist_fast_model(
     return verified.manifest
 
 
+def _utterance_balanced_weights(
+    sample_ids: Sequence[str], labels: Sequence[str]
+) -> NDArray[np.float64]:
+    """Divide each class's weight among its utterances, then among their windows."""
+    window_counts = Counter(sample_ids)
+    labels_by_sample = dict(zip(sample_ids, labels, strict=True))
+    class_counts = Counter(labels_by_sample.values())
+    weights: NDArray[np.float64] = np.array(
+        [
+            1.0 / (class_counts[labels_by_sample[sample_id]] * window_counts[sample_id])
+            for sample_id in sample_ids
+        ],
+        dtype=np.float64,
+    )
+    weights /= float(weights.mean())
+    return weights
+
+
+def _can_early_stop(labels: Sequence[str], validation_fraction: float) -> bool:
+    counts = Counter(labels)
+    validation_rows = math.ceil(len(labels) * validation_fraction)
+    return (
+        2 <= len(counts) <= min(validation_rows, len(labels) - validation_rows)
+        and min(counts.values()) >= 2
+    )
+
+
+def _fit_fast_classifier(
+    model: EmotionClassifier,
+    x_train: NDArray[np.float64],
+    labels: list[str],
+    sample_ids: Sequence[str],
+    *,
+    logger: logging.Logger,
+) -> dict[str, object]:
+    pipeline = model if isinstance(model, Pipeline) else None
+    step, classifier = pipeline.steps[-1] if pipeline is not None else ("", model)
+    if not isinstance(classifier, MLPClassifier):
+        model.fit(x_train, labels)
+        return {}
+
+    if step == "classifier":
+        defaults = NeuralNetConfig()
+        classifier.set_params(early_stopping=True, n_iter_no_change=10)
+        if classifier.hidden_layer_sizes == defaults.hidden_layer_sizes:
+            classifier.set_params(hidden_layer_sizes=(256,))
+        if classifier.alpha == defaults.alpha:
+            classifier.set_params(alpha=1.0)
+    if classifier.early_stopping and not _can_early_stop(labels, classifier.validation_fraction):
+        classifier.set_params(early_stopping=False)
+        logger.info(
+            "Skipping fast MLP early stopping: too few training windows per class for validation."
+        )
+
+    weights = _utterance_balanced_weights(sample_ids, labels)
+    if pipeline is None:
+        classifier.fit(x_train, labels, sample_weight=weights)
+    else:
+        pipeline.fit(x_train, labels, **{f"{step}__sample_weight": weights})
+
+    return {
+        "classifier": {
+            "hidden_layer_sizes": classifier.hidden_layer_sizes,
+            "alpha": classifier.alpha,
+            "early_stopping": classifier.early_stopping,
+            "n_iter_no_change": classifier.n_iter_no_change,
+            "sample_weighting": "utterance_balanced",
+        }
+    }
+
+
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     """Runs the fast-profile training workflow via injected dependencies."""
     settings = hooks.settings
@@ -536,7 +608,9 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     hooks.logger.info(msg="Dataset loaded successfully.")
 
     with threadpool_limits(limits=FIT_THREAD_LIMIT):
-        model.fit(x_train, y_train)
+        classifier_controls = _fit_fast_classifier(
+            model, x_train, y_train, train_ids, logger=hooks.logger
+        )
         hooks.logger.info(msg=f"Model trained with {len(x_train)} samples")
         y_pred = [str(item) for item in model.predict(x_test)]
     evaluation = hooks.evaluate_training_predictions(y_true=y_test, y_pred=y_pred)
@@ -607,6 +681,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "clip_counts": {name: len(clips) for name, clips in partitions.items()},
             "evaluation_unit": "window",
             "fit_thread_limit": FIT_THREAD_LIMIT,
+            **classifier_controls,
         },
     )
     skipped_clips = len(state.quarantine_records)
