@@ -178,24 +178,24 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
         raise _Refused("Legacy model feature dimensions disagree.")
     try:
         feature_version = 1 if medium else feature_version_from_revision(revision)
+        return encode_model(
+            loaded.model,
+            model_id=cast(str, model_id),
+            encoder_model_id=cast(str | None, encoder),
+            encoder_licence=provenance.encoder,
+            enabled_features=None if medium else _enabled_features(loaded.expected_feature_size),
+            feature_version=feature_version,
+            frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
+            frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
+            pooling_strategy=cast(str, metadata["pooling_strategy"]),
+            training_audio=provenance.training_audio,
+            datasets=provenance.datasets,
+            reading_policy=provenance.reading_policy,
+            split_ledger_digest=split if isinstance(split, str) else None,
+            created_at=created if isinstance(created, str) else None,
+        )
     except ValueError as err:
         raise _Refused(str(err)) from None
-    return encode_model(
-        loaded.model,
-        model_id=cast(str, model_id),
-        encoder_model_id=cast(str | None, encoder),
-        encoder_licence=provenance.encoder,
-        enabled_features=None if medium else _enabled_features(loaded.expected_feature_size),
-        feature_version=feature_version,
-        frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
-        frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
-        pooling_strategy=cast(str, metadata["pooling_strategy"]),
-        training_audio=provenance.training_audio,
-        datasets=provenance.datasets,
-        reading_policy=provenance.reading_policy,
-        split_ledger_digest=split if isinstance(split, str) else None,
-        created_at=created if isinstance(created, str) else None,
-    )
 
 
 _STAGING = ".{}.set-policy-partial"

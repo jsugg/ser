@@ -749,6 +749,19 @@ def test_medium_conversion_policy_and_exact_scores(
             artifact_safe._frame(broken, verified.payload)
 
 
+def test_mean_std_medium_head_refuses_an_odd_feature_dimension() -> None:
+    from ser._internal.config.schema import default_profile_model_id
+
+    with pytest.raises(ValueError, match="mean/std pooled dimension"):
+        artifact_safe.encode_model(
+            _fit(15),
+            encoder_model_id=default_profile_model_id("medium"),
+            model_id="medium-head",
+            feature_version=1,
+            pooling_strategy="mean_std",
+        )
+
+
 def test_medium_training_publishes_fitted_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
