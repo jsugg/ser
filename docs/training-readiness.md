@@ -23,6 +23,10 @@ ser --train --profile medium --prepared-plan ~/.cache/ser/tmp/prepared-training-
   atomically writes a non-pickle NPZ feature payload followed by
   `prepared-training-<profile>.json`. A failed/interrupted payload publication never produces a
   ready plan. Re-running is safe and reuses valid embedding-cache entries.
+- Fast training defaults to handcrafted feature version 3 and writes the safe `ser_model.ser`
+  artifact. An eligible speaker-isolated dev partition supplies temperature calibration without
+  contributing rows to classifier fitting. Medium and accurate training also write safe `.ser`
+  artifacts; their encoder model IDs and pinned revisions are recorded in artifact metadata.
 - `--prepared-plan` verifies the canonical plan digest, feature-payload digest, profile/settings,
   backend/model revision, device/dtype, registry, manifests, media fingerprints, recipe, split and
   quarantine ledgers, code-owned cache namespace/version, and content-bound keys. Backend plans
