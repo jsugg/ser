@@ -27,6 +27,7 @@ from ser.profiles import ProfileName
 from ser.runtime.contracts import (
     LanguageHint,
     LicenceRecord,
+    ModelCalibration,
     ModelFormat,
     ModelIdentity,
     ModelManifest,
@@ -65,6 +66,7 @@ class ArtifactMetadata:
     proven_language_set_id: str | None = None
     proven_languages: tuple[LanguageHint, ...] | None = None
     temperature: float | None = None
+    calibration: ModelCalibration | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,18 @@ class SafeModelFormat:
                 proven_languages=verified.reading_policy.proven_languages,
                 temperature=(
                     verified.calibration.temperature if verified.calibration is not None else None
+                ),
+                calibration=(
+                    ModelCalibration(
+                        method=verified.calibration.method,
+                        temperature=verified.calibration.temperature,
+                        fitted_on=verified.calibration.fitted_on,
+                        n_samples=verified.calibration.n_samples,
+                        pre_ece=verified.calibration.pre_ece,
+                        post_ece=verified.calibration.post_ece,
+                    )
+                    if verified.calibration is not None
+                    else None
                 ),
                 provenance=ModelProvenance(
                     payload_sha256=hashlib.sha256(verified.payload).hexdigest(),
@@ -330,6 +344,7 @@ def open_model(
             metadata.confidence_floor,
             metadata.proven_language_set_id,
             metadata.proven_languages,
+            metadata.calibration,
         ),
         opened,
     )
