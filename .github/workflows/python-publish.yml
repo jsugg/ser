@@ -24,12 +24,24 @@ jobs:
 
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.release.tag_name }}
       - name: Resolve release commit SHA
         id: sha
         run: echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Require successful main CI for this exact commit
+        env:
+          CI_HEAD_SHA: ${{ steps.sha.outputs.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          runs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${CI_HEAD_SHA}&per_page=100" --jq '.workflow_runs[] | select(.head_sha == env.CI_HEAD_SHA and .head_branch == "main" and .event == "push" and .conclusion == "success") | .id')
+          if [[ -z "$runs" ]]; then
+            echo "No successful main push CI run found for the release commit." >&2
+            exit 1
+          fi
       - name: Verify CI passed for release commit
         env:
           CI_HEAD_SHA: ${{ steps.sha.outputs.head_sha }}
@@ -40,16 +52,20 @@ jobs:
     needs: verify-ci
     uses: ./.github/workflows/linux-python-3_13-cli-validation.yml
     with:
+      ref: ${{ needs.verify-ci.outputs.head_sha }}
       run_accurate_research: false
 
   darwin-validation:
     needs: verify-ci
     uses: ./.github/workflows/darwin-x86_64-validation.yml
+    with:
+      ref: ${{ needs.verify-ci.outputs.head_sha }}
 
   macos-mps-validation:
     needs: verify-ci
     uses: ./.github/workflows/macos15-mps-validation.yml
     with:
+      ref: ${{ needs.verify-ci.outputs.head_sha }}
       run_accurate_research: false
 
   release-advisory-selfhosted-gpu-validation:
@@ -77,17 +93,18 @@ jobs:
 
     steps:
       - name: Checkout release commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ needs.verify-ci.outputs.head_sha }}
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install uv
         run: python -m pip install --upgrade pip uv
       - name: Cache uv
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/uv
           key: uv-${{ runner.os }}-release-build-${{ hashFiles('uv.lock') }}
@@ -104,7 +121,7 @@ jobs:
           cd dist
           sha256sum -- * > SHA256SUMS
       - name: Upload distributions artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-package-distributions
           path: dist/
@@ -168,7 +185,7 @@ jobs:
 
     steps:
       - name: Download distributions artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-package-distributions
           path: dist/
@@ -205,20 +222,22 @@ jobs:
           )
           PY
       - name: Upload release evidence artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pypi-release-evidence
           path: release-evidence/
           if-no-files-found: error
           retention-days: 30
       - name: Write release evidence summary
+        env:
+          HEAD_SHA: ${{ needs.verify-ci.outputs.head_sha }}
         run: |
           {
             echo "### PyPI release evidence"
             echo
             echo "- Evidence artifact: \`pypi-release-evidence\`"
             echo "- Distribution artifact: \`python-package-distributions\`"
-            echo "- Head SHA: \`${{ needs.verify-ci.outputs.head_sha }}\`"
+            echo "- Head SHA: \`${HEAD_SHA}\`"
             echo
             echo "Production publishing is additionally guarded by \`SER_ALLOW_PYPI_PUBLISH=true\` until PyPI ownership/trusted-publisher state is verified."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -240,9 +259,9 @@ jobs:
 
     steps:
       - name: Download distributions artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-package-distributions
           path: dist/
       - name: Publish package to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@ec4db0b4ddc65acdf4bff5fa45ac92d78b56bdf0 # v1.9.0
