@@ -17,6 +17,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
+  checkout credential persistence, and verify publish CI against the tagged commit.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.
