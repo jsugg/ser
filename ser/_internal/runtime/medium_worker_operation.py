@@ -10,6 +10,7 @@ from typing import Generic, Protocol, TypeVar
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.models.artifact_safe import SafeClassifier
 from ser._internal.runtime.retry_scaffold import (
     finalize_in_process_setup as _finalize_in_process_setup_impl,
 )
@@ -210,6 +211,13 @@ def ensure_model_matches_loaded_encoder(
     """Refuses a model whose recorded encoder is not the encoder that was loaded."""
     loaded = getattr(backend, "encoder_provenance", None)
     if not isinstance(loaded, dict):
+        return
+    model = getattr(loaded_model, "model", None)
+    if isinstance(model, SafeClassifier) and model.medium is not None:
+        if model.medium.model_id != f"{loaded.get('model_id')}@{loaded.get('revision')}":
+            raise unavailable_error_factory(
+                "The loaded encoder does not match the safe medium model."
+            )
         return
     metadata = getattr(loaded_model, "artifact_metadata", None)
     provenance = metadata.get("provenance") if isinstance(metadata, dict) else None

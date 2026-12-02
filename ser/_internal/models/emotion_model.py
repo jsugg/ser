@@ -17,6 +17,7 @@ from ser._internal.models.artifact_loading import (
     load_model_with_resolution,
     resolve_model_for_loading_from_settings,
 )
+from ser._internal.models.artifact_safe import SafeClassifier
 from ser._internal.models.fast_model import (
     CanonicalFastModel,
     FastArtifactLoadError,
@@ -217,6 +218,8 @@ def predict_emotions_detailed(
                     )
                 )
         return InferenceResult(OUTPUT_SCHEMA_VERSION, segment_predictions(frames), frames)
+    if isinstance(active_loaded_model.model, SafeClassifier):
+        raise FastArtifactLoadError("A medium classifier cannot score fast features.")
     if loaded_model is not None:
         revision = (active_loaded_model.artifact_metadata or {}).get("model_revision")
         try:

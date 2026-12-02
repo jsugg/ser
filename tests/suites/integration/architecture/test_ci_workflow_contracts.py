@@ -134,6 +134,8 @@ def test_workflow_permissions_are_least_privilege(repo_root: Path) -> None:
         "scorecard.yml": {"contents": "read"},
     }
 
+    assert {path.name for path in _workflow_paths(repo_root)} == set(expected_permissions)
+
     for workflow_name, expected in expected_permissions.items():
         workflow = _workflow(repo_root, workflow_name)
         assert (
@@ -154,7 +156,7 @@ def test_workflow_permissions_are_least_privilege(repo_root: Path) -> None:
 
 
 def test_action_refs_do_not_use_default_branch_refs(repo_root: Path) -> None:
-    """Action refs should avoid mutable default branches while SHA pinning is deferred."""
+    """Action refs should avoid mutable default branches."""
     offenders: list[str] = []
     for workflow_path in _workflow_paths(repo_root):
         workflow = _workflow(repo_root, workflow_path.name)
@@ -172,6 +174,86 @@ def test_action_refs_do_not_use_default_branch_refs(repo_root: Path) -> None:
                     offenders.append(f"{workflow_path.name}:{job_id}:{uses}")
 
     assert offenders == []
+
+
+def test_all_external_actions_are_pinned_to_full_commit_shas(repo_root: Path) -> None:
+    """Third-party actions must use immutable commit references with version comments."""
+    offenders: list[str] = []
+    for workflow_path in _workflow_paths(repo_root):
+        for line_number, line in enumerate(
+            workflow_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            match = re.search(r"\buses:\s*([^\s#]+)(?:\s+#\s*(.*))?$", line)
+            if match is None:
+                continue
+            uses, comment = match.groups()
+            if uses.startswith("./"):
+                continue
+            ref = uses.rsplit("@", maxsplit=1)[-1]
+            if not re.fullmatch(r"[0-9a-f]{40}", ref) or not re.fullmatch(
+                r"v\d+(?:\.\d+){0,2}", (comment or "").strip()
+            ):
+                offenders.append(f"{workflow_path.name}:{line_number}:{uses}")
+
+    assert offenders == []
+
+
+def test_checkout_steps_do_not_persist_credentials(repo_root: Path) -> None:
+    """Checkout credentials stay out of local Git configuration."""
+    offenders: list[str] = []
+    for workflow_path in _workflow_paths(repo_root):
+        workflow = _workflow(repo_root, workflow_path.name)
+        for job_id, raw_job in _jobs(workflow).items():
+            job = _as_mapping(raw_job, context=f"{workflow_path.name}:{job_id}")
+            for step in _steps(job) if "steps" in job else []:
+                uses = step.get("uses")
+                if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+                    options = _as_mapping(step.get("with", {}), context="checkout with")
+                    if options.get("persist-credentials") != "false":
+                        offenders.append(f"{workflow_path.name}:{job_id}:{step.get('name', '')}")
+
+    assert offenders == []
+
+
+def test_event_payloads_are_not_interpolated_into_shell_bodies(repo_root: Path) -> None:
+    """Event payload data must enter shell steps through environment variables."""
+    offenders: list[str] = []
+    expression = re.compile(r"\$\{\{\s*github\.event(?:\.|\[)")
+    for workflow_path in _workflow_paths(repo_root):
+        workflow = _workflow(repo_root, workflow_path.name)
+        for job_id, raw_job in _jobs(workflow).items():
+            job = _as_mapping(raw_job, context=f"{workflow_path.name}:{job_id}")
+            for step in _steps(job) if "steps" in job else []:
+                if "run" in step and expression.search(str(step["run"])):
+                    offenders.append(f"{workflow_path.name}:{job_id}:{step.get('name', '')}")
+
+    assert offenders == []
+
+
+@pytest.mark.parametrize("workflow_name", ["python-publish.yml", "python-publish-testpypi.yml"])
+def test_publish_workflows_require_successful_main_ci_for_release_sha(
+    repo_root: Path, workflow_name: str
+) -> None:
+    """A successful unrelated CI run cannot satisfy the release gate."""
+    workflow = _workflow(repo_root, workflow_name)
+    verify_ci = _job(workflow, "verify-ci")
+    check = _step_by_name(verify_ci, "Require successful main CI for this exact commit")
+
+    assert (
+        "${{ steps.sha.outputs.head_sha }}"
+        == _as_mapping(check["env"], context="exact CI check environment")["CI_HEAD_SHA"]
+    )
+    run = str(check["run"])
+    for requirement in (
+        "actions/workflows/ci.yml/runs",
+        "head_sha=${CI_HEAD_SHA}",
+        ".head_sha == env.CI_HEAD_SHA",
+        '.head_branch == "main"',
+        '.event == "push"',
+        '.conclusion == "success"',
+        "--paginate",
+    ):
+        assert requirement in run
 
 
 def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> None:
@@ -290,13 +372,19 @@ def test_ci_visibility_and_lock_controls_are_wired(repo_root: Path) -> None:
 
     coverage_job = _job(workflow, "coverage")
     assert "make test-cov" in _run_commands(coverage_job)
-    assert any(step.get("uses") == "actions/upload-artifact@v7" for step in _steps(coverage_job))
+    assert any(
+        step.get("uses") == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+        for step in _steps(coverage_job)
+    )
 
     build_job = _job(workflow, "build")
     build_commands = _run_commands(build_job)
     assert "uv build" in build_commands
     assert "uvx --from twine twine check --strict dist/*" in build_commands
-    assert any(step.get("uses") == "actions/upload-artifact@v7" for step in _steps(build_job))
+    assert any(
+        step.get("uses") == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+        for step in _steps(build_job)
+    )
 
 
 def test_accurate_research_smokes_pass_github_token_to_torch_hub(repo_root: Path) -> None:
@@ -339,7 +427,9 @@ def test_dependency_review_and_update_automation_are_advisory(repo_root: Path) -
     review_steps = _steps(review_job)
     review_step = next(step for step in review_steps if step.get("id") == "dependency-review")
 
-    assert review_step["uses"] == "actions/dependency-review-action@v5"
+    assert review_step["uses"] == (
+        "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec"
+    )
     assert review_step["continue-on-error"] == "true"
     assert "critical" in str(review_step["with"])
 
@@ -362,13 +452,18 @@ def test_advisory_code_scanning_and_scorecard_are_configured(repo_root: Path) ->
     codeql_commands = "\n".join(
         str(step.get("uses", "")) for step in _steps(_job(codeql, "analyze"))
     )
-    assert "github/codeql-action/init@v4" in codeql_commands
-    assert "github/codeql-action/analyze@v4" in codeql_commands
+    assert "github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea" in codeql_commands
+    assert (
+        "github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea" in codeql_commands
+    )
 
     scorecard = _workflow(repo_root, "scorecard.yml")
     assert {"schedule", "workflow_dispatch"} == _event_names(scorecard)
     scorecard_steps = _steps(_job(scorecard, "scorecard"))
-    assert any(_uses_action_major(step, "ossf/scorecard-action", 2) for step in scorecard_steps)
+    assert any(
+        step.get("uses") == "ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5"
+        for step in scorecard_steps
+    )
 
 
 def test_attribution_guard_is_a_standalone_metadata_gate(repo_root: Path) -> None:

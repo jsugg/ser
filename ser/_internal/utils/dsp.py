@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, cast
+from functools import cache, wraps
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -33,6 +34,12 @@ type _WarningFilterDefinition = tuple[str, type[Warning], str]
 
 # Shorter signals give harmonic median filtering fewer than four STFT frames.
 _MIN_TONNETZ_SAMPLES = 1536
+_UNUSED_FAST_KERNELS = {
+    ("librosa.core.audio", "_zc_wrapper"),
+    ("librosa.util.utils", "__peak_pick"),
+    ("librosa.util.utils", "_cabs2"),
+    ("librosa.util.utils", "_localmin"),
+}
 
 _SHORT_SIGNAL_WARNING_MESSAGE_REGEX = r"n_fft=\d+ is too large for input signal of length=.*"
 _EMPTY_TUNING_WARNING_MESSAGE_REGEX = r"Trying to estimate tuning from empty frequency set\."
@@ -48,6 +55,56 @@ _FEATURE_EXTRACTION_WARNING_FILTERS: tuple[_WarningFilterDefinition, ...] = (
         r"librosa\.core\.pitch",
     ),
 )
+
+
+def _local_maxima(x: CanonicalSamples, out: NDArray[np.bool_]) -> None:
+    # librosa's public localmax handles the last bin after this stencil runs.
+    out[..., 0] = out[..., -1] = False
+    center = x[..., 1:-1]
+    out[..., 1:-1] = (center > x[..., :-2]) & (center >= x[..., 2:])
+
+
+def _fast_kernel_decorator(decorator: Callable[..., Any]) -> Callable[..., Any]:
+    def configure(*args: Any, **kwargs: Any) -> Any:
+        if args and callable(args[0]):
+            return decorator(*args, **kwargs)
+
+        def decorate(function: Callable[..., Any]) -> Any:
+            kernel = (function.__module__, function.__name__)
+            if kernel == ("librosa.util.utils", "_localmax"):
+                return _local_maxima
+            if kernel not in _UNUSED_FAST_KERNELS:
+                return decorator(*args, **kwargs)(function)
+
+            @cache
+            def compiled() -> Callable[..., Any]:
+                # A fallback call after ready must leave the worker's cache untouched.
+                return cast(
+                    Callable[..., Any], decorator(*args, **{**kwargs, "cache": False})(function)
+                )
+
+            @wraps(function)
+            def first_use(*call_args: Any, **call_kwargs: Any) -> Any:
+                return compiled()(*call_args, **call_kwargs)
+
+            return first_use
+
+        return decorate
+
+    return configure
+
+
+@contextmanager
+def defer_unused_fast_kernels() -> Iterator[None]:
+    """Scope import-time kernel selection to a data-only fast worker's warm-up."""
+    numba = cast(Any, import_numerical("numba"))
+    guvectorize, vectorize = numba.guvectorize, numba.vectorize
+    numba.guvectorize = _fast_kernel_decorator(guvectorize)
+    numba.vectorize = _fast_kernel_decorator(vectorize)
+    try:
+        yield
+    finally:
+        numba.guvectorize, numba.vectorize = guvectorize, vectorize
 
 
 def _pad_audio_for_fft(audio: CanonicalSamples, minimum_window: int = 512) -> CanonicalSamples:
@@ -112,6 +169,24 @@ def _portable_contrast(magnitude: NDArray[np.float64], n_fft: int) -> NDArray[np
     return np.asarray(
         librosa.power_to_db(np.stack(peaks)) - librosa.power_to_db(np.stack(valleys)),
         dtype=np.float64,
+    )
+
+
+def _harmonic_component(audio: CanonicalSamples) -> CanonicalSamples:
+    from scipy.ndimage import median_filter
+
+    # The harmonic half of HPSS with librosa's default window, power and margin.
+    n_fft = 2048
+    magnitude, phase = librosa.magphase(librosa.stft(audio, n_fft=n_fft))
+    harmonic, percussive = np.empty_like(magnitude), np.empty_like(magnitude)
+    median_filter(magnitude, size=(1, 31), output=harmonic)
+    median_filter(magnitude, size=(31, 1), output=percussive)
+    mask = librosa.util.softmask(harmonic, percussive, power=2, split_zeros=True)
+    return cast(
+        CanonicalSamples,
+        librosa.istft(
+            (magnitude * mask) * phase, dtype=audio.dtype, n_fft=n_fft, length=audio.size
+        ),
     )
 
 
@@ -230,7 +305,7 @@ def extract_feature_from_signal(
                 tonnetz_audio = (
                     prepared_audio if legacy or portable else prepared_audio.astype(np.float64)
                 )
-                harmonic = librosa.effects.harmonic(tonnetz_audio)
+                harmonic = _harmonic_component(tonnetz_audio)
                 if legacy:
                     tonnetz_frames = librosa.feature.tonnetz(y=harmonic, sr=sample_rate)
                 else:

@@ -9,7 +9,11 @@ from pathlib import Path
 
 from ser._internal.analysis.artifact import SafeModelFormat, read_model_file
 from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelUnavailableError
-from ser._internal.config.schema import ArtifactProfileName, profile_artifact_file_names
+from ser._internal.config.schema import (
+    ArtifactProfileName,
+    medium_analysis_file,
+    profile_artifact_file_names,
+)
 from ser._internal.models.artifact_loading import (
     LegacyPickleUnpicklingError,
     ModelFileChangedError,
@@ -58,11 +62,9 @@ def choose_profile_model[ModelT](
     profile's files are discovered as before; a file other than the profile's default
     is named in a warning.
     """
-    named = _named_model(settings, (_default_name(settings, profile),))
-    if named is not None:
-        choice = choose_isolated_profile_model(settings, profile)
-        assert choice.sha256 is not None
-        return choice, _load_exactly(settings, profile, named, choice.sha256, load)
+    choice = choose_isolated_profile_model(settings, profile)
+    if choice.file is not None and choice.sha256 is not None:
+        return choice, _load_exactly(settings, profile, choice.file, choice.sha256, load)
     return _discover(settings, profile, load, lambda _name, _digest, notice: _warn(notice))
 
 
@@ -75,6 +77,10 @@ def choose_isolated_profile_model(
     and reports it before it scores.
     """
     named = _named_model(settings, (_default_name(settings, profile),))
+    if named is None and profile == "medium":
+        safe = medium_analysis_file(settings.models)
+        if safe.is_file():
+            named = safe
     if named is None:
         return FastModelChoice(named=False)
     data = _read_named(named)
@@ -167,6 +173,10 @@ def _load_exactly[ModelT](
 
 
 def _refuse_safe_format(file: Path, data: bytes, profile: str) -> None:
+    if profile == "medium":
+        if file.suffix == ".ser" and not SafeModelFormat().claims(data):
+            raise _refusal(file, "The configured model does not use the safe model format.")
+        return
     if file.suffix == ".ser" or SafeModelFormat().claims(data):
         raise _refusal(
             file,
@@ -184,6 +194,9 @@ def _load_failure(err: BaseException, file: Path, profile: str) -> str:
         return _CHANGED
     if any(isinstance(cause, FileNotFoundError) for cause in causes):
         return _MISSING
+    for cause in causes:
+        if isinstance(cause, AnalysisModelLoadError):
+            return str(cause)
     if file.suffix == ".skops":
         return _NOT_LOADABLE_SKOPS
     if any(isinstance(cause, LegacyPickleUnpicklingError) for cause in causes):

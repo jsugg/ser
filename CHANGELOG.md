@@ -10,6 +10,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
+- Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
+  training provenance. Inspect it with `ser models show`, declare its reading
+  policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
+  `ser --file --profile medium`, or the release quality gate.
+  `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
@@ -18,6 +23,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
+  checkout credential persistence, and verify publish CI against the tagged commit.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.
@@ -26,6 +33,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser models convert` now prints its trust warning only after a successful conversion, so
   refusals across `ser models show`, `convert` and `set-policy` consistently exit 2 with one
   stderr line.
+- Fast data-only workers skip unused audio kernels at startup and use the same harmonic
+  filters without importing the general decomposition module.
 
 ## [1.3.0] - 2026-12-01
 

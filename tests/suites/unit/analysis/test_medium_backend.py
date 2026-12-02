@@ -846,3 +846,86 @@ def test_medium_scores_the_verified_bytes_of_a_named_legacy_model(
     assert record["status"] == "ok"
     assert record["model_sha256"] == digest
     assert_valid_record(record, analyzer.model_manifest)
+
+
+def test_data_only_medium_scores_with_offline_encoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    from tests.suites.unit.models.test_safe_artifact import _fit
+
+    import ser._internal.analysis.medium as medium
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_safe import encode_model
+    from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
+    encoder_id = default_profile_model_id("medium")
+    path = tmp_path / "medium.ser"
+    path.write_bytes(
+        encode_model(
+            _fit(2 * TINY_HIDDEN_SIZE),
+            model_id="medium-head",
+            encoder_model_id=encoder_id,
+            pooling_strategy="mean_std",
+            frame_size_seconds=1.0,
+            feature_version=1,
+            training_audio=TrainingAudioForm(16000, 1, True),
+            datasets=(LicenceRecord("fixture", "test", "open", "fixture"),),
+        )
+    )
+    extractor = _TinyFeatureExtractor()
+
+    def offline(repo: str, revision: str, **kwargs: object) -> VerifiedEncoder:
+        assert f"{repo}@{revision}" == encoder_id
+        assert kwargs["local_files_only"] is True
+        return VerifiedEncoder(extractor, _TinyEncoderModel(), repo, revision, {})
+
+    monkeypatch.setattr(medium, "_require_medium_dependencies", lambda: None)
+    monkeypatch.setattr(medium, "load_verified_encoder", offline)
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(hf_xlsr, "maybe_resolve_torch_runtime", lambda **kwargs: None)
+    monkeypatch.setattr(hf_xlsr, "inference_context", nullcontext)
+    # Compiler initialization imports pickle internally, independently of model loading.
+    __import__("numba.core.caching")
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Unexpected pickle deserialization")
+
+    monkeypatch.setattr(pickle, "load", forbidden)
+    monkeypatch.setattr(pickle, "loads", forbidden)
+    original = builtins.__import__
+
+    def guarded(name: str, *args: object) -> object:
+        assert name not in ("pickle", "ser._internal.analysis.legacy")
+        return original(name, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    manifest = UtteranceAnalyzer.inspect_model(profile="medium", model_path=path)
+    assert not manifest.baseline
+    with UtteranceAnalyzer.load(profile="medium", model_path=path, config=INLINE) as analyzer:
+        record = analyzer.analyze(tone(1.2), sample_rate_hz=CANONICAL_RATE_HZ)
+    assert record["status"] == "ok"
+    assert extractor.calls
+
+
+def test_medium_loader_does_not_import_pickle_for_model_io() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import builtins
+original = builtins.__import__
+def guard(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == "pickle" and (globals or {}).get("__name__", "").startswith("ser."):
+        raise AssertionError(globals["__name__"])
+    return original(name, globals, locals, fromlist, level)
+builtins.__import__ = guard
+from ser._internal.analysis import analyzer, medium
+assert "ser._internal.analysis.legacy" not in __import__("sys").modules
+""",
+        ],
+        check=True,
+    )

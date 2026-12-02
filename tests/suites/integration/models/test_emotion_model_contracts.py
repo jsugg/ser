@@ -278,10 +278,7 @@ def test_training_entrypoints_train_medium_model_uses_canonical_helpers(
     assert captured["backend_id"] == profile_runtime.MEDIUM_BACKEND_ID
     assert captured["profile_id"] == profile_runtime.MEDIUM_PROFILE_ID
     assert captured["pooling_strategy"] == profile_runtime.MEDIUM_POOLING_STRATEGY
-    persist_model_artifacts = captured["persist_model_artifacts"]
-    assert isinstance(persist_model_artifacts, partial)
-    assert persist_model_artifacts.func is training_support.persist_model_artifacts
-    assert persist_model_artifacts.keywords["settings"] is settings
+    assert captured["persist_model_artifacts"] is None
     build_dataset_controls = captured["build_dataset_controls"]
     assert isinstance(build_dataset_controls, partial)
     assert build_dataset_controls.func is training_support.build_dataset_controls

@@ -44,6 +44,10 @@ class _ModelRefused(AnalysisModelLoadError):
     """A model file failed an explicit check before backend startup."""
 
 
+class ModelProfileMismatch(_ModelRefused):
+    """The file is verified but belongs to another profile."""
+
+
 @dataclass(frozen=True)
 class ArtifactMetadata:
     """What a format reads from a model file before the payload is deserialised.
@@ -65,6 +69,7 @@ class ArtifactMetadata:
     confidence_floor: float | None = None
     proven_language_set_id: str | None = None
     proven_languages: tuple[LanguageHint, ...] | None = None
+    medium: artifact_safe.MediumEncoderSpec | None = None
     temperature: float | None = None
     calibration: ModelCalibration | None = None
 
@@ -96,7 +101,7 @@ class ArtifactFormat(Protocol):
 
 
 class SafeModelFormat:
-    """Data-only fast model format (ADR 0004)."""
+    """Data-only model format (ADR 0004)."""
 
     @property
     def name(self) -> ModelFormat:
@@ -112,12 +117,13 @@ class SafeModelFormat:
             raise AnalysisFeatureVersionError(str(err)) from None
         except ValueError as err:
             raise _ModelRefused(str(err)) from None
-        if verified.enabled_features is None:
+        if verified.medium is None and verified.enabled_features is None:
             raise AnalysisModelNotConformingError("The model does not record its feature subset.")
         return OpenedArtifact(
             ArtifactMetadata(
-                profile="fast",
-                backend_id="handcrafted",
+                profile="medium" if verified.medium else "fast",
+                backend_id="hf_xlsr" if verified.medium else "handcrafted",
+                medium=verified.medium,
                 model_id=verified.model_id,
                 label_set_id=verified.label_set_id,
                 labels=verified.labels,
@@ -144,7 +150,7 @@ class SafeModelFormat:
                 ),
                 provenance=ModelProvenance(
                     payload_sha256=hashlib.sha256(verified.payload).hexdigest(),
-                    encoder="none",
+                    encoder=verified.encoder,
                     datasets=verified.datasets,
                     training_rows_sha256=verified.training_rows_sha256,
                 ),
@@ -315,7 +321,7 @@ def open_model(
         if not model_id or not label_set_id:
             raise _ModelRefused("The model or label set identifier is missing.") from None
     if metadata.profile != profile:
-        raise _ModelRefused("The model does not match the requested profile.") from None
+        raise ModelProfileMismatch("The model does not match the requested profile.") from None
     baseline = legacy or metadata.training_audio != TrainingAudioForm(16_000, 1, True)
     if baseline:
         if not allow_legacy_baseline:
@@ -355,6 +361,7 @@ __all__ = [
     "ArtifactFormat",
     "ArtifactMetadata",
     "LegacyPickleFormat",
+    "ModelProfileMismatch",
     "OpenedArtifact",
     "artifact_formats",
     "open_model",
