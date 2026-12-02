@@ -260,7 +260,8 @@ def test_a_prepared_plan_fits_only_its_included_train_windows() -> None:
             "disposition": "included",
         },
     ]
-    assert fast_training.prepared_train_ids(ledger) == ["a:1.wav"]
+    assert fast_training.prepared_window_ids(ledger, "train") == ["a:1.wav"]
+    assert fast_training.prepared_window_ids(ledger, "dev") == ["a:3.wav"]
 
 
 @pytest.mark.parametrize("case", ["count", "outside"])

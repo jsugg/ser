@@ -244,6 +244,7 @@ def _canonical_model(
             feature_flags=settings.feature_flags,
             enabled_features=opened.metadata.enabled_features,
             feature_version=opened.metadata.feature_version,
+            temperature=opened.metadata.temperature,
         )
     )
     return CanonicalFastModel(backend, manifest.identity.labels)

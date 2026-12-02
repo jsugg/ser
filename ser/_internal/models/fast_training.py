@@ -5,26 +5,37 @@ from __future__ import annotations
 import errno
 import hashlib
 import logging
+import math
 import os
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 import numpy as np
+from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from threadpoolctl import threadpool_limits
 
 from ser import __version__
+from ser._internal.analysis.fast import fast_window_spans, pool_fast_scores
+from ser._internal.analysis.pipeline import validated_scores
 from ser._internal.data import Utterance
 from ser._internal.data.data_loader import CheckedFastData
 from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
-from ser._internal.features.feature_extractor import fast_feature_contract
+from ser._internal.features.feature_extractor import (
+    decode_fast_training_audio,
+    fast_feature_contract,
+)
 from ser._internal.models.artifact_persistence import atomic_write_bytes
 from ser._internal.models.artifact_safe import (
+    Calibration,
+    VerifiedArtifact,
+    declare_calibration,
     encode_model,
+    scaled_probabilities,
     training_inventory_bytes,
     verify_artifact,
 )
@@ -50,6 +61,7 @@ from ser.config import AppConfig, FeatureFlags
 from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 
 type EmotionClassifier = MLPClassifier | Pipeline
+type _CalibrationExample = tuple[Utterance, NDArray[np.float64]]
 
 TRAINING_INVENTORY_ENV = "SER_TRAINING_INVENTORY_FILE"
 
@@ -121,6 +133,7 @@ class PersistFastModelFn(Protocol):
         feature_flags: FeatureFlags,
         fit_utterances: Sequence[Utterance],
         split_ledger_digest: str,
+        calibration_examples: Sequence[_CalibrationExample] = (),
     ) -> dict[str, object]: ...
 
 
@@ -207,13 +220,13 @@ def training_inventory_destination(
     return destination
 
 
-def prepared_train_ids(window_ledger: Sequence[Mapping[str, object]]) -> list[str]:
-    """Sample ids of a prepared plan's included ``train`` windows, one per window."""
+def prepared_window_ids(window_ledger: Sequence[Mapping[str, object]], partition: str) -> list[str]:
+    """Sample ids of a prepared partition's included windows, in payload order."""
     return training_meta_sample_ids(
         [
             row
             for row in window_ledger
-            if row.get("partition") == "train" and row.get("disposition") == "included"
+            if row.get("partition") == partition and row.get("disposition") == "included"
         ]
     )
 
@@ -256,6 +269,121 @@ def _publish(path: Path, data: bytes, inventory_path: Path | None, inventory: by
         raise
 
 
+def expected_calibration_error(
+    probabilities: NDArray[np.float64], targets: NDArray[np.intp]
+) -> float:
+    """Top-label ECE with the benchmark's ten equal-width confidence bins."""
+    predicted = probabilities.argmax(axis=1)
+    confidence = probabilities[np.arange(len(targets)), predicted]
+    bins = np.searchsorted(np.arange(1, 10) / 10, confidence, side="right")
+    gap = np.bincount(bins, weights=(predicted == targets) - confidence, minlength=10)
+    return float(np.abs(gap).sum() / len(targets))
+
+
+def fit_temperature(
+    probabilities_at: Callable[[float], NDArray[np.float64]], targets: NDArray[np.intp]
+) -> Calibration:
+    """Minimize mean utterance NLL and report ECE at the fitted temperature."""
+    from scipy.optimize import minimize_scalar
+
+    rows = np.arange(len(targets))
+
+    def loss(probabilities: NDArray[np.float64]) -> float:
+        true_probs = np.clip(probabilities[rows, targets], np.finfo(np.float64).tiny, 1.0)
+        return float(-np.log(true_probs).mean())
+
+    def objective(log_temperature: float) -> float:
+        return loss(probabilities_at(math.exp(log_temperature)))
+
+    # Pooling probabilities can make the loss nonconvex across multi-window utterances.
+    # Locate a bracket on the log-temperature scale before refining the best candidate.
+    grid = sorted({*np.linspace(math.log(0.05), math.log(50.0), 17).tolist(), 0.0})
+    losses = [objective(point) for point in grid]
+    best = min(range(len(grid)), key=lambda index: (losses[index], abs(grid[index])))
+    result = cast(
+        Mapping[str, float | bool],
+        minimize_scalar(
+            objective,
+            bounds=(grid[max(0, best - 1)], grid[min(len(grid) - 1, best + 1)]),
+            method="bounded",
+        ),
+    )
+    log_temperature = (
+        float(result["x"]) if result["success"] and result["fun"] < losses[best] else grid[best]
+    )
+    temperature = math.exp(log_temperature)
+    return Calibration(
+        temperature,
+        len(targets),
+        expected_calibration_error(probabilities_at(1.0), targets),
+        expected_calibration_error(probabilities_at(temperature), targets),
+    )
+
+
+def _calibration_dev(
+    samples: Sequence[Utterance], *, train_labels: Sequence[str], logger: logging.Logger
+) -> Sequence[Utterance]:
+    if os.getenv("SER_FAST_CALIBRATE", "").strip().lower() in {"0", "false", "no", "off"}:
+        return ()
+    labels = {sample.require_label() for sample in samples}
+    if len(samples) < 10 or len(labels) < 2:
+        logger.warning(
+            "Skipping fast calibration. Need at least 10 dev utterances and two classes."
+        )
+        return ()
+    if not labels.issubset(train_labels):
+        logger.warning("Skipping fast calibration. Dev contains labels absent from training.")
+        return ()
+    return samples
+
+
+def _group_dev_windows(
+    samples: Sequence[Utterance], vectors: NDArray[np.float64], row_ids: Sequence[str]
+) -> tuple[_CalibrationExample, ...]:
+    if len(row_ids) != len(vectors):
+        raise ValueError("Fast calibration rows lack exact per-window sample identities.")
+    indices: dict[str, list[int]] = {sample.sample_id: [] for sample in samples}
+    for index, sample_id in enumerate(row_ids):
+        if sample_id in indices:
+            indices[sample_id].append(index)
+    if not all(indices.values()):
+        raise ValueError("Fast calibration is missing dev windows.")
+    return tuple((sample, vectors[indices[sample.sample_id]]) for sample in samples)
+
+
+def _fit_dev_calibration(
+    verified: VerifiedArtifact, examples: Sequence[_CalibrationExample]
+) -> Calibration:
+    classifier = verified.classifier
+    spans = []
+    logits = []
+    for sample, vectors in examples:
+        audio = decode_fast_training_audio(sample, feature_version=verified.feature_version)
+        clip = fast_window_spans(audio.duration_seconds)
+        if len(clip) != len(vectors):
+            raise ValueError("Fast calibration dev windows do not match the utterance duration.")
+        spans.append(clip)
+        logits.append(classifier.logits(vectors))
+    frame_logits = np.concatenate(logits)
+    boundaries = np.cumsum([len(clip) for clip in spans[:-1]])
+    targets = np.array(
+        [verified.labels.index(sample.require_label()) for sample, _ in examples], dtype=np.intp
+    )
+
+    def probabilities_at(temperature: float) -> NDArray[np.float64]:
+        frame_scores = np.split(scaled_probabilities(frame_logits, temperature), boundaries)
+        probabilities: list[list[float]] = []
+        for clip, values in zip(spans, frame_scores, strict=True):
+            scores = pool_fast_scores(clip, verified.labels, values)
+            normalized = validated_scores(scores, verified.labels, clip[-1][1])
+            if normalized is None:
+                raise ValueError("Invalid fast dev scores for calibration.")
+            probabilities.append(list(normalized.labels.values()))
+        return np.asarray(probabilities, dtype=np.float64)
+
+    return fit_temperature(probabilities_at, targets)
+
+
 def persist_fast_model(
     model: EmotionClassifier,
     *,
@@ -265,6 +393,7 @@ def persist_fast_model(
     feature_flags: FeatureFlags,
     fit_utterances: Sequence[Utterance],
     split_ledger_digest: str,
+    calibration_examples: Sequence[_CalibrationExample] = (),
 ) -> dict[str, object]:
     """Write fitted fast weights and the training feature and data contract.
 
@@ -285,16 +414,23 @@ def persist_fast_model(
         feature_version=feature_version,
         training_audio=TrainingAudioForm(CANONICAL_SAMPLE_RATE, 1, True),
         enabled_features=tuple(name for name, enabled in asdict(feature_flags).items() if enabled),
-        datasets=_training_licences(fit_utterances),
+        datasets=_training_licences(
+            (*fit_utterances, *(sample for sample, _ in calibration_examples))
+        ),
         split_ledger_digest=split_ledger_digest,
         ser_version=__version__,
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
     )
-    manifest = verify_artifact(data).manifest
+    verified = verify_artifact(data)
+    if calibration_examples:
+        with threadpool_limits(limits=FIT_THREAD_LIMIT):
+            calibration = _fit_dev_calibration(verified, calibration_examples)
+        data = declare_calibration(verified, calibration)
+        verified = verify_artifact(data)
     _publish(path, data, inventory_path, inventory)
-    return manifest
+    return verified.manifest
 
 
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
@@ -328,7 +464,10 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         )
         x_train, x_test = payload.x_train, payload.x_test
         y_train, y_test = payload.y_train, payload.y_test
-        train_ids = prepared_train_ids(plan.window_ledger)
+        train_ids = prepared_window_ids(plan.window_ledger, "train")
+        test_ids = prepared_window_ids(plan.window_ledger, "test")
+        calibration_vectors = payload.x_dev
+        calibration_row_ids = prepared_window_ids(plan.window_ledger, "dev")
     else:
         checked_loader = hooks.load_checked_data
         if checked_loader is None:
@@ -343,6 +482,8 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             hooks.logger.error("Dataset not loaded. Please load the dataset first.")
             raise RuntimeError("Dataset not loaded. Please load the dataset first.")
         (x_train, x_test, y_train, y_test), train_ids, test_ids = data
+        calibration_vectors = x_train
+        calibration_row_ids = train_ids
     excluded = {record.sample_id for record in state.quarantine_records}
     inventory = [
         item
@@ -415,8 +556,20 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     model_path = settings.models.model_file
     fitted_ids = set(train_ids)
     fit_utterances = [item for item in partitions["train"] if item.sample_id in fitted_ids]
-    if inventory_requested:
+    calibration_utterances = _calibration_dev(
+        partitions.get("dev", ()), train_labels=y_train, logger=hooks.logger
+    )
+    if inventory_requested or calibration_utterances:
         check_fitted_rows(train_ids, int(np.asarray(x_train).shape[0]), fit_utterances)
+    if calibration_utterances and fitted_ids.union(test_ids).intersection(
+        item.sample_id for item in calibration_utterances
+    ):
+        raise ValueError("Fast calibration dev utterances overlap fitted or test rows.")
+    calibration_examples = (
+        _group_dev_windows(calibration_utterances, calibration_vectors, calibration_row_ids)
+        if calibration_utterances
+        else ()
+    )
     artifact_metadata = hooks.persist_fast_model(
         model,
         path=model_path,
@@ -425,6 +578,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         feature_flags=settings.feature_flags,
         fit_utterances=fit_utterances,
         split_ledger_digest=split_digest,
+        calibration_examples=calibration_examples,
     )
     hooks.logger.info("Model saved (safe).")
 

@@ -64,8 +64,45 @@ unknown entries. A manifest with `confidence_floor` (a number in `[0, 1]`) or
 nonempty `languages` list of unique `en`, `es`, or `pt` codes) must list that key
 in `required` exactly once. Required extensions must be present and valid; omit
 undeclared extensions rather than setting them to null. An older reader refuses
-these files rather than silently ignoring the model's policy. M5-2 adds
-`"calibration"` to this list when it includes a calibration block.
+files that declare capabilities it cannot apply.
+
+## Fast probability calibration
+
+A calibrated fast model lists `"calibration"` in `required` once and includes
+a `calibration` object with exactly these keys:
+
+| Key | Value |
+| --- | --- |
+| `method` | `"temperature_scaling"` |
+| `temperature` | Finite number greater than zero |
+| `fitted_on` | `"dev"` |
+| `n_samples` | Integer of at least 1 |
+| `pre_ece`, `post_ece` | Finite numbers in `[0, 1]` |
+
+Version 1 readers reject a mismatch between the object and its required entry.
+Version 1 files without either continue to score with the original activation.
+`ser models show` prints the object, and `ser models set-policy` preserves it.
+
+Fast training calibrates by default. Set `SER_FAST_CALIBRATE=false` to disable
+it. An eligible dev split contains at least ten utterances and two classes, with
+every dev label present in the fitted model. Training warns and skips calibration
+when the dev split is ineligible. It uses only train rows to fit the classifier
+and only dev utterances to fit temperature. Dataset licence records cover both
+stages when calibration runs. The optional training-row inventory continues to
+describe the classifier fit.
+
+Calibration reuses the dev feature rows and resolves each utterance's frame
+spans from its audio. Prepared-plan replay uses the verified dev payload.
+
+Training searches temperatures in `[0.05, 50.0]` for minimum mean dev utterance
+negative log-likelihood. For each temperature it divides the frame logits by
+that temperature, applies logistic or softmax activation, then pools frame
+probabilities by coverage as in ADR 0001. Inference follows the same sequence.
+The artifact and the report's `artifact_metadata` contain top-label expected
+calibration error before and after scaling, using the benchmark's ten equal-width
+confidence bins. ECE is descriptive. The fit minimizes negative log-likelihood.
+
+## Model identity
 
 The reader verifies `label_set_id` as `labels:` followed by the SHA-256
 of the sorted labels encoded as compact ASCII-escaped JSON.
