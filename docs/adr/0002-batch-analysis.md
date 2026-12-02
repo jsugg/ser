@@ -111,6 +111,14 @@ reports count-only progress, which can include rows not yet committed.
 `--summary` reports rows read, analysed this run, skipped, and status totals
 across both groups. Both write to stderr, not stdout.
 
+`--summary-out PATH` writes an atomic `ser.batch.summary/v1` JSON document after
+the batch completes. It scans the complete JSONL output, including rows from a
+resumed checkpoint. The summary contains model provenance, observed status counts,
+successful label counts, confidence percentiles for `ok` rows, and total timing
+percentiles for rows with timing. It omits IDs, paths, audio details and content.
+Confidence and timing are `null` when no qualifying rows exist. The option requires
+batch input (`--manifest` or `--dir`) and exits 2 otherwise.
+
 An opted-in legacy pickle load emits a one-line deprecation notice on stderr.
 Safe-format loads emit no legacy notice. The notice is a diagnostic of the
 command, like its other `ser analyze:` lines, so a `FutureWarning` filter does

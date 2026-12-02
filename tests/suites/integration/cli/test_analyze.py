@@ -221,6 +221,71 @@ def test_batch_records_failures_and_summarizes_resume(tmp_path: Path, batch_mode
     }
 
 
+def test_batch_summary_out_covers_resumed_output_and_is_private(
+    tmp_path: Path, batch_model: Path
+) -> None:
+    audio = write_wav(tmp_path / "audio" / "tone.wav", tone(0.35))
+    manifest = tmp_path / "input.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "ok", "path": str(audio.relative_to(tmp_path))})
+        + "\n"
+        + json.dumps({"id": "missing", "path": "audio/missing.wav"})
+        + "\n"
+    )
+    out, summary_path = tmp_path / "out.jsonl", tmp_path / "summary.json"
+    args = (
+        "--manifest",
+        manifest,
+        "--out",
+        out,
+        "--model",
+        batch_model,
+        "--allow-legacy-baseline",
+        "--summary-out",
+        summary_path,
+    )
+    assert _run(*args).returncode == 0
+    first_summary = json.loads(summary_path.read_text())
+    assert first_summary["schema_version"] == "ser.batch.summary/v1"
+    assert first_summary["total_rows"] == 2
+    assert first_summary["status_counts"] == {"ok": 1, "unreadable": 1}
+    assert first_summary["label_counts"] == {"happy": 1}
+    assert str(audio) not in summary_path.read_text()
+    assert _run(*args).returncode == 0
+    assert json.loads(summary_path.read_text()) == first_summary
+
+
+def test_batch_summary_out_has_null_confidence_without_ok_rows(
+    tmp_path: Path, batch_model: Path
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    manifest = source / "input.jsonl"
+    manifest.write_text('{"id":"missing","path":"missing.wav"}\n')
+    out, summary_path = tmp_path / "out.jsonl", tmp_path / "summary.json"
+    result = _run(
+        "--manifest",
+        manifest,
+        "--out",
+        out,
+        "--model",
+        batch_model,
+        "--allow-legacy-baseline",
+        "--summary-out",
+        summary_path,
+    )
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(summary_path.read_text())
+    assert summary["confidence"] is None
+    assert summary["status_counts"] == {"unreadable": 1}
+
+
+def test_summary_out_requires_batch_input() -> None:
+    result = _run("--out", "out.jsonl", "--summary-out", "summary.json")
+    assert result.returncode == 2
+    assert "--manifest" in result.stderr or "--dir" in result.stderr
+
+
 def test_batch_continues_after_model_error(tmp_path: Path) -> None:
     feature_size = int(extract_feature_from_signal(tone(3.0), CANONICAL_RATE_HZ).size)
     model = write_model(
