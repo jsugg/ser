@@ -159,6 +159,18 @@ class ModelProvenance:
 
 
 @dataclass(frozen=True)
+class ModelCalibration:
+    """Calibration metadata recorded by a safe model artifact."""
+
+    method: str
+    temperature: float
+    fitted_on: str
+    n_samples: int
+    pre_ece: float
+    post_ece: float
+
+
+@dataclass(frozen=True)
 class ModelManifest:
     """What a verified model file is, readable before any analysis runs.
 
@@ -175,3 +187,4 @@ class ModelManifest:
     confidence_floor: float | None = None
     proven_language_set_id: str | None = None
     proven_languages: tuple[LanguageHint, ...] | None = None
+    calibration: ModelCalibration | None = None
