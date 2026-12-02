@@ -237,6 +237,13 @@ def test_fast_training_calibrates_only_on_dev_and_delivers_calibrated_scores(
     assert calibration["n_samples"] == 10
     report = json.loads((path.parent / "training_report.json").read_text())
     assert report["artifact_metadata"]["calibration"] == calibration
+    assert report["data_controls"]["classifier"] == {
+        "hidden_layer_sizes": [256],
+        "alpha": 1.0,
+        "early_stopping": False,
+        "n_iter_no_change": 10,
+        "sample_weighting": "utterance_balanced",
+    }
     assert report["data_controls"]["clip_counts"] == {"train": 4, "dev": 10, "test": 2}
     assert set(calibration) == {
         "method",
