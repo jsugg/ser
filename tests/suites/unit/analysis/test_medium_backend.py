@@ -40,6 +40,7 @@ from ser.api import (
     UtteranceAnalyzer,
 )
 from ser.runtime.contracts import LanguageHint
+from ser.runtime.schema import UtteranceRecord
 
 MEDIUM_LABELS: tuple[str, ...] = ("angry", "happy", "neutral", "sad")
 TINY_HIDDEN_SIZE = 8
@@ -929,3 +930,62 @@ assert "ser._internal.analysis.legacy" not in __import__("sys").modules
         ],
         check=True,
     )
+
+
+def test_medium_safe_calibration_matches_inline_and_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.unit.models.test_safe_artifact import _fit
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_safe import (
+        Calibration,
+        declare_calibration,
+        encode_model,
+        verify_artifact,
+    )
+    from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    monkeypatch.setattr(backend_module, "_load_medium", _load_stand_in_medium_worker)
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": _load_stand_in_medium_worker}
+    )
+    data = encode_model(
+        _fit(2 * TINY_HIDDEN_SIZE),
+        model_id="medium-calibration-fixture",
+        encoder_model_id=default_profile_model_id("medium"),
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=0.5,
+        feature_version=1,
+        training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+        datasets=(LicenceRecord("fixture", "test", "open", "fixture"),),
+    )
+    uncalibrated = tmp_path / "unscaled.ser"
+    uncalibrated.write_bytes(data)
+    calibrated = tmp_path / "calibrated.ser"
+    calibrated.write_bytes(
+        declare_calibration(verify_artifact(data), Calibration(2.0, 10, 0.3, 0.1))
+    )
+    samples = tone(1.7)
+
+    def analyze(path: Path, config: AnalysisConfig) -> UtteranceRecord:
+        with UtteranceAnalyzer.load(profile="medium", model_path=path, config=config) as analyzer:
+            record = analyzer.analyze(samples, sample_rate_hz=CANONICAL_RATE_HZ)
+            assert record["status"] == "ok"
+            return record
+
+    before = analyze(uncalibrated, INLINE)
+    inline = analyze(calibrated, INLINE)
+    worker = analyze(calibrated, replace(UNHURRIED, max_threads=2))
+    assert without_timing(inline) == without_timing(worker)
+    assert before["frames"] is not None and inline["frames"] is not None
+    for raw, scaled in zip(before["frames"], inline["frames"], strict=True):
+        root = {label: probability**0.5 for label, probability in raw["labels"].items()}
+        total = sum(root.values())
+        assert scaled["labels"] == pytest.approx(
+            {label: value / total for label, value in root.items()}
+        )
+    assert inline["labels"] != before["labels"]
