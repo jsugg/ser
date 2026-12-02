@@ -50,12 +50,14 @@ def test_convert_and_show_a_legacy_model(tmp_path: Path) -> None:
     taken = _models("convert", "--trust-pickle", str(legacy), str(safe))
     assert taken.returncode == 2
     assert taken.stderr.splitlines() == [
-        "Conversion unpickles and can execute code. Only convert files you trust.",
         "ser models convert: The destination already exists.",
     ]
     assert safe.read_bytes() == data
     invalid = _models("convert", "--trust-pickle", str(safe), str(tmp_path / "invalid.ser"))
-    assert invalid.returncode == 2 and "ser models convert:" in invalid.stderr
+    assert invalid.returncode == 2
+    assert invalid.stderr.splitlines() == [
+        "ser models convert: Could not read the trusted legacy model envelope."
+    ]
     probe = np.random.default_rng(42).normal(size=(18, 3))
     restored = verify_artifact(data).classifier
     expected_labels = model.predict(probe)
@@ -103,7 +105,6 @@ def test_convert_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) 
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
     assert result.stderr.splitlines() == [
-        _TRUST_WARNING,
         "ser models convert: The model file could not be read.",
     ]
     assert not out.exists()
@@ -116,7 +117,6 @@ def test_convert_refuses_an_output_symlink_loop_with_exit_code_2(tmp_path: Path)
     assert result.returncode == 2, result.stderr
     assert result.stdout == ""
     assert result.stderr.splitlines() == [
-        _TRUST_WARNING,
         "ser models convert: The destination could not be resolved.",
     ]
     assert loop.is_symlink()

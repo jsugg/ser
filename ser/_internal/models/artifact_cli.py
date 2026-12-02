@@ -420,8 +420,8 @@ def run_models_command(argv: Sequence[str]) -> int:
         return 0
     try:
         if args.command == "convert":
-            print(_TRUST_WARNING, file=sys.stderr)
             _convert(args.pickle, args.out, args.provenance)
+            print(_TRUST_WARNING, file=sys.stderr)
             return 0
         data = _read(args.file)
         verified = _verify(data)
