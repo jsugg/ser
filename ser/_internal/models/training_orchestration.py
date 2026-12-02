@@ -219,7 +219,7 @@ def _effective_state_utterances() -> tuple[Utterance, ...]:
     return tuple(item for item in state.utterances if item.sample_id not in excluded)
 
 
-def _current_split_digest(settings: AppConfig) -> str:
+def current_split_digest(settings: AppConfig) -> str:
     """Recomputes the deterministic split ledger for current effective samples."""
     from ser._internal.models.dataset_splitting import (  # noqa: TID251
         split_utterances_three_way,
@@ -1335,7 +1335,7 @@ def publish_prepared_features(
     )
     cache_keys = _cache_keys(settings, cache_namespace)
     recipe_digest = _recipe_digest(settings)
-    split_digest = _current_split_digest(settings)
+    split_digest = current_split_digest(settings)
     quarantine_digest = _current_quarantine_digest()
     model_revision = _resolved_model_revision(backend_id=backend_id, model_id=model_id)
     plan = build_prepared_plan(
@@ -1405,7 +1405,7 @@ def validate_operation_plan(
         device=device,
         dtype=dtype,
         recipe_digest=_recipe_digest(settings),
-        split_ledger_digest=_current_split_digest(settings),
+        split_ledger_digest=current_split_digest(settings),
         quarantine_ledger_digest=_current_quarantine_digest(),
         cache_namespace=trusted_namespace,
         cache_version=PREPARED_CACHE_VERSION,

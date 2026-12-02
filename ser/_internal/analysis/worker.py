@@ -167,7 +167,15 @@ def _worker_main(
             try:
                 warm_up = getattr(backend, "warm_up", None)
                 if callable(warm_up):
-                    warm_up(deadline_monotonic_s=start_deadline)
+                    with ExitStack() as startup:
+                        if (
+                            request.artifact_format == "safe"
+                            and request.manifest.identity.profile == "fast"
+                        ):
+                            from ser._internal.utils.dsp import defer_unused_fast_kernels
+
+                            startup.enter_context(defer_unused_fast_kernels())
+                        warm_up(deadline_monotonic_s=start_deadline)
                 connection.send(WorkerEvent("ready", notices=compile_cache.notices()))
                 while (work := connection.recv()) is not None:
                     if not isinstance(work, _Work):

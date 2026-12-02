@@ -1,4 +1,4 @@
-# ADR 0004: Data-only fast model artifacts
+# ADR 0004: Data-only fast and medium model artifacts
 
 ## Decision
 
@@ -119,10 +119,10 @@ explicit baseline opt-in retains ADR 0001's baseline identity and licence
 rules. Pickle conversion is an explicit trusted-input operation; it
 deserializes the legacy envelope. Safe inspection and loading read only data.
 Use `ser models convert --trust-pickle --provenance FILE OLD.pkl NEW.ser` only with a
-trusted legacy envelope, and `ser models show NEW.ser` to inspect it. Once its
-arguments are parsed, either command refuses with exit code 2 and one line on
-stderr, after any warning `convert` prints; an argument error also exits 2,
-with the parser's usage lines.
+trusted legacy envelope, and `ser models show NEW.ser` to inspect it. Once the
+arguments are parsed, `show`, `convert` and `set-policy` refuse invalid inputs
+with exit code 2 and one line on stderr; successful conversion prints the trust
+warning. An argument error also exits 2, with the parser's usage lines.
 
 The provenance JSON contains `datasets` (an array of records with `name`,
 `licence`, `licence_class` and `source`) and `training_audio` (an object
@@ -218,7 +218,7 @@ been checked. Since 2026-11-30 it writes feature version 3 unless
 `--fast-feature-version 2` is given (ADR 0007). Dataset provenance comes from the utterances used for fitting,
 with known catalogue records as defaults. Missing or conflicting licence
 information stops publication. The encoder is `none`. Fast training emits
-the safe artifact and training report. Medium, accurate and accurate-research
+the safe artifact and training report. Accurate and accurate-research
 keep their existing pickle and optional skops writers.
 
 The old prediction command and release quality gate load safe artifacts with
@@ -359,20 +359,37 @@ absolute `SER_MODEL_FILE_NAME` selects a file outside the models directory:
 
 ## Medium, accurate and accurate-research
 
-These profiles have no safe format yet. Until they have one, their training
-writes pickles and the commands that own them load those files with no opt-in.
-`medium` follows when its backend moves behind the analyser (A1-4) and its
-first head is trained (M5-3); `accurate` follows with its Whisper head (M5-4),
-and `accurate-research` after that.
+Medium training publishes the fitted scaler and MLP in the v1 envelope. Its
+profile-specific default file ends in `.ser`. The `features` object records
+`backend_id` (`hf_xlsr`), the encoder `model_id` as a repository and full
+40-character lowercase hexadecimal commit separated by `@`, `mean_std` pooling,
+the window size and stride in seconds, the pooled `expected_feature_dim`, and
+training audio. The pooled width must match the first weight matrix and be
+twice the encoder output width. The file contains only the head weights. The
+analyser loads the pinned encoder from its verified local cache.
+
+The encoder licence record, fitted datasets, split ledger digest and optional
+training inventory digest are in `provenance`. The same reading-policy keys
+and `ser models` commands apply to both profiles. Conversion requires a pinned
+encoder in the legacy metadata. For an encoder outside the XLS-R catalogue,
+supply its licence record as `encoder` in the conversion provenance JSON.
+An older v1 reader refuses the medium profile.
+
+After `ser --train --profile medium`, `ser --file FILE --profile medium` loads
+the safe head by its profile-specific filename in both inline and worker modes.
+The release gate accepts the same file with `--medium-model-file-name`.
+Both use the pinned encoder and the head's recorded pooling window and stride.
+Without a safe default, medium prediction still discovers historical model files.
+Accurate and accurate-research training still write their legacy formats.
 
 A named model follows [the rule above](#a-named-model). Besides a missing,
-unreadable or changed file, it is refused when it is a safe model, when it
-does not unpickle, when the pickle is not a current model envelope (an older
+unreadable or changed file, prediction refuses a safe model from another
+profile, a safe model with invalid provenance, a legacy file that does not unpickle, when the pickle is not a current model envelope (an older
 bare estimator, or an unsupported artifact version), when it was trained for
 another profile or encoder, and when its feature vector size differs from
 what the encoder gives:
 
-> mine.ser: The medium profile has no safe model format yet; name a pickle trained for it.
+> mine.ser: The model does not match the requested profile.
 
 > mine.pkl: The pickle could not be unpickled.
 
@@ -383,7 +400,7 @@ what the encoder gives:
 > mine.pkl: Feature vector size mismatch for medium-profile model. Expected 20, got 16.
 
 A named `.skops` file is opened as skops, with its trust checks, never as a
-pickle. With no name, discovery is unchanged: the profile's default skops
+pickle. Legacy discovery tries the profile's default skops
 file and pickle, then other `ser_model*.skops` and `ser_model*.pkl` files,
 the first that loads and matches the profile and encoder. Telling which
 pickle matches needs its metadata, so with process isolation this discovery

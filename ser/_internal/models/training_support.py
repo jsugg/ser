@@ -13,6 +13,7 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from ser._internal.analysis.artifact import open_model
 from ser._internal.data import Utterance
 from ser._internal.models.artifact_envelope import (
     MODEL_ARTIFACT_VERSION,
@@ -33,7 +34,9 @@ from ser._internal.models.artifact_persistence import (
     persist_model_artifacts_for_settings,
     read_training_report_feature_size,
 )
+from ser._internal.models.artifact_safe import MAGIC
 from ser._internal.models.artifact_safe import VERSION as SAFE_ARTIFACT_VERSION
+from ser._internal.models.artifact_safe import load_classifier_payload
 from ser._internal.models.dataset_controls import (
     build_dataset_controls_for_settings,
 )
@@ -212,11 +215,38 @@ def attach_grouped_training_metrics(
     )
 
 
+def _safe_medium_prediction_model(
+    data: bytes, candidate: ModelCandidate, digest: str
+) -> LoadedModel:
+    _, opened = open_model(
+        data, profile="medium", expected_sha256=digest, allow_legacy_baseline=False
+    )
+    spec = opened.metadata.medium
+    if spec is None:
+        raise ValueError("Missing medium encoder specification.")
+    classifier = load_classifier_payload(
+        opened.payload,
+        labels=opened.metadata.labels,
+        dimension=spec.expected_feature_dim,
+        medium=spec,
+        temperature=opened.metadata.temperature,
+    )
+    return LoadedModel(
+        classifier,
+        spec.expected_feature_dim,
+        {"profile": "medium", "backend_id": "hf_xlsr", "backend_model_id": spec.model_id},
+        candidate.path.name,
+        digest,
+    )
+
+
 def load_secure_model(candidate: ModelCandidate, settings: AppConfig) -> LoadedModel:
     """Loads a secure artifact when `skops` is available and trusted."""
 
     assert candidate.artifact_format == "skops"
     data, digest = read_model_bytes(candidate.path, candidate.sha256)
+    if data.startswith(MAGIC):
+        return _safe_medium_prediction_model(data, candidate, digest)
     loaded = load_secure_model_artifact(
         candidate_path=candidate.path,
         data=data,
@@ -236,6 +266,8 @@ def load_pickle_model(candidate: ModelCandidate) -> LoadedModel:
 
     assert candidate.artifact_format == "pickle"
     data, digest = read_model_bytes(candidate.path, candidate.sha256)
+    if candidate.path.suffix == ".ser" or data.startswith(MAGIC):
+        return _safe_medium_prediction_model(data, candidate, digest)
     loaded = load_pickle_model_artifact(
         candidate_path=candidate.path,
         deserialize_payload=_deserialize_model_artifact,

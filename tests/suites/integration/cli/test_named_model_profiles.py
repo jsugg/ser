@@ -10,7 +10,11 @@ import sys
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from tests.suites.integration.cli.test_safe_fast_workflow import (
     _CANONICAL,
     _ENCODER_STAND_INS,
@@ -22,8 +26,13 @@ from tests.suites.integration.cli.test_safe_fast_workflow import (
     _tone,
 )
 
-from ser._internal.config.schema import ArtifactProfileName, profile_artifact_file_names
+from ser._internal.config.schema import (
+    ArtifactProfileName,
+    default_profile_model_id,
+    profile_artifact_file_names,
+)
 from ser._internal.features.feature_extractor import fast_feature_contract
+from ser._internal.models.artifact_envelope import build_model_artifact
 from ser.config import reload_settings
 
 _OFFLINE: dict[str, str] = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
@@ -31,26 +40,52 @@ _PROFILES = ("medium", "accurate")
 _LABELS = ("Happy", "Sad")
 
 
+def _legacy_medium_bytes() -> bytes:
+    encoder = default_profile_model_id("medium")
+    labels = ["happy", "sad"] * 4
+    model = make_pipeline(
+        StandardScaler(), MLPClassifier(hidden_layer_sizes=(4,), solver="lbfgs", random_state=2)
+    )
+    model.fit(np.random.default_rng(2).normal(size=(len(labels), 16)), labels)
+    envelope = build_model_artifact(
+        model,
+        16,
+        len(labels),
+        labels,
+        "hf_xlsr",
+        "medium",
+        backend_model_id=encoder,
+        frame_size_seconds=1.0,
+        pooling_strategy="mean_std",
+        provenance={
+            "encoder": {
+                "model_id": encoder.split("@")[0],
+                "revision": encoder.split("@")[1],
+                "files": {},
+            }
+        },
+    )
+    return pickle.dumps(envelope)
+
+
 @pytest.fixture(scope="module")
 def trained(tmp_path_factory: pytest.TempPathFactory) -> dict[str, bytes]:
-    models: dict[str, bytes] = {}
-    for profile in _PROFILES:
-        root = tmp_path_factory.mktemp(f"train-{profile}")
-        _generated_corpus(root)
-        (root / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
-        result = _cli(
-            root,
-            "--train",
-            "--profile",
-            profile,
-            "--preflight",
-            "off",
-            use_worker=False,
-            **_OFFLINE,
-        )
-        assert result.returncode == 0, result.stderr
-        models[profile] = (root / "models" / _default_name(profile)).read_bytes()
-    return models
+    root = tmp_path_factory.mktemp("train-accurate")
+    _generated_corpus(root)
+    (root / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
+    result = _cli(
+        root,
+        "--train",
+        "--profile",
+        "accurate",
+        "--preflight",
+        "off",
+        use_worker=False,
+        **_OFFLINE,
+    )
+    assert result.returncode == 0, result.stderr
+    accurate = (root / "models" / _default_name("accurate")).read_bytes()
+    return {"medium": _legacy_medium_bytes(), "accurate": accurate}
 
 
 def _default_name(profile: str) -> str:
@@ -111,7 +146,11 @@ def _failure(way: str, profile: str, content: bytes) -> tuple[str, bytes | None,
         return (
             "mine.ser",
             _one_hot_bytes(1, _CANONICAL),
-            f"The {profile} profile has no safe model format yet; name a pickle trained for it.",
+            (
+                "The model does not match the requested profile."
+                if profile == "medium"
+                else f"The {profile} profile has no safe model format yet; name a pickle trained for it."
+            ),
         )
     if way == "will-not-unpickle":
         return "mine.pkl", b"sentinel content", "The pickle could not be unpickled."

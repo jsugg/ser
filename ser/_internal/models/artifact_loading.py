@@ -14,6 +14,8 @@ from typing import Literal, Protocol, TypeVar, cast
 
 from sklearn.exceptions import InconsistentVersionWarning
 
+from ser._internal.analysis.artifact import read_model_file
+from ser._internal.analysis.errors import AnalysisModelUnavailableError
 from ser._internal.analysis.legacy import LegacyModelOptInRequired
 
 type ArtifactFormat = Literal["pickle", "skops"]
@@ -69,7 +71,13 @@ class ModelFileChangedError(ValueError):
 
 def read_model_bytes(path: Path, expected_sha256: str | None = None) -> tuple[bytes, str]:
     """The model file read once, and its digest; refused before use if it is not the expected one."""
-    data = path.read_bytes()
+    if expected_sha256 is not None:
+        try:
+            data = read_model_file(path)
+        except AnalysisModelUnavailableError:
+            raise FileNotFoundError from None
+    else:
+        data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
         raise ModelFileChangedError("The model file changed after it was selected.")
@@ -479,10 +487,7 @@ def load_model_with_resolution(
             expected_profile=expected_profile,
             expected_backend_model_id=expected_backend_model_id,
         )
-        logger.info(
-            "Model loaded (%s).",
-            candidate.artifact_format,
-        )
+        logger.info("Model loaded (%s).", candidate.path.name)
         return loaded_model
     except (FileNotFoundError, LegacyModelOptInRequired, MemoryError):
         raise
