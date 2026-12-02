@@ -373,7 +373,7 @@ def refused_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
         body = safe[:14] + len(header).to_bytes(4, "big") + header + safe[manifest_end:-32]
         (directory / name).write_bytes(body + hashlib.sha256(body).digest())
 
-    rewrite("profile.ser", profile="medium")
+    rewrite("profile.ser", profile="unknown")
     rewrite("feature-version.ser", features={**features, "version": 4})
     rewrite("baseline.ser", features={**features, "training_audio": None})
     rewrite("feature-subset.ser", features={**features, "enabled": None})

@@ -353,6 +353,19 @@ class ModelsConfig:
         return self.model_cache_dir / "torch"
 
 
+def medium_analysis_file(models: ModelsConfig) -> Path:
+    """Safe medium destination, preserving an explicitly selected file."""
+    legacy_name = profile_artifact_file_names(
+        profile="medium", medium_model_id=models.medium_model_id
+    )[0]
+    if (
+        models.model_file_name in (DEFAULT_FAST_MODEL_FILE_NAME, legacy_name)
+        and not os.environ.get("SER_MODEL_FILE_NAME", "").strip()
+    ):
+        return (models.folder / legacy_name).with_suffix(".ser")
+    return models.model_file
+
+
 @dataclass(frozen=True)
 class TimelineConfig:
     """Output settings for transcript timeline exports."""

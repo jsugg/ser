@@ -24,6 +24,7 @@ from ser._internal.models.artifact_safe import (
     MAGIC,
     MAX_FILE_SIZE,
     ConversionProvenance,
+    InvalidModelDataError,
     ReadingPolicy,
     VerifiedArtifact,
     declare_reading_policy,
@@ -155,38 +156,50 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     except Exception as err:
         raise _Refused("Could not read the trusted legacy model envelope.") from err
     metadata = loaded.artifact_metadata
-    if metadata is None or metadata["profile"] != "fast" or metadata["backend_id"] != "handcrafted":
-        raise _Refused("Only fast handcrafted legacy SER model envelopes can be converted.")
+    if metadata is None or (metadata["profile"], metadata["backend_id"]) not in (
+        ("fast", "handcrafted"),
+        ("medium", "hf_xlsr"),
+    ):
+        raise _Refused("Only fast handcrafted and medium XLS-R envelopes can be converted.")
     if version_mismatch:
         print(
             "Legacy model was saved with a different scikit-learn version; "
             "check prediction parity with the original environment.",
             file=sys.stderr,
         )
+    medium = metadata["profile"] == "medium"
+    encoder = metadata.get("backend_model_id") if medium else None
+    if medium and not isinstance(encoder, str):
+        raise _Refused("The medium encoder requires a pinned model id.")
     revision = metadata.get("model_revision")
-    model_id = revision if isinstance(revision, str) else "fast-handcrafted"
+    model_id = revision if isinstance(revision, str) else (encoder or "fast-handcrafted")
     split = metadata.get("split_ledger_digest")
     created = metadata.get("created_at_utc")
     if loaded.expected_feature_size != getattr(loaded.model, "n_features_in_", None):
         raise _Refused("Legacy model feature dimensions disagree.")
     try:
-        feature_version = feature_version_from_revision(revision)
+        feature_version = 1 if medium else feature_version_from_revision(revision)
     except ValueError as err:
         raise _Refused(str(err)) from None
-    return encode_model(
-        loaded.model,
-        model_id=model_id,
-        enabled_features=_enabled_features(loaded.expected_feature_size),
-        feature_version=feature_version,
-        frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
-        frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
-        pooling_strategy=cast(str, metadata["pooling_strategy"]),
-        training_audio=provenance.training_audio,
-        datasets=provenance.datasets,
-        reading_policy=provenance.reading_policy,
-        split_ledger_digest=split if isinstance(split, str) else None,
-        created_at=created if isinstance(created, str) else None,
-    )
+    try:
+        return encode_model(
+            loaded.model,
+            model_id=cast(str, model_id),
+            encoder_model_id=cast(str | None, encoder),
+            encoder_licence=provenance.encoder,
+            enabled_features=None if medium else _enabled_features(loaded.expected_feature_size),
+            feature_version=feature_version,
+            frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
+            frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
+            pooling_strategy=cast(str, metadata["pooling_strategy"]),
+            training_audio=provenance.training_audio,
+            datasets=provenance.datasets,
+            reading_policy=provenance.reading_policy,
+            split_ledger_digest=split if isinstance(split, str) else None,
+            created_at=created if isinstance(created, str) else None,
+        )
+    except InvalidModelDataError as err:
+        raise _Refused(str(err)) from None
 
 
 _STAGING = ".{}.set-policy-partial"

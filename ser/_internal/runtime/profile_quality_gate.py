@@ -581,8 +581,10 @@ def _build_medium_predictor(
         training_report_file_name=training_report_file_name,
     )
     default_language = settings.default_language
-    backend = XLSRBackend(cache_dir=settings.models.huggingface_cache_root)
     backend_model_id = resolve_medium_model_id(artifact_settings)
+    backend = XLSRBackend(
+        model_id=backend_model_id, cache_dir=settings.models.huggingface_cache_root
+    )
     loaded_model = load_named_profile_model(
         artifact_settings,
         "medium",

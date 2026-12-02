@@ -18,6 +18,7 @@ from ser._internal.models.artifact_metadata import (
     normalize_v3_artifact_metadata,
     read_positive_int,
 )
+from ser._internal.models.artifact_safe import SafeClassifier
 from ser.runtime.schema import ARTIFACT_SCHEMA_VERSION
 
 MODEL_ARTIFACT_VERSION = 3
@@ -34,7 +35,7 @@ type EmotionClassifier = MLPClassifier | Pipeline
 class LoadedModel(NamedTuple):
     """Loaded model object and optional expected feature-vector length."""
 
-    model: EmotionClassifier
+    model: EmotionClassifier | SafeClassifier
     expected_feature_size: int | None
     artifact_metadata: dict[str, object] | None = None
     source_name: str | None = None

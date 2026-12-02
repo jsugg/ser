@@ -17,7 +17,6 @@ import inspect
 import io
 import itertools
 import os
-import pickle
 import stat
 import sys
 import threading
@@ -380,6 +379,8 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
                 return {}
             except OSError:
                 return {}
+            import pickle
+
             version = pickle.load(stream)
             if version != self._version:
                 return {}
@@ -396,6 +397,8 @@ def _trusted_class(cls: Any, policy: CompileCache) -> Any:
             except _Untrusted:
                 self._refused = True
                 raise
+            import pickle
+
             data = pickle.loads(raw)
             caching._cache_log("[cache] data loaded from %r", path)
             return data

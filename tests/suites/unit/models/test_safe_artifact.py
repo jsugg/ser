@@ -690,6 +690,135 @@ def test_safe_encoder_requires_the_feature_version() -> None:
     assert version.default is inspect.Parameter.empty
 
 
+def test_medium_conversion_policy_and_exact_scores(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_cli import run_models_command
+
+    model = _fit(16)
+    encoder = default_profile_model_id("medium")
+    envelope = build_model_artifact(
+        model,
+        16,
+        48,
+        list(model.classes_),
+        "hf_xlsr",
+        "medium",
+        backend_model_id=encoder,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.5,
+        frame_stride_seconds=0.75,
+    )
+    source = tmp_path / "old.pkl"
+    source.write_bytes(pickle.dumps(envelope))
+    safe = tmp_path / "head.ser"
+    assert run_models_command(["convert", "--trust-pickle", str(source), str(safe)]) == 0
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        '{"confidence_floor":0.6,"proven_language_set":{"id":"v1","languages":["en","es"]}}'
+    )
+    declared = tmp_path / "policy.ser"
+    assert (
+        run_models_command(["set-policy", "--policy", str(policy), str(safe), str(declared)]) == 0
+    )
+    capsys.readouterr()
+    assert run_models_command(["show", str(declared)]) == 0
+    manifest = json.loads(capsys.readouterr().out)["manifest"]
+    assert manifest["profile"] == "medium"
+    assert manifest["features"]["model_id"] == encoder
+    assert manifest["features"]["expected_feature_dim"] == 16
+    assert manifest["features"]["pooling_strategy"] == "mean_std"
+    assert manifest["features"]["frame_size_seconds"] == 1.5
+    assert manifest["confidence_floor"] == 0.6
+    verified = artifact_safe.verify_artifact(declared.read_bytes())
+    assert verified.reading_policy.proven_languages == ("en", "es")
+    probe = np.random.default_rng(41).normal(size=(33, 16))
+    np.testing.assert_array_equal(
+        verified.classifier.predict_proba(probe), model.predict_proba(probe)
+    )
+    for field, invalid in (
+        ("model_id", encoder.split("@")[0]),
+        ("pooling_strategy", "mean"),
+        ("expected_feature_dim", 18),
+        ("frame_stride_seconds", False),
+        ("frame_stride_seconds", 2.0),
+    ):
+        broken = {**manifest, "features": {**manifest["features"], field: invalid}}
+        with pytest.raises(ValueError):
+            artifact_safe._frame(broken, verified.payload)
+
+
+def test_mean_std_medium_head_refuses_an_odd_feature_dimension() -> None:
+    from ser._internal.config.schema import default_profile_model_id
+
+    with pytest.raises(ValueError, match="mean/std pooled dimension"):
+        artifact_safe.encode_model(
+            _fit(15),
+            encoder_model_id=default_profile_model_id("medium"),
+            model_id="medium-head",
+            feature_version=1,
+            pooling_strategy="mean_std",
+        )
+
+
+def test_medium_training_publishes_fitted_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.data import Utterance
+    from ser._internal.models.medium_training_preparation import persist_medium_model
+    from ser.config import reload_settings
+
+    monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
+    settings = reload_settings()
+    settings = replace(settings, models=replace(settings.models, folder=tmp_path))
+    inventory = tmp_path / "inventory"
+    monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(inventory))
+    sample = Utterance(1, "fitted", "crema-d", tmp_path / "x.wav", "happy")
+    result = persist_medium_model(
+        _fit(16),
+        settings=settings,
+        encoder_model_id=default_profile_model_id("medium"),
+        train_windows=["fitted", "fitted"],
+        fitted_count=2,
+        train_utterances=[sample, replace(sample, sample_id="dropped")],
+        split_digest="b" * 64,
+    )
+    assert result.suffix == ".ser"
+    manifest = UtteranceAnalyzer.inspect_model(profile="medium", settings=settings)
+    assert manifest.identity.model_sha256 == hashlib.sha256(result.read_bytes()).hexdigest()
+    artifact = artifact_safe.verify_artifact(result.read_bytes())
+    assert artifact.manifest["profile"] == "medium"
+    assert artifact.datasets[0].licence_class == "share-alike"
+    assert artifact.training_rows_sha256 == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    assert json.loads(inventory.read_bytes())["sample_id"] == "fitted"
+
+
+def test_fast_discovery_passes_over_medium_head(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.fast_model import choose_fast_model
+    from ser.config import reload_settings
+
+    settings = reload_settings()
+    settings = replace(settings, models=replace(settings.models, folder=tmp_path))
+    data = artifact_safe.encode_model(
+        _fit(16),
+        encoder_model_id=default_profile_model_id("medium"),
+        model_id="medium-head",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        datasets=(LicenceRecord("fixture", "test", "open", "fixture"),),
+        training_audio=TrainingAudioForm(16000, 1, True),
+    )
+    (tmp_path / "ser_model_medium.ser").write_bytes(data)
+    assert choose_fast_model(settings).file is None
+
+
 _CALIBRATION = {
     "method": "temperature_scaling",
     "temperature": 2.0,

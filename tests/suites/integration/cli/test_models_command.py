@@ -98,6 +98,34 @@ def _legacy(path: Path) -> Path:
     return path
 
 
+def test_convert_refuses_unpinned_medium_encoder(tmp_path: Path) -> None:
+    source, out = tmp_path / "legacy.pkl", tmp_path / "medium.ser"
+    x = np.random.default_rng(20).normal(size=(24, 4))
+    labels = ["calm", "happy"] * 12
+    model = MLPClassifier(solver="lbfgs", hidden_layer_sizes=(3,), random_state=20).fit(x, labels)
+    envelope = build_model_artifact(
+        model,
+        4,
+        len(x),
+        labels,
+        "hf_xlsr",
+        "medium",
+        backend_model_id="speech/encoder",
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.5,
+        frame_stride_seconds=0.75,
+    )
+    source.write_bytes(pickle.dumps(envelope))
+    result = _models("convert", "--trust-pickle", str(source), str(out))
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        _TRUST_WARNING,
+        "ser models convert: Invalid safe model pinned encoder model id.",
+    ]
+    assert not out.exists()
+
+
 def test_convert_refuses_an_input_symlink_loop_with_exit_code_2(tmp_path: Path) -> None:
     loop, out = tmp_path / "input-loop", tmp_path / "out.ser"
     loop.symlink_to(loop)
