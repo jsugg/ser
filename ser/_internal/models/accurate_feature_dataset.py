@@ -11,7 +11,9 @@ import numpy as np
 
 from ser._internal.data import EmbeddingCache, Utterance
 from ser._internal.models.feature_runtime_encoding import (
+    MEDIUM_AUDIO_FORM,
     encode_sequence_with_cache,
+    read_canonical_audio,
     resolve_accurate_runtime_config,
     resolve_effective_model_id,
 )
@@ -90,9 +92,14 @@ def encode_accurate_sequence(
         frame_stride_seconds=runtime_config.pool_window_stride_seconds,
         log_prefix=f"Accurate backend {backend_id}",
         logger=logger,
-        read_audio=partial(
-            read_audio_file,
-            audio_read_config=settings.audio_read,
+        audio_form=MEDIUM_AUDIO_FORM if backend_id == accurate_backend_id else None,
+        read_audio=(
+            read_canonical_audio
+            if backend_id == accurate_backend_id
+            else partial(
+                read_audio_file,
+                audio_read_config=settings.audio_read,
+            )
         ),
     )
 

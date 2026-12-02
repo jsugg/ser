@@ -82,7 +82,7 @@ def train_accurate_whisper_profile_model(
         ],
         None,
     ],
-    embedding_cache_name: str = "accurate_embeddings",
+    embedding_cache_name: str = "accurate_embeddings_16k_mono",
 ) -> None:
     """Runs accurate training from settings using delegated hooks."""
     resolved_model_id = resolve_model_id_for_settings(settings)

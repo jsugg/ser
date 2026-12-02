@@ -74,7 +74,10 @@ def test_runtime_flags_and_schema_defaults() -> None:
     assert settings.models.medium_model_id == (
         "facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979"
     )
-    assert settings.models.accurate_model_id == "openai/whisper-large-v3"
+    assert (
+        settings.models.accurate_model_id
+        == "openai/whisper-large-v3@06f233fe06e710322aca913c1bc4249a0d71fce1"
+    )
     assert settings.models.accurate_research_model_id == "iic/emotion2vec_plus_large"
     assert settings.models.whisper_model.name == "distil-large-v3"
     assert settings.transcription.backend_id == "faster_whisper"
