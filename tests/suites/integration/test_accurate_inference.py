@@ -5,9 +5,12 @@ from __future__ import annotations
 import pickle
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile as sf
+from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
 
 import ser.config as config
@@ -362,3 +365,33 @@ def test_accurate_single_flight_serializes_same_profile_model_calls(
         thread.join()
 
     assert state["max_active"] == 1
+
+
+def test_run_accurate_inference_encodes_canonical_16khz_audio_from_a_48khz_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    reader = accurate_boundary.read_audio_file
+    rates: list[int] = []
+
+    class _RateRecordingBackend(_FakeBackend):
+        def encode_sequence(
+            self, _audio: NDArray[np.float32], _sample_rate: int
+        ) -> EncodedSequence:
+            rates.append(_sample_rate)
+            return super().encode_sequence(_audio, _sample_rate)
+
+    settings = config.reload_settings()
+    _patch_runtime_prerequisites(
+        monkeypatch,
+        backend_model_id=settings.models.accurate_model_id,
+        backend=_RateRecordingBackend(),
+    )
+    path = tmp_path / "clip.wav"
+    sf.write(path, np.zeros((144_000, 2), dtype=np.float32), 48_000)
+    monkeypatch.setattr(accurate_boundary, "read_audio_file", reader)
+
+    run_accurate_inference(
+        InferenceRequest(file_path=str(path), language="en", save_transcript=False), settings
+    )
+
+    assert rates == [16_000]

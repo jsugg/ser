@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -19,6 +21,13 @@ from ser._internal.repr.backend import (
     PoolingWindow,
     overlap_frame_mask,
 )
+from ser._internal.repr.hf_xlsr import (
+    _read_json_file,
+    _read_once,
+    _resolve_hub_file,
+    _tensors_from_safetensors,
+)
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser._internal.utils.logger import get_logger
 from ser._internal.utils.torch_inference import (
     TorchRuntime,
@@ -91,16 +100,125 @@ class _EncoderModel(Protocol):
         ...
 
 
-class _PretrainedLoader(Protocol):
-    """Runtime protocol for model classes exposing from_pretrained."""
+_DEFAULT_MODEL = "openai/whisper-large-v3@06f233fe06e710322aca913c1bc4249a0d71fce1"
+_DEFAULT_DIGESTS = {
+    "model.safetensors": "a8e94b85976e5864ba3e9525c7e6c83b2a1eca42d4b797a0c7c24d778e40fd95",
+    "config.json": "ad0e8d1e46f4d01f7861a21509e5d0f977d6cc1f367a370603c92541d819807b",
+    "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+}
 
-    @staticmethod
-    def from_pretrained(model_id: str, **kwargs: object) -> object:
-        """Loads a pretrained model object from one model id."""
-        ...
+
+def _read_whisper_weights(
+    repo: str, revision: str, cache_dir: Path | None, pinned: Mapping[str, str]
+) -> bytearray:
+    label = f"{repo}@{revision}"
+    filename = "model.safetensors"
+    try:
+        expected = pinned.get(filename)
+        if expected is None:
+            hub = importlib.import_module("huggingface_hub")
+            metadata = hub.get_hf_file_metadata(hub.hf_hub_url(repo, filename, revision=revision))
+            expected = metadata.etag
+            if (
+                metadata.commit_hash != revision
+                or not isinstance(expected, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            ):
+                raise ValueError("the pinned commit has no SHA-256 for the weights")
+        path = _resolve_hub_file(
+            repo, filename, revision=revision, cache_dir=cache_dir, local_files_only=False
+        )
+        weights = _read_once(path)
+    except Exception as err:
+        raise RuntimeError(
+            f"{label}: verified {filename} is unavailable ({type(err).__name__})."
+        ) from err
+    if hashlib.sha256(weights).hexdigest() != expected:
+        raise RuntimeError(f"{label}: {filename} SHA-256 does not match the pinned digest.")
+    return weights
 
 
-type _LoadingInfo = Mapping[str, object]
+def _load_verified_encoder(
+    repo: str, revision: str, cache_dir: Path | None
+) -> tuple[_FeatureExtractor, _EncoderModel]:
+    label = f"{repo}@{revision}"
+    pinned = _DEFAULT_DIGESTS if label == _DEFAULT_MODEL else {}
+    weights = _read_whisper_weights(repo, revision, cache_dir, pinned)
+    try:
+        config_data, _ = _read_json_file(
+            repo,
+            revision,
+            "config.json",
+            cache_dir,
+            pinned.get("config.json"),
+            local_files_only=False,
+        )
+        extractor_data, _ = _read_json_file(
+            repo,
+            revision,
+            "preprocessor_config.json",
+            cache_dir,
+            pinned.get("preprocessor_config.json"),
+            local_files_only=False,
+        )
+        if (
+            config_data.get("model_type") != "whisper"
+            or extractor_data.get("feature_extractor_type") != "WhisperFeatureExtractor"
+        ):
+            raise ValueError("the pinned files do not describe a Whisper encoder")
+        transformers = importlib.import_module("transformers")
+        config_fields = (
+            "activation_dropout",
+            "activation_function",
+            "attention_dropout",
+            "d_model",
+            "dropout",
+            "encoder_attention_heads",
+            "encoder_ffn_dim",
+            "encoder_layerdrop",
+            "encoder_layers",
+            "max_source_positions",
+            "num_mel_bins",
+            "pad_token_id",
+            "scale_embedding",
+        )
+        config = transformers.WhisperConfig(
+            **{key: config_data[key] for key in config_fields if key in config_data}
+        )
+        config._commit_hash = revision
+        extractor_fields = (
+            "chunk_length",
+            "feature_size",
+            "hop_length",
+            "n_fft",
+            "padding_side",
+            "padding_value",
+            "return_attention_mask",
+            "sampling_rate",
+        )
+        feature_extractor = transformers.WhisperFeatureExtractor(
+            **{key: extractor_data[key] for key in extractor_fields if key in extractor_data}
+        )
+        torch = importlib.import_module("torch")
+        whisper = importlib.import_module("transformers.models.whisper.modeling_whisper")
+        with torch.device("meta"):
+            model = whisper.WhisperEncoder(config)
+        state: dict[str, object] = {}
+        for name, tensor in _tensors_from_safetensors(weights).items():
+            prefix, separator, key = name.removeprefix("model.").partition(".")
+            if separator and prefix == "encoder":
+                if key in state:
+                    raise ValueError(f"duplicate encoder tensor {key!r}")
+                state[key] = tensor
+        model.load_state_dict(state, strict=True, assign=True)
+        if any(tensor.is_meta for tensor in (*model.parameters(), *model.buffers())):
+            raise ValueError("verified Whisper encoder still has uninitialized meta tensors")
+        model.eval()
+    except Exception as err:
+        raise RuntimeError(f"{label}: could not load the verified Whisper encoder: {err}") from err
+    finally:
+        del weights
+    return feature_extractor, model
 
 
 class WhisperBackend:
@@ -109,7 +227,7 @@ class WhisperBackend:
     def __init__(
         self,
         *,
-        model_id: str = "openai/whisper-large-v3",
+        model_id: str = _DEFAULT_MODEL,
         max_chunk_seconds: float = 30.0,
         cache_dir: Path | None = None,
         device: str = "auto",
@@ -137,13 +255,16 @@ class WhisperBackend:
             raise ValueError(
                 "feature_extractor and model must be provided together or omitted together."
             )
-        self._model_id, separator, requested_revision = model_id.rpartition("@")
-        if not separator:
-            self._model_id = model_id
-            requested_revision = ""
-        if not self._model_id:
-            raise ValueError("model_id repository must be non-empty.")
-        self._requested_revision = requested_revision or None
+        repo, _, revision = model_id.rpartition("@")
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9_][\w.-]*(?:/[a-zA-Z0-9_][\w.-]*)?", repo)
+            or not re.fullmatch(r"[0-9a-f]{40}", revision)
+            or Path(repo).is_dir()
+            or Path(model_id).is_dir()
+        ):
+            raise RuntimeError("Set the accurate encoder to repository@<40-character commit hash>.")
+        self._model_id = repo
+        self._requested_revision = revision
         self._max_chunk_seconds = max_chunk_seconds
         self._cache_dir = cache_dir
         self._device = device
@@ -197,8 +318,10 @@ class WhisperBackend:
             ValueError: If input invariants are violated.
             RuntimeError: If dependencies or model outputs are invalid.
         """
-        if sample_rate <= 0:
-            raise ValueError("sample_rate must be a positive integer.")
+        if sample_rate != CANONICAL_SAMPLE_RATE:
+            raise ValueError(
+                f"Whisper requires sample_rate={CANONICAL_SAMPLE_RATE} and mono audio."
+            )
         if audio.ndim != 1:
             raise ValueError("audio must be mono (1D array).")
         if audio.size == 0:
@@ -325,163 +448,15 @@ class WhisperBackend:
             return self._feature_extractor, self._model
 
         self._ensure_dependencies_available()
-        transformers_module = importlib.import_module("transformers")
-        auto_feature_extractor = getattr(transformers_module, "AutoFeatureExtractor", None)
-        auto_model = getattr(transformers_module, "AutoModel", None)
-        auto_seq2seq_model = getattr(transformers_module, "AutoModelForSpeechSeq2Seq", None)
-        if auto_feature_extractor is None:
-            raise RuntimeError("transformers package does not expose AutoFeatureExtractor.")
-        if auto_model is None and auto_seq2seq_model is None:
-            raise RuntimeError(
-                "transformers package does not expose AutoModel or "
-                "AutoModelForSpeechSeq2Seq for Whisper loading."
-            )
-
-        cache_kwargs: dict[str, str] = {}
-        if self._cache_dir is not None:
-            self._cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_kwargs["cache_dir"] = str(self._cache_dir)
-        if self._requested_revision is not None:
-            cache_kwargs["revision"] = self._requested_revision
-
-        feature_extractor = cast(
-            _FeatureExtractor,
-            auto_feature_extractor.from_pretrained(self._model_id, **cache_kwargs),
+        feature_extractor, model = _load_verified_encoder(
+            self._model_id, self._requested_revision, self._cache_dir
         )
-        loaded_model: _EncoderModel | None = None
-        if auto_model is not None:
-            try:
-                loaded_model = self._load_pretrained_model(
-                    loader=cast(_PretrainedLoader, auto_model),
-                    loader_name="Whisper backbone model",
-                    cache_kwargs=cache_kwargs,
-                )
-            except RuntimeError as err:
-                logger.info(
-                    "Whisper backbone load failed for %s; falling back to " "seq2seq loader (%s).",
-                    self._model_id,
-                    err,
-                )
-        if loaded_model is None:
-            if auto_seq2seq_model is None:
-                raise RuntimeError(
-                    "Whisper backbone load failed and seq2seq loader is unavailable."
-                )
-            loaded_model = self._load_pretrained_model(
-                loader=cast(_PretrainedLoader, auto_seq2seq_model),
-                loader_name="Whisper seq2seq model",
-                cache_kwargs=cache_kwargs,
-            )
-        model = self._extract_encoder_only_model(loaded_model)
         runtime = self._get_torch_runtime()
         if runtime is not None:
             move_model_to_runtime(model, runtime)
         self._feature_extractor = feature_extractor
         self._model = model
         return feature_extractor, model
-
-    def _extract_encoder_only_model(self, model: _EncoderModel) -> _EncoderModel:
-        """Extracts one encoder module from a loaded Whisper model family object."""
-        encoder = self._resolve_encoder(model)
-        return cast(_EncoderModel, encoder)
-
-    def _load_pretrained_model(
-        self,
-        *,
-        loader: _PretrainedLoader,
-        loader_name: str,
-        cache_kwargs: Mapping[str, str],
-    ) -> _EncoderModel:
-        """Loads one model with safetensors-first policy and robust fallback."""
-        try:
-            model, loading_info = self._load_model_with_loading_info(
-                loader=loader,
-                cache_kwargs=cache_kwargs,
-                use_safetensors=True,
-            )
-        except TypeError:
-            model, loading_info = self._load_model_with_loading_info(
-                loader=loader,
-                cache_kwargs=cache_kwargs,
-                use_safetensors=False,
-            )
-        except Exception as err:
-            raise RuntimeError(
-                f"Failed to load {loader_name} with safetensors-only policy. "
-                "Use a model revision that publishes safetensors weights, or "
-                "upgrade torch to >=2.6 for legacy checkpoint loading."
-            ) from err
-        if loading_info is not None:
-            self._validate_loading_info(
-                loader_name=loader_name,
-                loading_info=loading_info,
-            )
-        model.eval()
-        return model
-
-    def _load_model_with_loading_info(
-        self,
-        *,
-        loader: _PretrainedLoader,
-        cache_kwargs: Mapping[str, str],
-        use_safetensors: bool,
-    ) -> tuple[_EncoderModel, _LoadingInfo | None]:
-        """Loads one model and returns optional transformers loading diagnostics."""
-        load_kwargs: dict[str, object] = {
-            "output_loading_info": True,
-            **cache_kwargs,
-        }
-        if use_safetensors:
-            load_kwargs["use_safetensors"] = True
-
-        loaded = loader.from_pretrained(self._model_id, **load_kwargs)
-        if isinstance(loaded, tuple) and len(loaded) == 2:
-            model_obj, loading_info_obj = loaded
-            if isinstance(loading_info_obj, Mapping):
-                return cast(_EncoderModel, model_obj), cast(_LoadingInfo, loading_info_obj)
-        return cast(_EncoderModel, loaded), None
-
-    def _validate_loading_info(
-        self,
-        *,
-        loader_name: str,
-        loading_info: _LoadingInfo,
-    ) -> None:
-        """Fails fast when transformers reports incomplete checkpoint load."""
-        missing_keys = self._normalize_key_list(loading_info.get("missing_keys"))
-        mismatched_keys = self._normalize_mismatched_keys(loading_info.get("mismatched_keys"))
-        if not missing_keys and not mismatched_keys:
-            return
-
-        samples: list[str] = []
-        if missing_keys:
-            samples.append(f"missing sample={missing_keys[:3]}")
-        if mismatched_keys:
-            samples.append(f"mismatched sample={mismatched_keys[:3]}")
-        raise RuntimeError(
-            f"{loader_name} produced an incomplete checkpoint load for "
-            f"{self._model_id!r} (missing={len(missing_keys)}, "
-            f"mismatched={len(mismatched_keys)}; {'; '.join(samples)})."
-        )
-
-    def _normalize_key_list(self, raw_keys: object) -> list[str]:
-        """Normalizes transformers key-list payloads into string keys."""
-        if not isinstance(raw_keys, list):
-            return []
-        return [item for item in raw_keys if isinstance(item, str)]
-
-    def _normalize_mismatched_keys(self, raw_keys: object) -> list[str]:
-        """Normalizes mismatched-key payloads into canonical key names."""
-        if not isinstance(raw_keys, list):
-            return []
-        keys: list[str] = []
-        for item in raw_keys:
-            if isinstance(item, str):
-                keys.append(item)
-                continue
-            if isinstance(item, tuple) and item and isinstance(item[0], str):
-                keys.append(item[0])
-        return keys
 
     def _get_torch_runtime(self) -> TorchRuntime | None:
         """Lazily resolves optional torch runtime selectors."""

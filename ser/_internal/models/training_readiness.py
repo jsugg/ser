@@ -58,7 +58,7 @@ PREPARED_CACHE_VERSION = "embedding-cache-v1"
 PROFILE_CACHE_NAMESPACES: Mapping[ProfileName, str] = {
     "fast": "fast_features",
     "medium": "medium_embeddings",
-    "accurate": "accurate_embeddings",
+    "accurate": "accurate_embeddings_16k_mono",
     "accurate-research": "accurate_research_embeddings",
 }
 DEFAULT_SMOKE_SAMPLE_CAP = 16

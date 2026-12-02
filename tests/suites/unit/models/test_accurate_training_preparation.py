@@ -431,7 +431,9 @@ def test_train_accurate_whisper_profile_model_delegates_prepare_and_run(
 
     assert prepare_call["settings"] is settings
     assert prepare_call["load_utterances_for_training"] is not None
-    assert prepare_call["embedding_cache_path"] == settings.tmp_folder / "accurate_embeddings"
+    assert (
+        prepare_call["embedding_cache_path"] == settings.tmp_folder / "accurate_embeddings_16k_mono"
+    )
     assert run_call == {
         "prepared": prepared,
         "utterances": utterances,

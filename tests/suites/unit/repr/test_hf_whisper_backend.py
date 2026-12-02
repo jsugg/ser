@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -134,22 +135,22 @@ def test_whisper_backend_feature_dim_falls_back_to_d_model() -> None:
 def test_whisper_backend_encode_sequence_preserves_shape_and_chunk_timestamps() -> None:
     """Encoding should concatenate chunk outputs with monotonic frame timestamps."""
     backend = WhisperBackend(
-        max_chunk_seconds=1.5,
+        max_chunk_seconds=6 / 16_000,
         feature_extractor=_FakeFeatureExtractor(),
         model=_FakeModel(hidden_size=3),
     )
-    audio = np.arange(12, dtype=np.float32)  # 3.0s at 4 Hz
+    audio = np.arange(12, dtype=np.float32)
 
-    encoded = backend.encode_sequence(audio, sample_rate=4)
+    encoded = backend.encode_sequence(audio, sample_rate=16_000)
 
     assert encoded.embeddings.shape == (4, 3)
     np.testing.assert_allclose(
         encoded.frame_start_seconds,
-        np.asarray([0.0, 0.75, 1.5, 2.25], dtype=np.float64),
+        np.asarray([0.0, 3, 6, 9], dtype=np.float64) / 16_000,
     )
     np.testing.assert_allclose(
         encoded.frame_end_seconds,
-        np.asarray([0.75, 1.5, 2.25, 3.0], dtype=np.float64),
+        np.asarray([3, 6, 9, 12], dtype=np.float64) / 16_000,
     )
     assert encoded.backend_id == "hf_whisper"
 
@@ -195,183 +196,46 @@ def test_whisper_backend_accepts_callable_encoder_only_model() -> None:
         model=_FakeEncoderOnlyModel(hidden_size=3),
     )
 
-    encoded = backend.encode_sequence(np.arange(8, dtype=np.float32), sample_rate=4)
+    encoded = backend.encode_sequence(np.arange(8, dtype=np.float32), sample_rate=16_000)
 
     assert encoded.embeddings.shape[1] == 3
     assert np.all(np.diff(encoded.frame_start_seconds) >= 0.0)
 
 
-def test_whisper_backend_prefers_encoder_only_loader(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("suffix", ["", "@main", "@1234567"])
+def test_whisper_requires_commit(suffix: str) -> None:
+    with pytest.raises(RuntimeError, match="repository@<40"):
+        WhisperBackend(model_id="unit/encoder" + suffix)
+
+
+def test_whisper_refuses_pinned_local_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("unit/encoder").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="repository@<40"):
+        WhisperBackend(model_id="unit/encoder@" + "a" * 40)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_whisper_refuses_unverified_weights_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool
 ) -> None:
-    """Runtime loader should select AutoModel backbone before seq2seq fallback."""
-    calls = {"backbone": 0, "seq2seq": 0}
+    hub = pytest.importorskip("huggingface_hub")
+    files: list[str] = []
 
-    class _FeatureExtractorLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeFeatureExtractor:
-            del model_id, kwargs
-            return _FakeFeatureExtractor()
+    def download(repo_id: str, filename: str, **kwargs: object) -> str:
+        files.append(filename)
+        assert kwargs["revision"] == "06f233fe06e710322aca913c1bc4249a0d71fce1"
+        if missing:
+            raise FileNotFoundError(filename)
+        path = tmp_path / filename
+        path.write_bytes(b"wrong weights")
+        return str(path)
 
-    class _BackboneLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeModel:
-            del model_id, kwargs
-            calls["backbone"] += 1
-            return _FakeModel(hidden_size=9)
-
-    class _Seq2SeqLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeModel:
-            del model_id, kwargs
-            calls["seq2seq"] += 1
-            return _FakeModel(hidden_size=11)
-
-    class _TransformersModule:
-        AutoFeatureExtractor = _FeatureExtractorLoader
-        AutoModel = _BackboneLoader
-        AutoModelForSpeechSeq2Seq = _Seq2SeqLoader
-
-    def fake_import_module(module_name: str) -> object:
-        if module_name == "transformers":
-            return _TransformersModule()
-        raise AssertionError(f"Unexpected import requested: {module_name!r}")
-
-    monkeypatch.setattr(hf_whisper_module.importlib, "import_module", fake_import_module)
-    monkeypatch.setattr(
-        hf_whisper_module.WhisperBackend,
-        "_ensure_dependencies_available",
-        lambda self: None,
-    )
-    monkeypatch.setattr(
-        hf_whisper_module,
-        "maybe_resolve_torch_runtime",
-        lambda *, device, dtype: None,
-    )
-
-    backend = WhisperBackend(model_id="unit-test/whisper")
-    assert backend.feature_dim == 9
-    assert calls["backbone"] == 1
-    assert calls["seq2seq"] == 0
-
-
-def test_whisper_backend_falls_back_to_seq2seq_when_backbone_load_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Runtime loader should fallback to seq2seq when AutoModel init fails."""
-    calls = {"backbone": 0, "seq2seq": 0}
-
-    class _FeatureExtractorLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeFeatureExtractor:
-            del model_id, kwargs
-            return _FakeFeatureExtractor()
-
-    class _BackboneLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeModel:
-            del model_id, kwargs
-            calls["backbone"] += 1
-            raise RuntimeError("backbone loader unavailable")
-
-    class _Seq2SeqLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeModel:
-            del model_id, kwargs
-            calls["seq2seq"] += 1
-            return _FakeModel(hidden_size=7)
-
-    class _TransformersModule:
-        AutoFeatureExtractor = _FeatureExtractorLoader
-        AutoModel = _BackboneLoader
-        AutoModelForSpeechSeq2Seq = _Seq2SeqLoader
-
-    def fake_import_module(module_name: str) -> object:
-        if module_name == "transformers":
-            return _TransformersModule()
-        raise AssertionError(f"Unexpected import requested: {module_name!r}")
-
-    monkeypatch.setattr(hf_whisper_module.importlib, "import_module", fake_import_module)
-    monkeypatch.setattr(
-        hf_whisper_module.WhisperBackend,
-        "_ensure_dependencies_available",
-        lambda self: None,
-    )
-    monkeypatch.setattr(
-        hf_whisper_module,
-        "maybe_resolve_torch_runtime",
-        lambda *, device, dtype: None,
-    )
-
-    backend = WhisperBackend(model_id="unit-test/whisper")
-    assert backend.feature_dim == 7
-    assert calls["backbone"] == 1
-    assert calls["seq2seq"] == 1
-
-
-def test_whisper_backend_rejects_incomplete_checkpoint_load(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Loader should fail when transformers reports missing/mismatched keys."""
-    calls = {"backbone": 0, "seq2seq": 0}
-
-    class _FeatureExtractorLoader:
-        @staticmethod
-        def from_pretrained(model_id: str, **kwargs: object) -> _FakeFeatureExtractor:
-            del model_id, kwargs
-            return _FakeFeatureExtractor()
-
-    class _BackboneLoader:
-        @staticmethod
-        def from_pretrained(
-            model_id: str, **kwargs: object
-        ) -> tuple[_FakeModel, dict[str, object]]:
-            del model_id, kwargs
-            calls["backbone"] += 1
-            return _FakeModel(hidden_size=9), {
-                "missing_keys": ["encoder.layers.0.self_attn.q_proj.weight"],
-                "mismatched_keys": [],
-            }
-
-    class _Seq2SeqLoader:
-        @staticmethod
-        def from_pretrained(
-            model_id: str, **kwargs: object
-        ) -> tuple[_FakeModel, dict[str, object]]:
-            del model_id, kwargs
-            calls["seq2seq"] += 1
-            return _FakeModel(hidden_size=11), {
-                "missing_keys": [],
-                "mismatched_keys": [("model.encoder.conv1.weight", (1,), (2,))],
-            }
-
-    class _TransformersModule:
-        AutoFeatureExtractor = _FeatureExtractorLoader
-        AutoModel = _BackboneLoader
-        AutoModelForSpeechSeq2Seq = _Seq2SeqLoader
-
-    def fake_import_module(module_name: str) -> object:
-        if module_name == "transformers":
-            return _TransformersModule()
-        raise AssertionError(f"Unexpected import requested: {module_name!r}")
-
-    monkeypatch.setattr(hf_whisper_module.importlib, "import_module", fake_import_module)
-    monkeypatch.setattr(
-        hf_whisper_module.WhisperBackend,
-        "_ensure_dependencies_available",
-        lambda self: None,
-    )
-    monkeypatch.setattr(
-        hf_whisper_module,
-        "maybe_resolve_torch_runtime",
-        lambda *, device, dtype: None,
-    )
-
-    backend = WhisperBackend(model_id="unit-test/whisper")
-    with pytest.raises(RuntimeError, match="incomplete checkpoint load"):
-        _ = backend.feature_dim
-    assert calls["backbone"] == 1
-    assert calls["seq2seq"] == 1
+    monkeypatch.setattr(hub, "hf_hub_download", download)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(RuntimeError, match="model.safetensors" if missing else "SHA-256"):
+        WhisperBackend().prepare_runtime()
+    assert files == ["model.safetensors"]
 
 
 def test_whisper_backend_missing_dependency_error_is_actionable(
@@ -387,7 +251,7 @@ def test_whisper_backend_missing_dependency_error_is_actionable(
 
     monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
 
-    backend = WhisperBackend(model_id="unit-test/whisper")
+    backend = WhisperBackend()
     with pytest.raises(RuntimeError, match="optional dependencies"):
         _ = backend.feature_dim
 
@@ -397,19 +261,19 @@ def test_whisper_backend_chunked_encoding_is_bounded_and_monotonic() -> None:
     model = _FakeModel(hidden_size=4)
     feature_extractor = _FakeFeatureExtractor()
     backend = WhisperBackend(
-        max_chunk_seconds=1.0,
+        max_chunk_seconds=4 / 16_000,
         feature_extractor=feature_extractor,
         model=model,
     )
-    audio = np.linspace(0.0, 1.0, 12, dtype=np.float32)  # 3 chunks at 4 Hz
+    audio = np.linspace(0.0, 1.0, 12, dtype=np.float32)
 
-    encoded = backend.encode_sequence(audio, sample_rate=4)
+    encoded = backend.encode_sequence(audio, sample_rate=16_000)
 
     assert model.encoder.call_sizes == [4, 4, 4]
     assert np.all(np.diff(encoded.frame_start_seconds) >= 0.0)
     assert np.all(np.diff(encoded.frame_end_seconds) >= 0.0)
     assert float(encoded.frame_start_seconds[0]) == pytest.approx(0.0)
-    assert float(encoded.frame_end_seconds[-1]) == pytest.approx(3.0)
+    assert float(encoded.frame_end_seconds[-1]) == pytest.approx(12 / 16_000)
     assert np.all(encoded.frame_end_seconds > encoded.frame_start_seconds)
     assert feature_extractor.paddings == ["max_length", "max_length", "max_length"]
 
@@ -422,10 +286,12 @@ def test_whisper_backend_rejects_invalid_audio_contracts() -> None:
     )
     with pytest.raises(ValueError, match="sample_rate"):
         backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=0)
+    with pytest.raises(ValueError, match="16000"):
+        backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=48_000)
     with pytest.raises(ValueError, match="mono"):
-        backend.encode_sequence(np.ones((2, 2), dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.ones((2, 2), dtype=np.float32), sample_rate=16_000)
     with pytest.raises(ValueError, match="at least one sample"):
-        backend.encode_sequence(np.asarray([], dtype=np.float32), sample_rate=4)
+        backend.encode_sequence(np.asarray([], dtype=np.float32), sample_rate=16_000)
 
 
 def test_whisper_backend_retries_non_finite_chunk_in_float32(
@@ -472,14 +338,67 @@ def test_whisper_backend_retries_non_finite_chunk_in_float32(
     model = _FakeModel(hidden_size=2)
     model.encoder = _NaNThenFiniteEncoder(hidden_size=2)
     backend = WhisperBackend(
-        model_id="unit-test/whisper",
         device="auto",
         dtype="auto",
         feature_extractor=_FakeFeatureExtractor(),
         model=model,
     )
 
-    encoded = backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=4)
+    encoded = backend.encode_sequence(np.ones(4, dtype=np.float32), sample_rate=16_000)
 
     assert np.all(np.isfinite(encoded.embeddings))
     assert model_move_dtypes == ["float32"]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "complete"),
+    [("model.encoder.", True), ("encoder.", True), ("model.encoder.", False)],
+)
+def test_whisper_loads_only_complete_encoder_from_pinned_custom_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str, complete: bool
+) -> None:
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    hub = pytest.importorskip("huggingface_hub")
+    whisper = pytest.importorskip("transformers.models.whisper.modeling_whisper")
+    safetensors = pytest.importorskip("safetensors.torch")
+    config = whisper.WhisperConfig(
+        d_model=8,
+        encoder_layers=1,
+        encoder_attention_heads=2,
+        encoder_ffn_dim=16,
+        max_source_positions=50,
+    )
+    encoder = whisper.WhisperEncoder(config).eval()
+    state = {prefix + name: tensor for name, tensor in encoder.state_dict().items()}
+    if not complete:
+        del state[prefix + "conv1.weight"]
+    weights = tmp_path / "model.safetensors"
+    safetensors.save_file(state, weights)
+    digest = hashlib.sha256(weights.read_bytes()).hexdigest()
+    (tmp_path / "config.json").write_text(config.to_json_string(use_diff=False))
+    (tmp_path / "preprocessor_config.json").write_text(
+        json.dumps({"feature_extractor_type": "WhisperFeatureExtractor", "chunk_length": 1})
+    )
+    revision = "a" * 40
+    monkeypatch.setattr(
+        hub, "get_hf_file_metadata", lambda _: SimpleNamespace(commit_hash=revision, etag=digest)
+    )
+    monkeypatch.setattr(
+        hub, "hf_hub_download", lambda repo, filename, **kwargs: str(tmp_path / filename)
+    )
+    backend = WhisperBackend(model_id="unit/encoder@" + revision, device="cpu", dtype="float32")
+    if not complete:
+        with pytest.raises(RuntimeError, match="conv1.weight"):
+            backend.prepare_runtime()
+        return
+    audio = np.linspace(-0.1, 0.1, 16_000, dtype=np.float32)
+    result = backend.encode_sequence(audio, 16_000)
+    extractor = pytest.importorskip("transformers").WhisperFeatureExtractor(chunk_length=1)
+    reference = encoder(**extractor(audio, sampling_rate=16_000, return_tensors="pt"))
+    np.testing.assert_allclose(
+        result.embeddings, reference.last_hidden_state[0].detach().numpy(), atol=1e-5
+    )
+    assert backend.model_revision == revision
