@@ -778,7 +778,7 @@ def test_medium_training_publishes_fitted_rows(
     inventory = tmp_path / "inventory"
     monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(inventory))
     sample = Utterance(1, "fitted", "crema-d", tmp_path / "x.wav", "happy")
-    result = persist_medium_model(
+    result, calibration = persist_medium_model(
         _fit(16),
         settings=settings,
         encoder_model_id=default_profile_model_id("medium"),
@@ -787,6 +787,7 @@ def test_medium_training_publishes_fitted_rows(
         train_utterances=[sample, replace(sample, sample_id="dropped")],
         split_digest="b" * 64,
     )
+    assert calibration is None
     assert result.suffix == ".ser"
     manifest = UtteranceAnalyzer.inspect_model(profile="medium", settings=settings)
     assert manifest.identity.model_sha256 == hashlib.sha256(result.read_bytes()).hexdigest()
@@ -917,3 +918,41 @@ def test_calibrated_safe_classifier_scales_logits(
     expected /= expected.sum(axis=1, keepdims=True)
     calibrated = artifact_safe.verify_artifact(changed).classifier
     np.testing.assert_allclose(calibrated.predict_proba(probe), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_medium_cli_preserves_and_displays_calibration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_cli import run_models_command
+
+    data = artifact_safe.encode_model(
+        _fit(16),
+        encoder_model_id=default_profile_model_id("medium"),
+        model_id="medium-head",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=0.5,
+    )
+    source = tmp_path / "medium.ser"
+    source.write_bytes(_calibration_artifact(data, {"calibration": _CALIBRATION}, ["calibration"]))
+    output = tmp_path / "declared.ser"
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"confidence_floor":0.6}')
+    assert (
+        run_models_command(["set-policy", "--policy", str(policy), str(source), str(output)]) == 0
+    )
+    capsys.readouterr()
+    assert run_models_command(["show", str(output)]) == 0
+    manifest = json.loads(capsys.readouterr().out)["manifest"]
+    assert manifest["calibration"] == _CALIBRATION
+    assert manifest["required"] == ["confidence_floor", "calibration"]
+
+    source.write_bytes(
+        _calibration_artifact(
+            data, {"calibration": {**_CALIBRATION, "temperature": 0}}, ["calibration"]
+        )
+    )
+    assert run_models_command(["show", str(source)]) == 2
+    assert "calibration" in capsys.readouterr().err
