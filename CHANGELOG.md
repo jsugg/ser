@@ -9,6 +9,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
   training provenance. Inspect it with `ser models show`, declare its reading
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
@@ -24,6 +25,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
   checkout credential persistence, and verify publish CI against the tagged commit.
+- Fast training defaults to a 256-unit MLP with stronger regularization, early stopping
+  when the training split supports it, and sample weights that balance classes and
+  normalize each utterance by its window count. The training report records the fit settings.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.

@@ -51,3 +51,6 @@ regenerates that snapshot in memory and fails on unreviewed differences.
 Intentional public API changes must update the snapshot with
 [`scripts/dump_public_api.py`](../scripts/dump_public_api.py), review the diff, and keep
 the import-boundary policy aligned.
+
+`ModelManifest.calibration` exposes method, temperature, fit split, sample count and
+expected calibration error values recorded by a safe model artifact.
