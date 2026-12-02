@@ -24,6 +24,7 @@ from ser._internal.models.artifact_safe import (
     MAGIC,
     MAX_FILE_SIZE,
     ConversionProvenance,
+    InvalidModelDataError,
     ReadingPolicy,
     VerifiedArtifact,
     declare_reading_policy,
@@ -178,6 +179,9 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
         raise _Refused("Legacy model feature dimensions disagree.")
     try:
         feature_version = 1 if medium else feature_version_from_revision(revision)
+    except ValueError as err:
+        raise _Refused(str(err)) from None
+    try:
         return encode_model(
             loaded.model,
             model_id=cast(str, model_id),
@@ -194,7 +198,7 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
             split_ledger_digest=split if isinstance(split, str) else None,
             created_at=created if isinstance(created, str) else None,
         )
-    except ValueError as err:
+    except InvalidModelDataError as err:
         raise _Refused(str(err)) from None
 
 

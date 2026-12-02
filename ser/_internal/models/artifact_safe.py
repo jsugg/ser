@@ -38,8 +38,12 @@ type _Array = NDArray[_Float]
 type _Layer = tuple[_Array, _Array]
 
 
-def _invalid(part: str) -> ValueError:
-    return ValueError(f"Invalid safe model {part}.")
+class InvalidModelDataError(ValueError):
+    """The supplied data cannot be represented by the safe model format."""
+
+
+def _invalid(part: str) -> InvalidModelDataError:
+    return InvalidModelDataError(f"Invalid safe model {part}.")
 
 
 def _obj(value: object, part: str) -> dict[str, object]:
@@ -711,14 +715,16 @@ def encode_model(
     scaler: StandardScaler | None = None
     if isinstance(model, Pipeline) and type(model) is Pipeline:
         if len(model.steps) != 2 or type(model.steps[0][1]) is not StandardScaler:
-            raise ValueError("The safe artifact requires a StandardScaler and MLPClassifier.")
+            raise InvalidModelDataError(
+                "The safe artifact requires a StandardScaler and MLPClassifier."
+            )
         scaler, model = model.steps[0][1], model.steps[1][1]
     if (
         not isinstance(model, MLPClassifier)
         or type(model) is not MLPClassifier
         or not hasattr(model, "coefs_")
     ):
-        raise ValueError("The safe artifact requires a fitted MLPClassifier.")
+        raise InvalidModelDataError("The safe artifact requires a fitted MLPClassifier.")
     classes = np.asarray(model.classes_)
     if (
         classes.ndim != 1
