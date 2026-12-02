@@ -1155,6 +1155,7 @@ def test_api_public_surface_snapshot_matches_expected_contract() -> None:
         "LicenceRecord",
         "MediumRuntimeConfig",
         "MediumTrainingConfig",
+        "ModelCalibration",
         "ModelFormat",
         "ModelIdentity",
         "ModelManifest",

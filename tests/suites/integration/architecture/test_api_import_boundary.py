@@ -290,6 +290,7 @@ _TIER_ONE_PUBLIC_EXPORTS: dict[str, tuple[str, ...]] = {
         "LicenceRecord",
         "MediumRuntimeConfig",
         "MediumTrainingConfig",
+        "ModelCalibration",
         "ModelFormat",
         "ModelIdentity",
         "ModelManifest",
