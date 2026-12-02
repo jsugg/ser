@@ -69,6 +69,7 @@ class BackendLoadRequest:
     enabled_features: tuple[str, ...] | None = None
     feature_version: int = LEGACY_FEATURE_VERSION
     compile_cache_root: str | None = None
+    temperature: float | None = None
 
 
 # Loaders must be module-level callables: they pickle by reference into the worker.

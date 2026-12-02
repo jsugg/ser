@@ -1,4 +1,4 @@
-"""Analysis adapter for the trusted, uncalibrated fast baseline."""
+"""Analysis adapter for safe and legacy fast models."""
 
 from __future__ import annotations
 
@@ -32,7 +32,11 @@ if TYPE_CHECKING:
 class _FastFeatures:
     spans: tuple[tuple[float, float], ...]
     vectors: NDArray[np.float64]
-    duration_s: float
+
+
+def fast_window_spans(duration_s: float) -> tuple[tuple[float, float], ...]:
+    """Return the frame layout fixed by the fast model format."""
+    return frame_layout(duration_s, frame_size_s=3.0, stride_s=1.0)
 
 
 def extract_fast_windows(
@@ -42,11 +46,7 @@ def extract_fast_windows(
     deadline_monotonic_s: float,
 ) -> _FastFeatures:
     """Return the handcrafted feature vector for each fast analysis window."""
-    spans = frame_layout(
-        audio.duration_seconds,
-        frame_size_s=3.0,
-        stride_s=1.0,
-    )
+    spans = fast_window_spans(audio.duration_seconds)
     vectors: list[NDArray[np.float64]] = []
     for start, end in spans:
         if time.monotonic() >= deadline_monotonic_s:
@@ -56,7 +56,20 @@ def extract_fast_windows(
             audio.samples.size if end == audio.duration_seconds else round(end * audio.sample_rate)
         )
         vectors.append(extractor.extract_vector(audio.samples[first:last], audio.sample_rate))
-    return _FastFeatures(spans, np.stack(vectors), audio.duration_seconds)
+    return _FastFeatures(spans, np.stack(vectors))
+
+
+def pool_fast_scores(
+    spans: tuple[tuple[float, float], ...], labels: tuple[str, ...], values: NDArray[np.float64]
+) -> BackendScores:
+    """Build frame scores and pool them with the fast utterance rule."""
+    if values.shape != (len(spans), len(labels)):
+        raise ValueError("Invalid fast probability shape.")
+    frames = tuple(
+        BackendFrame(start, end, dict(zip(labels, map(float, row), strict=True)))
+        for (start, end), row in zip(spans, values, strict=True)
+    )
+    return BackendScores(coverage_weighted_mean(frames, spans[-1][1]), frames)
 
 
 class FastBackend:
@@ -109,13 +122,7 @@ class FastBackend:
 
             with capture_legacy_warnings():
                 values = np.asarray(self._model.predict_proba(features.vectors), dtype=np.float64)
-        if values.shape != (len(features.spans), len(self._labels)):
-            raise ValueError("Invalid fast probability shape.")
-        frames = tuple(
-            BackendFrame(start, end, dict(zip(self._labels, map(float, row), strict=True)))
-            for (start, end), row in zip(features.spans, values, strict=True)
-        )
-        return BackendScores(coverage_weighted_mean(frames, features.duration_s), frames)
+        return pool_fast_scores(features.spans, self._labels, values)
 
     def close(self) -> None:
         self._model = None
@@ -132,7 +139,10 @@ def load_fast(request: BackendLoadRequest) -> FastBackend:
         extractor = HandcraftedBackend(feature_flags=flags, feature_version=request.feature_version)
         labels = request.manifest.identity.labels
         classifier = load_classifier_payload(
-            request.payload, labels=labels, dimension=extractor.feature_dim
+            request.payload,
+            labels=labels,
+            dimension=extractor.feature_dim,
+            temperature=request.temperature,
         )
         return FastBackend(classifier, labels, extractor)
     if request.artifact_format != "legacy-pickle" or not request.manifest.baseline:

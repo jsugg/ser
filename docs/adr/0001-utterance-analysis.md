@@ -619,8 +619,10 @@ so overlapping windows do not overweight the middle.
 
 **Rule: calibration**
 
-Calibration is required of a conforming model; it belongs to briefs M5-2 and U11. The legacy `fast`
-scores are uncalibrated.
+For a safe `fast` model with the ADR 0004 calibration extension, the backend scales each frame's
+logits before computing its probabilities. The utterance probabilities pool those calibrated frames
+using the same coverage weights. Existing safe artifacts without the extension and legacy `fast`
+models return their original scores.
 
 **Reason**
 
