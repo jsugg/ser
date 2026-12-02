@@ -22,6 +22,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verifies the safetensors digest before loading encoder weights.
 - Accurate and medium training reports omit dataset paths and globs and identify
   model files by name.
+- Fast data-only workers skip unused audio kernels at startup and use the same harmonic
+  filters without importing the general decomposition module.
 
 ## [1.3.0] - 2026-12-01
 

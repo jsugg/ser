@@ -12,11 +12,17 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.suites.contract._safe_model import write_safe_model
 
 pytestmark = pytest.mark.topology_contract
 
-NOT_NEEDED_AT_START = ("sklearn", "torch", "transformers")
+NOT_NEEDED_AT_START = ("librosa.decompose", "librosa.effects", "sklearn", "torch", "transformers")
+UNUSED_KERNELS = (
+    "audio._zc_wrapper",
+    "utils.__peak_pick",
+    "utils._cabs2",
+    "utils._localmax",
+    "utils._localmin",
+)
 
 _RECORDER = """
 import os
@@ -38,10 +44,14 @@ if "--multiprocessing-fork" in sys.orig_argv:
 
 _START = """
 import sys
+
+import numpy as np
+
 from ser.api import UtteranceAnalyzer
 
-with UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1]):
-    pass
+with UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1]) as analyzer:
+    result = analyzer.analyze(np.full(8000, 0.25, dtype=np.float32), sample_rate_hz=16000)
+    assert result["status"] == "ok", result["status"]
 """
 
 
@@ -52,11 +62,13 @@ def test_the_worker_start_does_not_import_packages_it_does_not_need(
     recorder.mkdir()
     (recorder / "sitecustomize.py").write_text(_RECORDER, encoding="utf-8")
     modules = tmp_path / "worker-modules.txt"
-    model = write_safe_model(tmp_path / "model.ser").path
+    cache = tmp_path.resolve() / "numba"
+    model = repo_root / "scripts/workflows/core_install_reference/model.ser"
     env = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join([str(recorder), str(repo_root)]),
         "SER_TEST_WORKER_MODULES": str(modules),
+        "NUMBA_CACHE_DIR": str(cache),
     }
 
     completed = subprocess.run(
@@ -68,6 +80,11 @@ def test_the_worker_start_does_not_import_packages_it_does_not_need(
     )
 
     assert completed.returncode == 0, completed.stderr or completed.stdout
-    loaded = {name.split(".")[0] for name in modules.read_text(encoding="utf-8").split()}
+    loaded = set(modules.read_text(encoding="utf-8").split())
     assert "librosa" in loaded
-    assert sorted(loaded.intersection(NOT_NEEDED_AT_START)) == []
+    unexpected = loaded.intersection(NOT_NEEDED_AT_START)
+    if hasattr(os, "getuid"):
+        indices = {path.name.removeprefix("guf-").split("-")[0] for path in cache.rglob("*.nbi")}
+        assert "pitch._pi_wrapper" in indices
+        unexpected.update(indices.intersection(UNUSED_KERNELS))
+    assert sorted(unexpected) == []

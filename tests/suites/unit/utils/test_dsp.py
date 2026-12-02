@@ -6,7 +6,7 @@ import json
 import platform
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -30,7 +30,7 @@ def _patch_common_feature_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
         "power_to_db",
         lambda array, ref=None: np.asarray(array, dtype=np.float32),
     )
-    monkeypatch.setattr(dsp.librosa.effects, "harmonic", lambda audio: audio)
+    monkeypatch.setattr(dsp, "_harmonic_component", lambda audio: audio)
     monkeypatch.setattr(
         dsp.librosa.feature,
         "tonnetz",
@@ -206,7 +206,7 @@ def test_v2_feature_vectors(seed: int) -> None:
 def test_v2_mfcc_and_harmonic_use_float64(monkeypatch: pytest.MonkeyPatch) -> None:
     power_to_db = dsp.librosa.power_to_db
     mfcc = dsp.librosa.feature.mfcc
-    harmonic = dsp.librosa.effects.harmonic
+    harmonic = dsp._harmonic_component
 
     def checked_power_to_db(mel: NDArray[np.float64]) -> NDArray[np.float64]:
         assert mel.dtype == np.float64
@@ -222,7 +222,7 @@ def test_v2_mfcc_and_harmonic_use_float64(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(dsp.librosa, "power_to_db", checked_power_to_db)
     monkeypatch.setattr(dsp.librosa.feature, "mfcc", checked_mfcc)
-    monkeypatch.setattr(dsp.librosa.effects, "harmonic", checked_harmonic)
+    monkeypatch.setattr(dsp, "_harmonic_component", checked_harmonic)
     dsp.extract_feature_from_signal(_versioned_test_signal(0), 16000, feature_version=2)
 
 
@@ -235,7 +235,7 @@ def test_v2_tonnetz_uses_double_precision_resampling() -> None:
     chroma = dsp.librosa.feature.chroma_cqt(C=np.abs(cqt), sr=16000)
     expected = dsp.librosa.feature.tonnetz(chroma=chroma).mean(axis=1)
     actual = dsp.extract_feature_from_signal(audio, 16000, feature_version=2)
-    np.testing.assert_allclose(actual[187:], expected, atol=1e-9, rtol=0)
+    np.testing.assert_array_equal(actual[187:], expected)
 
 
 def test_v2_contrast_uses_magnitude() -> None:
@@ -290,7 +290,7 @@ def test_v2_minimum_applies_when_tonnetz_is_disabled() -> None:
 def test_v3_all_groups_use_the_double_waveform(monkeypatch: pytest.MonkeyPatch) -> None:
     audio = _versioned_test_signal(0).astype(np.float64) + 2.0**-40
     stft = dsp.librosa.stft
-    harmonic = dsp.librosa.effects.harmonic
+    harmonic = dsp._harmonic_component
     mfcc = dsp.librosa.feature.mfcc
     normalize = dsp.librosa.util.normalize
     used_input = []
@@ -306,7 +306,7 @@ def test_v3_all_groups_use_the_double_waveform(monkeypatch: pytest.MonkeyPatch) 
     def observe_harmonic(y: NDArray[np.float64]) -> NDArray[np.float64]:
         np.testing.assert_array_equal(y, audio)
         assert y.dtype == np.float64
-        return harmonic(y)
+        return cast(NDArray[np.float64], harmonic(y))
 
     def observe_mfcc(*, S: NDArray[np.float64], n_mfcc: int) -> NDArray[np.float64]:
         assert S.dtype == np.float64
@@ -318,7 +318,7 @@ def test_v3_all_groups_use_the_double_waveform(monkeypatch: pytest.MonkeyPatch) 
         return normalize(values, **kwargs)
 
     monkeypatch.setattr(dsp.librosa, "stft", observe_stft)
-    monkeypatch.setattr(dsp.librosa.effects, "harmonic", observe_harmonic)
+    monkeypatch.setattr(dsp, "_harmonic_component", observe_harmonic)
     monkeypatch.setattr(dsp.librosa.feature, "mfcc", observe_mfcc)
     monkeypatch.setattr(dsp.librosa.util, "normalize", observe_normalize)
     vector = dsp.extract_feature_from_signal(audio, 16_000, feature_version=3)
@@ -331,7 +331,7 @@ def test_v3_all_groups_use_the_double_waveform(monkeypatch: pytest.MonkeyPatch) 
         )
         np.testing.assert_array_equal(isolated, vector[start : start + size])
         start += size
-    assert used_input == [np.dtype(np.float64)] * 6
+    assert used_input == [np.dtype(np.float64)] * 8
 
 
 def test_v3_contrast_matches_band_edges_and_frame_floor(monkeypatch: pytest.MonkeyPatch) -> None:
