@@ -27,6 +27,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser models convert` now prints its trust warning only after a successful conversion, so
   refusals across `ser models show`, `convert` and `set-policy` consistently exit 2 with one
   stderr line.
+- Fast data-only workers skip unused audio kernels at startup and use the same harmonic
+  filters without importing the general decomposition module.
 
 ## [1.3.0] - 2026-12-01
 
