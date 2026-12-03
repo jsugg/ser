@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -18,6 +18,7 @@ from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 from tests.suites.unit.analysis._stand_ins import write_model
 
+from ser._internal.config.schema import default_profile_model_id  # noqa: TID251
 from ser._internal.models.artifact_safe import ReadingPolicy, encode_model  # noqa: TID251
 from ser.api import (
     AnalysisModelLoadError,
@@ -30,22 +31,29 @@ from ser.api import (
 if sys.platform != "linux":
     pytest.skip("the performance harness runs on Linux only", allow_module_level=True)
 
+type SafeProfile = Literal["fast", "medium", "accurate"]
+
 
 def safe_model(
     path: Path,
     *,
+    profile: SafeProfile = "fast",
     source: str = "https://example.org",
     reading_policy: ReadingPolicy | None = None,
 ) -> Path:
+    dimension = 7 if profile == "fast" else (2048 if profile == "medium" else 2560)
     classifier = MLPClassifier(hidden_layer_sizes=(4,), solver="lbfgs", random_state=1)
-    samples = np.random.default_rng(1).normal(size=(18, 7))
+    samples = np.random.default_rng(1).normal(size=(18, dimension))
     classifier.fit(samples, ["happy", "sad"] * 9)
     path.write_bytes(
         encode_model(
             classifier,
-            model_id="small-fast",
+            model_id=f"small-{profile}",
+            profile=profile,
+            encoder_model_id=None if profile == "fast" else default_profile_model_id(profile),
             feature_version=1,
-            enabled_features=("contrast",),
+            enabled_features=("contrast",) if profile == "fast" else None,
+            pooling_strategy="mean" if profile == "fast" else "mean_std",
             training_audio=TrainingAudioForm(16_000, 1, True),
             datasets=(LicenceRecord("example-corpus", "MIT", "open", source),),
             reading_policy=reading_policy or ReadingPolicy(),
@@ -409,24 +417,89 @@ def test_full_run_can_override_noise_thresholds(
     )
 
 
-def test_release_unsupported_profile_has_json_refusal(
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--model-path", "candidate.ser", "--profile", "accurate-research"],
+        ["--stand-in", "--budget", "30", "--profile", "accurate-research"],
+        ["--stand-in", "--contention", "--profile", "accurate-research"],
+        ["--release-check", "u7", "--profile", "accurate-research", "--stand-in"],
+        [
+            "--release-check",
+            "u8",
+            "--profile",
+            "accurate-research",
+            "--model-path",
+            "candidate.ser",
+            "--model-sha256",
+            "a" * 64,
+        ],
+    ],
+)
+def test_unsupported_profile_has_usage_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    with pytest.raises(SystemExit) as exc:
+        run.main(argv)
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "accurate-research" in output.err
+
+
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+@pytest.mark.parametrize("check", ["u7", "u8"])
+def test_release_supports_medium_and_accurate_profiles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    profile: SafeProfile,
+    check: str,
 ) -> None:
-    opts = release_args(safe_model(tmp_path / "candidate.ser"))
-    monkeypatch.setattr(run, "run_cell", _unexpected_run)
-    assert run.main(["--release-check", "u8", "--profile", "accurate", *opts]) == 1
+    path = safe_model(tmp_path / f"{profile}.ser", profile=profile)
+    opts = release_args(path)
+    inspected_profiles: list[str] = []
+    inspect_model = UtteranceAnalyzer.inspect_model
+
+    def spy_inspect(**kwargs: Any) -> ModelManifest:
+        inspected_profiles.append(kwargs["profile"])
+        return inspect_model(**kwargs)
+
+    def measured(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert cfg["profile"] == profile
+        assert cfg["model_sha256"] == opts[-1]
+        return measure(cfg, pin)
+
+    monkeypatch.setattr(UtteranceAnalyzer, "inspect_model", spy_inspect)
+    monkeypatch.setattr(run, "run_cell", measured)
+    assert run.main(["--release-check", check, "--profile", profile, *opts]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["error"] == "unsupported_profile" and result["passed"] is False
+    assert inspected_profiles == [profile]
+    assert result["passed"] is True
+    assert result["model"]["profile"] == profile
+    assert result["model"]["model_id"] == f"small-{profile}"
+    assert isinstance(result["model"]["provenance"]["encoder"], dict)
+    assert result["model"]["provenance"]["encoder"]["licence_class"] == "open"
+    schema = json.loads(Path(run.__file__).with_name("release.schema.json").read_text())
+    assert not validate(result, schema)
+
+
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+def test_release_rejects_mismatched_model_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: SafeProfile,
+) -> None:
+    opts = release_args(safe_model(tmp_path / "fast.ser", profile="fast"))
+    monkeypatch.setattr(run, "run_cell", _unexpected_run)
+    assert run.main(["--release-check", "u8", "--profile", profile, *opts]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["error"] == "model_inspection_failed" and result["passed"] is False
     assert result["runs"] == 0 and result["measurements"] == []
-
-
-def test_full_run_unsupported_profile_has_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as exc:
-        run.main(["--model-path", "candidate.ser", "--profile", "accurate"])
-    assert exc.value.code == 2
-    assert "only the fast profile" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("check", ["u7", "u8"])
