@@ -4,7 +4,7 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import pytest
@@ -1609,3 +1609,78 @@ def test_cli_dataset_subcommand_help_includes_registry_flags(
     assert "--show" in help_text
     assert "--format" in help_text
     assert "--strict" in help_text
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate", "accurate-research"])
+def test_cli_train_refuses_invalid_training_inventory_for_all_safe_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    profile: Literal["fast", "medium", "accurate", "accurate-research"],
+) -> None:
+    """Invalid SER_TRAINING_INVENTORY_FILE exits 2 before training on every profile."""
+    from ser._internal.config.schema import encoder_analysis_file
+
+    _patch_common_cli_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "run_training_command",
+        lambda **_kwargs: pytest.fail("training should not start after inventory refusal"),
+    )
+    settings = config_module.reload_settings()
+    active_settings = cli.apply_cli_profile_override(settings, profile)
+    model_output = (
+        active_settings.models.model_file
+        if profile == "fast"
+        else encoder_analysis_file(
+            active_settings.models,
+            "medium" if profile == "medium" else "accurate",
+        )
+    )
+
+    for invalid_path in (tmp_path, model_output):
+        monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(invalid_path))
+        monkeypatch.setattr(
+            cli.sys,
+            "argv",
+            ["ser", "--train", "--profile", profile, "--preflight", "off"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main()
+        assert exc_info.value.code == 2
+
+
+def test_classify_training_exception_maps_consent_and_policy_refusals_to_exit_2() -> None:
+    """Dataset consent and restricted-backend policy refusals in training map to exit code 2."""
+    from ser._internal.data.dataset_consents import DatasetConsentError
+    from ser._internal.license_check import BackendLicensePolicyError
+
+    for err in (
+        DatasetConsentError("missing dataset consent"),
+        BackendLicensePolicyError("restricted backend not opted in"),
+    ):
+        disposition = classify_training_exception(err)
+        assert disposition.exit_code == 2
+        assert disposition.include_traceback is False
+        assert disposition.message == str(err)
+
+
+def test_classify_inference_exception_maps_analysis_model_refusals_to_exit_2() -> None:
+    """Analysis model refusal errors map to exit code 2 without traceback in CLI inference."""
+    from ser._internal.analysis.artifact import _ModelRefused
+    from ser._internal.analysis.errors import (
+        AnalysisFeatureVersionError,
+        AnalysisModelNotConformingError,
+        AnalysisModelUnavailableError,
+    )
+    from ser._internal.runtime.commands import classify_inference_exception
+
+    for err in (
+        AnalysisModelUnavailableError("No model file is available."),
+        AnalysisModelNotConformingError("The legacy model requires baseline opt-in."),
+        AnalysisFeatureVersionError("Unsupported handcrafted feature version 99."),
+        _ModelRefused("The model digest does not match."),
+    ):
+        disposition = classify_inference_exception(err)
+        assert disposition.exit_code == 2
+        assert disposition.include_traceback is False
+        assert disposition.message == str(err)

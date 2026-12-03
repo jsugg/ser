@@ -88,6 +88,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fast data-only workers skip unused audio kernels at startup and use the same harmonic
   filters without importing the general decomposition module.
 
+### Fixed
+
+- `ser --train` now exits 2 for dataset consent (`DatasetConsentError`) and restricted-backend
+  policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
+  `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
+  `fast`).
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
