@@ -286,3 +286,73 @@ def test_cli_prediction_loader_refuses_an_onnx_head(onnx_head: Path) -> None:
 
     with pytest.raises(ValueError, match="UtteranceAnalyzer"):
         load_pickle_model(ModelCandidate(onnx_head, "pickle"))
+
+
+def test_worker_start_timeout_removes_the_staged_graph(
+    onnx_head: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    marker = tmp_path / "staged-path"
+    monkeypatch.setattr(tempfile, "tempdir", str(staging))
+    monkeypatch.setenv("SER_TEST_ONNX_MARKER", str(marker))
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": stand_in.load_with_stalled_session}
+    )
+    config = replace(WORKER, worker_start_timeout_s=15.0)
+    with pytest.raises(AnalysisModelLoadError, match="did not become ready"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=config)
+    staged = Path(marker.read_text())
+    assert staged.is_relative_to(staging)
+    assert not staged.exists()
+    assert list(staging.iterdir()) == []
+
+
+def test_cold_inline_start_leaves_the_tempdir_cache_unset(
+    onnx_head: Path, fake_ort: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caller_tmp = tmp_path / "caller-tmp"
+    caller_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(caller_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert _analyze(onnx_head, INLINE, 2.0)["status"] == "ok"
+    assert tempfile.tempdir is None
+    assert list(caller_tmp.iterdir()) == []
+
+
+def test_models_config_keeps_its_positional_arguments(tmp_path: Path) -> None:
+    from ser._internal.config.schema import ModelsConfig, WhisperModelConfig
+
+    whisper = WhisperModelConfig(name="tiny")
+    models = ModelsConfig(tmp_path, tmp_path / "cache", whisper)
+    assert models.whisper_model is whisper
+    assert models.medium_onnx_path is None
+    with pytest.raises(TypeError):
+        ModelsConfig(*[getattr(models, name) for name in models.__dataclass_fields__])
+
+
+INVALID_OVERRIDE = "~ser_no_such_user_c7_8/graph.onnx"
+
+
+def test_invalid_onnx_override_does_not_affect_fp32_heads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[BackendLoadRequest] = []
+
+    def capture(request: BackendLoadRequest) -> Any:
+        requests.append(request)
+        raise _MediumOnnxRefused("captured")
+
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", INVALID_OVERRIDE)
+    monkeypatch.setattr(backend_module, "backend_loaders", lambda: {"medium": capture})
+    with pytest.raises(AnalysisModelLoadError, match="captured"):
+        UtteranceAnalyzer.load(profile="medium", model_path=_head(tmp_path), config=INLINE)
+    assert requests[0].onnx_path is None
+
+
+def test_invalid_onnx_override_is_a_load_error(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", INVALID_OVERRIDE)
+    with pytest.raises(AnalysisModelLoadError, match="path is invalid"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=INLINE)

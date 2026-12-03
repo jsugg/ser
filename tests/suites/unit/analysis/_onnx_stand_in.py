@@ -111,3 +111,22 @@ def load_without_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     from ser._internal.analysis.medium import load_medium
 
     return load_medium(request)
+
+
+def load_with_stalled_session(request: BackendLoadRequest) -> AnalysisBackend:
+    """Worker loader: session creation records the staged graph, then outlives the deadline."""
+    import os
+    import time
+
+    class StalledSession(FakeInferenceSession):
+        def __init__(self, path_or_bytes: object, *_args: object, **_kwargs: object) -> None:
+            assert isinstance(path_or_bytes, str) and Path(path_or_bytes).is_file()
+            Path(os.environ["SER_TEST_ONNX_MARKER"]).write_text(path_or_bytes)
+            time.sleep(120)
+
+    module = fake_onnxruntime()
+    module.InferenceSession = StalledSession  # type: ignore[attr-defined]
+    sys.modules["onnxruntime"] = module
+    from ser._internal.analysis.medium import load_medium
+
+    return load_medium(request)

@@ -115,6 +115,7 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
             expected_sha256=runtime.onnx_sha256,
             expected_size_bytes=runtime.onnx_size_bytes,
             max_threads=request.onnx_threads,
+            staging_dir=request.onnx_staging_dir,
         )
     except OnnxGraphDigestMismatch:
         raise _MediumOnnxRefused(

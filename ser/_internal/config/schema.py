@@ -305,7 +305,6 @@ class ModelsConfig:
 
     folder: Path = field(default_factory=_default_models_folder)
     model_cache_dir: Path = field(default_factory=_default_model_cache_root)
-    medium_onnx_path: Path | None = None
     whisper_model: WhisperModelConfig = field(default_factory=WhisperModelConfig)
     medium_model_id: str = field(default_factory=lambda: default_profile_model_id("medium"))
     accurate_model_id: str = field(default_factory=lambda: default_profile_model_id("accurate"))
@@ -317,6 +316,7 @@ class ModelsConfig:
     secure_model_file_name: str = "ser_model.skops"
     training_report_file_name: str = "training_report.json"
     allow_legacy_baseline: bool = False
+    medium_onnx_path: Path | None = field(default=None, kw_only=True)
 
     @property
     def model_file(self) -> Path:
@@ -347,13 +347,6 @@ class ModelsConfig:
     def huggingface_cache_root(self) -> Path:
         """Returns Hugging Face cache root used by optional backend downloads."""
         return self.model_cache_dir / "huggingface"
-
-    @property
-    def medium_onnx_file(self) -> Path:
-        """Returns the local ONNX Int8 XLS-R graph that ONNX medium heads load."""
-        if self.medium_onnx_path is not None:
-            return self.medium_onnx_path
-        return self.model_cache_dir / "onnx" / "medium-xlsr-int8.onnx"
 
     @property
     def torch_cache_root(self) -> Path:

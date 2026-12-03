@@ -63,12 +63,24 @@ class _OnnxSession(Protocol):
     ) -> Sequence[object]: ...
 
 
+def staging_root() -> str:
+    """The temporary directory, found without initializing ``tempfile.tempdir``."""
+    cached = tempfile.tempdir
+    if cached is not None:
+        return cached
+    root = tempfile.gettempdir()
+    if tempfile.tempdir == root:
+        tempfile.tempdir = None
+    return root
+
+
 @contextmanager
 def _staged_verified_onnx_path(
     path: Path,
     *,
     expected_sha256: str,
     expected_size_bytes: int,
+    staging_dir: str,
 ) -> Iterator[Path]:
     """Reads a regular ONNX file once into a private verified temp file and removes it on exit.
 
@@ -96,7 +108,9 @@ def _staged_verified_onnx_path(
     with ExitStack() as outer_stack:
         with ExitStack() as io_stack:
             src = io_stack.enter_context(open(descriptor, "rb", buffering=0))
-            tmpdir = outer_stack.enter_context(tempfile.TemporaryDirectory(prefix="ser-onnx-"))
+            tmpdir = outer_stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="ser-onnx-", dir=staging_dir)
+            )
             os.chmod(tmpdir, 0o700)
             staged_path = Path(tmpdir) / "model.onnx"
             staged_flags = (
@@ -424,6 +438,7 @@ def load_verified_onnx_encoder(
     expected_sha256: str,
     expected_size_bytes: int,
     max_threads: int,
+    staging_dir: Path | str | None = None,
 ) -> OnnxXLSRBackend:
     """Loads a local ONNX Int8 XLS-R graph after single-read size and SHA-256 verification."""
     if not isinstance(expected_sha256, str) or _DIGEST.fullmatch(expected_sha256) is None:
@@ -438,6 +453,7 @@ def load_verified_onnx_encoder(
         path,
         expected_sha256=expected_sha256,
         expected_size_bytes=expected_size_bytes,
+        staging_dir=os.fspath(staging_dir) if staging_dir is not None else staging_root(),
     ) as staged_path:
         session = _create_onnx_session(staged_path, max_threads=max_threads)
 

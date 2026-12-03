@@ -108,7 +108,6 @@ def build_settings_from_inputs(
         models=config_schema.ModelsConfig(
             folder=inputs.models_folder,
             model_cache_dir=inputs.model_cache_dir,
-            medium_onnx_path=inputs.medium_onnx_path,
             num_cores=inputs.cores,
             model_file_name=inputs.model_file_name,
             allow_legacy_baseline=inputs.allow_legacy_baseline,

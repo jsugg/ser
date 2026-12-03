@@ -75,6 +75,7 @@ class BackendLoadRequest:
     encoder_runtime: EncoderRuntime | None = None
     onnx_path: str | None = None
     onnx_threads: int | None = None
+    onnx_staging_dir: str | None = None
     temperature: float | None = None
 
 

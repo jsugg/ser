@@ -440,6 +440,7 @@ def test_load_verified_onnx_encoder_streams_without_full_graph_buffer_and_cleans
             onnx_file,
             expected_sha256=digest,
             expected_size_bytes=size,
+            staging_dir=str(tmp_path),
         ) as staged_path:
             staged_seen.append(staged_path)
             assert staged_path.is_file()
@@ -506,6 +507,7 @@ def test_staged_verified_onnx_path_closes_fds_on_buffer_allocation_error(
             onnx_file,
             expected_sha256=digest,
             expected_size_bytes=len(payload),
+            staging_dir=str(tmp_path),
         ):
             pass
 

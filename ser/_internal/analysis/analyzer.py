@@ -10,6 +10,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import Condition
 from types import TracebackType
 from typing import Self, TypeVar, overload
@@ -373,6 +374,22 @@ def _prepare(
 _AnalyzerT = TypeVar("_AnalyzerT", bound="UtteranceAnalyzer")
 
 
+def _onnx_graph_path(settings: AppConfig) -> str:
+    """Resolved only for an ONNX head, so a bad override cannot affect other models."""
+    models = settings.models
+    try:
+        override = os.environ.get("SER_MEDIUM_ONNX_PATH", "").strip()
+        if models.medium_onnx_path is not None:
+            path = models.medium_onnx_path
+        elif override:
+            path = Path(override).expanduser()
+        else:
+            path = models.model_cache_dir / "onnx" / "medium-xlsr-int8.onnx"
+        return os.path.abspath(path)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise AnalysisModelLoadError("The medium ONNX encoder graph path is invalid.") from None
+
+
 def _start(
     cls: type[_AnalyzerT],
     manifest: ModelManifest,
@@ -392,7 +409,7 @@ def _start(
         feature_version=opened.metadata.feature_version,
         encoder_spec=opened.metadata.encoder_spec,
         encoder_runtime=opened.metadata.encoder_runtime,
-        onnx_path=os.path.abspath(settings.models.medium_onnx_file) if onnx_runtime else None,
+        onnx_path=_onnx_graph_path(settings) if onnx_runtime else None,
         onnx_threads=config.max_threads if onnx_runtime else None,
         temperature=opened.metadata.temperature,
     )
