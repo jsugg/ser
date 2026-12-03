@@ -34,7 +34,7 @@ from ser.api import (
     UtteranceRecord,
 )
 
-_MODES = pytest.mark.parametrize("config", [AnalysisConfig(), INLINE], ids=["worker", "inline"])
+_MODES = pytest.mark.parametrize("config", [UNHURRIED, INLINE], ids=["worker", "inline"])
 _SENTINEL = "caller-path-token-3f7a"
 
 
