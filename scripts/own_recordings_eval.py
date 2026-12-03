@@ -50,9 +50,8 @@ SUPPORTED_PROFILES: Final[tuple[ProfileName, ...]] = (
     "fast",
     "medium",
     "accurate",
-    "accurate-research",
 )
-REQUIRED_COLUMNS: Final[frozenset[str]] = frozenset({"recording", "language", "label"})
+REQUIRED_COLUMNS: Final[frozenset[str]] = frozenset({"recording", "label"})
 ENERGY_VALUES: Final[frozenset[str]] = frozenset({"high", "low"})
 PLEASANTNESS_VALUES: Final[frozenset[str]] = frozenset({"pleasant", "unpleasant"})
 MIN_SCORED_FOR_CONCLUSION: Final[int] = 30
@@ -89,7 +88,7 @@ TEMPLATE_HELP: Final[str] = """\
 How to fill scripts/own_recordings_template.csv:
   1. Copy scripts/own_recordings_template.csv to a private local path.
   2. Put one recording per row: a filename relative to --audio-dir or a full path.
-  3. Set language to en, es, or pt.
+  3. Set language to en, es, or pt, or pass --language for rows without a language.
   4. Set label to one of: angry, calm, disgust, fearful, happy, neutral, sad, surprised.
   5. Use label=unsure when you cannot tell; unsure rows are counted and excluded from scoring.
   6. Optionally fill energy with high or low (leave blank to skip).
@@ -108,7 +107,7 @@ Coarse axis mapping from SER's 8 labels:
     unmapped (excluded from pleasantness agreement): neutral, surprised
 
 Benchmark status export (--status-output):
-  Lists en, es, and pt. Turns count only recordings that were read and scored.
+  Records the profile and lists en, es, and pt. Turns count only recordings that were read and scored.
   A language with no scored turns is not_recorded: 0 if it had rows, null otherwise.
   Invalid sheet rows and unreadable recordings are counted apart; neither enters a statistic.
   A previous export is removed before evaluation; a failed run leaves no new export.
@@ -176,7 +175,9 @@ def _parse_optional_axis(raw: str | None, allowed: frozenset[str]) -> tuple[bool
     return False, None
 
 
-def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
+def _load_csv(
+    csv_path: Path, *, default_language: LanguageHint | None = None
+) -> tuple[list[CsvRow], int, set[LanguageHint]]:
     """Reads and validates CSV rows, counting invalid rows without echoing them."""
     valid_labels = frozenset(SER_LABELS) | {"unsure"}
     rows: list[CsvRow] = []
@@ -188,7 +189,9 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
         if reader.fieldnames is None:
             raise ValueError("missing header")
         normalized_fields = {name.strip().lower() for name in reader.fieldnames if name is not None}
-        if not REQUIRED_COLUMNS.issubset(normalized_fields):
+        if not REQUIRED_COLUMNS.issubset(normalized_fields) or (
+            default_language is None and "language" not in normalized_fields
+        ):
             raise ValueError("missing required columns")
 
         for raw_row in reader:
@@ -198,7 +201,8 @@ def _load_csv(csv_path: Path) -> tuple[list[CsvRow], int, set[LanguageHint]]:
                 if key is not None
             }
             recording = normalized.get("recording", "").strip()
-            language = _parse_language(normalized.get("language", ""))
+            raw_language = normalized.get("language", "").strip()
+            language = _parse_language(raw_language) if raw_language else default_language
             if language is not None:
                 languages_in_sheet.add(language)
             label = normalized.get("label", "").strip().lower()
@@ -411,6 +415,8 @@ def _format_report(
 def _format_status(
     accumulators: Mapping[LanguageHint, LanguageAccumulator],
     languages_in_sheet: set[LanguageHint],
+    *,
+    profile: ProfileName,
 ) -> str:
     languages = []
     for language in SUPPORTED_LANGUAGES:
@@ -423,7 +429,7 @@ def _format_status(
                 "turns": turns if language in languages_in_sheet else None,
             }
         )
-    return json.dumps({"schema": STATUS_SCHEMA, "languages": languages}) + "\n"
+    return json.dumps({"schema": STATUS_SCHEMA, "profile": profile, "languages": languages}) + "\n"
 
 
 def _status_temp_prefix(path: Path) -> str:
@@ -477,7 +483,7 @@ def _build_status_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--status-output",
         type=Path,
-        help="Optional JSON path for the benchmark's --own-recordings input (counts only).",
+        help="Optional JSON path for the benchmark's --own-recordings input.",
     )
     return parser
 
@@ -516,6 +522,12 @@ def _build_parser(status_parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         choices=SUPPORTED_PROFILES,
         default="fast",
         help="SER profile to load (default: fast).",
+    )
+    parser.add_argument(
+        "--language",
+        choices=SUPPORTED_LANGUAGES,
+        metavar="CODE",
+        help="Default language hint for rows without one (en, es, or pt).",
     )
     parser.add_argument(
         "--model",
@@ -605,13 +617,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _error_exit("bootstrap-samples must be at least 1.")
 
     try:
-        rows, invalid_sheet_rows, languages_in_sheet = _load_csv(args.csv)
+        rows, invalid_sheet_rows, languages_in_sheet = _load_csv(
+            args.csv, default_language=args.language
+        )
     except OSError:
         return _error_exit("could not read the input CSV.")
     except (ValueError, csv.Error):
-        return _error_exit(
-            "input CSV is unreadable or missing required columns (recording, language, label)."
-        )
+        columns = "recording, language, label" if args.language is None else "recording, label"
+        return _error_exit(f"input CSV is unreadable or missing required columns ({columns}).")
     if not any(row.label != "unsure" for row in rows):
         return _error_exit("no labelled turns to evaluate.")
 
@@ -712,7 +725,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.status_output is not None:
         try:
-            _write_status(args.status_output, _format_status(accumulators, languages_in_sheet))
+            _write_status(
+                args.status_output,
+                _format_status(accumulators, languages_in_sheet, profile=profile),
+            )
         except OSError:
             return _error_exit("could not write the benchmark status file.")
 

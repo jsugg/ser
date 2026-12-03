@@ -55,6 +55,14 @@
       "minItems": 1,
       "type": "array"
     },
+    "profile": {
+      "enum": [
+        "fast",
+        "medium",
+        "accurate"
+      ],
+      "type": "string"
+    },
     "schema": {
       "const": "ser.bench.own-recordings/v1"
     }
@@ -63,6 +71,6 @@
     "schema",
     "languages"
   ],
-  "title": "Own-recordings check status (counts only)",
+  "title": "Own-recordings check status",
   "type": "object"
 }

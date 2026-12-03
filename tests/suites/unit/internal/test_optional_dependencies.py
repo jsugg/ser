@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 import re
+import subprocess
 import sys
 from importlib.machinery import ModuleSpec
 from pathlib import Path
@@ -74,6 +75,13 @@ def test_missing_training_profile_extra_is_a_usage_error() -> None:
     disposition = classify_training_exception(raised.value)
     assert disposition.exit_code == 2
     assert not disposition.include_traceback
+
+
+def test_installed_pyarrow_imports_with_numpy() -> None:
+    if importlib.util.find_spec("pyarrow") is None:
+        pytest.skip("requires ser[full]")
+
+    subprocess.run([sys.executable, "-c", "import numpy, pyarrow.parquet"], check=True)
 
 
 @pytest.mark.parametrize("missing", ["huggingface_hub", "pyarrow.parquet"])

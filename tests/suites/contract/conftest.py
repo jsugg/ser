@@ -266,9 +266,21 @@ def _close_all(
 
 
 @pytest.fixture(scope="package")
-def inline_analyzers(models: Models) -> Iterator[tuple[UtteranceAnalyzer, UtteranceAnalyzer]]:
-    """In-process analysers of the primary and the other data-only model, each past its
-    first analysis, which writes the compile cache (a defect pinned in U5)."""
+def warm_inline_features(models: Models) -> None:
+    """Prepare the caller's feature path before tests that use the default deadline."""
+    config = AnalysisConfig(isolation="inline", worker_start_timeout_s=600.0, timeout_floor_s=600.0)
+    with UtteranceAnalyzer.load(
+        profile="fast", model_path=models.primary.path, config=config
+    ) as analyzer:
+        record = analyzer.analyze(tone(1.0), sample_rate_hz=16_000)
+    assert record["status"] == "ok", record
+
+
+@pytest.fixture(scope="package")
+def inline_analyzers(
+    models: Models, warm_inline_features: None
+) -> Iterator[tuple[UtteranceAnalyzer, UtteranceAnalyzer]]:
+    """In-process analysers of the primary and other data-only models, ready to score."""
     inline = AnalysisConfig(isolation="inline")
     with (
         UtteranceAnalyzer.load(
@@ -279,13 +291,14 @@ def inline_analyzers(models: Models) -> Iterator[tuple[UtteranceAnalyzer, Uttera
         ) as other,
     ):
         for analyzer in (primary, other):
-            analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
+            record = analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
+            assert record["status"] == "ok", record
         yield primary, other
 
 
 @pytest.fixture(scope="package")
 def legacy_inline_analyzers(
-    models: Models,
+    models: Models, warm_inline_features: None
 ) -> Iterator[tuple[UtteranceAnalyzer, UtteranceAnalyzer]]:
     """In-process analysers of the two light legacy pickles, seeds 0 and 1."""
     inline = AnalysisConfig(isolation="inline")

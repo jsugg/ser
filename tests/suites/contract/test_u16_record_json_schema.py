@@ -147,7 +147,7 @@ def _assert_valid_v2_record(record: UtteranceRecord) -> None:
 
 @pytest.fixture(scope="module")
 def live_records_by_status(
-    served: Served, tmp_path_factory: pytest.TempPathFactory
+    served: Served, tmp_path_factory: pytest.TempPathFactory, warm_inline_features: None
 ) -> dict[str, UtteranceRecord]:
     """Produces one real ``UtteranceAnalyzer`` record for each of the nine v2 statuses."""
     work_dir = tmp_path_factory.mktemp("u16-all-statuses")

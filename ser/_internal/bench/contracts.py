@@ -909,10 +909,11 @@ class OwnRecordingsLanguage(TypedDict):
 
 
 class OwnRecordings(TypedDict):
-    """Status file of the own-recordings kit (E3-4): counts only, no content."""
+    """Own-recordings status. Older exports omit the profile."""
 
     schema: Literal["ser.bench.own-recordings/v1"]
     languages: list[OwnRecordingsLanguage]
+    profile: NotRequired[Literal["fast", "medium", "accurate"]]
 
 
 class CostCandidate(TypedDict):
