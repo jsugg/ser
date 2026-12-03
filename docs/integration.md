@@ -21,7 +21,7 @@ upgrade SER. Records you stored earlier stay version 1; validate them with
 ## Install the core
 
 Create and activate a Python 3.12 or 3.13 virtual environment. Replace `<commit>` with the full Git
-commit you deploy, or use a release tag such as `v1.3.0` in its place.
+commit you deploy, or use a release tag such as `v1.4.0` in its place.
 
 The example test does not run this command, because it needs network access.
 
@@ -695,8 +695,9 @@ Why:
   60 s start limit (D13). With no writable cache location, `load` failed after 3.0 s with
   `worker_start_timeout_s=60`.
 - **Worker mode (the default).** `load` returns only after the worker has warmed up: it extracts and
-  scores a canonical 3 s, 440 Hz tone at 16 kHz. Decoding, resampling and other input shapes can still
-  cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
+  scores a canonical 3 s, 440 Hz tone at 16 kHz. Medium workers prepare the resampling path for
+  44.1 and 48 kHz audio before reporting ready. Decoding, resampling and other input shapes can
+  still cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
 - **In-process mode (`AnalysisConfig(isolation="inline")`).** It has no extra process. It loads the model
   synchronously without worker warm-up. Inline `load` does not warm the feature path. The first
   `analyze` can compile and write cache files when the cache is cold (see
