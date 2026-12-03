@@ -34,6 +34,7 @@ from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
     _BackendExtraRequired,
+    _MediumOnnxRefused,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -162,6 +163,9 @@ def _worker_main(
                 backend = loader(replace(request, compile_cache_root=compile_cache.root))
             except _BackendExtraRequired as error:
                 connection.send(WorkerEvent("refused", notices=(error.public_message,)))
+                return
+            except _MediumOnnxRefused as error:
+                connection.send(WorkerEvent("refused", notices=(str(error),)))
                 return
             try:
                 warm_up = getattr(backend, "warm_up", None)

@@ -36,6 +36,10 @@ _READ_CHUNK_BYTES: Final[int] = 4 * 1024 * 1024
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 
 
+class OnnxGraphDigestMismatch(RuntimeError):
+    """The graph bytes do not hash to the pinned SHA-256."""
+
+
 class _NodeArg(Protocol):
     @property
     def name(self) -> str: ...
@@ -134,7 +138,7 @@ def _staged_verified_onnx_path(
 
         actual_sha256 = hasher.hexdigest()
         if actual_sha256 != expected_sha256:
-            raise RuntimeError(
+            raise OnnxGraphDigestMismatch(
                 f"{path.name} has SHA-256 digest {actual_sha256}, not the pinned {expected_sha256}."
             )
         yield staged_path

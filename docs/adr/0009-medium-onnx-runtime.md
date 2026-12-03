@@ -67,7 +67,8 @@ feature contract.
 
 ## Encoder files and head provenance
 
-Provision the graph at the local path supplied by `SER_MEDIUM_ONNX_PATH`.
+Provision the graph at the local path supplied by `SER_MEDIUM_ONNX_PATH`,
+or by default at `onnx/medium-xlsr-int8.onnx` under `SER_MODEL_CACHE_DIR`.
 Make the path absolute when loading the analyser and send the path and
 validated encoder spec to the worker. The loader uses no Hub lookup or
 download and refuses a missing dependency, file or incompatible graph.

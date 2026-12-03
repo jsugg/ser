@@ -24,6 +24,7 @@ from ser._internal.analysis.errors import (
     AnalysisModelLoadError,
     AnalysisUsageError,
     _BackendExtraRequired,
+    _MediumOnnxRefused,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -175,6 +176,8 @@ class _InlineSession:
             self._backend = loader(request)
         except _BackendExtraRequired as error:
             raise AnalysisModelLoadError(error.public_message) from None
+        except _MediumOnnxRefused as error:
+            raise AnalysisModelLoadError(str(error)) from None
         except MemoryError:
             raise
         except Exception:
@@ -378,10 +381,7 @@ def _start(
     loader: backend.BackendLoader,
     settings: AppConfig,
 ) -> _AnalyzerT:
-    if opened.metadata.encoder_runtime is not None:
-        raise AnalysisModelLoadError(
-            "The model declares an ONNX encoder runtime, which is not yet supported for inference."
-        )
+    onnx_runtime = opened.metadata.encoder_runtime is not None
     request = backend.BackendLoadRequest(
         manifest.artifact_format,
         opened.payload,
@@ -392,6 +392,8 @@ def _start(
         feature_version=opened.metadata.feature_version,
         encoder_spec=opened.metadata.encoder_spec,
         encoder_runtime=opened.metadata.encoder_runtime,
+        onnx_path=os.path.abspath(settings.models.medium_onnx_file) if onnx_runtime else None,
+        onnx_threads=config.max_threads if onnx_runtime else None,
         temperature=opened.metadata.temperature,
     )
     worker_runner: worker.WorkerSupervisor | None = None

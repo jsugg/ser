@@ -86,6 +86,7 @@ class ResolvedSettingsInputs:
     cache_root: Path
     data_root: Path
     model_cache_dir: Path
+    medium_onnx_path: Path | None
     tmp_folder: Path
     models_folder: Path
     transcripts_folder: Path
@@ -379,6 +380,7 @@ def resolve_settings_inputs(deps: SettingsInputDeps) -> ResolvedSettingsInputs:
         "SER_MODEL_CACHE_DIR",
         cache_root / "model-cache",
     )
+    medium_onnx_path = deps.resolve_optional_path(deps.getenv("SER_MEDIUM_ONNX_PATH", "") or "")
     tmp_folder = deps.read_path_env("SER_TMP_DIR", cache_root / "tmp")
     models_folder = deps.read_path_env("SER_MODELS_DIR", data_root / "models")
     transcripts_folder = deps.read_path_env(
@@ -458,6 +460,7 @@ def resolve_settings_inputs(deps: SettingsInputDeps) -> ResolvedSettingsInputs:
         cache_root=cache_root,
         data_root=data_root,
         model_cache_dir=model_cache_dir,
+        medium_onnx_path=medium_onnx_path,
         tmp_folder=tmp_folder,
         models_folder=models_folder,
         transcripts_folder=transcripts_folder,
