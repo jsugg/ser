@@ -76,6 +76,7 @@ def write_medium_model(
         pooling_strategy="mean_std",
         training_audio=TrainingAudioForm(16_000, 1, True),
         datasets=(LicenceRecord("generated", "test", "non-commercial", "generated"),),
+        training_rows_sha256=hashlib.sha256(b"generated training rows").hexdigest(),
         reading_policy=ReadingPolicy(
             policy.confidence_floor,
             None if policy.proven_languages is None else policy.proven_language_set_id,

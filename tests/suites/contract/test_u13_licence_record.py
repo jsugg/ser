@@ -207,6 +207,7 @@ def _file_provenance(model: Path) -> ModelProvenance:
         payload_sha256=hashlib.sha256(payload).hexdigest(),
         encoder="none" if encoder == "none" else LicenceRecord(**cast(dict[str, Any], encoder)),
         datasets=tuple(LicenceRecord(**record) for record in datasets),
+        training_rows_sha256=cast(str | None, provenance.get("training_rows_sha256")),
     )
 
 
