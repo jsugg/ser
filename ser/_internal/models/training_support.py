@@ -227,6 +227,8 @@ def _safe_encoder_prediction_model(
     spec = opened.metadata.encoder_spec
     if spec is None:
         raise ValueError("Missing encoder specification.")
+    if opened.metadata.encoder_runtime is not None:
+        raise ValueError("ONNX encoder heads are served only by UtteranceAnalyzer.")
     classifier = load_classifier_payload(
         opened.payload,
         labels=opened.metadata.labels,

@@ -59,6 +59,7 @@ class BackendLoadRequest:
 
     ``max_threads`` is ``None`` in inline isolation: a loader then leaves
     process-wide thread settings alone. In the worker those are already capped.
+    ``onnx_threads`` caps an ONNX encoder session in either isolation mode.
     """
 
     artifact_format: ModelFormat
@@ -72,6 +73,9 @@ class BackendLoadRequest:
     compile_cache_root: str | None = None
     encoder_spec: EncoderSpec | None = None
     encoder_runtime: EncoderRuntime | None = None
+    onnx_path: str | None = None
+    onnx_threads: int | None = None
+    onnx_staging_dir: str | None = None
     temperature: float | None = None
 
 

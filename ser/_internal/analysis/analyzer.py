@@ -10,6 +10,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import Condition
 from types import TracebackType
 from typing import Self, TypeVar, overload
@@ -25,6 +26,7 @@ from ser._internal.analysis.errors import (
     AnalysisModelNotConformingError,
     AnalysisUsageError,
     _BackendExtraRequired,
+    _MediumOnnxRefused,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -178,6 +180,8 @@ class _InlineSession:
             self._backend = loader(request)
         except _BackendExtraRequired as error:
             raise AnalysisModelLoadError(error.public_message) from None
+        except _MediumOnnxRefused as error:
+            raise AnalysisModelLoadError(str(error)) from None
         except (AnalysisModelNotConformingError, MemoryError):
             raise
         except Exception:
@@ -373,6 +377,22 @@ def _prepare(
 _AnalyzerT = TypeVar("_AnalyzerT", bound="UtteranceAnalyzer")
 
 
+def _onnx_graph_path(settings: AppConfig) -> str:
+    """Resolved only for an ONNX head, so a bad override cannot affect other models."""
+    models = settings.models
+    try:
+        override = os.environ.get("SER_MEDIUM_ONNX_PATH", "").strip()
+        if models.medium_onnx_path is not None:
+            path = models.medium_onnx_path
+        elif override:
+            path = Path(override).expanduser()
+        else:
+            path = models.model_cache_dir / "onnx" / "medium-xlsr-int8.onnx"
+        return os.path.abspath(path)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise AnalysisModelLoadError("The medium ONNX encoder graph path is invalid.") from None
+
+
 def _start(
     cls: type[_AnalyzerT],
     manifest: ModelManifest,
@@ -381,10 +401,7 @@ def _start(
     loader: backend.BackendLoader,
     settings: AppConfig,
 ) -> _AnalyzerT:
-    if opened.metadata.encoder_runtime is not None:
-        raise AnalysisModelLoadError(
-            "The model declares an ONNX encoder runtime, which is not yet supported for inference."
-        )
+    onnx_runtime = opened.metadata.encoder_runtime is not None
     request = backend.BackendLoadRequest(
         manifest.artifact_format,
         opened.payload,
@@ -395,6 +412,8 @@ def _start(
         feature_version=opened.metadata.feature_version,
         encoder_spec=opened.metadata.encoder_spec,
         encoder_runtime=opened.metadata.encoder_runtime,
+        onnx_path=_onnx_graph_path(settings) if onnx_runtime else None,
+        onnx_threads=config.max_threads if onnx_runtime else None,
         temperature=opened.metadata.temperature,
     )
     worker_runner: worker.WorkerSupervisor | None = None

@@ -52,6 +52,10 @@ class _BackendExtraRequired(AnalysisModelLoadError):
         )
 
 
+class _MediumOnnxRefused(AnalysisModelLoadError):
+    """The ONNX medium encoder is unavailable; the message names the fix."""
+
+
 class AnalysisFeatureVersionError(AnalysisModelLoadError):
     """The model declares a feature version this reader cannot compute."""
 

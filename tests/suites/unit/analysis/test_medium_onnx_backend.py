@@ -1,0 +1,390 @@
+"""ONNX Int8 medium heads through ``UtteranceAnalyzer`` (ADR 0009 part 2)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import tempfile
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from tests.suites.unit.analysis import _onnx_stand_in as stand_in
+from tests.suites.unit.analysis._contract import INLINE, UNHURRIED, without_timing
+from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
+from tests.suites.unit.models.test_safe_artifact import _ENCODER_RUNTIME_SOURCES, _fit
+
+import ser._internal.analysis.backend as backend_module
+import ser._internal.analysis.medium as medium_module
+from ser._internal.analysis.backend import BackendLoadRequest
+from ser._internal.analysis.errors import _MediumOnnxRefused
+from ser._internal.config.schema import default_profile_model_id
+from ser._internal.models.artifact_safe import EncoderRuntime, encode_model
+from ser.api import AnalysisConfig, AnalysisModelLoadError, UtteranceAnalyzer
+from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
+GRAPH = b"stand-in onnx int8 xls-r graph bytes"
+WORKER = replace(UNHURRIED, max_threads=2)
+
+
+def _runtime(graph: bytes = GRAPH) -> EncoderRuntime:
+    return EncoderRuntime(
+        onnx_sha256=hashlib.sha256(graph).hexdigest(),
+        onnx_size_bytes=len(graph),
+        source_sha256=dict(_ENCODER_RUNTIME_SOURCES),
+    )
+
+
+def _head(tmp_path: Path, runtime: EncoderRuntime | None = None) -> Path:
+    data = encode_model(
+        _fit(2 * stand_in.HIDDEN_SIZE),
+        model_id="medium-onnx-fixture",
+        encoder_model_id=default_profile_model_id("medium"),
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=0.5,
+        feature_version=1,
+        training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+        datasets=(LicenceRecord("fixture", "test", "open", "fixture"),),
+        encoder_runtime=runtime,
+    )
+    path = tmp_path / "medium-onnx.ser"
+    path.write_bytes(data)
+    return path
+
+
+@pytest.fixture
+def onnx_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    graph = tmp_path / "graph" / "medium-xlsr-int8.onnx"
+    graph.parent.mkdir()
+    graph.write_bytes(GRAPH)
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", str(graph))
+    monkeypatch.setattr(
+        medium_module,
+        "_require_medium_dependencies",
+        lambda: pytest.fail("An ONNX head must not probe the Torch extra."),
+    )
+    monkeypatch.setattr(
+        medium_module,
+        "build_offline_xlsr_encoder",
+        lambda *_args, **_kwargs: pytest.fail("An ONNX head must not build the Torch encoder."),
+    )
+    return _head(tmp_path, _runtime())
+
+
+@pytest.fixture
+def fake_ort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", stand_in.fake_onnxruntime())
+    monkeypatch.setattr(stand_in.FakeInferenceSession, "created", [])
+
+
+def _analyze(model_path: Path, config: AnalysisConfig, seconds: float = 12.5) -> dict[str, Any]:
+    with UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config) as analyzer:
+        return cast(dict[str, Any], analyzer.analyze(tone(seconds), sample_rate_hz=16_000))
+
+
+def test_onnx_head_scores_inline_without_torch_or_caller_env_changes(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environ = dict(os.environ)
+    temp_dir = tempfile.tempdir
+    with monkeypatch.context() as patch:
+        for name in stand_in.loaded_forbidden():
+            patch.delitem(sys.modules, name)
+        patch.setattr(sys, "meta_path", [stand_in.ImportBlocker(), *sys.meta_path])
+        record = _analyze(onnx_head, replace(INLINE, max_threads=3))
+        assert not stand_in.loaded_forbidden()
+
+    assert record["status"] == "ok"
+    assert record["model_id"] == "medium-onnx-fixture"
+    assert set(record["labels"]) == {"calm", "happy", "sad"}
+    frames = record["frames"]
+    assert frames[0]["start_s"] == 0.0
+    assert frames[-1]["end_s"] == pytest.approx(12.5)
+    (session,) = stand_in.FakeInferenceSession.created
+    assert session.loaded_bytes == GRAPH
+    assert session.providers == ["CPUExecutionProvider"]
+    assert session.sess_options.intra_op_num_threads == 3
+    assert session.sess_options.inter_op_num_threads == 1
+    assert session.sess_options.enable_cpu_mem_arena is False
+    assert session.sess_options.enable_mem_pattern is False
+    assert session.run_lengths == [160_000, 40_000]
+    assert dict(os.environ) == environ
+    assert tempfile.tempdir == temp_dir
+
+
+def test_onnx_head_scores_identically_in_worker(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inline = _analyze(onnx_head, replace(INLINE, max_threads=2))
+    monkeypatch.setattr(
+        backend_module,
+        "backend_loaders",
+        lambda: {"medium": stand_in.load_with_fake_onnxruntime},
+    )
+    worker = _analyze(onnx_head, WORKER)
+    assert worker["status"] == "ok"
+    assert without_timing(cast(Any, worker)) == without_timing(cast(Any, inline))
+
+
+def test_onnx_graph_defaults_to_the_model_cache(
+    tmp_path: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "model-cache"
+    (cache / "onnx").mkdir(parents=True)
+    (cache / "onnx" / "medium-xlsr-int8.onnx").write_bytes(GRAPH)
+    monkeypatch.delenv("SER_MEDIUM_ONNX_PATH", raising=False)
+    monkeypatch.setenv("SER_MODEL_CACHE_DIR", str(cache))
+    assert _analyze(_head(tmp_path, _runtime()), INLINE, 2.0)["status"] == "ok"
+
+
+@pytest.mark.parametrize("config", [INLINE, WORKER], ids=["inline", "worker"])
+def test_onnx_head_without_onnxruntime_names_the_extra(
+    onnx_head: Path, config: AnalysisConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": stand_in.load_without_onnxruntime}
+    )
+    with pytest.raises(AnalysisModelLoadError, match=r"Install `ser\[medium-onnx\]`"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=config)
+
+
+@pytest.mark.parametrize(
+    ("graph", "message"),
+    [
+        (None, "missing"),
+        (b"X" + GRAPH[1:], "digest does not match"),
+        (GRAPH + b"!", "size does not match"),
+    ],
+    ids=["missing", "tampered", "resized"],
+)
+def test_onnx_head_refuses_an_unverified_graph(
+    onnx_head: Path, fake_ort: None, graph: bytes | None, message: str
+) -> None:
+    path = Path(os.environ["SER_MEDIUM_ONNX_PATH"])
+    if graph is None:
+        path.unlink()
+    else:
+        path.write_bytes(graph)
+    with pytest.raises(AnalysisModelLoadError, match=message) as caught:
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=INLINE)
+    assert str(path) not in str(caught.value)
+    assert not stand_in.FakeInferenceSession.created
+
+
+def test_onnx_head_refuses_a_directory_graph(onnx_head: Path, fake_ort: None) -> None:
+    path = Path(os.environ["SER_MEDIUM_ONNX_PATH"])
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(AnalysisModelLoadError, match="regular file"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=INLINE)
+
+
+def test_worker_refusal_carries_the_graph_message(
+    onnx_head: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Path(os.environ["SER_MEDIUM_ONNX_PATH"]).write_bytes(b"X" + GRAPH[1:])
+    monkeypatch.setattr(
+        backend_module,
+        "backend_loaders",
+        lambda: {"medium": stand_in.load_with_fake_onnxruntime},
+    )
+    with pytest.raises(AnalysisModelLoadError, match="digest does not match"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=WORKER)
+
+
+def _request(onnx_head: Path, runtime: EncoderRuntime) -> BackendLoadRequest:
+    from ser._internal.analysis import artifact
+
+    manifest, opened = artifact.open_model(
+        onnx_head.read_bytes(),
+        profile="medium",
+        expected_sha256=None,
+        allow_legacy_baseline=False,
+    )
+    return BackendLoadRequest(
+        manifest.artifact_format,
+        opened.payload,
+        manifest,
+        None,
+        encoder_spec=opened.metadata.encoder_spec,
+        encoder_runtime=runtime,
+        onnx_path=os.environ["SER_MEDIUM_ONNX_PATH"],
+        onnx_threads=1,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"kind": "onnx-fp16"}, {"max_chunk_seconds": 30}],
+    ids=["kind", "chunk"],
+)
+def test_load_medium_refuses_an_unknown_encoder_runtime(
+    onnx_head: Path, fake_ort: None, change: dict[str, object]
+) -> None:
+    request = _request(onnx_head, replace(_runtime(), **cast(Any, change)))
+    with pytest.raises(_MediumOnnxRefused, match="unsupported encoder runtime"):
+        medium_module.load_medium(request)
+    assert not stand_in.FakeInferenceSession.created
+
+
+def test_onnx_backend_honours_deadlines_and_releases_the_session(
+    onnx_head: Path, fake_ort: None
+) -> None:
+    from ser._internal.utils.audio_utils import to_canonical_audio
+
+    backend = medium_module.load_medium(_request(onnx_head, _runtime()))
+    audio = to_canonical_audio(tone(1.5), 16_000)
+    with pytest.raises(TimeoutError):
+        backend.extract(audio, deadline_monotonic_s=time.monotonic() - 1.0)
+    features = backend.extract(audio, deadline_monotonic_s=time.monotonic() + 60.0)
+    with pytest.raises(TimeoutError):
+        backend.score(features, language=None, deadline_monotonic_s=time.monotonic() - 1.0)
+    encoder = backend._encoder
+    assert isinstance(encoder, medium_module.OnnxXLSRBackend)
+    backend.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        encoder.encode_sequence(tone(1.0), 16_000)
+
+
+def test_inspect_model_reads_an_onnx_head_without_runtime_or_graph(
+    onnx_head: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    Path(os.environ["SER_MEDIUM_ONNX_PATH"]).unlink()
+    manifest = UtteranceAnalyzer.inspect_model(profile="medium", model_path=onnx_head)
+    assert manifest.identity.profile == "medium"
+    assert manifest.identity.model_id == "medium-onnx-fixture"
+    assert manifest.identity.model_sha256 == hashlib.sha256(onnx_head.read_bytes()).hexdigest()
+
+
+def test_fp32_head_never_locates_or_loads_onnx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[BackendLoadRequest] = []
+
+    def capture(request: BackendLoadRequest) -> Any:
+        requests.append(request)
+        raise _MediumOnnxRefused("captured")
+
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", str(tmp_path / "unused.onnx"))
+    monkeypatch.setattr(backend_module, "backend_loaders", lambda: {"medium": capture})
+    with pytest.raises(AnalysisModelLoadError, match="captured"):
+        UtteranceAnalyzer.load(profile="medium", model_path=_head(tmp_path), config=INLINE)
+    (request,) = requests
+    assert request.encoder_runtime is None
+    assert request.onnx_path is None
+    assert request.onnx_threads is None
+
+
+def test_cli_prediction_loader_refuses_an_onnx_head(onnx_head: Path) -> None:
+    from ser._internal.models.training_support import ModelCandidate, load_pickle_model
+
+    with pytest.raises(ValueError, match="UtteranceAnalyzer"):
+        load_pickle_model(ModelCandidate(onnx_head, "pickle"))
+
+
+def test_worker_start_timeout_removes_the_staged_graph(
+    onnx_head: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    marker = tmp_path / "staged-path"
+    monkeypatch.setattr(tempfile, "tempdir", str(staging))
+    monkeypatch.setenv("SER_TEST_ONNX_MARKER", str(marker))
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": stand_in.load_with_stalled_session}
+    )
+    config = replace(WORKER, worker_start_timeout_s=15.0)
+    with pytest.raises(AnalysisModelLoadError, match="did not become ready"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=config)
+    staged = Path(marker.read_text())
+    assert staged.is_relative_to(staging)
+    assert not staged.exists()
+    assert list(staging.iterdir()) == []
+
+
+def _record_staging_dirs(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    staged_in: list[object] = []
+    temporary_directory = tempfile.TemporaryDirectory
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        staged_in.append(kwargs.get("dir"))
+        return temporary_directory(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", recording)
+    return staged_in
+
+
+def test_cold_inline_start_never_fills_the_tempdir_cache(
+    onnx_head: Path, fake_ort: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caller_tmp = tmp_path / "caller-tmp"
+    caller_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(caller_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    # gettempdir() is the only tempfile call that writes the cache, even transiently.
+    monkeypatch.setattr(
+        tempfile, "gettempdir", lambda: pytest.fail("Staging must not call gettempdir().")
+    )
+    staged_in = _record_staging_dirs(monkeypatch)
+    assert _analyze(onnx_head, INLINE, 2.0)["status"] == "ok"
+    assert tempfile.tempdir is None
+    assert staged_in == [str(caller_tmp)]
+    assert list(caller_tmp.iterdir()) == []
+
+
+def test_inline_start_accepts_a_bytes_tempdir_cache(
+    onnx_head: Path, fake_ort: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caller_tmp = tmp_path / "caller-tmp"
+    caller_tmp.mkdir()
+    cached = os.fsencode(caller_tmp)
+    monkeypatch.setattr(tempfile, "tempdir", cached)
+    staged_in = _record_staging_dirs(monkeypatch)
+    assert _analyze(onnx_head, INLINE, 2.0)["status"] == "ok"
+    assert cast(object, tempfile.tempdir) == cached
+    assert staged_in == [str(caller_tmp)]
+    assert list(caller_tmp.iterdir()) == []
+
+
+def test_models_config_keeps_its_positional_arguments(tmp_path: Path) -> None:
+    from ser._internal.config.schema import ModelsConfig, WhisperModelConfig
+
+    whisper = WhisperModelConfig(name="tiny")
+    models = ModelsConfig(tmp_path, tmp_path / "cache", whisper)
+    assert models.whisper_model is whisper
+    assert models.medium_onnx_path is None
+    with pytest.raises(TypeError):
+        ModelsConfig(*[getattr(models, name) for name in models.__dataclass_fields__])
+
+
+INVALID_OVERRIDE = "~ser_no_such_user_c7_8/graph.onnx"
+
+
+def test_invalid_onnx_override_does_not_affect_fp32_heads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[BackendLoadRequest] = []
+
+    def capture(request: BackendLoadRequest) -> Any:
+        requests.append(request)
+        raise _MediumOnnxRefused("captured")
+
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", INVALID_OVERRIDE)
+    monkeypatch.setattr(backend_module, "backend_loaders", lambda: {"medium": capture})
+    with pytest.raises(AnalysisModelLoadError, match="captured"):
+        UtteranceAnalyzer.load(profile="medium", model_path=_head(tmp_path), config=INLINE)
+    assert requests[0].onnx_path is None
+
+
+def test_invalid_onnx_override_is_a_load_error(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", INVALID_OVERRIDE)
+    with pytest.raises(AnalysisModelLoadError, match="path is invalid"):
+        UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=INLINE)

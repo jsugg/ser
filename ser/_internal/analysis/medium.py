@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -9,9 +10,15 @@ from typing import TYPE_CHECKING, Protocol, cast
 from ser._internal.analysis import encoder_backend
 from ser._internal.analysis.backend import BackendLoadRequest
 from ser._internal.analysis.encoder_backend import EncoderBackend as MediumBackend
-from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelNotConformingError
+from ser._internal.analysis.errors import AnalysisModelNotConformingError, _MediumOnnxRefused
 from ser._internal.analysis.medium_head import DEFAULT_MEDIUM_MAX_CHUNK_S, load_medium_head
 from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
+from ser._internal.repr.onnx_xlsr import (
+    ONNX_MAX_CHUNK_SECONDS,
+    OnnxGraphDigestMismatch,
+    OnnxXLSRBackend,
+    load_verified_onnx_encoder,
+)
 from ser._internal.utils.numerical import import_numerical
 
 if TYPE_CHECKING:
@@ -79,12 +86,68 @@ def build_offline_xlsr_encoder(
     )
 
 
+class _OnnxMediumBackend(MediumBackend):
+    def __init__(self, *, encoder: OnnxXLSRBackend, head: encoder_backend.EncoderHead) -> None:
+        super().__init__(encoder=encoder, head=head)
+        self._onnx_encoder = encoder
+
+    def close(self) -> None:
+        self._onnx_encoder.close()
+        super().close()
+
+
+def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
+    runtime = request.encoder_runtime
+    assert runtime is not None
+    if (
+        runtime.kind != "onnx-int8"
+        or runtime.max_chunk_seconds != ONNX_MAX_CHUNK_SECONDS
+        or request.encoder_spec is None
+    ):
+        raise _MediumOnnxRefused("The model declares an unsupported encoder runtime.")
+    if request.onnx_path is None or request.onnx_threads is None:
+        raise _MediumOnnxRefused("The medium ONNX encoder graph was not located.")
+    if importlib.util.find_spec("onnxruntime") is None:
+        raise _MediumOnnxRefused("Install `ser[medium-onnx]` to use this medium model.")
+    try:
+        return load_verified_onnx_encoder(
+            request.onnx_path,
+            expected_sha256=runtime.onnx_sha256,
+            expected_size_bytes=runtime.onnx_size_bytes,
+            max_threads=request.onnx_threads,
+            staging_dir=request.onnx_staging_dir,
+        )
+    except OnnxGraphDigestMismatch:
+        raise _MediumOnnxRefused(
+            "The medium ONNX encoder graph digest does not match the model's pin."
+        ) from None
+    except FileNotFoundError:
+        raise _MediumOnnxRefused(
+            "The medium ONNX encoder graph is missing; provision it at SER_MEDIUM_ONNX_PATH."
+        ) from None
+    except OSError:
+        raise _MediumOnnxRefused(
+            "The medium ONNX encoder graph is not a stable readable regular file."
+        ) from None
+    except ValueError:
+        raise _MediumOnnxRefused(
+            "The medium ONNX encoder graph size does not match the model's pin."
+        ) from None
+    except RuntimeError:
+        raise _MediumOnnxRefused(
+            "The medium ONNX encoder graph is not a compatible XLS-R graph."
+        ) from None
+
+
 def load_medium(request: BackendLoadRequest) -> MediumBackend:
     """Loads the medium head and offline XLS-R encoder once for the process."""
     if request.encoder_runtime is not None:
-        raise AnalysisModelLoadError(
-            "The model declares an ONNX encoder runtime, which is not yet supported for inference."
-        )
+        head = load_medium_head(request)
+        onnx_encoder = _load_onnx_encoder(request)
+        if head.expected_feature_size != onnx_encoder.feature_dim * 2:
+            onnx_encoder.close()
+            raise ValueError("Medium head input width does not match encoder pooled dimension.")
+        return _OnnxMediumBackend(encoder=onnx_encoder, head=head)
     _require_medium_dependencies()
     with encoder_backend.compiler_cache(
         request.compile_cache_root, worker=request.max_threads is not None

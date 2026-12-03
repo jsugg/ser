@@ -1411,6 +1411,11 @@
                 "kind": "attribute",
                 "value": "field(default_factory=lambda: default_profile_model_id('medium'))"
               },
+              "medium_onnx_path": {
+                "annotation": "Path | None",
+                "kind": "attribute",
+                "value": "field(default=None, kw_only=True)"
+              },
               "model_cache_dir": {
                 "annotation": "Path",
                 "kind": "attribute",
@@ -3214,6 +3219,11 @@
                 "annotation": "str",
                 "kind": "attribute",
                 "value": "field(default_factory=lambda: default_profile_model_id('medium'))"
+              },
+              "medium_onnx_path": {
+                "annotation": "Path | None",
+                "kind": "attribute",
+                "value": "field(default=None, kw_only=True)"
               },
               "model_cache_dir": {
                 "annotation": "Path",
