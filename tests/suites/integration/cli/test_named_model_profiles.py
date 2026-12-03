@@ -1,4 +1,7 @@
-"""A named medium or accurate model is used or refused, never replaced by another file."""
+"""A named medium or accurate model is used or refused, never replaced by another file.
+
+Accurate refuses every pickle unopened, so only medium loads the legacy pickles below.
+"""
 
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ from ser.config import reload_settings
 
 _OFFLINE: dict[str, str] = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 _PROFILES = ("medium", "accurate")
+_PICKLE_PROFILES = ("medium",)
 _LABELS = ("Happy", "Sad")
 
 
@@ -126,6 +130,9 @@ def _constraints(profile: str, content: bytes) -> str:
 
 def _failure(way: str, profile: str, content: bytes) -> tuple[str, bytes | None, str]:
     """The named file, its content and the reason it is refused."""
+    if profile == "accurate" and way != "safe-format":
+        name, named_content, _ = _failure(way, "medium", content)
+        return name, named_content, "The accurate profile requires a safe model."
     if way == "missing":
         return "mine.pkl", None, "The model file does not exist."
     if way == "unreadable":
@@ -208,7 +215,7 @@ def test_a_named_model_is_used_or_refused_never_replaced(
 
 
 @pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
-@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("profile", _PICKLE_PROFILES)
 def test_a_named_model_that_loads_is_used(
     tmp_path: Path, trained: dict[str, bytes], profile: str, worker: bool
 ) -> None:
@@ -230,7 +237,7 @@ def _discovered(profile: str, name: str) -> str:
     [(False, ()), (True, ()), (False, ("--log-level", "WARNING"))],
     ids=["inline", "worker", "warning-level"],
 )
-@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("profile", _PICKLE_PROFILES)
 def test_a_discovered_model_is_announced_in_every_mode(
     tmp_path: Path, trained: dict[str, bytes], profile: str, worker: bool, flags: tuple[str, ...]
 ) -> None:
@@ -244,7 +251,7 @@ def test_a_discovered_model_is_announced_in_every_mode(
 
 
 @pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace"])
-@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("profile", _PICKLE_PROFILES)
 def test_the_default_is_used_unannounced_and_an_empty_name_is_not_a_name(
     tmp_path: Path, trained: dict[str, bytes], profile: str, value: str
 ) -> None:
@@ -281,7 +288,7 @@ boundary.choose_isolated_profile_model = choose_then_change
 
 
 @pytest.mark.parametrize("change", ["removed", "replaced"])
-@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("profile", _PICKLE_PROFILES)
 def test_the_worker_loads_exactly_the_named_file_chosen_before_it_starts(
     tmp_path: Path, trained: dict[str, bytes], profile: str, change: str
 ) -> None:
@@ -344,7 +351,7 @@ artifact_loading.discover_model_candidates = _counted
 
 
 @pytest.mark.parametrize("named", [False, True], ids=["unnamed", "named"])
-@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("profile", _PICKLE_PROFILES)
 def test_with_isolation_only_the_worker_unpickles_and_it_discovers_once(
     tmp_path: Path, trained: dict[str, bytes], profile: str, named: bool
 ) -> None:
@@ -412,7 +419,7 @@ def _forced(content: bytes, label: str) -> bytes:
 
 
 @pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
-@pytest.mark.parametrize("profile", _PROFILES)
+@pytest.mark.parametrize("profile", _PICKLE_PROFILES)
 def test_the_isolated_worker_scores_the_bytes_it_verified(
     tmp_path: Path, trained: dict[str, bytes], profile: str, named: bool
 ) -> None:
