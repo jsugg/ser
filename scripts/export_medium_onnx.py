@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
+import errno
 import gc
 import hashlib
 import importlib
@@ -67,7 +70,19 @@ VALIDATION_INTRA_THREADS: Final[int] = 2
 VALIDATION_INTER_THREADS: Final[int] = 1
 
 _EXTERNAL_DATA_LOCATION: Final[int] = 1
+_LINUX_RENAME_EXCHANGE: Final[int] = 2
+_DARWIN_RENAME_SWAP: Final[int] = 2
+_READ_BUFFER_BYTES: Final[int] = 65_536
 _STANDARD_ONNX_DOMAINS: Final[frozenset[str]] = frozenset({"", "ai.onnx"})
+_UNSUPPORTED_EXCHANGE_ERRNOS: Final[frozenset[int]] = frozenset(
+    {
+        errno.EINVAL,
+        errno.ENOSYS,
+        errno.EOPNOTSUPP,
+        errno.ENOTSUP,
+        errno.EXDEV,
+    }
+)
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _SOURCE_FILES: Final[tuple[str, ...]] = (
     "config.json",
@@ -85,7 +100,7 @@ _EXPORTER_VERSION_KEYS: Final[tuple[str, ...]] = (
 
 
 class ExportError(RuntimeError):
-    """Raised when the ONNX export, quantisation, or validation fails."""
+    """Raised when the ONNX export, quantisation, validation, or publication fails."""
 
 
 class _HiddenStateOutput(Protocol):
@@ -227,11 +242,20 @@ def _scan_graph_for_external_data(graph: object, scope: str) -> None:
 
 
 def validate_no_external_data(model_proto: object) -> None:
-    """Refuses any external tensor reference in the ONNX model, including subgraphs and functions."""
+    """Refuses any external tensor reference across graphs, subgraphs, functions, and training_info."""
     graph = _optional_proto_field(model_proto, "graph")
     if graph is None:
         raise ExportError("ONNX model is missing its root graph.")
     _scan_graph_for_external_data(graph, "graph")
+
+    for ti_idx, ti_proto in enumerate(getattr(model_proto, "training_info", ()) or ()):
+        ti_scope = f"training_info[{ti_idx}]"
+        init_graph = _optional_proto_field(ti_proto, "initialization")
+        if init_graph is not None:
+            _scan_graph_for_external_data(init_graph, f"{ti_scope}.initialization")
+        algo_graph = _optional_proto_field(ti_proto, "algorithm")
+        if algo_graph is not None:
+            _scan_graph_for_external_data(algo_graph, f"{ti_scope}.algorithm")
 
     for fn_idx, fn_proto in enumerate(getattr(model_proto, "functions", ()) or ()):
         fn_name = getattr(fn_proto, "name", "") or str(fn_idx)
@@ -242,34 +266,83 @@ def validate_no_external_data(model_proto: object) -> None:
         _scan_nodes_for_external_data(fn_nodes, fn_scope)
 
 
-def _validate_standard_domains(model_proto: object) -> None:
-    for opset in getattr(model_proto, "opset_import", ()) or ():
+def _check_opset_imports(opsets: Sequence[object], scope: str) -> None:
+    for opset in opsets:
         domain = getattr(opset, "domain", "") or ""
         if domain not in _STANDARD_ONNX_DOMAINS:
-            raise ExportError(f"ONNX graph declares disallowed custom opset domain {domain!r}.")
+            raise ExportError(f"ONNX {scope} declares disallowed custom opset domain {domain!r}.")
 
-    def scan_graph_domains(graph: object) -> None:
-        for node in getattr(graph, "node", ()) or ():
-            domain = getattr(node, "domain", "") or ""
-            if domain not in _STANDARD_ONNX_DOMAINS:
-                op_type = getattr(node, "op_type", "<unknown>")
-                raise ExportError(
-                    f"ONNX node {op_type!r} uses disallowed custom operator domain {domain!r}."
-                )
-            for attr in getattr(node, "attribute", ()) or ():
-                sub = _optional_proto_field(attr, "g")
-                if sub is not None:
-                    scan_graph_domains(sub)
-                for subgraph in getattr(attr, "graphs", ()) or ():
-                    scan_graph_domains(subgraph)
+
+def _scan_attributes_domains(attributes: Sequence[object], scope: str) -> None:
+    for attr_idx, attr in enumerate(attributes):
+        attr_name = getattr(attr, "name", "") or f"attr[{attr_idx}]"
+        attr_scope = f"{scope}.{attr_name}"
+        sub = _optional_proto_field(attr, "g")
+        if sub is not None:
+            _scan_graph_domains(sub, f"{attr_scope}.g")
+        for graph_idx, subgraph in enumerate(getattr(attr, "graphs", ()) or ()):
+            _scan_graph_domains(subgraph, f"{attr_scope}.graphs[{graph_idx}]")
+
+
+def _scan_nodes_domains(nodes: Sequence[object], scope: str) -> None:
+    for node_idx, node in enumerate(nodes):
+        op_type = getattr(node, "op_type", "<unknown>") or "<unknown>"
+        node_name = getattr(node, "name", "") or str(node_idx)
+        domain = getattr(node, "domain", "") or ""
+        if domain not in _STANDARD_ONNX_DOMAINS:
+            raise ExportError(
+                f"ONNX node {op_type!r} at {scope}.node[{node_name}] uses disallowed custom operator domain {domain!r}."
+            )
+        _scan_attributes_domains(
+            getattr(node, "attribute", ()) or (),
+            f"{scope}.node[{node_name}:{op_type}]",
+        )
+
+
+def _scan_graph_domains(graph: object, scope: str) -> None:
+    _scan_nodes_domains(getattr(graph, "node", ()) or (), scope)
+
+
+def _validate_standard_domains(model_proto: object) -> None:
+    _check_opset_imports(getattr(model_proto, "opset_import", ()) or (), "model")
 
     root_graph = _optional_proto_field(model_proto, "graph")
-    if root_graph is not None:
-        scan_graph_domains(root_graph)
-    for fn_proto in getattr(model_proto, "functions", ()) or ():
+    if root_graph is None:
+        raise ExportError("ONNX model is missing its root graph.")
+    _scan_graph_domains(root_graph, "graph")
+
+    for ti_idx, ti_proto in enumerate(getattr(model_proto, "training_info", ()) or ()):
+        ti_scope = f"training_info[{ti_idx}]"
+        init_graph = _optional_proto_field(ti_proto, "initialization")
+        if init_graph is not None:
+            _scan_graph_domains(init_graph, f"{ti_scope}.initialization")
+        algo_graph = _optional_proto_field(ti_proto, "algorithm")
+        if algo_graph is not None:
+            _scan_graph_domains(algo_graph, f"{ti_scope}.algorithm")
+
+    for fn_idx, fn_proto in enumerate(getattr(model_proto, "functions", ()) or ()):
+        fn_name = getattr(fn_proto, "name", "") or str(fn_idx)
+        fn_scope = f"functions[{fn_name}]"
         domain = getattr(fn_proto, "domain", "") or ""
         if domain not in _STANDARD_ONNX_DOMAINS:
-            raise ExportError(f"ONNX function declares disallowed custom domain {domain!r}.")
+            raise ExportError(f"ONNX {fn_scope} declares disallowed custom domain {domain!r}.")
+        _check_opset_imports(getattr(fn_proto, "opset_import", ()) or (), fn_scope)
+        _scan_attributes_domains(
+            getattr(fn_proto, "attribute_proto", ()) or (),
+            f"{fn_scope}.attribute_proto",
+        )
+        _scan_nodes_domains(getattr(fn_proto, "node", ()) or (), fn_scope)
+
+
+def validate_graph_policy(model_proto: object) -> None:
+    """Enforces embedded tensors, standard ONNX domains, and inference-only graph structure."""
+    validate_no_external_data(model_proto)
+    _validate_standard_domains(model_proto)
+    training_info = getattr(model_proto, "training_info", ()) or ()
+    if len(training_info) > 0:
+        raise ExportError(
+            "ONNX graph contains disallowed training_info metadata for an inference-only artifact."
+        )
 
 
 def _read_regular_file_once(path: Path) -> bytes:
@@ -288,21 +361,13 @@ def _read_regular_file_once(path: Path) -> bytes:
         os.close(descriptor)
         raise
 
-    with open(descriptor, "rb", buffering=0) as stream:
-        buffer = bytearray(info.st_size)
-        view = memoryview(buffer)
-        filled = 0
-        try:
-            while filled < len(buffer):
-                count = stream.readinto(view[filled:])
-                if not count:
-                    raise ExportError(f"{path.name} became shorter while being read.")
-                filled += count
-        finally:
-            view.release()
+    with open(descriptor, "rb", buffering=_READ_BUFFER_BYTES) as stream:
+        raw_bytes = stream.read(info.st_size)
+        if len(raw_bytes) < info.st_size:
+            raise ExportError(f"{path.name} became shorter while being read.")
         if stream.read(1):
             raise ExportError(f"{path.name} grew while being read.")
-    return bytes(buffer)
+    return raw_bytes
 
 
 def _conv_min_samples(config: object) -> int:
@@ -514,19 +579,53 @@ def validate_export_record(record: Mapping[str, object]) -> None:
         raise ExportError("Invalid export record export_options.")
 
 
-def _check_out_target(out_dir: Path, *, cache_dir: Path, force: bool) -> None:
+def _resolve_out_path_preserve_leaf(out_dir: Path) -> Path:
+    """Resolves parent symlinks while preserving the final path component unfollowed."""
+    raw = os.fspath(out_dir)
+    if not raw or not raw.strip():
+        raise ExportError("Output directory path must be non-empty.")
+    expanded_raw = os.path.expanduser(raw)
+    stripped = expanded_raw.rstrip("/\\")
+    if not stripped:
+        raise ExportError(f"Output directory cannot be filesystem root: {out_dir}")
+    leaf_name = os.path.basename(stripped)
+    expanded_path = Path(stripped)
+    if leaf_name in {"", ".", ".."} or expanded_path.name in {"", ".", ".."}:
+        raise ExportError(f"Output path must name a concrete directory entry: {out_dir}")
+    resolved_parent = expanded_path.parent.resolve(strict=False)
+    return resolved_parent / expanded_path.name
+
+
+def _inspect_out_target(out_dir: Path, *, cache_dir: Path, force: bool) -> tuple[bool, bool]:
+    """Validates `out_dir` without following a final symlink; returns `(exists, is_non_empty)`."""
     if out_dir == out_dir.parent:
         raise ExportError(f"Output directory cannot be filesystem root: {out_dir}")
     if out_dir == cache_dir or cache_dir.is_relative_to(out_dir):
         raise ExportError(
             f"Output directory {out_dir} must not contain cache directory {cache_dir}."
         )
-    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+    try:
+        info = os.lstat(out_dir)
+    except FileNotFoundError:
+        return False, False
+    except OSError as err:
+        raise ExportError(f"Could not inspect output path {out_dir}: {err}") from err
+
+    if stat.S_ISLNK(info.st_mode):
+        raise ExportError(f"Output path must not be a symlink: {out_dir}")
+    if not stat.S_ISDIR(info.st_mode):
         raise ExportError(f"Output path exists and is not a directory: {out_dir}")
-    if out_dir.exists() and any(out_dir.iterdir()) and not force:
+
+    try:
+        has_entries = any(out_dir.iterdir())
+    except OSError as err:
+        raise ExportError(f"Could not inspect output directory {out_dir}: {err}") from err
+
+    if has_entries and not force:
         raise ExportError(
             f"Output directory is not empty: {out_dir}. Pass --force to replace an existing export."
         )
+    return True, has_entries
 
 
 def _fsync_file(path: Path) -> None:
@@ -548,6 +647,101 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _load_libc() -> ctypes.CDLL:
+    try:
+        return ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        libc_name = ctypes.util.find_library("c")
+        if libc_name is None:
+            raise OSError(
+                errno.ENOSYS, "C runtime library is unavailable for atomic exchange"
+            ) from None
+        return ctypes.CDLL(libc_name, use_errno=True)
+
+
+def _platform_exchange_entries(dir_fd: int, src_name: str, dst_name: str) -> None:
+    """Atomically swaps two sibling directory entries inside `dir_fd` via OS rename exchange."""
+    if sys.platform.startswith("linux"):
+        libc = _load_libc()
+        rename_fn = getattr(libc, "renameat2", None)
+        if rename_fn is None:
+            raise OSError(
+                errno.ENOSYS,
+                "renameat2 is unavailable in libc",
+                src_name,
+                None,
+                dst_name,
+            )
+        flag = _LINUX_RENAME_EXCHANGE
+    elif sys.platform == "darwin":
+        libc = _load_libc()
+        rename_fn = getattr(libc, "renameatx_np", None)
+        if rename_fn is None:
+            raise OSError(
+                errno.ENOSYS,
+                "renameatx_np is unavailable in libc",
+                src_name,
+                None,
+                dst_name,
+            )
+        flag = _DARWIN_RENAME_SWAP
+    else:
+        raise OSError(
+            errno.ENOSYS,
+            f"atomic directory exchange is unsupported on {sys.platform}",
+            src_name,
+            None,
+            dst_name,
+        )
+
+    rename_fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    rename_fn.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = int(
+        rename_fn(
+            dir_fd,
+            os.fsencode(src_name),
+            dir_fd,
+            os.fsencode(dst_name),
+            flag,
+        )
+    )
+    if rc != 0:
+        err_no = ctypes.get_errno() or errno.EIO
+        raise OSError(err_no, os.strerror(err_no), src_name, None, dst_name)
+
+
+def _atomic_exchange_directories(staging_dir: Path, out_dir: Path) -> None:
+    """Swaps `staging_dir` and `out_dir` atomically without unlinking `out_dir`."""
+    if staging_dir.parent != out_dir.parent:
+        raise ExportError("Staging directory and output directory must share the same parent.")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dir_fd = os.open(out_dir.parent, flags)
+    except OSError as err:
+        raise ExportError(f"Could not open parent directory {out_dir.parent}: {err}") from err
+    try:
+        _platform_exchange_entries(dir_fd, staging_dir.name, out_dir.name)
+    except OSError as err:
+        if err.errno in _UNSUPPORTED_EXCHANGE_ERRNOS:
+            raise ExportError(
+                f"Atomic --force directory exchange is not supported on {out_dir.parent} "
+                f"({err.strerror or err}); existing output directory was left untouched."
+            ) from err
+        raise ExportError(
+            f"Atomic directory replacement failed for {out_dir} ({err.strerror or err}); "
+            "existing output directory was left untouched."
+        ) from err
+    finally:
+        os.close(dir_fd)
+
+
 def _publish_staged_directory(
     staging_dir: Path,
     out_dir: Path,
@@ -555,28 +749,112 @@ def _publish_staged_directory(
     cache_dir: Path,
     force: bool,
 ) -> None:
-    _check_out_target(out_dir, cache_dir=cache_dir, force=force)
+    exists, is_non_empty = _inspect_out_target(out_dir, cache_dir=cache_dir, force=force)
     _fsync_directory(staging_dir)
 
-    if out_dir.exists() and any(out_dir.iterdir()):
-        backup_holder = Path(
-            tempfile.mkdtemp(prefix=f".{out_dir.name}.backup-", dir=out_dir.parent)
-        )
-        backup_target = backup_holder / "previous"
-        try:
-            os.replace(out_dir, backup_target)
-            try:
-                os.replace(staging_dir, out_dir)
-            except BaseException:
-                if not out_dir.exists() and backup_target.exists():
-                    os.replace(backup_target, out_dir)
-                raise
-        finally:
-            shutil.rmtree(backup_holder, ignore_errors=True)
-    else:
+    if exists and (is_non_empty or force):
+        _atomic_exchange_directories(staging_dir, out_dir)
+        _fsync_directory(out_dir.parent)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        return
+
+    try:
         os.replace(staging_dir, out_dir)
+    except OSError as err:
+        if force and err.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+            _inspect_out_target(out_dir, cache_dir=cache_dir, force=True)
+            _atomic_exchange_directories(staging_dir, out_dir)
+            _fsync_directory(out_dir.parent)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            return
+        raise ExportError(f"Failed to publish output directory {out_dir}: {err}") from err
 
     _fsync_directory(out_dir.parent)
+
+
+def _load_and_export_fp32_onnx(
+    *,
+    torch_mod: ModuleType,
+    cache_dir: Path,
+    pinned_digests: Mapping[str, str],
+    fp32_path: Path,
+) -> tuple[dict[str, str], int]:
+    """Loads the verified PyTorch encoder and exports FP32 ONNX inside an isolated frame."""
+    try:
+        verified = load_verified_encoder(
+            DEFAULT_SOURCE_REPO,
+            DEFAULT_SOURCE_REVISION,
+            cache_dir=cache_dir,
+            local_files_only=True,
+        )
+    except Exception as err:
+        raise ExportError(f"Verified XLS-R encoder load failed: {err}") from err
+
+    source_sha256 = {str(k): str(v) for k, v in sorted(verified.file_digests.items())}
+    if (
+        verified.model_id != DEFAULT_SOURCE_REPO
+        or verified.revision != DEFAULT_SOURCE_REVISION
+        or source_sha256 != dict(pinned_digests)
+    ):
+        raise ExportError("Loaded encoder provenance does not match the pinned XLS-R 300M digests.")
+
+    short_samples = _conv_min_samples(verified.model.config)
+    encoder_model: object = verified.model
+    to_fn = getattr(encoder_model, "to", None)
+    if callable(to_fn):
+        moved = to_fn(device="cpu", dtype=torch_mod.float32)
+        if moved is not None:
+            encoder_model = moved
+        del moved
+    del to_fn
+
+    eval_fn = getattr(encoder_model, "eval", None)
+    if callable(eval_fn):
+        eval_fn()
+    del eval_fn
+
+    module_base = cast(type[object], torch_mod.nn.Module)
+
+    class _LastHiddenStateWrapper(module_base):  # type: ignore[valid-type, misc]
+        def __init__(self, inner: object) -> None:
+            super().__init__()
+            self.model = inner
+
+        def forward(self, input_values: object) -> object:
+            if not callable(self.model):
+                raise ExportError("Verified encoder model is not callable.")
+            inner_fn = cast(_EncoderCallable, self.model)
+            return inner_fn(input_values=input_values).last_hidden_state
+
+    wrapper = _LastHiddenStateWrapper(encoder_model)
+    wrapper_eval = getattr(wrapper, "eval", None)
+    if callable(wrapper_eval):
+        wrapper_eval()
+    del wrapper_eval
+
+    dummy_1d = torch_mod.linspace(-1.0, 1.0, DUMMY_TRACE_SAMPLES, dtype=torch_mod.float32)
+    dummy_input = dummy_1d.reshape(1, DUMMY_TRACE_SAMPLES)
+
+    try:
+        with torch_mod.no_grad():
+            torch_mod.onnx.export(
+                wrapper,
+                (dummy_input,),
+                str(fp32_path),
+                input_names=[ONNX_INPUT_NAME],
+                output_names=[ONNX_OUTPUT_NAME],
+                dynamic_axes={
+                    ONNX_INPUT_NAME: {1: "samples"},
+                    ONNX_OUTPUT_NAME: {1: "frames"},
+                },
+                opset_version=OPSET_VERSION,
+                do_constant_folding=DO_CONSTANT_FOLDING,
+                dynamo=DYNAMO_EXPORT,
+            )
+    except Exception as err:
+        raise ExportError(f"PyTorch ONNX export failed: {err}") from err
+
+    return source_sha256, short_samples
 
 
 def export_medium_onnx(
@@ -587,12 +865,12 @@ def export_medium_onnx(
 ) -> dict[str, object]:
     """Exports, quantises, validates, and atomically publishes the medium Int8 ONNX encoder."""
     resolved_cache = cache_dir.expanduser().resolve(strict=False)
-    resolved_out = out_dir.expanduser().resolve(strict=False)
+    normalized_out = _resolve_out_path_preserve_leaf(out_dir)
 
     if not resolved_cache.exists() or not resolved_cache.is_dir():
         raise ExportError(f"Cache directory does not exist or is not a directory: {resolved_cache}")
 
-    _check_out_target(resolved_out, cache_dir=resolved_cache, force=force)
+    _inspect_out_target(normalized_out, cache_dir=resolved_cache, force=force)
 
     configured_default = default_profile_model_id("medium")
     if configured_default != DEFAULT_SOURCE_ID:
@@ -613,85 +891,35 @@ def export_medium_onnx(
         "transformers": _module_version(modules.transformers, "transformers"),
     }
 
+    staging_dir: Path | None = None
+    work_dir: Path | None = None
     try:
-        verified = load_verified_encoder(
-            DEFAULT_SOURCE_REPO,
-            DEFAULT_SOURCE_REVISION,
-            cache_dir=resolved_cache,
-            local_files_only=True,
-        )
-    except Exception as err:
-        raise ExportError(f"Verified XLS-R encoder load failed: {err}") from err
-
-    source_sha256 = {str(k): str(v) for k, v in sorted(verified.file_digests.items())}
-    if (
-        verified.model_id != DEFAULT_SOURCE_REPO
-        or verified.revision != DEFAULT_SOURCE_REVISION
-        or source_sha256 != dict(pinned_digests)
-    ):
-        raise ExportError("Loaded encoder provenance does not match the pinned XLS-R 300M digests.")
-
-    short_samples = _conv_min_samples(verified.model.config)
-    resolved_out.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
-        tempfile.mkdtemp(prefix=f".{resolved_out.name}.staging-", dir=resolved_out.parent)
-    )
-    work_dir = Path(tempfile.mkdtemp(prefix=f".{resolved_out.name}.work-", dir=resolved_out.parent))
-
-    try:
-        torch_mod = modules.torch
-        encoder_model: object = verified.model
-        to_fn = getattr(encoder_model, "to", None)
-        if callable(to_fn):
-            moved = to_fn(device="cpu", dtype=torch_mod.float32)
-            if moved is not None:
-                encoder_model = moved
-        eval_fn = getattr(encoder_model, "eval", None)
-        if callable(eval_fn):
-            eval_fn()
-
-        module_base = cast(type[object], torch_mod.nn.Module)
-
-        class _LastHiddenStateWrapper(module_base):  # type: ignore[valid-type, misc]
-            def __init__(self, inner: object) -> None:
-                super().__init__()
-                self.model = inner
-
-            def forward(self, input_values: object) -> object:
-                if not callable(self.model):
-                    raise ExportError("Verified encoder model is not callable.")
-                inner_fn = cast(_EncoderCallable, self.model)
-                return inner_fn(input_values=input_values).last_hidden_state
-
-        wrapper = _LastHiddenStateWrapper(encoder_model)
-        wrapper_eval = getattr(wrapper, "eval", None)
-        if callable(wrapper_eval):
-            wrapper_eval()
+        try:
+            normalized_out.parent.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{normalized_out.name}.staging-",
+                    dir=normalized_out.parent,
+                )
+            )
+            work_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{normalized_out.name}.work-",
+                    dir=normalized_out.parent,
+                )
+            )
+        except OSError as err:
+            raise ExportError(
+                f"Could not allocate staging directories in {normalized_out.parent}: {err}"
+            ) from err
 
         fp32_path = work_dir / "medium-xlsr-fp32.onnx"
-        dummy_1d = torch_mod.linspace(-1.0, 1.0, DUMMY_TRACE_SAMPLES, dtype=torch_mod.float32)
-        dummy_input = dummy_1d.reshape(1, DUMMY_TRACE_SAMPLES)
-
-        try:
-            with torch_mod.no_grad():
-                torch_mod.onnx.export(
-                    wrapper,
-                    (dummy_input,),
-                    str(fp32_path),
-                    input_names=[ONNX_INPUT_NAME],
-                    output_names=[ONNX_OUTPUT_NAME],
-                    dynamic_axes={
-                        ONNX_INPUT_NAME: {1: "samples"},
-                        ONNX_OUTPUT_NAME: {1: "frames"},
-                    },
-                    opset_version=OPSET_VERSION,
-                    do_constant_folding=DO_CONSTANT_FOLDING,
-                    dynamo=DYNAMO_EXPORT,
-                )
-        except Exception as err:
-            raise ExportError(f"PyTorch ONNX export failed: {err}") from err
-
-        del wrapper, encoder_model, verified, dummy_input, dummy_1d
+        source_sha256, short_samples = _load_and_export_fp32_onnx(
+            torch_mod=modules.torch,
+            cache_dir=resolved_cache,
+            pinned_digests=pinned_digests,
+            fp32_path=fp32_path,
+        )
         gc.collect()
 
         staged_onnx_path = staging_dir / ONNX_FILENAME
@@ -709,6 +937,7 @@ def export_medium_onnx(
             raise ExportError(f"Dynamic Int8 quantisation failed: {err}") from err
 
         shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir = None
 
         staged_entries = sorted(p.name for p in staging_dir.iterdir())
         if staged_entries != [ONNX_FILENAME]:
@@ -726,8 +955,7 @@ def export_medium_onnx(
         except Exception as err:
             raise ExportError(f"Failed to parse quantized ONNX protobuf bytes: {err}") from err
 
-        validate_no_external_data(model_proto)
-        _validate_standard_domains(model_proto)
+        validate_graph_policy(model_proto)
         try:
             modules.onnx.checker.check_model(model_proto)
         except Exception as err:
@@ -794,15 +1022,15 @@ def export_medium_onnx(
 
         _publish_staged_directory(
             staging_dir,
-            resolved_out,
+            normalized_out,
             cache_dir=resolved_cache,
             force=force,
         )
         return record
     finally:
-        if work_dir.exists():
+        if work_dir is not None and work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
-        if staging_dir.exists():
+        if staging_dir is not None and staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
@@ -832,7 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         record = export_medium_onnx(args.cache_dir, args.out, force=bool(args.force))
-    except ExportError as err:
+    except (ExportError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
     print(f"source_id={record['source_id']}")
