@@ -182,6 +182,8 @@ distinct `sample_id`, in code-point order: the UTF-8 bytes of `json.dumps({"audi
 "stage": "fit"}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` followed by LF on every platform. That
 is a `ser.bench.training-inventory/v1` file, which a model card can name to reach the `verified` level (ADR 0003,
 decision 3). Without the variable, or with it blank, the key is absent and nothing else changes.
+When `SER_TRAINING_INVENTORY_FILE` names a directory or an output path training also writes,
+`ser --train` refuses before training with exit code 2 across `fast`, `medium` and `accurate`.
 
 `PATH`, with its parent directory resolved, may not be the model file or the training report; training refuses a conflicting destination. The inventory is staged beside `PATH`, the model is published, and only then does the
 inventory replace `PATH`. If publishing the model fails, the staged file is removed and an existing inventory at
