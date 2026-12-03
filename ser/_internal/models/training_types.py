@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Generic, Protocol, TypeVar
 
 import numpy as np
+from numpy.typing import NDArray
 
 _UtteranceT = TypeVar("_UtteranceT")
 _SplitMetaT = TypeVar("_SplitMetaT")
@@ -14,6 +15,11 @@ _MetaT = TypeVar("_MetaT")
 _NoiseStatsT = TypeVar("_NoiseStatsT")
 _ModelT = TypeVar("_ModelT")
 _PersistedArtifactsT = TypeVar("_PersistedArtifactsT")
+
+
+type EncoderCalibrationExample[SampleT] = tuple[
+    SampleT, tuple[tuple[float, float], ...], NDArray[np.float64]
+]
 
 
 @dataclass(frozen=True)
@@ -141,6 +147,7 @@ class AccurateTrainingPreparation(Generic[_UtteranceT, _SplitMetaT, _MetaT]):
     x_test: np.ndarray
     y_test: list[str]
     test_meta: list[_MetaT]
+    calibration_examples: tuple[EncoderCalibrationExample[_UtteranceT], ...] = ()
 
 
 @dataclass(frozen=True)

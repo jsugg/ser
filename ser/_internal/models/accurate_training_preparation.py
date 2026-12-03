@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
@@ -11,12 +11,20 @@ from typing import Any, Protocol, TypeVar, cast
 import numpy as np
 
 from ser._internal.data import EmbeddingCache, Utterance
+from ser._internal.models.accurate_feature_dataset import encode_accurate_sequence
 from ser._internal.models.accurate_training_execution import (
     PreparedAccurateTrainingRunner,
 )
 from ser._internal.models.dataset_splitting import (
     MediumSplitMetadata,
     medium_split_metadata_from_mapping,
+)
+from ser._internal.models.fast_training import prepared_window_ids
+from ser._internal.models.medium_training_preparation import (
+    eligible_calibration_dev,
+    encoder_calibration_enabled,
+    pool_calibration_example,
+    prepared_dev_examples,
 )
 from ser._internal.models.profile_runtime import (
     ACCURATE_BACKEND_ID,
@@ -40,6 +48,7 @@ from ser._internal.models.training_readiness import TrainingMode
 from ser._internal.models.training_support import WindowMeta
 from ser._internal.models.training_types import (
     AccurateTrainingPreparation,
+    EncoderCalibrationExample,
 )
 from ser._internal.repr import Emotion2VecBackend, WhisperBackend
 from ser.config import AppConfig
@@ -87,6 +96,22 @@ def train_accurate_whisper_profile_model(
     """Runs accurate training from settings using delegated hooks."""
     resolved_model_id = resolve_model_id_for_settings(settings)
     resolved_device, resolved_dtype = resolve_runtime_selectors_for_settings(settings)
+    state = current_training_state()
+    prepare_only = state.operation.mode is TrainingMode.PREPARE_ONLY
+    calibration_enabled = encoder_calibration_enabled("accurate")
+
+    def get_backend(model_id: str, device: str, dtype: str) -> WhisperBackend:
+        return cast(
+            WhisperBackend,
+            reuse_checked_backend(
+                backend_id=ACCURATE_BACKEND_ID,
+                model_id=model_id,
+                device=device,
+                dtype=dtype,
+                build=lambda: build_backend(model_id, device, dtype, settings),
+            ),
+        )
+
     plan = validate_operation_plan(
         settings=settings,
         backend_id=ACCURATE_BACKEND_ID,
@@ -94,16 +119,17 @@ def train_accurate_whisper_profile_model(
         device=resolved_device,
         dtype=resolved_dtype,
     )
+    calibration_examples: tuple[EncoderCalibrationExample[Utterance], ...] = ()
     if plan is not None:
         payload = read_prepared_feature_payload(plan)
         metadata = payload.metadata
-        by_id = {item.sample_id: item for item in current_training_state().utterances}
+        by_id = {item.sample_id: item for item in state.utterances}
         train_ids = cast(list[str], metadata.get("train_sample_ids", []))
         test_ids = cast(list[str], metadata.get("test_sample_ids", []))
         split_raw = cast(dict[str, object], metadata.get("split_metadata", {}))
         test_meta_raw = cast(list[dict[str, str]], metadata.get("test_meta", []))
         train_meta_raw = cast(list[dict[str, str]], metadata.get("train_meta", []))
-        utterances = list(current_training_state().utterances)
+        utterances = list(state.utterances)
         prepared = cast(
             AccurateTrainingPreparation[Utterance, MediumSplitMetadata, _MetaT],
             AccurateTrainingPreparation(
@@ -121,34 +147,36 @@ def train_accurate_whisper_profile_model(
                 test_meta=[WindowMeta(**item) for item in test_meta_raw],
             ),
         )
+        if calibration_enabled:
+            dev = [
+                by_id[str(row["sample_id"])]
+                for row in plan.sample_ledger
+                if row.get("partition") == "dev" and row.get("disposition") == "included"
+            ]
+            if eligible_calibration_dev(dev, prepared.y_train, logger, profile="accurate"):
+                calibration_examples = tuple(
+                    prepared_dev_examples(
+                        payload,
+                        dev,
+                        prepared_window_ids(plan.window_ledger, "dev"),
+                        logger,
+                        profile="accurate",
+                    )
+                )
     else:
         utterances, prepared = prepare_until_quarantine_stable(
             settings=settings,
             prepare=lambda: prepare_accurate_whisper_training(
                 settings=settings,
                 logger=logger,
-                load_utterances_for_training=lambda: list(current_training_state().utterances),
+                load_utterances_for_training=lambda: list(state.utterances),
                 ensure_dataset_consents_for_training=lambda training_utterances: (
                     ensure_dataset_consents_for_training(utterances=training_utterances)
                 ),
                 split_utterances=split_utterances,
                 resolve_model_id=lambda: resolved_model_id,
                 resolve_runtime_selectors=lambda: (resolved_device, resolved_dtype),
-                build_backend=lambda model_id, runtime_device, runtime_dtype: cast(
-                    WhisperBackend,
-                    reuse_checked_backend(
-                        backend_id=ACCURATE_BACKEND_ID,
-                        model_id=model_id,
-                        device=runtime_device,
-                        dtype=runtime_dtype,
-                        build=lambda: build_backend(
-                            model_id,
-                            runtime_device,
-                            runtime_dtype,
-                            settings,
-                        ),
-                    ),
-                ),
+                build_backend=get_backend,
                 build_feature_dataset=lambda partition, backend, cache, model_id: (
                     build_feature_dataset(
                         utterances=partition,
@@ -160,7 +188,76 @@ def train_accurate_whisper_profile_model(
                 embedding_cache_path=settings.tmp_folder / embedding_cache_name,
             ),
         )
-    if current_training_state().operation.mode is TrainingMode.PREPARE_ONLY:
+    canonical_prepared = prepared
+    if plan is None and state.readiness is not None and state.utterances:
+        filtered_x, filtered_y, filtered_meta, train_utterances = canonical_train_partition(
+            settings=settings,
+            x_train=np.asarray(prepared.x_train, dtype=np.float64),
+            y_train=prepared.y_train,
+            train_metadata=prepared.train_meta,
+            sample_id=lambda item: training_meta_sample_ids([item])[0],
+        )
+        canonical_prepared = replace(
+            prepared,
+            train_utterances=train_utterances,
+            x_train=filtered_x,
+            y_train=filtered_y,
+            train_meta=filtered_meta,
+        )
+        if prepare_only or calibration_enabled:
+            canonical_train_ids = {item.sample_id for item in train_utterances}
+            dev = [
+                item
+                for item in prepared.train_utterances
+                if item.sample_id not in canonical_train_ids
+            ]
+            if eligible_calibration_dev(dev, filtered_y, logger, profile="accurate"):
+                cache = EmbeddingCache(settings.tmp_folder / embedding_cache_name)
+                backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)
+                calibration_examples = tuple(
+                    pool_calibration_example(
+                        sample,
+                        encode_accurate_sequence(
+                            audio_path=str(sample.audio_path),
+                            start_seconds=sample.start_seconds,
+                            duration_seconds=sample.duration_seconds,
+                            backend=backend,
+                            cache=cache,
+                            model_id=resolved_model_id,
+                            backend_id=ACCURATE_BACKEND_ID,
+                            settings=settings,
+                            accurate_backend_id=ACCURATE_BACKEND_ID,
+                            accurate_research_backend_id=ACCURATE_RESEARCH_BACKEND_ID,
+                            logger=logger,
+                        ),
+                        settings.accurate_runtime,
+                    )
+                    for sample in dev
+                )
+    if prepare_only:
+        x_train = np.asarray(prepared.x_train, dtype=np.float64)
+        y_train = prepared.y_train
+        train_meta: Sequence[object] = prepared.train_meta
+        if calibration_examples:
+            x_train = np.concatenate(
+                [canonical_prepared.x_train, *(vectors for _, _, vectors in calibration_examples)]
+            )
+            y_train = [
+                *canonical_prepared.y_train,
+                *(
+                    sample.require_label()
+                    for sample, spans, _ in calibration_examples
+                    for _ in spans
+                ),
+            ]
+            train_meta = [
+                *canonical_prepared.train_meta,
+                *(
+                    {"sample_id": sample.sample_id, "calibration_span": span}
+                    for sample, spans, _ in calibration_examples
+                    for span in spans
+                ),
+            ]
         publish_prepared_features(
             settings=settings,
             backend_id=ACCURATE_BACKEND_ID,
@@ -168,16 +265,16 @@ def train_accurate_whisper_profile_model(
             device=prepared.runtime_device,
             dtype=prepared.runtime_dtype,
             utterances=utterances,
-            x_train=np.asarray(prepared.x_train, dtype=np.float64),
+            x_train=x_train,
             x_test=np.asarray(prepared.x_test, dtype=np.float64),
-            y_train=prepared.y_train,
+            y_train=y_train,
             y_test=prepared.y_test,
             metadata={
                 "train_sample_ids": [item.sample_id for item in prepared.train_utterances],
                 "test_sample_ids": [item.sample_id for item in prepared.test_utterances],
                 "split_metadata": prepared.split_metadata,
                 "test_meta": prepared.test_meta,
-                "train_meta": prepared.train_meta,
+                "train_meta": train_meta,
             },
             cache_namespace=embedding_cache_name,
             windowing_policy={
@@ -188,26 +285,9 @@ def train_accurate_whisper_profile_model(
             noise_statistics={},
         )
         return
-    if (
-        plan is None
-        and current_training_state().readiness is not None
-        and current_training_state().utterances
-    ):
-        filtered_x, filtered_y, filtered_meta, train_utterances = canonical_train_partition(
-            settings=settings,
-            x_train=np.asarray(prepared.x_train, dtype=np.float64),
-            y_train=prepared.y_train,
-            train_metadata=prepared.train_meta,
-            sample_id=lambda item: training_meta_sample_ids([item])[0],
-        )
-        prepared = replace(
-            prepared,
-            train_utterances=train_utterances,
-            x_train=filtered_x,
-            y_train=filtered_y,
-            train_meta=filtered_meta,
-        )
-    run_prepared_training(prepared, utterances, settings)
+    if calibration_examples:
+        canonical_prepared = replace(canonical_prepared, calibration_examples=calibration_examples)
+    run_prepared_training(canonical_prepared, utterances, settings)
 
 
 def train_accurate_research_profile_model(
