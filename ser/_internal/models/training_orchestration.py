@@ -560,13 +560,14 @@ def ensure_entrypoint_readiness(
     *,
     settings: AppConfig,
     load_utterances: Callable[[], list[Utterance] | None],
+    include_backend_smoke: bool = True,
 ) -> tuple[ReadinessReport, tuple[Utterance, ...]]:
     """Runs mandatory readiness once for a profile entrypoint and caches its result."""
     state = current_training_state()
     cache_state = state is not _DEFAULT_STATE
     if cache_state and state.readiness is not None:
         return state.readiness, state.utterances
-    smoke_runner = run_selected_backend_smoke
+    smoke_runner = run_selected_backend_smoke if include_backend_smoke else None
     report, utterances = run_training_readiness(
         settings=settings,
         load_utterances=load_utterances,

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import subprocess
 import sys
+from importlib.machinery import ModuleSpec
 
 import pytest
 
 import ser.config as config_module
 from ser import __version__
 from ser.__main__ import main
+from ser._internal.diagnostics import service
 from ser._internal.diagnostics.command import run_doctor_command
 from ser.diagnostics.domain import DiagnosticFinding, DiagnosticReport
 
@@ -200,3 +204,95 @@ def test_doctor_json_and_format_are_mutually_exclusive(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "not allowed with argument" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("installed", "expected"),
+    [
+        ({"torch", "transformers", "onnxruntime"}, ("available", "available", "available")),
+        (
+            set(),
+            ("missing torch, transformers", "missing torch, transformers", "missing onnxruntime"),
+        ),
+        ({"torch", "onnxruntime"}, ("missing transformers", "missing transformers", "available")),
+        ({"transformers"}, ("missing torch", "missing torch", "missing onnxruntime")),
+    ],
+)
+@pytest.mark.parametrize("blocking", [False, True])
+def test_doctor_json_reports_optional_profile_runtimes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    installed: set[str],
+    expected: tuple[str, str, str],
+    blocking: bool,
+) -> None:
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: ModuleSpec(name, loader=None) if name in installed else None,
+    )
+    monkeypatch.setattr(service, "_run_checks", lambda **kwargs: [_ERROR] if blocking else [])
+    monkeypatch.setattr(service, "_check_complete_training_readiness", lambda **kwargs: ())
+
+    exit_code = run_doctor_command(["--json", "--strict"], settings=config_module.reload_settings())
+
+    assert exit_code == (2 if blocking else 0)
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {"ok", "ser_version", "findings", "summary"}
+    assert payload["ok"] is not blocking
+    assert payload["summary"] == {"info": 3, "warning": 0, "error": int(blocking)}
+    assert payload["findings"][int(blocking) :] == [
+        {
+            "code": f"optional_profile_runtime_{profile.replace('-', '_')}",
+            "severity": "info",
+            "message": f"{profile} runtime dependencies: {status}.",
+        }
+        for profile, status in zip(("medium", "accurate", "medium-onnx"), expected, strict=True)
+    ]
+
+
+def test_doctor_text_reports_optional_profile_runtimes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(service, "_run_checks", lambda **kwargs: [])
+    monkeypatch.setattr(service, "_check_complete_training_readiness", lambda **kwargs: ())
+
+    assert run_doctor_command([], settings=config_module.reload_settings()) == 0
+    output = capsys.readouterr().out
+    for profile in ("medium", "accurate", "medium-onnx"):
+        assert f"{profile} runtime dependencies: missing" in output
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_api_import_and_doctor_do_not_load_optional_runtimes(profile: str) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+import ser.api
+
+heavy_modules = {"torch", "transformers", "onnxruntime"}
+assert not heavy_modules.intersection(sys.modules)
+from ser.__main__ import main
+
+sys.argv = ["ser", "doctor", "--json", "--profile", sys.argv[1]]
+try:
+    main()
+except SystemExit as exc:
+    assert exc.code in (0, 2)
+assert not heavy_modules.intersection(sys.modules), heavy_modules.intersection(sys.modules)
+""",
+            profile,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr

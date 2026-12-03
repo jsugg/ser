@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ser doctor` reports optional runtime dependency availability for `medium`,
+  `accurate`, and `medium-onnx` as informational findings.
+
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.

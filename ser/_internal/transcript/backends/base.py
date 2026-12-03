@@ -54,6 +54,7 @@ class BackendRuntimeRequest:
     device_type: str = "cpu"
     precision_candidates: tuple[str, ...] = ("float32",)
     memory_tier: str = "not_applicable"
+    probe_runtime: bool = True
 
 
 class TranscriptionBackendAdapter(Protocol):

@@ -11,10 +11,12 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 _MPS_COMPAT_MODEL_ATTR = "_ser_stable_whisper_mps_compat_enabled"
 _RUNTIME_DEVICE_MODEL_ATTR = "_ser_stable_whisper_runtime_device"
@@ -49,6 +51,8 @@ def enable_stable_whisper_mps_compatibility(model: object) -> object:
 
 def move_model_to_mps_with_alignment_placeholder(model: object) -> object:
     """Moves one model to MPS while preserving sparse alignment buffers on CPU."""
+    import torch
+
     to_method = getattr(model, "to", None)
     if not callable(to_method):
         raise RuntimeError("Loaded stable-whisper model does not expose a callable to().")
@@ -144,6 +148,8 @@ def get_stable_whisper_runtime_device(
 
 def _mps_backend_available() -> bool:
     """Returns whether the current torch runtime can execute MPS probes."""
+    import torch
+
     backends = getattr(torch, "backends", None)
     mps_backend = getattr(backends, "mps", None)
     is_built = getattr(mps_backend, "is_built", None)
@@ -154,6 +160,8 @@ def _mps_backend_available() -> bool:
 @lru_cache(maxsize=1)
 def _resolve_mps_log_mel_compatibility_decision() -> _MpsLogMelCompatibilityDecision:
     """Returns whether this runtime needs CPU log-mel offload on MPS."""
+    import torch
+
     decision_kwargs = {
         "python_version": sys.version.split()[0],
         "torch_version": str(getattr(torch, "__version__", "unknown")),
@@ -191,6 +199,8 @@ def _resolve_mps_log_mel_compatibility_decision() -> _MpsLogMelCompatibilityDeci
 
 def _probe_mps_log_mel_frontend() -> None:
     """Exercises the exact whisper log-mel frontend on MPS for compatibility gating."""
+    import torch
+
     whisper_audio_module = importlib.import_module("whisper.audio")
     log_mel_spectrogram = getattr(whisper_audio_module, "log_mel_spectrogram", None)
     if not callable(log_mel_spectrogram):
@@ -219,6 +229,8 @@ def _resolve_mps_log_mel_target_device(
     device: object | None,
 ) -> torch.device | None:
     """Returns the MPS device that should receive the frontend output, when applicable."""
+    import torch
+
     if device is not None:
         if not isinstance(device, (str, int, torch.device)):
             return None
@@ -238,6 +250,7 @@ def _build_mps_safe_log_mel_spectrogram(
     original_log_mel_spectrogram: _LogMelSpectrogramCallable,
 ) -> _LogMelSpectrogramCallable:
     """Builds one log-mel adapter that computes the frontend on CPU for MPS callers."""
+    import torch
 
     def _log_mel_cpu_safe(
         audio: object,
@@ -274,6 +287,8 @@ def _build_mps_safe_log_mel_spectrogram(
 @contextmanager
 def stable_whisper_mps_timing_compatibility_context() -> Any:
     """Patches stable-whisper MPS gaps for frontend and timing compatibility."""
+    import torch
+
     with _TIMING_PATCH_LOCK:
         timing_module = importlib.import_module("stable_whisper.timing")
         compatibility_module = importlib.import_module("stable_whisper.whisper_compatibility")
@@ -374,6 +389,7 @@ def _build_cpu_offloaded_compute_qks(
     disable_sdpa: _DisableSdpaCallable,
 ) -> _ComputeQksCallable:
     """Builds one _compute_qks adapter that offloads layer QKs to CPU immediately."""
+    import torch
 
     def _compute_qks_cpu_offload(*args: object, **kwargs: object) -> Any:
         bound = _bind_compute_qks_arguments(
@@ -486,6 +502,7 @@ def _build_qk_offload_hook(
     index: int,
 ) -> Any:
     """Builds one forward hook that stores detached QK tensors on CPU."""
+    import torch
 
     def _offload_qk_hook(
         _module: object,
@@ -521,6 +538,7 @@ def _build_mps_safe_std_mean(
     original_std_mean: _StdMeanCallable,
 ) -> _StdMeanCallable:
     """Builds one std_mean adapter with MPS fallbacks."""
+    import torch
 
     def _std_mean_safe(
         input_tensor: torch.Tensor,
@@ -559,6 +577,8 @@ def _std_mean_var_mean_fallback(
     kwargs: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Computes std/mean on MPS using var_mean+sqrt when std_mean is unsupported."""
+    import torch
+
     if args:
         raise RuntimeError("std_mean fallback only supports keyword-argument invocation.")
     dim = kwargs.get("dim", None)
@@ -590,6 +610,8 @@ def _std_mean_cpu_fallback(
     kwargs: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Computes std/mean on CPU and returns tensors on the original input device."""
+    import torch
+
     cpu_std, cpu_mean = cast(
         tuple[torch.Tensor, torch.Tensor],
         original_std_mean(input_tensor.float().cpu(), *args, **kwargs),
