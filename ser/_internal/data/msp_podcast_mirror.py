@@ -13,6 +13,7 @@ import json
 import math
 import os
 import shutil
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -283,10 +284,14 @@ def _load_pyarrow_parquet() -> Any:
 
     try:
         return importlib.import_module("pyarrow.parquet")
-    except Exception as err:
+    except ModuleNotFoundError as err:
         raise RuntimeError(
             "MSP mirror extraction requires dependency `pyarrow`. "
             "Install `ser[full]` (`uv sync --extra full` in a checkout)."
+        ) from err
+    except Exception as err:
+        raise RuntimeError(
+            f"MSP mirror extraction failed to import `pyarrow.parquet`: {err}"
         ) from err
 
 
@@ -306,8 +311,28 @@ def _load_hf_clients() -> tuple[type[Any], Any, Any]:
     return HfApi, snapshot_download, pq
 
 
+def _validate_local_parquet_shard(shard_path: Path) -> None:
+    """Validates that a shard path is a readable, non-empty regular file without blocking."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(shard_path, flags)
+    except OSError as err:
+        raise RuntimeError(
+            f"MSP mirror data shard is unreadable or invalid: {shard_path} ({err})."
+        ) from err
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"MSP mirror data shard is not a regular file: {shard_path}.")
+    if st.st_size <= 0:
+        raise RuntimeError(f"MSP mirror data shard is empty (0 bytes): {shard_path}.")
+
+
 def _discover_local_parquet_shards(repo_dir: Path) -> list[Path]:
-    """Returns sorted local parquet shards under ``repo_dir / 'data'``."""
+    """Returns validated, sorted local parquet shards under ``repo_dir / 'data'``."""
 
     data_dir = repo_dir / "data"
     if not data_dir.is_dir():
@@ -323,7 +348,33 @@ def _discover_local_parquet_shards(repo_dir: Path) -> list[Path]:
             "Ensure local parquet shards exist under `repo/data/*.parquet` "
             "before running an offline/local-only rebuild."
         )
+    for shard_path in shards:
+        _validate_local_parquet_shard(shard_path)
     return shards
+
+
+def _read_existing_commit_sha(*, manifest_json_path: Path, repo_id: str) -> str | None:
+    """Reads an existing pinned ``source.commit_sha`` when ``repo_id`` matches."""
+
+    if not manifest_json_path.is_file():
+        return None
+    try:
+        payload = json.loads(manifest_json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    source = payload.get("source")
+    if not isinstance(source, dict):
+        return None
+    if source.get("repo_id") != repo_id:
+        return None
+    commit_sha_raw = source.get("commit_sha")
+    if isinstance(commit_sha_raw, str):
+        stripped = commit_sha_raw.strip()
+        if stripped:
+            return stripped
+    return None
 
 
 def _download_snapshot(
@@ -447,8 +498,10 @@ def _extract_metadata_and_audio(
                             f"{shard_path.name}:{row_index}."
                         )
                     audio_bytes = bytes(embedded_bytes)
-                    if output_audio_path.is_file() and output_audio_path.stat().st_size == len(
-                        audio_bytes
+                    if (
+                        output_audio_path.is_file()
+                        and output_audio_path.stat().st_size == len(audio_bytes)
+                        and output_audio_path.read_bytes() == audio_bytes
                     ):
                         files_reused += 1
                     else:
@@ -469,6 +522,9 @@ def _extract_metadata_and_audio(
                     metadata_record["source_parquet_shard"] = shard_path.name
                     metadata_fp.write(json.dumps(metadata_record, ensure_ascii=False) + "\n")
                     rows_seen += 1
+    if rows_seen == 0:
+        metadata_tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"MSP mirror parquet shards produced zero rows: {repo_dir / 'data'}")
     os.replace(metadata_tmp_path, metadata_jsonl_path)
     return rows_seen, files_written, files_reused
 
@@ -522,7 +578,10 @@ def prepare_msp_podcast_from_hf_mirror(
             repo_dir,
         )
         remote_files: list[_RemoteFile] = []
-        commit_sha: str | None = None
+        commit_sha = _read_existing_commit_sha(
+            manifest_json_path=manifest_json_path,
+            repo_id=repo_id,
+        )
     else:
         repo_dir.mkdir(parents=True, exist_ok=True)
         remote_files, commit_sha = _download_snapshot(
@@ -532,18 +591,28 @@ def prepare_msp_podcast_from_hf_mirror(
             max_workers=max_workers,
             token=resolved_token,
         )
-    rows_seen, files_written, files_reused = _extract_metadata_and_audio(
-        repo_dir=repo_dir,
-        audio_dir=audio_dir,
-        metadata_jsonl_path=metadata_jsonl_path,
-        batch_size=batch_size,
-    )
-    labels_written, dropped_rows = generate_msp_labels_csv_from_metadata_jsonl(
-        metadata_jsonl_path=metadata_jsonl_path,
-        labels_csv_path=labels_csv_path,
-    )
-    if labels_written == 0:
-        raise RuntimeError("MSP mirror label generation produced zero rows; cannot build manifest.")
+    metadata_stage_path = metadata_jsonl_path.with_suffix(metadata_jsonl_path.suffix + ".stage")
+    labels_stage_path = labels_csv_path.with_suffix(labels_csv_path.suffix + ".stage")
+    try:
+        rows_seen, files_written, files_reused = _extract_metadata_and_audio(
+            repo_dir=repo_dir,
+            audio_dir=audio_dir,
+            metadata_jsonl_path=metadata_stage_path,
+            batch_size=batch_size,
+        )
+        labels_written, dropped_rows = generate_msp_labels_csv_from_metadata_jsonl(
+            metadata_jsonl_path=metadata_stage_path,
+            labels_csv_path=labels_stage_path,
+        )
+        if labels_written == 0:
+            raise RuntimeError(
+                "MSP mirror label generation produced zero rows; cannot build manifest."
+            )
+        os.replace(metadata_stage_path, metadata_jsonl_path)
+        os.replace(labels_stage_path, labels_csv_path)
+    finally:
+        metadata_stage_path.unlink(missing_ok=True)
+        labels_stage_path.unlink(missing_ok=True)
 
     manifest_payload: dict[str, Any] = {
         "generated_at_utc": _utc_now_iso(),

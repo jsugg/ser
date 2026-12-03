@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -403,3 +404,209 @@ def test_prepare_msp_podcast_offline_fails_closed_when_pyarrow_unavailable(
 
     with pytest.raises(RuntimeError, match=r"pyarrow.*ser\[full\]"):
         prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+
+
+def test_prepare_msp_podcast_offline_preserves_existing_commit_sha_for_same_repo(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Offline rebuild should preserve an existing manifest commit_sha for the same repo_id."""
+    dataset_root = tmp_path / "msp-podcast"
+    data_dir = dataset_root / "repo" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "train-0000.parquet").write_bytes(b"PAR1-synthetic")
+
+    pinned_sha = "e791939e368b6c26595ca7f2c75aa29ebd92e776"
+    (dataset_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-01-01T00:00:00+00:00",
+                "source": {
+                    "repo_id": msp_podcast_mirror.DEFAULT_MSP_MIRROR_REPO_ID,
+                    "revision": "main",
+                    "commit_sha": pinned_sha,
+                    "remote_file_count": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_pq = _make_fake_parquet_module(
+        {
+            "train-0000.parquet": [
+                {
+                    "file": "clip.wav",
+                    "audio": {"path": "clip.wav", "bytes": b"RIFF-wav-bytes"},
+                    "major_emotion": "neutral",
+                }
+            ]
+        }
+    )
+
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_download_snapshot",
+        lambda **_: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.setattr(msp_podcast_mirror, "_load_pyarrow_parquet", lambda: fake_pq)
+
+    artifacts = prepare_msp_podcast_from_hf_mirror(
+        dataset_root=dataset_root,
+        local_only=True,
+    )
+    assert artifacts.commit_sha == pinned_sha
+    manifest_payload = json.loads(artifacts.manifest_json_path.read_text(encoding="utf-8"))
+    assert manifest_payload["source"]["commit_sha"] == pinned_sha
+
+    # Different repo_id should not inherit the old repo's commit_sha.
+    other = prepare_msp_podcast_from_hf_mirror(
+        dataset_root=dataset_root,
+        repo_id="other/PODCAST",
+        local_only=True,
+    )
+    assert other.commit_sha is None
+
+
+def test_prepare_msp_podcast_offline_rejects_invalid_shards_before_writing_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """FIFOs, directories, dangling links, and 0-byte shards fail closed before creating audio/."""
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_download_snapshot",
+        lambda **_: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_load_pyarrow_parquet",
+        lambda: (_ for _ in ()).throw(AssertionError("pyarrow must not be loaded")),
+    )
+
+    # 1. Zero-byte regular file.
+    zero_root = tmp_path / "zero-byte"
+    (zero_root / "repo" / "data").mkdir(parents=True)
+    (zero_root / "repo" / "data" / "empty.parquet").write_bytes(b"")
+    with pytest.raises(RuntimeError, match=r"empty \(0 bytes\)"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=zero_root, local_only=True)
+    assert not (zero_root / "audio").exists()
+
+    # 2. Directory named *.parquet.
+    dir_root = tmp_path / "dir-shard"
+    (dir_root / "repo" / "data" / "dir.parquet").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match=r"not a regular file"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dir_root, local_only=True)
+    assert not (dir_root / "audio").exists()
+
+    # 3. Dangling symlink named *.parquet.
+    dangling_root = tmp_path / "dangling-shard"
+    (dangling_root / "repo" / "data").mkdir(parents=True)
+    (dangling_root / "repo" / "data" / "broken.parquet").symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(RuntimeError, match=r"unreadable or invalid"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dangling_root, local_only=True)
+    assert not (dangling_root / "audio").exists()
+
+    # 4. FIFO named *.parquet (must not block!).
+    if hasattr(os, "mkfifo"):
+        fifo_root = tmp_path / "fifo-shard"
+        (fifo_root / "repo" / "data").mkdir(parents=True)
+        os.mkfifo(fifo_root / "repo" / "data" / "pipe.parquet")
+        with pytest.raises(RuntimeError, match=r"not a regular file"):
+            prepare_msp_podcast_from_hf_mirror(dataset_root=fifo_root, local_only=True)
+        assert not (fifo_root / "audio").exists()
+
+
+def test_prepare_msp_podcast_offline_zero_row_shard_preserves_published_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Zero-row shard must fail closed without replacing existing metadata.jsonl or labels.csv."""
+    dataset_root = tmp_path / "msp-podcast"
+    data_dir = dataset_root / "repo" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "train-0000.parquet").write_bytes(b"PAR1-empty-rows")
+
+    existing_metadata = '{"audio_relpath":"old.wav","major_emotion":"happy"}\n'
+    existing_labels = "FileName,emotion\nold.wav,happy\n"
+    (dataset_root / "metadata.jsonl").write_text(existing_metadata, encoding="utf-8")
+    (dataset_root / "labels.csv").write_text(existing_labels, encoding="utf-8")
+
+    fake_pq = _make_fake_parquet_module({"train-0000.parquet": []})
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_download_snapshot",
+        lambda **_: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.setattr(msp_podcast_mirror, "_load_pyarrow_parquet", lambda: fake_pq)
+
+    with pytest.raises(RuntimeError, match=r"zero rows"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+
+    assert (dataset_root / "metadata.jsonl").read_text(encoding="utf-8") == existing_metadata
+    assert (dataset_root / "labels.csv").read_text(encoding="utf-8") == existing_labels
+
+
+def test_prepare_msp_podcast_offline_overwrites_same_size_stale_wav(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Existing WAV with identical size but stale bytes must be overwritten, not reused."""
+    dataset_root = tmp_path / "msp-podcast"
+    data_dir = dataset_root / "repo" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "train-0000.parquet").write_bytes(b"PAR1-synthetic")
+
+    shard_wav = b"RIFF\x10\x00\x00\x00WAVE-GOOD"
+    stale_wav = b"RIFF\x10\x00\x00\x00WAVE-STAL"
+    assert len(shard_wav) == len(stale_wav)
+
+    audio_path = dataset_root / "audio" / "clip.wav"
+    audio_path.parent.mkdir(parents=True)
+    audio_path.write_bytes(stale_wav)
+
+    fake_pq = _make_fake_parquet_module(
+        {
+            "train-0000.parquet": [
+                {
+                    "file": "clip.wav",
+                    "audio": {"path": "clip.wav", "bytes": shard_wav},
+                    "major_emotion": "happy",
+                }
+            ]
+        }
+    )
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_download_snapshot",
+        lambda **_: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.setattr(msp_podcast_mirror, "_load_pyarrow_parquet", lambda: fake_pq)
+
+    artifacts = prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+    assert artifacts.files_written == 1
+    assert artifacts.files_reused == 0
+    assert audio_path.read_bytes() == shard_wav
+
+
+def test_load_pyarrow_parquet_surfaces_non_missing_import_error_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Non-ModuleNotFoundError ImportError (e.g. NumPy ABI mismatch) must surface the real error."""
+    dataset_root = tmp_path / "abi-mismatch"
+    data_dir = dataset_root / "repo" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "train-0000.parquet").write_bytes(b"PAR1-synthetic")
+
+    def _abi_mismatch(name: str, package: str | None = None) -> Any:
+        del package
+        if name == "pyarrow.parquet":
+            raise ImportError("pyarrow requires NumPy 2.0 or newer, found 1.26.4")
+        raise AssertionError(f"Unexpected import: {name}")
+
+    monkeypatch.setattr(msp_podcast_mirror.importlib, "import_module", _abi_mismatch)
+
+    with pytest.raises(RuntimeError, match=r"NumPy 2\.0 or newer") as raised:
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+    assert "ser[full]" not in str(raised.value)
