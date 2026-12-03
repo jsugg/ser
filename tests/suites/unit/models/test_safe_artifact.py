@@ -1073,6 +1073,245 @@ def test_medium_cli_preserves_and_displays_calibration(
     assert "calibration" in capsys.readouterr().err
 
 
+_ENCODER_RUNTIME_SOURCES: dict[str, str] = {
+    "config.json": "0bffa0d0e98153e883b828d86491f3c6062cb563dc9d7a9cfd1790da30c286ac",
+    "model.safetensors": "683ca455157e8c9da75a67eb0c7737768f3db9f0876e3ca1fec53320babdfe6b",
+    "preprocessor_config.json": (
+        "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"
+    ),
+}
+_ENCODER_RUNTIME: dict[str, object] = {
+    "kind": "onnx-int8",
+    "onnx_sha256": "b" * 64,
+    "onnx_size_bytes": 354_942_976,
+    "source_sha256": _ENCODER_RUNTIME_SOURCES,
+    "max_chunk_seconds": 10,
+}
+
+
+def _medium_bytes(*, encoder_runtime: artifact_safe.EncoderRuntime | None = None) -> bytes:
+    from ser._internal.config.schema import default_profile_model_id
+
+    return artifact_safe.encode_model(
+        _fit(16),
+        encoder_model_id=default_profile_model_id("medium"),
+        model_id="medium-head",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=0.5,
+        encoder_runtime=encoder_runtime,
+    )
+
+
+def test_medium_encoder_runtime_round_trip_and_existing_torch_head_unchanged() -> None:
+    runtime = artifact_safe.EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=354_942_976,
+        source_sha256=dict(_ENCODER_RUNTIME_SOURCES),
+    )
+    onnx_head = artifact_safe.verify_artifact(_medium_bytes(encoder_runtime=runtime))
+    assert onnx_head.encoder_runtime == runtime
+    assert onnx_head.manifest["encoder_runtime"] == _ENCODER_RUNTIME
+    assert onnx_head.manifest["required"] == ["encoder_runtime"]
+
+    torch_head = artifact_safe.verify_artifact(_medium_bytes())
+    assert torch_head.encoder_runtime is None
+    assert "encoder_runtime" not in torch_head.manifest
+    assert torch_head.manifest["required"] == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kind": "torch-fp32"},
+        {"kind": ""},
+        {"kind": 1},
+        {"onnx_sha256": "b" * 63},
+        {"onnx_sha256": "B" * 64},
+        {"onnx_sha256": "g" * 64},
+        {"onnx_sha256": None},
+        {"onnx_size_bytes": 0},
+        {"onnx_size_bytes": -1},
+        {"onnx_size_bytes": True},
+        {"onnx_size_bytes": 10.0},
+        {"onnx_size_bytes": "100"},
+        {"max_chunk_seconds": 30},
+        {"max_chunk_seconds": 0},
+        {"max_chunk_seconds": 10.0},
+        {"max_chunk_seconds": True},
+        {"source_sha256": {}},
+        {
+            "source_sha256": {
+                "config.json": "a" * 64,
+                "model.safetensors": "b" * 64,
+            }
+        },
+        {
+            "source_sha256": {
+                **_ENCODER_RUNTIME_SOURCES,
+                "extra.json": "c" * 64,
+            }
+        },
+        {
+            "source_sha256": {
+                **_ENCODER_RUNTIME_SOURCES,
+                "config.json": "not-a-digest",
+            }
+        },
+        {"extra": "unexpected"},
+    ],
+)
+def test_rejects_invalid_encoder_runtime_values(change: dict[str, object]) -> None:
+    base = _medium_bytes()
+    changed = _calibration_artifact(
+        base,
+        {"encoder_runtime": {**_ENCODER_RUNTIME, **change}},
+        ["encoder_runtime"],
+    )
+    with pytest.raises(ValueError, match="encoder runtime|manifest"):
+        artifact_safe.verify_artifact(changed)
+
+
+@pytest.mark.parametrize(
+    ("block", "required"),
+    [
+        ({}, ["encoder_runtime"]),
+        ({"encoder_runtime": None}, ["encoder_runtime"]),
+        ({"encoder_runtime": {}}, ["encoder_runtime"]),
+        ({"encoder_runtime": _ENCODER_RUNTIME}, []),
+        ({"encoder_runtime": _ENCODER_RUNTIME}, ["encoder_runtime", "encoder_runtime"]),
+    ],
+)
+def test_encoder_runtime_extension_must_be_complete_and_declared(
+    block: dict[str, object], required: list[str]
+) -> None:
+    base = _medium_bytes()
+    with pytest.raises(ValueError, match="encoder runtime|required extensions"):
+        artifact_safe.verify_artifact(_calibration_artifact(base, block, required))
+
+
+@pytest.mark.parametrize("profile", ["fast", "accurate"])
+def test_encoder_runtime_refused_on_non_medium_profiles(
+    safe_bytes: bytes, profile: Literal["fast", "accurate"]
+) -> None:
+    from ser._internal.config.schema import default_profile_model_id
+
+    runtime = artifact_safe.EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=1024,
+        source_sha256=dict(_ENCODER_RUNTIME_SOURCES),
+    )
+    if profile == "fast":
+        base = safe_bytes
+        with pytest.raises(ValueError, match="encoder runtime"):
+            artifact_safe.encode_model(
+                _fit(19),
+                feature_version=1,
+                model_id="fast-head",
+                enabled_features=("chroma", "contrast"),
+                encoder_runtime=runtime,
+            )
+    else:
+        base = artifact_safe.encode_model(
+            _fit(16),
+            profile="accurate",
+            encoder_model_id=default_profile_model_id("accurate"),
+            model_id="accurate-head",
+            feature_version=1,
+            pooling_strategy="mean_std",
+            frame_size_seconds=1.0,
+            frame_stride_seconds=0.5,
+            training_audio=TrainingAudioForm(16000, 1, True),
+        )
+        with pytest.raises(ValueError, match="encoder runtime"):
+            artifact_safe.encode_model(
+                _fit(16),
+                profile="accurate",
+                encoder_model_id=default_profile_model_id("accurate"),
+                model_id="accurate-head",
+                feature_version=1,
+                pooling_strategy="mean_std",
+                frame_size_seconds=1.0,
+                frame_stride_seconds=0.5,
+                training_audio=TrainingAudioForm(16000, 1, True),
+                encoder_runtime=runtime,
+            )
+
+    tampered = _calibration_artifact(
+        base,
+        {"encoder_runtime": _ENCODER_RUNTIME},
+        ["encoder_runtime"],
+    )
+    with pytest.raises(ValueError, match="encoder runtime"):
+        artifact_safe.verify_artifact(tampered)
+
+
+def test_medium_cli_preserves_and_displays_encoder_runtime(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ser._internal.models.artifact_cli import run_models_command
+
+    runtime = artifact_safe.EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=354_942_976,
+        source_sha256=dict(_ENCODER_RUNTIME_SOURCES),
+    )
+    data = _medium_bytes(encoder_runtime=runtime)
+    source = tmp_path / "medium-onnx.ser"
+    source.write_bytes(data)
+    output = tmp_path / "declared.ser"
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"confidence_floor":0.6}')
+
+    assert (
+        run_models_command(["set-policy", "--policy", str(policy), str(source), str(output)]) == 0
+    )
+    capsys.readouterr()
+    assert run_models_command(["show", str(output)]) == 0
+    manifest = json.loads(capsys.readouterr().out)["manifest"]
+    assert manifest["encoder_runtime"] == _ENCODER_RUNTIME
+    assert manifest["required"] == ["confidence_floor", "encoder_runtime"]
+
+    original = artifact_safe.verify_artifact(data)
+    updated = artifact_safe.verify_artifact(output.read_bytes())
+    assert updated.payload == original.payload
+    assert updated.encoder_runtime == runtime
+
+    source.write_bytes(
+        _calibration_artifact(
+            data,
+            {"encoder_runtime": {**_ENCODER_RUNTIME, "max_chunk_seconds": 30}},
+            ["encoder_runtime"],
+        )
+    )
+    assert run_models_command(["show", str(source)]) == 2
+    assert "encoder runtime" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "source_file",
+    ["config.json", "preprocessor_config.json", "model.safetensors"],
+)
+def test_encoder_runtime_source_sha256_must_match_project_pins(source_file: str) -> None:
+    mismatched_sources = {**_ENCODER_RUNTIME_SOURCES, source_file: "0" * 64}
+    runtime = artifact_safe.EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=354_942_976,
+        source_sha256=mismatched_sources,
+    )
+    with pytest.raises(ValueError, match="encoder runtime source_sha256"):
+        _medium_bytes(encoder_runtime=runtime)
+
+    tampered = _calibration_artifact(
+        _medium_bytes(),
+        {"encoder_runtime": {**_ENCODER_RUNTIME, "source_sha256": mismatched_sources}},
+        ["encoder_runtime"],
+    )
+    with pytest.raises(ValueError, match="encoder runtime source_sha256"):
+        artifact_safe.verify_artifact(tampered)
+
+
 @pytest.mark.parametrize("raw_env", [None, "", "   "])
 def test_created_at_env_unset_or_blank_stamps_current_utc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_env: str | None

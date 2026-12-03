@@ -7,6 +7,7 @@ formats and the reasons behind each rule are in [ADR 0003](adr/0003-benchmark-ha
 ser bench audit  --bundle DIR
 ser bench run    --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH]
                  [--own-recordings FILE] [--native-archive FILE] [--attempt ID] --out DIR
+ser bench make-card --model PATH --out PATH [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]
 ser bench eval-policy --bundle DIR --model PATH --out DIR [--split {test,dev}] [--force]
 ser bench replay --bundle DIR --run DIR --out DIR
 ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common}
@@ -69,6 +70,13 @@ is `null` in JSON, as is coverage for a dataset with no rows in the split.
 
 Use a new or empty output directory, or pass `--force` to replace the two reports in an
 existing directory. On success stdout gives the SHA-256 of `policy-eval.json`.
+
+## Creating a model card
+
+Run `ser bench make-card --model ./models/candidate.ser --out ./candidate.card.json` for a
+safe classifier artifact without a reading policy. The card pins the artifact's SHA-256.
+Pass the card to `ser bench run --model`. For a model with a reading policy, pass the artifact
+directly to `ser bench eval-policy`.
 
 ## A verified model
 

@@ -50,6 +50,10 @@ warnings alone return 1. The checks include training readiness, so a deployment 
 data can report training findings. The existing `ser doctor --format json` report uses its own
 schema.
 
+The [consumer adapter example](../examples/consumer_adapter.py) verifies the model digest
+and licence classes, then maps analyser statuses to application verdicts while retaining
+the full record.
+
 ## Get a model
 
 The package does not ship a model. There are two ways to get one, and the rest of the guide works the
@@ -488,6 +492,9 @@ wrong there; only the proven-language set withholds those readings.
 ser models set-policy --policy policy.json model.ser declared.ser
 python policy.py declared.ser a.wav
 ```
+
+Use [`ser bench eval-policy`](benchmark-harness.md#evaluating-a-reading-policy) to measure
+coverage and selective accuracy on labelled clips before deploying a policy.
 
 `ser models set-policy` prints the SHA-256 of the input and of the copy as `input_sha256` and
 `output_sha256`; then `policy.py` prints the same four lines as above. The copy has the same weights

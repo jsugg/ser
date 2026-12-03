@@ -8,12 +8,17 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 - Package a strict Draft 2020-12 schema for `ser.utterance/v2` records.
+- Fix PyArrow imports with NumPy 1.26 in the `full` extra.
 
 ### Added
 
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.
+- Add verified single-read ONNX Runtime Int8 XLS-R encoder loader (`ser._internal.repr.onnx_xlsr`)
+  with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
+  10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension
+  validation in safe `.ser` artifacts (`ser models show` and `ser models set-policy` preserve it).
 - `python -B -m perf.run` and `python -B -m perf.cold_start` accept
   `--profile {fast,medium,accurate}` (default `fast`), forwarding the requested profile
   through benchmark, budget, cold-start, and release-check paths and recording `"profile"`
