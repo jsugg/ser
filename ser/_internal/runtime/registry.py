@@ -59,12 +59,19 @@ def resolve_runtime_capability(
     """Maps configured profile selection to runtime backend capability."""
     profile = resolve_profile_name(settings)
     backend_id, required_modules, profile_flag = _profile_requirements(profile)
+    # Int8 medium training needs ONNX Runtime only, not the Torch inference hook.
+    onnx_training = (
+        profile == "medium"
+        and getattr(getattr(settings, "medium_training", None), "onnx_encoder", None) is not None
+    )
+    if onnx_training:
+        required_modules = ("onnxruntime",)
     resolved_backend_hooks: frozenset[str] = (
         available_backend_hooks
         if available_backend_hooks is not None
         else DEFAULT_IMPLEMENTED_BACKENDS
     )
-    implementation_ready: bool = backend_id in resolved_backend_hooks
+    implementation_ready: bool = onnx_training or backend_id in resolved_backend_hooks
     missing_modules: tuple[str, ...] = _missing_optional_modules(required_modules)
     available: bool = implementation_ready and not missing_modules
     if available:
@@ -79,7 +86,11 @@ def resolve_runtime_capability(
 
     if missing_modules:
         dependency_list: str = ", ".join(missing_modules)
-        extra = "full" if profile == "accurate-research" else "medium"
+        extra = (
+            "full"
+            if profile == "accurate-research"
+            else "medium-onnx" if onnx_training else "medium"
+        )
         disable_hint = f" Disable `{profile_flag}` or keep `fast` profile." if profile_flag else ""
         return RuntimeCapability(
             profile=profile,

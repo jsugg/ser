@@ -586,11 +586,23 @@ class AccurateResearchRuntimeConfig(ProfileRuntimeConfig):
 
 
 @dataclass(frozen=True)
+class MediumOnnxEncoder:
+    """Validated export record of the ONNX Int8 graph that medium training encodes with."""
+
+    onnx_sha256: str
+    onnx_size_bytes: int
+    source_sha256: tuple[tuple[str, str], ...]
+    opset_version: int
+    quantization_options: tuple[tuple[str, object], ...]
+
+
+@dataclass(frozen=True)
 class MediumTrainingConfig:
     """Noise-control settings for medium training dataset construction."""
 
     min_window_std: float = 0.0
     max_windows_per_clip: int = 0
+    onnx_encoder: MediumOnnxEncoder | None = None
 
 
 @dataclass(frozen=True)

@@ -14,7 +14,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ser doctor` reports optional runtime dependency availability for `medium`,
   `accurate`, and `medium-onnx` as informational findings.
-
+- `ser --train --profile medium --encoder-runtime onnx_int8` fits and calibrates the medium
+  head on embeddings from the ONNX Int8 graph, with only `ser[medium-onnx]` installed.
+  `--onnx-model PATH` overrides the graph location. The graph must match the project's pinned
+  Int8 export of the ADR 0008 checkpoint, and its `export-record.json` must sit beside it and
+  agree with that pin. The head and training report record the graph digest and size, and the
+  report also records the pinned opset and quantisation options. Embedding caches and prepared
+  plans are bound to the graph digest. Other profiles, an invalid path, an unpinned, missing or
+  tampered graph and a missing or disagreeing record exit with status 2.
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.

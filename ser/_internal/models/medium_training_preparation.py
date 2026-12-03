@@ -22,6 +22,7 @@ from ser._internal.config.schema import encoder_analysis_file
 from ser._internal.data import EmbeddingCache, Utterance
 from ser._internal.models.artifact_safe import (
     Calibration,
+    EncoderRuntime,
     VerifiedArtifact,
     declare_calibration,
     encode_model,
@@ -47,6 +48,11 @@ from ser._internal.models.medium_feature_dataset import encode_medium_sequence
 from ser._internal.models.medium_noise_controls import (
     MediumNoiseControlStats,
     merge_medium_noise_stats,
+)
+from ser._internal.models.medium_onnx_training import (
+    encoder_runtime_for,
+    encoder_runtime_report,
+    selected_onnx_encoder,
 )
 from ser._internal.models.training_execution import run_medium_profile_training
 from ser._internal.models.training_orchestration import (
@@ -296,6 +302,7 @@ def persist_encoder_model(
     split_digest: str,
     profile: Literal["medium", "accurate"],
     calibration_examples: Sequence[_CalibrationExample] = (),
+    encoder_runtime: EncoderRuntime | None = None,
 ) -> tuple[Path, Calibration | None]:
     created_at = model_created_at()
     path = encoder_analysis_file(settings.models, profile)
@@ -322,6 +329,7 @@ def persist_encoder_model(
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
+        encoder_runtime=encoder_runtime,
     )
     calibration = None
     if calibration_examples:
@@ -374,6 +382,7 @@ def run_medium_profile_training_from_prepared(
 ) -> dict[str, object]:
     """Runs medium-profile training from a prepared payload."""
     encoder = getattr(current_training_state().checked_backend, "encoder_provenance", None)
+    onnx_encoder = selected_onnx_encoder(settings)
     calibration: Calibration | None = None
 
     def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
@@ -405,11 +414,14 @@ def run_medium_profile_training_from_prepared(
             train_utterances=prepared.train_utterances,
             split_digest=current_split_digest(settings),
             calibration_examples=examples,
+            encoder_runtime=encoder_runtime_for(onnx_encoder) if onnx_encoder else None,
         )
         return path
 
     def report_with_calibration(**kwargs: object) -> dict[str, object]:
         report = build_training_report(**kwargs)
+        if onnx_encoder is not None:
+            report["encoder_runtime"] = encoder_runtime_report(onnx_encoder)
         if calibration is not None:
             report["calibration"] = asdict(calibration)
         return report

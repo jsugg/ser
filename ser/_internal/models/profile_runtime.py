@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 from ser._internal.config.schema import default_profile_model_id
 from ser._internal.models.feature_runtime_encoding import resolve_profile_runtime_selectors
+from ser._internal.models.medium_onnx_training import (
+    ONNX_RUNTIME_DEVICE,
+    ONNX_RUNTIME_DTYPE,
+    build_onnx_training_encoder,
+    selected_onnx_encoder,
+)
 from ser._internal.repr import Emotion2VecBackend, WhisperBackend, XLSRBackend
 from ser._internal.repr.runtime_policy import resolve_feature_runtime_policy
 from ser.config import AppConfig, reload_settings
@@ -55,6 +61,8 @@ def resolve_runtime_selectors_for_backend_id(
     logger: logging.Logger,
 ) -> tuple[str, str]:
     """Resolves backend-aware runtime selectors for one backend identifier."""
+    if backend_id == MEDIUM_BACKEND_ID and selected_onnx_encoder(settings) is not None:
+        return ONNX_RUNTIME_DEVICE, ONNX_RUNTIME_DTYPE
     return resolve_profile_runtime_selectors(
         backend_id=backend_id,
         settings=settings,
@@ -104,6 +112,9 @@ def build_medium_backend_for_settings(
     backend_factory: Callable[..., XLSRBackend] = XLSRBackend,
 ) -> XLSRBackend:
     """Builds one medium XLS-R backend from settings/runtime selectors."""
+    onnx_encoder = selected_onnx_encoder(settings)
+    if onnx_encoder is not None:
+        return cast(XLSRBackend, build_onnx_training_encoder(model_id, onnx_encoder, settings))
     return backend_factory(
         model_id=model_id,
         cache_dir=settings.models.huggingface_cache_root,

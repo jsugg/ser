@@ -104,6 +104,10 @@ exactly once in `required` for every ONNX head. It records:
 | `source_sha256` | ADR 0008 digests by name for `model.safetensors`, `config.json` and `preprocessor_config.json` |
 | `max_chunk_seconds` | `10` |
 
+The graph digest selects one entry of the project's graph pins, which also
+fix the opset and quantisation options. The head does not repeat them; the
+training report records them.
+
 Readers refuse a malformed or undeclared extension. Older readers refuse the
 unknown required extension before scoring. Existing medium heads without it
 select `torch-fp32` and use their existing loader. An ONNX path setting
