@@ -79,10 +79,10 @@ in `required` exactly once. Required extensions must be present and valid; omit
 undeclared extensions rather than setting them to null. An older reader refuses
 files that declare capabilities it cannot apply.
 
-## Fast probability calibration
+## Probability calibration
 
-A calibrated fast model lists `"calibration"` in `required` once and includes
-a `calibration` object with exactly these keys:
+A calibrated model lists `"calibration"` in `required` once. Its `calibration`
+object has exactly these keys.
 
 | Key | Value |
 | --- | --- |
@@ -96,24 +96,31 @@ Version 1 readers reject a mismatch between the object and its required entry.
 Version 1 files without either continue to score with the original activation.
 `ser models show` prints the object, and `ser models set-policy` preserves it.
 
-Fast training calibrates by default. Set `SER_FAST_CALIBRATE=false` to disable
-it. An eligible dev split contains at least ten utterances and two classes, with
+Fast, medium, and accurate training calibrate by default. Set
+`SER_FAST_CALIBRATE=false`, `SER_MEDIUM_CALIBRATE=false`, or
+`SER_ACCURATE_CALIBRATE=false` to disable calibration for that profile.
+An eligible dev split contains at least ten utterances and two classes, with
 every dev label present in the fitted model. Training warns and skips calibration
 when the dev split is ineligible. It uses only train rows to fit the classifier
 and only dev utterances to fit temperature. Dataset licence records cover both
 stages when calibration runs. The optional training-row inventory continues to
 describe the classifier fit.
 
-Calibration reuses the dev feature rows and resolves each utterance's frame
-spans from its audio. Prepared-plan replay uses the verified dev payload.
+Fast calibration reuses dev feature rows and resolves frame spans from the
+audio. Medium and accurate calibration pool the encoder's dev windows and
+save their spans in prepared plans. Prepared training reuses the verified dev
+payload. Medium and accurate skip calibration when replaying an older plan
+without dev window spans.
 
 Training searches temperatures in `[0.05, 50.0]` for minimum mean dev utterance
 negative log-likelihood. For each temperature it divides the frame logits by
 that temperature, applies logistic or softmax activation, then pools frame
-probabilities by coverage as in ADR 0001. Inference follows the same sequence.
-The artifact and the report's `artifact_metadata` contain top-label expected
-calibration error before and after scaling, using the benchmark's ten equal-width
-confidence bins. ECE is descriptive. The fit minimizes negative log-likelihood.
+probabilities by coverage as in ADR 0001. Fast and medium analysis use the
+same sequence. The accurate runtime uses the scaled frame probabilities and
+their confidences in its frame and segment predictions.
+The artifact and training report record top-label expected calibration error
+before and after scaling, using the benchmark's ten equal-width confidence bins.
+The fit minimizes negative log-likelihood.
 
 ## Model identity
 

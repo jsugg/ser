@@ -43,6 +43,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Medium training fits temperature scaling on eligible held-out dev utterances by default.
   Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
   the temperature and dev calibration metrics.
+- Accurate training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_ACCURATE_CALIBRATE=false` to disable it. The safe Whisper head and training
+  report record the temperature and dev calibration metrics, and inference uses the saved
+  temperature when scoring.
 
 ### Changed
 
