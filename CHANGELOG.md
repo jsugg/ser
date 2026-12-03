@@ -123,6 +123,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Medium workers warm the 44.1 and 48 kHz resampling path at startup to avoid first-call timeouts.
 - `ser --train` now exits 2 for dataset consent (`DatasetConsentError`) and restricted-backend
   policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
   `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
