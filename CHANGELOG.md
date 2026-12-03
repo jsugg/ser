@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ser bench eval-policy` reports coverage, withholding reasons, selective accuracy,
+  UAR, macro-F1 and calibration error for a safe model on a bundle's test or dev split.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
