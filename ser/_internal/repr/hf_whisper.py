@@ -163,9 +163,11 @@ def _read_whisper_weights(
                     read(chunk)
                     size -= len(chunk)
 
-            length = bytearray(min(8, file_size))
-            read(memoryview(length))
             try:
+                if file_size < 8:
+                    raise ValueError(f"{filename} header extends past the end of the file.")
+                length = bytearray(8)
+                read(memoryview(length))
                 header_size = _safetensors_header_size(length, file_size)
                 header = bytearray(header_size)
                 read(memoryview(header))

@@ -523,3 +523,72 @@ def test_whisper_uses_verified_tensor_bytes_after_source_overwrite(
         assert stream.read(len(overwritten)) == overwritten
     bias = cast(Any, model).conv1.bias.detach().numpy()
     np.testing.assert_array_equal(bias, np.full(8, 0.25))
+
+
+@pytest.mark.parametrize(
+    ("size_change", "message"),
+    [(4, "became shorter"), (-4, "grew")],
+    ids=["shorter", "grew"],
+)
+def test_whisper_refuses_changed_checkpoint_size(
+    pinned_whisper_weights: tuple[WhisperBackend, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    size_change: int,
+    message: str,
+) -> None:
+    backend, weights = pinned_whisper_weights
+    info = weights.stat()
+    fstat = os.fstat
+
+    def fstat_with_another_size(fd: int) -> os.stat_result:
+        opened = fstat(fd)
+        if not os.path.samestat(opened, info):
+            return opened
+        values = list(opened)
+        values[6] = opened.st_size + size_change
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", fstat_with_another_size)
+
+    with pytest.raises(RuntimeError, match=r"unavailable \(OSError\)") as exc:
+        backend.prepare_runtime()
+
+    assert isinstance(exc.value.__cause__, OSError)
+    assert message in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("prefix_size", [3, 8], ids=["incomplete-length", "header-past-eof"])
+def test_whisper_refuses_header_beyond_file_before_allocation(
+    pinned_whisper_weights: tuple[WhisperBackend, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    prefix_size: int,
+) -> None:
+    backend, weights = pinned_whisper_weights
+    weights.write_bytes((100_000_000).to_bytes(8, "little")[:prefix_size])
+
+    def bounded_buffer(size: int) -> bytearray:
+        if size > prefix_size:
+            pytest.fail(f"requested {size} bytes for a {prefix_size}-byte file")
+        return bytearray(size)
+
+    monkeypatch.setattr(hf_whisper_module, "bytearray", bounded_buffer, raising=False)
+    if prefix_size < 8:
+        monkeypatch.setattr(
+            hf_whisper_module,
+            "_safetensors_header_size",
+            lambda *_: pytest.fail("attempted to decode an incomplete length prefix"),
+        )
+
+    with pytest.raises(RuntimeError, match="SHA-256 does not match"):
+        backend.prepare_runtime()
+
+
+def test_whisper_refuses_non_string_dtype_with_digest_error(
+    pinned_whisper_weights: tuple[WhisperBackend, Path],
+) -> None:
+    backend, weights = pinned_whisper_weights
+    header = b'{"model.encoder.conv1.bias":{"dtype":[],"shape":[0],"data_offsets":[0,0]}}'
+    weights.write_bytes(len(header).to_bytes(8, "little") + header)
+
+    with pytest.raises(RuntimeError, match="SHA-256 does not match"):
+        backend.prepare_runtime()
