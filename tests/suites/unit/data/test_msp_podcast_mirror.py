@@ -610,3 +610,145 @@ def test_load_pyarrow_parquet_surfaces_non_missing_import_error_honestly(
     with pytest.raises(RuntimeError, match=r"NumPy 2\.0 or newer") as raised:
         prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
     assert "ser[full]" not in str(raised.value)
+
+
+def test_prepare_msp_podcast_offline_rejects_zero_row_shard_beside_valid_shard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A zero-row shard beside a valid shard must fail closed and leave published files intact."""
+    dataset_root = tmp_path / "msp-podcast"
+    data_dir = dataset_root / "repo" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "train-0000.parquet").write_bytes(b"PAR1-valid")
+    (data_dir / "train-0001.parquet").write_bytes(b"PAR1-empty-rows")
+
+    existing_metadata = '{"audio_relpath":"old.wav","major_emotion":"happy"}\n'
+    existing_labels = "FileName,emotion\nold.wav,happy\n"
+    existing_manifest = '{"source":{"repo_id":"AbstractTTS/PODCAST","commit_sha":"abc123"}}\n'
+    (dataset_root / "metadata.jsonl").write_text(existing_metadata, encoding="utf-8")
+    (dataset_root / "labels.csv").write_text(existing_labels, encoding="utf-8")
+    (dataset_root / "manifest.json").write_text(existing_manifest, encoding="utf-8")
+
+    fake_pq = _make_fake_parquet_module(
+        {
+            "train-0000.parquet": [
+                {
+                    "file": "new_clip.wav",
+                    "audio": {"path": "new_clip.wav", "bytes": b"RIFF-new-wav"},
+                    "major_emotion": "sad",
+                }
+            ],
+            "train-0001.parquet": [],
+        }
+    )
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_download_snapshot",
+        lambda **_: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.setattr(msp_podcast_mirror, "_load_pyarrow_parquet", lambda: fake_pq)
+
+    with pytest.raises(RuntimeError, match=r"zero rows"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+
+    assert (dataset_root / "metadata.jsonl").read_text(encoding="utf-8") == existing_metadata
+    assert (dataset_root / "labels.csv").read_text(encoding="utf-8") == existing_labels
+    assert (dataset_root / "manifest.json").read_text(encoding="utf-8") == existing_manifest
+    assert not (dataset_root / "audio" / "new_clip.wav").exists()
+    assert not list(dataset_root.glob("*.tmp"))
+    assert not list(dataset_root.glob("*.stage*"))
+
+
+def test_prepare_msp_podcast_offline_cleans_staging_and_new_wavs_on_malformed_later_shard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Malformed later shard must clean up temp/stage files and newly written WAVs."""
+    dataset_root = tmp_path / "msp-podcast"
+    data_dir = dataset_root / "repo" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "train-0000.parquet").write_bytes(b"PAR1-valid")
+    (data_dir / "train-0001.parquet").write_bytes(b"NOT-A-VALID-PARQUET-FOOTER")
+
+    existing_metadata = '{"audio_relpath":"old.wav","major_emotion":"happy"}\n'
+    existing_labels = "FileName,emotion\nold.wav,happy\n"
+    existing_manifest = '{"source":{"repo_id":"AbstractTTS/PODCAST","commit_sha":"abc123"}}\n'
+    (dataset_root / "metadata.jsonl").write_text(existing_metadata, encoding="utf-8")
+    (dataset_root / "labels.csv").write_text(existing_labels, encoding="utf-8")
+    (dataset_root / "manifest.json").write_text(existing_manifest, encoding="utf-8")
+
+    # Case A: shard 2 fails on ParquetFile open (corrupt footer).
+    class _FailingOpenParquetFile:
+        def __init__(self, shard_path: Path) -> None:
+            if shard_path.name == "train-0001.parquet":
+                raise OSError("Parquet magic bytes not found in footer")
+            self._rows = [
+                {
+                    "file": "new_clip.wav",
+                    "audio": {"path": "new_clip.wav", "bytes": b"RIFF-new-wav"},
+                    "major_emotion": "sad",
+                }
+            ]
+
+        def iter_batches(self, *, batch_size: int) -> list[_FakeBatch]:
+            del batch_size
+            return [_FakeBatch(self._rows)]
+
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_download_snapshot",
+        lambda **_: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_load_pyarrow_parquet",
+        lambda: SimpleNamespace(ParquetFile=_FailingOpenParquetFile),
+    )
+
+    with pytest.raises(OSError, match="Parquet magic bytes"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+
+    assert (dataset_root / "metadata.jsonl").read_text(encoding="utf-8") == existing_metadata
+    assert (dataset_root / "labels.csv").read_text(encoding="utf-8") == existing_labels
+    assert (dataset_root / "manifest.json").read_text(encoding="utf-8") == existing_manifest
+    assert not (dataset_root / "audio" / "new_clip.wav").exists()
+    assert not list(dataset_root.glob("*.tmp"))
+    assert not list(dataset_root.glob("*.stage*"))
+
+    # Case B: shard 2 opens cleanly but fails mid-iteration after shard 1 wrote a new WAV.
+    class _FailingIterParquetFile:
+        def __init__(self, shard_path: Path) -> None:
+            self._name = shard_path.name
+
+        def iter_batches(self, *, batch_size: int) -> list[_FakeBatch]:
+            del batch_size
+            if self._name == "train-0001.parquet":
+                raise OSError("corrupt row group in shard 2")
+            return [
+                _FakeBatch(
+                    [
+                        {
+                            "file": "sub/new_clip.wav",
+                            "audio": {"path": "sub/new_clip.wav", "bytes": b"RIFF-new-wav"},
+                            "major_emotion": "sad",
+                        }
+                    ]
+                )
+            ]
+
+    monkeypatch.setattr(
+        msp_podcast_mirror,
+        "_load_pyarrow_parquet",
+        lambda: SimpleNamespace(ParquetFile=_FailingIterParquetFile),
+    )
+
+    with pytest.raises(OSError, match="corrupt row group"):
+        prepare_msp_podcast_from_hf_mirror(dataset_root=dataset_root, local_only=True)
+
+    assert (dataset_root / "metadata.jsonl").read_text(encoding="utf-8") == existing_metadata
+    assert (dataset_root / "labels.csv").read_text(encoding="utf-8") == existing_labels
+    assert (dataset_root / "manifest.json").read_text(encoding="utf-8") == existing_manifest
+    assert not (dataset_root / "audio" / "sub" / "new_clip.wav").exists()
+    assert not list(dataset_root.glob("*.tmp"))
+    assert not list(dataset_root.glob("*.stage*"))

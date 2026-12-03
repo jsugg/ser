@@ -441,6 +441,28 @@ def _download_snapshot(
     return remote_files, commit_sha
 
 
+def _cleanup_empty_dirs(start_dir: Path, *, stop_at: Path, remove_stop_at: bool) -> None:
+    """Best-effort removal of empty directories from ``start_dir`` up to ``stop_at``."""
+
+    current = start_dir
+    while True:
+        if current == stop_at:
+            if remove_stop_at:
+                try:
+                    current.rmdir()
+                except OSError:
+                    pass
+            break
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+
 def _extract_metadata_and_audio(
     *,
     repo_dir: Path,
@@ -453,6 +475,17 @@ def _extract_metadata_and_audio(
     shards = _discover_local_parquet_shards(repo_dir)
     pq = _load_pyarrow_parquet()
 
+    # Validate every shard's Parquet footer and row count before creating outputs.
+    opened_shards: list[tuple[Path, Any]] = []
+    for shard_path in shards:
+        parquet_file = pq.ParquetFile(shard_path)
+        parquet_meta = getattr(parquet_file, "metadata", None)
+        num_rows = getattr(parquet_meta, "num_rows", None) if parquet_meta is not None else None
+        if isinstance(num_rows, int) and num_rows <= 0:
+            raise RuntimeError(f"MSP mirror parquet shard produced zero rows: {shard_path.name}")
+        opened_shards.append((shard_path, parquet_file))
+
+    audio_dir_existed = audio_dir.exists()
     audio_dir.mkdir(parents=True, exist_ok=True)
     metadata_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     metadata_tmp_path = metadata_jsonl_path.with_suffix(metadata_jsonl_path.suffix + ".tmp")
@@ -460,72 +493,100 @@ def _extract_metadata_and_audio(
     rows_seen = 0
     files_written = 0
     files_reused = 0
-    with metadata_tmp_path.open("w", encoding="utf-8") as metadata_fp:
-        for shard_path in shards:
-            parquet_file = pq.ParquetFile(shard_path)
-            for batch in parquet_file.iter_batches(batch_size=batch_size):
-                column_names = list(batch.schema.names)
-                if "audio" not in column_names:
+    newly_written_audio_paths: list[Path] = []
+    try:
+        with metadata_tmp_path.open("w", encoding="utf-8") as metadata_fp:
+            for shard_path, parquet_file in opened_shards:
+                shard_rows = 0
+                for batch in parquet_file.iter_batches(batch_size=batch_size):
+                    column_names = list(batch.schema.names)
+                    if "audio" not in column_names:
+                        raise RuntimeError(
+                            f"MSP mirror shard missing `audio` column: {shard_path.name}"
+                        )
+                    if "file" not in column_names:
+                        raise RuntimeError(
+                            f"MSP mirror shard missing `file` column: {shard_path.name}"
+                        )
+                    columns = {name: batch.column(index) for index, name in enumerate(column_names)}
+                    non_audio_columns = [name for name in column_names if name != "audio"]
+                    for row_index in range(batch.num_rows):
+                        audio_cell = columns["audio"][row_index].as_py()
+                        if not isinstance(audio_cell, dict):
+                            raise RuntimeError(
+                                "MSP mirror audio payload is not a dict in "
+                                f"{shard_path.name}:{row_index}."
+                            )
+                        file_value = columns["file"][row_index].as_py()
+                        audio_path_value = audio_cell.get("path")
+                        selected_name = file_value or audio_path_value
+                        if not isinstance(selected_name, str) or not selected_name:
+                            raise RuntimeError(
+                                "MSP mirror row missing filename in "
+                                f"{shard_path.name}:{row_index}."
+                            )
+                        relpath = _safe_relative_path(selected_name)
+                        output_audio_path = audio_dir / relpath
+                        output_audio_path.parent.mkdir(parents=True, exist_ok=True)
+
+                        embedded_bytes = audio_cell.get("bytes")
+                        if not isinstance(embedded_bytes, (bytes, bytearray, memoryview)):
+                            raise RuntimeError(
+                                "MSP mirror row missing embedded bytes in "
+                                f"{shard_path.name}:{row_index}."
+                            )
+                        audio_bytes = bytes(embedded_bytes)
+                        if (
+                            output_audio_path.is_file()
+                            and output_audio_path.stat().st_size == len(audio_bytes)
+                            and output_audio_path.read_bytes() == audio_bytes
+                        ):
+                            files_reused += 1
+                        else:
+                            existed_before = output_audio_path.exists()
+                            partial_path = output_audio_path.with_suffix(
+                                output_audio_path.suffix + ".partial"
+                            )
+                            try:
+                                with partial_path.open("wb") as audio_fp:
+                                    audio_fp.write(audio_bytes)
+                                os.replace(partial_path, output_audio_path)
+                            except BaseException:
+                                partial_path.unlink(missing_ok=True)
+                                raise
+                            if not existed_before:
+                                newly_written_audio_paths.append(output_audio_path)
+                            files_written += 1
+
+                        metadata_record: dict[str, Any] = {
+                            name: _json_safe(columns[name][row_index].as_py())
+                            for name in non_audio_columns
+                        }
+                        metadata_record["audio_relpath"] = relpath.as_posix()
+                        metadata_record["audio_num_bytes"] = len(audio_bytes)
+                        metadata_record["source_parquet_shard"] = shard_path.name
+                        metadata_fp.write(json.dumps(metadata_record, ensure_ascii=False) + "\n")
+                        rows_seen += 1
+                        shard_rows += 1
+                if shard_rows == 0:
                     raise RuntimeError(
-                        f"MSP mirror shard missing `audio` column: {shard_path.name}"
+                        f"MSP mirror parquet shard produced zero rows: {shard_path.name}"
                     )
-                if "file" not in column_names:
-                    raise RuntimeError(f"MSP mirror shard missing `file` column: {shard_path.name}")
-                columns = {name: batch.column(index) for index, name in enumerate(column_names)}
-                non_audio_columns = [name for name in column_names if name != "audio"]
-                for row_index in range(batch.num_rows):
-                    audio_cell = columns["audio"][row_index].as_py()
-                    if not isinstance(audio_cell, dict):
-                        raise RuntimeError(
-                            "MSP mirror audio payload is not a dict in "
-                            f"{shard_path.name}:{row_index}."
-                        )
-                    file_value = columns["file"][row_index].as_py()
-                    audio_path_value = audio_cell.get("path")
-                    selected_name = file_value or audio_path_value
-                    if not isinstance(selected_name, str) or not selected_name:
-                        raise RuntimeError(
-                            "MSP mirror row missing filename in " f"{shard_path.name}:{row_index}."
-                        )
-                    relpath = _safe_relative_path(selected_name)
-                    output_audio_path = audio_dir / relpath
-                    output_audio_path.parent.mkdir(parents=True, exist_ok=True)
-
-                    embedded_bytes = audio_cell.get("bytes")
-                    if not isinstance(embedded_bytes, (bytes, bytearray, memoryview)):
-                        raise RuntimeError(
-                            "MSP mirror row missing embedded bytes in "
-                            f"{shard_path.name}:{row_index}."
-                        )
-                    audio_bytes = bytes(embedded_bytes)
-                    if (
-                        output_audio_path.is_file()
-                        and output_audio_path.stat().st_size == len(audio_bytes)
-                        and output_audio_path.read_bytes() == audio_bytes
-                    ):
-                        files_reused += 1
-                    else:
-                        partial_path = output_audio_path.with_suffix(
-                            output_audio_path.suffix + ".partial"
-                        )
-                        with partial_path.open("wb") as audio_fp:
-                            audio_fp.write(audio_bytes)
-                        os.replace(partial_path, output_audio_path)
-                        files_written += 1
-
-                    metadata_record: dict[str, Any] = {
-                        name: _json_safe(columns[name][row_index].as_py())
-                        for name in non_audio_columns
-                    }
-                    metadata_record["audio_relpath"] = relpath.as_posix()
-                    metadata_record["audio_num_bytes"] = len(audio_bytes)
-                    metadata_record["source_parquet_shard"] = shard_path.name
-                    metadata_fp.write(json.dumps(metadata_record, ensure_ascii=False) + "\n")
-                    rows_seen += 1
-    if rows_seen == 0:
+        if rows_seen == 0:
+            raise RuntimeError(f"MSP mirror parquet shards produced zero rows: {repo_dir / 'data'}")
+        os.replace(metadata_tmp_path, metadata_jsonl_path)
+    except BaseException:
         metadata_tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"MSP mirror parquet shards produced zero rows: {repo_dir / 'data'}")
-    os.replace(metadata_tmp_path, metadata_jsonl_path)
+        for written_path in reversed(newly_written_audio_paths):
+            written_path.unlink(missing_ok=True)
+            _cleanup_empty_dirs(
+                written_path.parent,
+                stop_at=audio_dir,
+                remove_stop_at=not audio_dir_existed,
+            )
+        if not audio_dir_existed:
+            _cleanup_empty_dirs(audio_dir, stop_at=audio_dir, remove_stop_at=True)
+        raise
     return rows_seen, files_written, files_reused
 
 

@@ -70,7 +70,7 @@ rows land in `ssl_only`. MESD alone cannot satisfy strict training audit require
 
 When local mirror parquet shards already exist under `<dataset_root>/repo/data/*.parquet`,
 run `HF_HUB_OFFLINE=1 ser data download --dataset msp-podcast --dataset-root <dataset_root> --accept-license`
-(or pass `local_only=True` to `ser.api.data.prepare_msp_podcast_mirror` /
+(or pass `local_only=True` to `ser._internal.api.data.prepare_msp_podcast_mirror` /
 `ser._internal.data.msp_podcast_mirror.prepare_msp_podcast_from_hf_mirror`) to rebuild
 `audio/`, `metadata.jsonl`, `labels.csv`, and `manifest.json` with zero Hugging Face API or
 `snapshot_download` calls. Extracted WAV files, `metadata.jsonl`, and `labels.csv` are
