@@ -9,9 +9,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Loading the accurate profile's encoder verifies the checkpoint while streaming it and keeps
-  only the encoder's tensors, so peak memory falls by about 45% (6.5 GB to 3.5 GB measured in one
-  process). A file that is shorter than its header says is refused before a large allocation.
+- A medium worker prepares the resampling path for 44.1 and 48 kHz audio before it reports
+  ready, so its first call on such audio no longer runs out of time (it took about 25 s).
 
 ## [1.4.0] - 2026-12-03
 

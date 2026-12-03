@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 from ser._internal.analysis import encoder_backend
+from ser._internal.analysis.audio_input import DecodedAudio, canonicalize
 from ser._internal.analysis.backend import BackendLoadRequest
-from ser._internal.analysis.encoder_backend import EncoderBackend as MediumBackend
 from ser._internal.analysis.errors import AnalysisModelNotConformingError, _MediumOnnxRefused
 from ser._internal.analysis.medium_head import DEFAULT_MEDIUM_MAX_CHUNK_S, load_medium_head
 from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
@@ -86,9 +87,38 @@ def build_offline_xlsr_encoder(
     )
 
 
-class _OnnxMediumBackend(MediumBackend):
-    def __init__(self, *, encoder: OnnxXLSRBackend, head: encoder_backend.EncoderHead) -> None:
+class MediumBackend(encoder_backend.EncoderBackend):
+    def __init__(
+        self,
+        *,
+        encoder: encoder_backend._SequenceEncoder,
+        head: encoder_backend.EncoderHead,
+        worker: bool = False,
+    ) -> None:
         super().__init__(encoder=encoder, head=head)
+        self._worker = worker
+
+    def warm_up(self, *, deadline_monotonic_s: float) -> None:
+        if not self._worker:
+            return
+        if time.monotonic() >= deadline_monotonic_s:
+            raise TimeoutError
+        canonicalize(DecodedAudio(np.zeros(44_100, dtype=np.float32), 44_100))
+        if time.monotonic() >= deadline_monotonic_s:
+            raise TimeoutError
+        rate = 48_000
+        t = np.arange(3 * rate, dtype=np.float64) / rate
+        tone = (0.25 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        audio = canonicalize(DecodedAudio(tone, rate))
+        features = self.extract(audio, deadline_monotonic_s=deadline_monotonic_s)
+        self.score(features, language=None, deadline_monotonic_s=deadline_monotonic_s)
+
+
+class _OnnxMediumBackend(MediumBackend):
+    def __init__(
+        self, *, encoder: OnnxXLSRBackend, head: encoder_backend.EncoderHead, worker: bool
+    ) -> None:
+        super().__init__(encoder=encoder, head=head, worker=worker)
         self._onnx_encoder = encoder
 
     def close(self) -> None:
@@ -141,13 +171,14 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
 
 def load_medium(request: BackendLoadRequest) -> MediumBackend:
     """Loads the medium head and offline XLS-R encoder once for the process."""
+    worker = request.max_threads is not None
     if request.encoder_runtime is not None:
         head = load_medium_head(request)
         onnx_encoder = _load_onnx_encoder(request)
         if head.expected_feature_size != onnx_encoder.feature_dim * 2:
             onnx_encoder.close()
             raise ValueError("Medium head input width does not match encoder pooled dimension.")
-        return _OnnxMediumBackend(encoder=onnx_encoder, head=head)
+        return _OnnxMediumBackend(encoder=onnx_encoder, head=head, worker=worker)
     _require_medium_dependencies()
     with encoder_backend.compiler_cache(
         request.compile_cache_root, worker=request.max_threads is not None
@@ -165,7 +196,7 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
         raise AnalysisModelNotConformingError(
             "Medium head input width does not match encoder pooled dimension."
         )
-    return MediumBackend(encoder=encoder, head=head)
+    return MediumBackend(encoder=encoder, head=head, worker=worker)
 
 
 __all__ = [
