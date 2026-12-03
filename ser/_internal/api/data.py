@@ -251,10 +251,20 @@ def prepare_msp_podcast_mirror(
     max_workers: int = 8,
     batch_size: int = 64,
     token: str | None = None,
+    local_only: bool | None = None,
 ) -> MspPodcastMirrorArtifacts:
     """Prepares MSP-Podcast artifacts from the configured Hugging Face mirror."""
     from ser._internal.data.msp_podcast_mirror import prepare_msp_podcast_from_hf_mirror
 
+    if local_only is None:
+        return prepare_msp_podcast_from_hf_mirror(
+            dataset_root=dataset_root,
+            repo_id=repo_id,
+            revision=revision,
+            max_workers=max_workers,
+            batch_size=batch_size,
+            token=token,
+        )
     return prepare_msp_podcast_from_hf_mirror(
         dataset_root=dataset_root,
         repo_id=repo_id,
@@ -262,6 +272,7 @@ def prepare_msp_podcast_mirror(
         max_workers=max_workers,
         batch_size=batch_size,
         token=token,
+        local_only=local_only,
     )
 
 

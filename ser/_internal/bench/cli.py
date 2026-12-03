@@ -23,6 +23,7 @@ USAGE: Final = (
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
     " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE]"
     " [--attempt ID] --out DIR\n"
+    "       ser bench eval-policy --bundle DIR --model PATH --out DIR [--split {test,dev}] [--force]\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
@@ -103,6 +104,12 @@ def _basis(text: str) -> str:
     return text
 
 
+def _split(text: str) -> str:
+    if text not in ("test", "dev"):
+        raise BenchUsageError("--split is test or dev")
+    return text
+
+
 type _Flag = tuple[str, bool, Callable[[str], object]]
 
 _COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
@@ -116,6 +123,13 @@ _COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
         ("--native-archive", False, Path),
         ("--attempt", False, _attempt),
         ("--out", True, Path),
+    ),
+    "eval-policy": (
+        ("--bundle", True, Path),
+        ("--model", True, Path),
+        ("--out", True, Path),
+        ("--split", False, _split),
+        ("--force", False, bool),
     ),
     "replay": (("--bundle", True, Path), ("--run", True, Path), ("--out", True, Path)),
     "compare": (
@@ -146,7 +160,7 @@ _COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """``ser bench {audit,run,replay,compare,select,make-card}`` with the flags of ``USAGE``.
+    """``ser bench {audit,run,eval-policy,replay,compare,select,make-card}`` with the flags of ``USAGE``.
 
     ``exit_on_error=False`` and ``add_help=False``: the command maps every parse error
     to ``BenchUsageError`` and handles ``--help`` itself. A flag given twice (other
@@ -163,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
         for flag, required, kind in flags:
             if name == "select" and flag == "--run":
                 sub.add_argument(flag, dest="runs", action="append", required=True, type=kind)
-            elif name == "make-card" and flag == "--force":
+            elif flag == "--force":
                 sub.add_argument(flag, action=_OnceFlag, nargs=0, default=None)
             else:
                 sub.add_argument(flag, action=_Once, required=required, type=kind, default=None)
@@ -196,6 +210,24 @@ def _execute(
             notes=arguments.notes,
             force=arguments.force is True,
         )
+        return 0
+
+    if arguments.command == "eval-policy":
+        from ser._internal.bench.errors import AuditFailedError
+        from ser._internal.bench.eval_policy import eval_policy
+
+        try:
+            digest = eval_policy(
+                arguments.bundle,
+                arguments.model,
+                arguments.out,
+                split=arguments.split or "test",
+                force=arguments.force is True,
+            )
+        except AuditFailedError as error:
+            out.write(render_audit(error.audit))
+            return 2
+        out.write(f"policy_eval_sha256={digest}\n")
         return 0
 
     if arguments.command == "audit":
