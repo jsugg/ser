@@ -8,6 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 - Package a strict Draft 2020-12 schema for `ser.utterance/v2` records.
+- Fix PyArrow imports with NumPy 1.26 in the `full` extra.
 
 ### Added
 
