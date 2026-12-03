@@ -41,7 +41,6 @@ from tests.suites.contract._support import (
     probe_environment,
     probe_lines,
     samples_of,
-    user_cache_home,
     writes,
 )
 from tests.suites.contract.conftest import Models, Served
@@ -216,9 +215,13 @@ def test_a_first_inline_analysis_writes_nothing(models: Models, tmp_path: Path) 
     with a cold cache that analysis could outlast its own deadline."""
     probe = tmp_path / "probe.txt"
     probe.touch()
+    env = probe_environment(probe) | {
+        "NUMBA_CACHE_DIR": str(tmp_path / "numba"),
+        "XDG_CACHE_HOME": str(tmp_path),
+    }
     result = subprocess.run(
         [sys.executable, "-c", _FIRST_INLINE, str(models.primary.path)],
-        env=probe_environment(probe),
+        env=env,
         capture_output=True,
         text=True,
         timeout=120,
@@ -229,6 +232,6 @@ def test_a_first_inline_analysis_writes_nothing(models: Models, tmp_path: Path) 
     during = [w for w in writes(probe.read_text(), pid) if int(loaded) <= w.ns <= int(analysed)]
     print(f"U5 first inline analysis: {len(during)} writes")
     assert status == "ok"
-    assert outside_compile_cache(during, user_cache_home()) == []
+    assert outside_compile_cache(during, tmp_path) == []
     if during:
         raise CompileCacheWrittenDuringAnalysis(f"{len(during)} compile cache writes")

@@ -23,7 +23,9 @@ def _schema() -> dict[str, object]:
     return cast(dict[str, object], json.loads(raw))
 
 
-def test_packaged_schema_validates_real_analyzer_records(served: Served, tmp_path: Path) -> None:
+def test_packaged_schema_validates_real_analyzer_records(
+    served: Served, tmp_path: Path, warm_inline_features: None
+) -> None:
     schema = _schema()
     unreadable = tmp_path / "unreadable.wav"
     unreadable.touch()
