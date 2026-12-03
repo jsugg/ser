@@ -13,6 +13,7 @@ import pytest
 from tests.suites.unit.analysis._contract import record_type_errors
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 
+from ser._internal.analysis.record_json_schema import load_utterance_record_schema
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
     UnacceptedModelOutput,
@@ -177,6 +178,10 @@ def test_the_integer_rule_follows_draft_2020_12(instance: object, valid: bool) -
 
 def test_schema_uses_only_checked_keywords() -> None:
     assert unsupported_keywords(utterance_record_json_schema()) == set()
+
+
+def test_packaged_v2_schema_matches_published_schema() -> None:
+    assert load_utterance_record_schema() == utterance_record_json_schema("ser.utterance/v2")
 
 
 def _node(schema: object, *path: str) -> dict[str, object]:

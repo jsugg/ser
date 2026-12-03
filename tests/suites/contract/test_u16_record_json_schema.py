@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from importlib.resources import files
 from pathlib import Path
 from typing import cast
 
@@ -14,12 +15,12 @@ from tests.suites.contract._support import samples_of
 from tests.suites.contract.conftest import Served
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 
-from ser._internal.analysis.record_json_schema import load_utterance_record_schema
-from ser.api import AnalysisConfig, UtteranceAnalyzer
+from ser.api import AnalysisConfig, UtteranceAnalyzer, utterance_record_json_schema
 
 
 def _schema() -> dict[str, object]:
-    return cast(dict[str, object], json.loads(json.dumps(load_utterance_record_schema())))
+    raw = files("ser").joinpath("schemas/utterance.v2.schema.json").read_text(encoding="utf-8")
+    return cast(dict[str, object], json.loads(raw))
 
 
 def test_packaged_schema_validates_real_analyzer_records(served: Served, tmp_path: Path) -> None:
@@ -134,6 +135,6 @@ def test_api_import_does_not_load_optional_or_heavy_schema_dependencies() -> Non
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    assert (
-        load_utterance_record_schema()["$schema"] == "https://json-schema.org/draft/2020-12/schema"
-    )
+    schema = _schema()
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema == utterance_record_json_schema("ser.utterance/v2")
