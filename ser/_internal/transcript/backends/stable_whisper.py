@@ -194,25 +194,26 @@ def _torio_ffmpeg_probe_noise_issue() -> CompatibilityIssue:
 
 
 def _check_stable_whisper_compatibility(
-    *, backend_id: TranscriptionBackendId
+    *, backend_id: TranscriptionBackendId, probe_runtime: bool
 ) -> CompatibilityReport:
     """Builds one stable-whisper compatibility report using scoped dependency policies."""
     functional_issues: list[CompatibilityIssue] = []
     operational_issues: list[CompatibilityIssue] = []
     noise_issues = _default_stable_whisper_noise_issues()
-    with scoped_dependency_log_policy(
-        policy=_STABLE_WHISPER_IMPORT_POLICY,
-        context=DependencyPolicyContext(
-            backend_id=backend_id,
-            phase_name=PHASE_TRANSCRIPTION_MODEL_LOAD,
-            op_tag="stable_whisper.compatibility",
-        ),
-        keep_demoted=False,
-    ):
-        torio_issue = stable_whisper_torio_probe.detect_default_torio_ffmpeg_operational_issue()
-    if torio_issue is not None:
-        operational_issues.append(torio_issue)
-        noise_issues.append(_torio_ffmpeg_probe_noise_issue())
+    if probe_runtime:
+        with scoped_dependency_log_policy(
+            policy=_STABLE_WHISPER_IMPORT_POLICY,
+            context=DependencyPolicyContext(
+                backend_id=backend_id,
+                phase_name=PHASE_TRANSCRIPTION_MODEL_LOAD,
+                op_tag="stable_whisper.compatibility",
+            ),
+            keep_demoted=False,
+        ):
+            torio_issue = stable_whisper_torio_probe.detect_default_torio_ffmpeg_operational_issue()
+        if torio_issue is not None:
+            operational_issues.append(torio_issue)
+            noise_issues.append(_torio_ffmpeg_probe_noise_issue())
     if not stable_whisper_torio_probe.is_module_available("stable_whisper"):
         functional_issues.append(
             CompatibilityIssue(
@@ -609,10 +610,10 @@ class StableWhisperAdapter(TranscriptionBackendAdapter):
         settings: AppConfig,
     ) -> CompatibilityReport:
         """Checks stable-whisper dependency/runtime compatibility."""
-        del runtime_request
         del settings
         return _check_stable_whisper_compatibility(
             backend_id=self.backend_id,
+            probe_runtime=runtime_request.probe_runtime,
         )
 
     def setup_required(

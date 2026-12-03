@@ -25,6 +25,7 @@ from ser._internal.transcript.runtime_policy import (
     resolve_transcription_runtime_policy,
 )
 from ser._internal.utils.logger import get_logger
+from ser._internal.utils.torch_inference import normalize_torch_device_selector
 from ser._internal.utils.transcription_compat import (
     FASTER_WHISPER_OPENMP_CONFLICT_ISSUE_CODE,
     resolve_transcription_compatibility_lane,
@@ -130,11 +131,39 @@ def run_doctor_diagnostics(
         include_noise_findings=include_noise_findings,
         include_lane_info=True,
         include_dataset_registry_checks=True,
+        probe_runtime=False,
     )
+    findings.extend(_check_optional_profile_runtimes())
     findings.extend(_check_installed_bytecode())
     if include_training_readiness:
         findings.extend(_check_complete_training_readiness(settings=settings))
     return DiagnosticReport(findings=tuple(findings))
+
+
+def _check_optional_profile_runtimes() -> list[DiagnosticFinding]:
+    catalog = get_profile_catalog()
+    requirements = {
+        "medium": catalog["medium"].required_modules,
+        "accurate": catalog["accurate"].required_modules,
+        "medium-onnx": ("onnxruntime",),
+    }
+    missing_modules = {
+        name
+        for name in {module for modules in requirements.values() for module in modules}
+        if importlib.util.find_spec(name) is None
+    }
+    findings: list[DiagnosticFinding] = []
+    for profile, modules in requirements.items():
+        missing = [name for name in modules if name in missing_modules]
+        status = f"missing {', '.join(missing)}" if missing else "available"
+        findings.append(
+            DiagnosticFinding(
+                code=f"optional_profile_runtime_{profile.replace('-', '_')}",
+                severity="info",
+                message=f"{profile} runtime dependencies: {status}.",
+            )
+        )
+    return findings
 
 
 def _has_current_bytecode(source: Path) -> bool:
@@ -350,6 +379,7 @@ def _run_checks(
     include_noise_findings: bool,
     include_lane_info: bool,
     include_dataset_registry_checks: bool = False,
+    probe_runtime: bool = True,
 ) -> list[DiagnosticFinding]:
     """Runs one deterministic diagnostics check suite."""
     findings: list[DiagnosticFinding] = []
@@ -369,6 +399,7 @@ def _run_checks(
             _check_transcription_backend_compatibility(
                 settings=settings,
                 include_noise_findings=include_noise_findings,
+                probe_runtime=probe_runtime,
             )
         )
     if include_dataset_registry_checks:
@@ -418,6 +449,7 @@ def _check_transcription_backend_compatibility(
     *,
     settings: AppConfig,
     include_noise_findings: bool,
+    probe_runtime: bool,
 ) -> tuple[DiagnosticFinding, ...]:
     """Collects transcription backend compatibility findings for active profile."""
     profile_name = resolve_profile_name(settings)
@@ -435,29 +467,40 @@ def _check_transcription_backend_compatibility(
     torch_runtime = settings.torch_runtime
     requested_device = torch_runtime.device if isinstance(torch_runtime.device, str) else "cpu"
     requested_dtype = torch_runtime.dtype if isinstance(torch_runtime.dtype, str) else "auto"
-    requested_threshold = settings.transcription.mps_low_memory_threshold_gb
-    runtime_policy = resolve_transcription_runtime_policy(
-        backend_id=backend_id,
-        requested_device=requested_device,
-        requested_dtype=requested_dtype,
-        mps_low_memory_threshold_gb=(
-            requested_threshold
-            if (
-                isinstance(requested_threshold, int | float)
-                and not isinstance(requested_threshold, bool)
-            )
-            else DEFAULT_MPS_LOW_MEMORY_THRESHOLD_GB
-        ),
-    )
     runtime_request = BackendRuntimeRequest(
         model_name=model_name,
         use_demucs=use_demucs,
         use_vad=use_vad,
-        device_spec=runtime_policy.device_spec,
-        device_type=runtime_policy.device_type,
-        precision_candidates=runtime_policy.precision_candidates,
-        memory_tier=runtime_policy.memory_tier,
+        probe_runtime=probe_runtime,
     )
+    if probe_runtime:
+        requested_threshold = settings.transcription.mps_low_memory_threshold_gb
+        runtime_policy = resolve_transcription_runtime_policy(
+            backend_id=backend_id,
+            requested_device=requested_device,
+            requested_dtype=requested_dtype,
+            mps_low_memory_threshold_gb=(
+                requested_threshold
+                if (
+                    isinstance(requested_threshold, int | float)
+                    and not isinstance(requested_threshold, bool)
+                )
+                else DEFAULT_MPS_LOW_MEMORY_THRESHOLD_GB
+            ),
+        )
+        runtime_request = replace(
+            runtime_request,
+            device_spec=runtime_policy.device_spec,
+            device_type=runtime_policy.device_type,
+            precision_candidates=runtime_policy.precision_candidates,
+            memory_tier=runtime_policy.memory_tier,
+        )
+    else:
+        device = normalize_torch_device_selector(requested_device)
+        if device is not None and device != "auto":
+            runtime_request = replace(
+                runtime_request, device_spec=device, device_type=device.split(":", 1)[0]
+            )
     adapter = resolve_transcription_backend_adapter(backend_id)
     report = adapter.check_compatibility(
         runtime_request=runtime_request,

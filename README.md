@@ -103,15 +103,20 @@ Illustrative: run with an artifact trained for the same profile and backend.
 input for the canonical `fast` workflow.
 
 ```bash
-ser analyze --dir recordings/ --out results/readings.jsonl --profile fast
+ser analyze --dir recordings/ --model ser_model.ser --out results/readings.jsonl --profile fast
 ser models show ser_model.ser
-ser doctor --profile fast
-ser bench --help
+ser doctor --profile fast --json
 ```
 
 Use `ser models convert` to convert a trusted legacy pickle, and
 `ser models set-policy` to declare a reading policy on a safe model. See each
-command's `--help` for its required options.
+command's `--help` for its required options. Batch readings use the packaged
+`ser.utterance/v2` schema, available through
+`ser.api.utterance_record_json_schema("ser.utterance/v2")`.
+
+Use `ser bench make-card` to prepare a model card for a classifier benchmark and
+`ser bench eval-policy` to measure coverage and accuracy after withholding.
+See the [benchmark guide](docs/benchmark-harness.md).
 
 ### 4) Train
 Illustrative: prepare a dataset and review and acknowledge its applicable

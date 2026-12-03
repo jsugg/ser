@@ -8,9 +8,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 - Package a strict Draft 2020-12 schema for `ser.utterance/v2` records.
+- Fix PyArrow imports with NumPy 1.26 in the `full` extra.
 
 ### Added
 
+- `ser doctor` reports optional runtime dependency availability for `medium`,
+  `accurate`, and `medium-onnx` as informational findings.
 - `ser analyze --profile fast|medium|accurate` selects the analysis profile (default `fast`).
   A missing `ser[medium]` or `ser[accurate]` extra, or a head whose input width does not match
   its encoder, exits 2. Medium and accurate output lines record `"profile"`, and resuming an
@@ -18,6 +21,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.
+- Add verified single-read ONNX Runtime Int8 XLS-R encoder loader (`ser._internal.repr.onnx_xlsr`)
+  with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
+  10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension
+  validation in safe `.ser` artifacts (`ser models show` and `ser models set-policy` preserve it).
+- `scripts/export_medium_onnx.py --cache-dir DIR --out DIR [--force]` exports the
+  pinned XLS-R 300M encoder offline to a self-contained Dynamic Int8 ONNX graph
+  (`medium-xlsr-int8.onnx`) and companion `export-record.json` after refusing external
+  tensor references and verifying CPU inference on short and full 10 s chunks.
 - [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
   Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
@@ -90,6 +101,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stderr line.
 - Fast data-only workers skip unused audio kernels at startup and use the same harmonic
   filters without importing the general decomposition module.
+
+### Fixed
+
+- `ser --train` now exits 2 for dataset consent (`DatasetConsentError`) and restricted-backend
+  policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
+  `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
+  `fast`).
 
 ## [1.3.0] - 2026-12-01
 
