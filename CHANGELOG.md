@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
+  Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
