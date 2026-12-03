@@ -864,3 +864,345 @@ def test_budget_and_cell_loader_forward_profile(
     assert loaded_calls[-1]["profile"] == profile
     assert loaded_calls[-1]["model_path"] == str(model_file)
     assert loaded_calls[-1]["expected_sha256"] == "b" * 64
+
+
+class _Xlsr1024Config:
+    hidden_size = 1024
+    _commit_hash = "13c621bf60edceade45b15915ef17bfbe73e4979"
+    conv_kernel = (400,)
+    conv_stride = (320,)
+
+
+class _Xlsr1024Output:
+    def __init__(self, hidden: Any) -> None:
+        self.last_hidden_state = hidden
+
+
+class _Xlsr1024Extractor:
+    def __call__(
+        self,
+        audio: Any,
+        *,
+        sampling_rate: int,
+        return_tensors: str,
+        padding: bool,
+    ) -> dict[str, object]:
+        del sampling_rate, return_tensors, padding
+        return {"input_values": np.asarray(audio, dtype=np.float32)}
+
+
+class _Xlsr1024EncoderModel:
+    """Stand-in XLS-R 300M encoder with the real 1,024 hidden width (2,048 pooled)."""
+
+    def __init__(self) -> None:
+        self._config = _Xlsr1024Config()
+        self._proj = np.random.default_rng(7).normal(0.0, 0.25, size=(4, 1024)).astype(np.float32)
+
+    @property
+    def config(self) -> _Xlsr1024Config:
+        return self._config
+
+    def eval(self) -> object:
+        return self
+
+    def __call__(self, **kwargs: object) -> _Xlsr1024Output:
+        raw = np.asarray(kwargs["input_values"], dtype=np.float32)
+        step = self._config.conv_stride[0]
+        kernel = self._config.conv_kernel[0]
+        frame_count = max(1, 1 + (int(raw.size) - kernel) // step)
+        stats = np.array(
+            [
+                float(np.mean(raw)),
+                float(np.std(raw)),
+                float(np.mean(np.abs(raw))),
+                float(np.max(np.abs(raw))),
+            ],
+            dtype=np.float32,
+        )
+        frame = stats @ self._proj
+        frames = np.broadcast_to(frame, (frame_count, 1024)).copy()
+        return _Xlsr1024Output(frames[np.newaxis, :, :])
+
+
+def _load_xlsr1024_medium_worker(request: Any) -> Any:
+    """Module-level worker loader exercising real load_medium + load_medium_head at width 2,048."""
+    from unittest.mock import patch
+
+    import ser._internal.analysis.medium as medium_module
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.repr.hf_xlsr import XLSRBackend
+
+    def _offline_encoder(model_id: str, *, max_chunk_seconds: float) -> XLSRBackend:
+        assert model_id == default_profile_model_id("medium")
+        return XLSRBackend(
+            model_id=model_id,
+            max_chunk_seconds=max_chunk_seconds,
+            device="cpu",
+            dtype="float32",
+            feature_extractor=_Xlsr1024Extractor(),
+            model=_Xlsr1024EncoderModel(),
+        )
+
+    with (
+        patch.object(medium_module, "_require_medium_dependencies", lambda: None),
+        patch.object(medium_module, "build_offline_xlsr_encoder", _offline_encoder),
+    ):
+        return medium_module.load_medium(request)
+
+
+def test_medium_stand_in_runs_through_real_loader_and_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from perf.stand_in import write_stand_in
+
+    import ser._internal.analysis.backend as backend_module
+    from ser.api import UtteranceAnalyzer
+
+    stand_in_path = write_stand_in(tmp_path / "medium-stand-in.ser", profile="medium")
+    manifest = UtteranceAnalyzer.inspect_model(profile="medium", model_path=stand_in_path)
+    assert manifest.identity.profile == "medium"
+    assert manifest.artifact_format == "safe"
+    assert run._stand_in_manifest(manifest) is True
+
+    monkeypatch.setattr(
+        backend_module,
+        "backend_loaders",
+        lambda: {"medium": _load_xlsr1024_medium_worker},
+    )
+    monkeypatch.setattr(run.os, "nice", lambda _: 0)
+    assert (
+        run.main(
+            [
+                "--stand-in",
+                "--profile",
+                "medium",
+                "--threads",
+                "1",
+                "--worker-nice",
+                "0",
+                "--budget",
+                "30",
+            ]
+        )
+        == 0
+    )
+    assert "PASS:" in capsys.readouterr().out
+
+
+def test_accurate_stand_in_matches_whisper_pooled_width_through_loader(tmp_path: Path) -> None:
+    from perf.stand_in import write_stand_in
+
+    from ser._internal.models.training_support import ModelCandidate, load_secure_model
+    from ser._internal.repr import EncodedSequence
+    from ser._internal.runtime.accurate_execution import run_accurate_inference_once
+    from ser.api import UtteranceAnalyzer
+    from ser.config import reload_settings
+
+    stand_in_path = write_stand_in(tmp_path / "accurate-stand-in.ser", profile="accurate")
+    manifest = UtteranceAnalyzer.inspect_model(profile="accurate", model_path=stand_in_path)
+    assert manifest.identity.profile == "accurate"
+    assert manifest.artifact_format == "safe"
+    assert run._stand_in_manifest(manifest) is True
+
+    settings = reload_settings()
+    loaded = load_secure_model(
+        ModelCandidate(stand_in_path, "skops", encoder_profile="accurate"),
+        settings,
+    )
+    assert loaded.expected_feature_size == 2560
+
+    rng = np.random.default_rng(3)
+    whisper_embeddings = rng.normal(size=(4, 1280)).astype(np.float32)
+    encoded = EncodedSequence(
+        embeddings=whisper_embeddings,
+        frame_start_seconds=np.array([0.0, 0.5, 1.0, 1.5], dtype=np.float64),
+        frame_end_seconds=np.array([0.5, 1.0, 1.5, 2.0], dtype=np.float64),
+        backend_id="hf_whisper",
+    )
+
+    def _predict(model: Any, matrix: Any) -> list[str]:
+        return [str(label) for label in model.predict(matrix)]
+
+    def _proba(
+        model: Any, matrix: Any, rows: int
+    ) -> tuple[list[float], list[dict[str, float] | None]]:
+        probs = np.asarray(model.predict_proba(matrix), dtype=np.float64)
+        classes = [str(c) for c in model.classes_]
+        assert probs.shape == (rows, len(classes))
+        return (
+            [float(np.max(row)) for row in probs],
+            [dict(zip(classes, map(float, row), strict=True)) for row in probs],
+        )
+
+    inference = run_accurate_inference_once(
+        loaded_model=loaded,
+        encoded=encoded,
+        runtime_config=settings.accurate_runtime,
+        predict_labels=_predict,
+        confidence_and_probabilities=_proba,
+    )
+    assert len(inference.frames) == 2
+    for frame in inference.frames:
+        assert frame.probabilities is not None
+        assert sum(frame.probabilities.values()) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_budget_mode_passes_first_proven_language_for_policy_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: Any,
+) -> None:
+    import ser._internal.analysis.backend as backend_module
+    from ser._internal.models.artifact_safe import ReadingPolicy
+    from ser.api import UtteranceAnalyzer
+
+    policy = ReadingPolicy(None, "es-pt", ("es", "pt"))
+    path = safe_model(tmp_path / f"policy-{profile}.ser", profile=profile, reading_policy=policy)
+
+    if profile in ("fast", "medium"):
+        if profile == "medium":
+            monkeypatch.setattr(
+                backend_module,
+                "backend_loaders",
+                lambda: {"medium": _load_xlsr1024_medium_worker},
+            )
+        monkeypatch.setattr(run.os, "nice", lambda _: 0)
+        rc = run.main(
+            [
+                "--profile",
+                profile,
+                "--model-path",
+                str(path),
+                "--threads",
+                "1",
+                "--worker-nice",
+                "0",
+                "--budget",
+                "30",
+            ]
+        )
+        assert rc == 0
+        assert "PASS:" in capsys.readouterr().out
+        return
+
+    real_manifest = UtteranceAnalyzer.inspect_model(profile="accurate", model_path=path)
+
+    class _PolicyCheckingAnalyzer(FakeAnalyzer):
+        model_manifest = real_manifest
+
+        def __enter__(self) -> _PolicyCheckingAnalyzer:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+        def analyze(
+            self, audio: Any, *, sample_rate_hz: int, language: str | None = None
+        ) -> dict[str, str]:
+            self.status = (
+                "ok"
+                if real_manifest.proven_languages is None
+                or language in real_manifest.proven_languages
+                else "language_unproven"
+            )
+            return super().analyze(audio, sample_rate_hz=sample_rate_hz, language=language)
+
+    seen: list[_PolicyCheckingAnalyzer] = []
+
+    def _load_accurate(**kwargs: Any) -> _PolicyCheckingAnalyzer:
+        assert kwargs["profile"] == "accurate"
+        instance = _PolicyCheckingAnalyzer()
+        seen.append(instance)
+        return instance
+
+    monkeypatch.setattr(UtteranceAnalyzer, "load", _load_accurate)
+    assert run.main(["--profile", "accurate", "--model-path", str(path), "--budget", "30"]) == 0
+    assert "PASS:" in capsys.readouterr().out
+    assert seen and seen[0].languages == ["es"]
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_full_run_passes_first_proven_language_for_policy_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: Any,
+) -> None:
+    from ser._internal.models.artifact_safe import ReadingPolicy
+
+    policy = ReadingPolicy(None, "pt-en", ("pt", "en"))
+    path = safe_model(tmp_path / f"full-{profile}.ser", profile=profile, reading_policy=policy)
+    out_dir = tmp_path / "out"
+    captured_cfgs: list[dict[str, Any]] = []
+
+    class _StrictLanguageAnalyzer(FakeAnalyzer):
+        def analyze(
+            self, audio: Any, *, sample_rate_hz: int, language: str | None = None
+        ) -> dict[str, str]:
+            self.status = "ok" if language == "pt" else "language_unproven"
+            return super().analyze(audio, sample_rate_hz=sample_rate_hz, language=language)
+
+    child_analyzer = _StrictLanguageAnalyzer()
+
+    def fake_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        del pin
+        captured_cfgs.append(dict(cfg))
+        monkeypatch.setattr(run, "_load_attempt", lambda _c, _p, _t: child_analyzer)
+        monkeypatch.setattr(system, "tree_rss_kib", lambda _pid: 1024)
+        monkeypatch.setattr(run.time, "sleep", lambda _s: None)
+        run.run_cell_child(cfg)
+        lines = [
+            json.loads(line[len(run.MARKER) :])
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith(run.MARKER)
+        ]
+        events = {item["event"]: item for item in lines}
+        done = events["done"]
+        return {
+            **done,
+            "cold_start_s": 0.5,
+            "first_status": events["first_result"]["status"],
+            "load_s": 0.2,
+            "starts": {"cold": {"status": "ready", "seconds": 0.2}},
+            "other_busy_cores": 0.0,
+            "intentional_busy_cores": 0.0,
+            "pinned_cpus": "0",
+            "settle": None,
+            "host_load": {"before": {"load_1m": 0.1}, "after": {"load_1m": 0.1}},
+        }
+
+    monkeypatch.setattr(run, "run_cell", fake_cell)
+    rc = run.main(
+        [
+            "--profile",
+            profile,
+            "--model-path",
+            str(path),
+            "--threads",
+            "1",
+            "--durations",
+            "2",
+            "--repeats",
+            "2",
+            "--warmup",
+            "1",
+            "--runs",
+            "1",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert len(captured_cfgs) == 1
+    assert captured_cfgs[0]["language"] == "pt"
+    assert child_analyzer.languages == ["pt"] * 4
+    written = list(out_dir.glob("*.json"))
+    assert len(written) == 1
+    doc = json.loads(written[0].read_text())
+    assert doc["status"]["non_ok_records"] == 0
+    assert doc["status"]["failed_runs"] == 0

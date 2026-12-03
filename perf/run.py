@@ -364,7 +364,14 @@ def _budget_mode(args: argparse.Namespace, model_path: Path | None) -> int:
                 worker_start_timeout_s=args.worker_start_timeout,
             ),
         ) as analyzer:
-            record = analyzer.analyze(make_clip(args.budget_clip), sample_rate_hz=SAMPLE_RATE_HZ)
+            manifest = getattr(analyzer, "model_manifest", None)
+            proven = manifest.proven_languages if manifest is not None else None
+            language = proven[0] if proven else None
+            record = analyzer.analyze(
+                make_clip(args.budget_clip),
+                sample_rate_hz=SAMPLE_RATE_HZ,
+                language=language,
+            )
         return bool(record["status"] == "ok")
 
     result = check_budget(once, args.budget, time.monotonic)
@@ -460,7 +467,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.stand_in:
             from perf.stand_in import write_stand_in
 
-            model_path = write_stand_in(Path(scratch) / "stand-in.pkl", profile=args.profile)
+            suffix = "pkl" if args.profile == "fast" else "ser"
+            model_path = write_stand_in(Path(scratch) / f"stand-in.{suffix}", profile=args.profile)
             args.allow_legacy = True
         if args.release_check:
             return _release_mode(args, model_path)
@@ -793,6 +801,7 @@ def _full_run(args: argparse.Namespace, model_path: Path) -> int:
     cfg_base = {
         **_cell_config(args, model_path, args.durations),
         "model_sha256": identity.model_sha256,
+        "language": manifest.proven_languages[0] if manifest.proven_languages else None,
         "contention": args.contention,
     }
     load_before = system.load_average()

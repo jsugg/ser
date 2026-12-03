@@ -103,11 +103,23 @@ def _run(
     profile: ColdStartProfile = "fast",
 ) -> dict[str, float]:
     env = {**os.environ, "XDG_CACHE_HOME": str(cache_home)}
+    if profile != "fast" and not any(
+        os.environ.get(key) for key in ("SER_MODEL_CACHE_DIR", "HF_HUB_CACHE", "HF_HOME")
+    ):
+        xdg_base = os.environ.get("XDG_CACHE_HOME")
+        default_hub = (
+            Path(xdg_base) / "huggingface" / "hub"
+            if xdg_base
+            else Path.home() / ".cache" / "huggingface" / "hub"
+        )
+        env["HF_HUB_CACHE"] = str(default_hub)
     for key in [k for k in env if k.endswith("_NUM_THREADS") or k == "NUMBA_CACHE_DIR"]:
         del env[key]
     command = ["taskset", "-c", cpus, sys.executable, "-B", "-m", "perf.cold_start"]
     try:
-        child = [*command, "--once", str(model), "--profile", profile]
+        child = [*command, "--once", str(model)]
+        if profile != "fast":
+            child.extend(("--profile", profile))
         if language is not None:
             child.extend(("--language", language))
         out = subprocess.run(child, env=env, check=True, capture_output=True, text=True)
@@ -139,38 +151,9 @@ def _write_generated_model(path: Path, profile: ColdStartProfile) -> Path:
 
         return write_safe_model(path).path
 
-    import warnings
+    from perf.stand_in import write_stand_in
 
-    import numpy as np
-    from sklearn.exceptions import ConvergenceWarning
-    from sklearn.neural_network import MLPClassifier
-
-    from ser._internal.config.schema import default_profile_model_id  # noqa: TID251
-    from ser._internal.models.artifact_safe import encode_model  # noqa: TID251
-    from ser.api import LicenceRecord, TrainingAudioForm
-
-    dimension = 2048 if profile == "medium" else 2560
-    labels = ("angry", "calm", "disgust", "fearful", "happy", "neutral", "sad", "surprised")
-    rng = np.random.default_rng(0)
-    vectors = rng.normal(size=(4 * len(labels), dimension))
-    targets = [labels[index % len(labels)] for index in range(vectors.shape[0])]
-    classifier = MLPClassifier(hidden_layer_sizes=(8,), max_iter=50, random_state=0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ConvergenceWarning)
-        classifier.fit(vectors, targets)
-    path.write_bytes(
-        encode_model(
-            classifier,
-            model_id="cold-start-stand-in-0",
-            profile=profile,
-            encoder_model_id=default_profile_model_id(profile),
-            feature_version=1,
-            pooling_strategy="mean_std",
-            training_audio=TrainingAudioForm(16_000, 1, True),
-            datasets=(LicenceRecord("stand-in-generated", "CC0-1.0", "open", "generated"),),
-        )
-    )
-    return path
+    return write_stand_in(path, seed=0, profile=profile)
 
 
 def main() -> None:
@@ -220,23 +203,20 @@ def main() -> None:
             f"  max {values['max']:7.3f}"
         )
     if args.json is not None:
-        args.json.write_text(
-            json.dumps(
-                {
-                    "profile": profile,
-                    "runs": runs,
-                    "summary": summary,
-                    "language": language,
-                    "feature_version": verified.feature_version if verified is not None else None,
-                    "calibration_temperature": (
-                        verified.calibration.temperature
-                        if verified is not None and verified.calibration is not None
-                        else None
-                    ),
-                },
-                indent=2,
-            )
-        )
+        payload: dict[str, object] = {
+            "runs": runs,
+            "summary": summary,
+            "language": language,
+            "feature_version": verified.feature_version if verified is not None else None,
+            "calibration_temperature": (
+                verified.calibration.temperature
+                if verified is not None and verified.calibration is not None
+                else None
+            ),
+        }
+        if profile != "fast":
+            payload["profile"] = profile
+        args.json.write_text(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":

@@ -94,19 +94,34 @@ def test_summary_uses_explicit_or_first_proven_language(
     cold_start.main()
     payload = json.loads(output.read_text())
     assert observed == [expected]
-    assert payload["profile"] == "fast"
+    assert list(payload) == [
+        "runs",
+        "summary",
+        "language",
+        "feature_version",
+        "calibration_temperature",
+    ]
     assert payload["language"] == expected
     assert payload["feature_version"] == 1
     assert payload["calibration_temperature"] is None
 
 
-@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
-def test_cold_start_forwards_profile_to_child_and_records_it_in_json(
+@pytest.mark.parametrize(
+    ("profile_args", "expected_profile"),
+    [
+        ([], None),
+        (["--profile", "fast"], None),
+        (["--profile", "medium"], "medium"),
+        (["--profile", "accurate"], "accurate"),
+    ],
+)
+def test_cold_start_preserves_fast_json_shape_and_records_non_fast_profile(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    profile: cold_start.ColdStartProfile,
+    profile_args: list[str],
+    expected_profile: str | None,
 ) -> None:
-    output = tmp_path / f"{profile}.json"
+    output = tmp_path / "cold-start.json"
     spawned: list[list[str]] = []
 
     def fake_subprocess_run(
@@ -125,8 +140,7 @@ def test_cold_start_forwards_profile_to_child_and_records_it_in_json(
         "argv",
         [
             "cold_start",
-            "--profile",
-            profile,
+            *profile_args,
             "--runs",
             "1",
             "--cache",
@@ -137,11 +151,18 @@ def test_cold_start_forwards_profile_to_child_and_records_it_in_json(
     )
     cold_start.main()
     assert len(spawned) == 2  # warm-cache prime + 1 timed run
-    for cmd in spawned:
-        idx = cmd.index("--profile")
-        assert cmd[idx + 1] == profile
     payload = json.loads(output.read_text())
-    assert payload["profile"] == profile
+    base_keys = ["runs", "summary", "language", "feature_version", "calibration_temperature"]
+    if expected_profile is None:
+        for cmd in spawned:
+            assert "--profile" not in cmd
+        assert list(payload) == base_keys
+    else:
+        for cmd in spawned:
+            idx = cmd.index("--profile")
+            assert cmd[idx + 1] == expected_profile
+        assert list(payload) == [*base_keys, "profile"]
+        assert payload["profile"] == expected_profile
     assert payload["feature_version"] == 1
     assert len(payload["runs"]) == 1
     assert set(payload["summary"]) == set(cold_start._PARTS)
