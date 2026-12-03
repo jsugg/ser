@@ -15,6 +15,7 @@ import secrets
 import shutil
 import stat
 import sys
+import tempfile
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -78,6 +79,7 @@ class _BatchArgs(argparse.Namespace):
     worker_start_timeout: float
     progress: bool
     summary: bool
+    summary_out: Path | None
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,7 @@ def _parser() -> _BatchParser:
         "--progress", action="store_true", help="Report count-only progress to stderr"
     )
     parser.add_argument("--summary", action="store_true", help="Report final JSON counts to stderr")
+    parser.add_argument("--summary-out", type=Path, help="Write a machine-readable batch summary")
     return parser
 
 
@@ -369,12 +372,116 @@ def _publish(out: Path, lines: list[bytes], *, has_checkpoint: bool) -> None:
         os.replace(staging, out)
 
 
+def _percentile(values: list[float], percentile: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentile
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def _write_summary(path: Path, out: Path) -> None:
+    statuses: Counter[str] = Counter()
+    labels: Counter[str] = Counter()
+    confidences: list[float] = []
+    timings: list[float] = []
+    provenance: dict[str, object] | None = None
+    total_rows = 0
+    with out.open("rb") as stream:
+        for line in stream:
+            entry = _json_object(line)
+            if entry is None:
+                raise OSError("invalid completed output")
+            record = _object(entry.get("record"))
+            if record is None:
+                raise OSError("invalid completed output")
+            total_rows += 1
+            status = cast(str, record["status"])
+            statuses[status] += 1
+            if provenance is None:
+                provenance = {
+                    key: record.get(key)
+                    for key in ("ser_version", "model_id", "model_sha256", "label_set_id")
+                }
+            if status == "ok":
+                label = record.get("top_label")
+                confidence = record.get("confidence")
+                if isinstance(label, str):
+                    labels[label] += 1
+                if isinstance(confidence, (int, float)):
+                    confidences.append(float(confidence))
+            timing = _object(record.get("timing_ms"))
+            if timing is not None and all(
+                isinstance(timing.get(key), (int, float)) for key in ("features", "predict")
+            ):
+                timings.append(
+                    float(cast(int | float, timing["features"]))
+                    + float(cast(int | float, timing["predict"]))
+                )
+    confidence_summary = (
+        None
+        if not confidences
+        else {
+            "min": min(confidences),
+            "p50": _percentile(confidences, 0.5),
+            "p95": _percentile(confidences, 0.95),
+            "max": max(confidences),
+        }
+    )
+    timing_summary = (
+        None
+        if not timings
+        else {
+            "total_p50": _percentile(timings, 0.5),
+            "total_p95": _percentile(timings, 0.95),
+            "total_max": max(timings),
+        }
+    )
+    summary = {
+        "schema_version": "ser.batch.summary/v1",
+        **(
+            provenance
+            or {"ser_version": None, "model_id": None, "model_sha256": None, "label_set_id": None}
+        ),
+        "total_rows": total_rows,
+        "status_counts": dict(sorted(statuses.items())),
+        "label_counts": dict(sorted(labels.items())),
+        "confidence": confidence_summary,
+        "timing_ms": timing_summary,
+    }
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(summary, stream, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
 def _run(args: _BatchArgs, settings: AppConfig) -> None:
     rows, out = _inputs(args)
+    summary_path: Path | None = None
+    if args.summary_out is not None:
+        summary_path = args.summary_out
+        if not summary_path.parent.is_dir() or summary_path.is_symlink():
+            raise _InvalidBatch(
+                "The summary output must be a regular path in an existing directory."
+            )
+        summary_path = Path(os.path.realpath(summary_path.parent, strict=True)) / summary_path.name
+        if summary_path == out or summary_path.exists() and not summary_path.is_file():
+            raise _InvalidBatch("The summary output must be separate from the JSONL output.")
     with _output_lock(out) as locked:
         if locked:
             _remove_stale_staging(out)
         _run_batch(args, settings, rows, out)
+        if summary_path is not None:
+            _write_summary(summary_path, out)
 
 
 def _print_notice(notice: str) -> None:

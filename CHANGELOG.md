@@ -17,11 +17,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
   `ser --file --profile medium`, or the release quality gate.
   `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+- `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
+  complete batch JSONL output, including resumed rows.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
   Set `SER_FAST_CALIBRATE=false` to disable it. Safe fast models apply the saved temperature
   when scoring, and `ser models show` displays the temperature and dev calibration metrics.
+- Medium training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
+  the temperature and dev calibration metrics.
 
 ### Changed
 

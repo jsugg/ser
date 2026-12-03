@@ -471,3 +471,146 @@ def test_train_medium_profile_entrypoint_preserves_training_contract(
     assert captured["backend_id"] == "hf_xlsr"
     assert captured["profile_id"] == "medium"
     assert captured["embedding_cache_name"] == "medium_embeddings"
+
+
+@pytest.mark.parametrize("mode", ["default", "false", "small", "single-class"])
+def test_medium_dev_calibration_is_saved_in_model_and_report(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from tests.suites.unit.models.test_safe_artifact import _fit
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_safe import scaled_probabilities, verify_artifact
+    from ser._internal.models.fast_training import expected_calibration_error
+    from ser.config import reload_settings
+
+    monkeypatch.delenv("SER_MEDIUM_CALIBRATE", raising=False)
+    if mode == "false":
+        monkeypatch.setenv("SER_MEDIUM_CALIBRATE", "false")
+    settings = reload_settings()
+    settings = replace(
+        settings,
+        models=replace(
+            settings.models, folder=tmp_path, training_report_file_name="training_report.json"
+        ),
+    )
+    train = [_utterance(f"train-{label}", label) for label in ("calm", "happy", "sad")]
+    test = [_utterance("test", "happy")]
+    dev = [
+        _utterance(f"dev-{i}", "happy" if mode == "single-class" or i % 2 else "sad")
+        for i in range(9 if mode == "small" else 10)
+    ]
+    spans = ((0.0, 1.0), (0.5, 1.5), (0.7, 1.7))
+    rng = np.random.default_rng(42)
+    examples = [(sample, spans, rng.normal(size=(3, 16))) for sample in dev]
+    prepared = mtp.MediumTrainingPreparation[
+        Utterance, MediumSplitMetadata, dict[str, str], dict[str, int]
+    ](
+        train_utterances=train,
+        test_utterances=test,
+        split_metadata=_split_metadata(),
+        model_id=default_profile_model_id("medium"),
+        runtime_device="cpu",
+        runtime_dtype="float32",
+        x_train=rng.normal(size=(3, 16)),
+        y_train=[item.require_label() for item in train],
+        train_meta=[{"sample_id": item.sample_id} for item in train],
+        x_test=rng.normal(size=(1, 16)),
+        y_test=["happy"],
+        test_meta=[{"sample_id": test[0].sample_id}],
+        train_noise_stats={},
+        test_noise_stats={},
+    )
+
+    def persist_and_report(**kwargs: object) -> dict[str, object]:
+        persist = cast(Callable[..., Path], kwargs["persist_model_artifacts"])
+        build_report = cast(Callable[..., dict[str, object]], kwargs["build_training_report"])
+        save_report = cast(Callable[..., None], kwargs["persist_training_report"])
+        path = persist(_fit(16), {})
+        report = build_report()
+        save_report(report, settings.models.training_report_file)
+        return {"model": path}
+
+    def save_training_report(report: dict[str, object], path: Path) -> None:
+        path.write_text(json.dumps(report))
+
+    monkeypatch.setattr(mtp, "run_medium_profile_training", persist_and_report)
+    monkeypatch.setattr(mtp, "current_split_digest", lambda _settings: "a" * 64)
+    result = mtp.run_medium_profile_training_from_prepared(
+        prepared=prepared,
+        utterances=[*train, *dev, *test],
+        settings=settings,
+        logger=mtp.logging.getLogger(__name__),
+        profile_label="Medium",
+        backend_id="hf_xlsr",
+        profile_id="medium",
+        pooling_strategy="mean_std",
+        create_classifier=lambda: _fit(16),
+        min_support=1,
+        evaluate_predictions=lambda **_kwargs: mtp.TrainingEvaluation(1.0, 1.0, 1.0, {}),
+        attach_grouped_metrics=lambda **_kwargs: {},
+        build_model_artifact=lambda **_kwargs: {},
+        extract_artifact_metadata=lambda _artifact: {},
+        persist_model_artifacts=None,
+        build_provenance_metadata=lambda **_kwargs: {},
+        build_dataset_controls=lambda _utterances: {},
+        build_medium_noise_controls=lambda **_kwargs: {},
+        build_grouped_evaluation_controls=lambda _split: {},
+        build_training_report=lambda **_kwargs: {},
+        persist_training_report=save_training_report,
+        calibration_examples=examples,
+    )
+    artifact = verify_artifact(cast(Path, result["model"]).read_bytes())
+    report = json.loads(settings.models.training_report_file.read_text())
+    if mode == "default":
+        assert artifact.manifest["required"] == ["calibration"]
+        assert report["calibration"] == artifact.manifest["calibration"]
+        assert artifact.calibration is not None
+        assert artifact.calibration.n_samples == len(dev)
+        assert artifact.calibration.temperature != pytest.approx(1.0)
+        weights = np.array([0.70, 0.45, 0.55]) / 1.7
+        targets = np.array(
+            [artifact.labels.index(sample.require_label()) for sample in dev], dtype=np.intp
+        )
+        for temperature, ece in (
+            (1.0, artifact.calibration.pre_ece),
+            (artifact.calibration.temperature, artifact.calibration.post_ece),
+        ):
+            probabilities = np.stack(
+                [
+                    weights @ scaled_probabilities(artifact.classifier.logits(vectors), temperature)
+                    for _, _, vectors in examples
+                ]
+            )
+            assert ece == pytest.approx(expected_calibration_error(probabilities, targets))
+    else:
+        assert "calibration" not in report
+        assert artifact.calibration is None
+        assert artifact.manifest["required"] == []
+
+
+def test_prepared_medium_calibration_requires_windows_for_each_dev_utterance() -> None:
+    from ser._internal.models.training_orchestration import PreparedFeaturePayload
+
+    first, second = _utterance("dev-1", "happy"), _utterance("dev-2", "sad")
+    vectors = np.ones((2, 4), dtype=np.float64)
+    payload = PreparedFeaturePayload(
+        x_train=vectors,
+        x_dev=vectors,
+        x_test=vectors,
+        y_train=["happy", "sad"],
+        y_dev=["happy", "happy"],
+        y_test=["happy", "sad"],
+        metadata={
+            "dev_meta": [
+                {"sample_id": first.sample_id, "calibration_span": [0.0, 1.0]},
+                {"sample_id": first.sample_id, "calibration_span": [0.5, 1.5]},
+            ]
+        },
+    )
+    logger = mtp.logging.getLogger(__name__)
+    with pytest.raises(ValueError, match="missing dev windows"):
+        mtp._prepared_dev_examples(payload, [first, second], [first.sample_id] * 2, logger)
