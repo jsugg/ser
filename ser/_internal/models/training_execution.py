@@ -268,6 +268,8 @@ def run_medium_profile_training(
 ) -> dict[str, object]:
     """Runs medium-profile training execution and persists report artifacts."""
 
+    classifier_controls: dict[str, object] = {}
+
     def create_validated_classifier() -> _ModelT:
         model = create_classifier()
         classifier = model.steps[-1][1] if isinstance(model, Pipeline) else model
@@ -279,6 +281,18 @@ def run_medium_profile_training(
             classifier.set_params(early_stopping=False)
             logger.info(
                 "Skipping medium MLP early stopping: too few training windows per class for validation."
+            )
+        if isinstance(classifier, MLPClassifier):
+            classifier_controls.clear()
+            classifier_controls.update(
+                {
+                    "hidden_layer_sizes": classifier.hidden_layer_sizes,
+                    "alpha": classifier.alpha,
+                    "early_stopping": classifier.early_stopping,
+                    "n_iter_no_change": classifier.n_iter_no_change,
+                    "sample_weighting": "unweighted",
+                    "fit_dtype": "float32",
+                }
             )
         return model
 
@@ -340,6 +354,11 @@ def run_medium_profile_training(
         provenance=provenance,
         data_controls={
             "dataset": build_dataset_controls(utterances),
+            **(
+                {"classifier": dict(classifier_controls)}
+                if classifier_controls
+                else {}
+            ),
             "medium_noise_controls": build_medium_noise_controls(
                 min_window_std=settings.medium_training.min_window_std,
                 max_windows_per_clip=settings.medium_training.max_windows_per_clip,

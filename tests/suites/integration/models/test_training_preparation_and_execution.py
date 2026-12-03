@@ -462,6 +462,12 @@ def test_medium_mlp_fits_float32_without_weights(
         return fit(x, y)
 
     monkeypatch.setattr(model, "fit", fit_unweighted)
+    captured_report_kwargs: dict[str, object] = {}
+
+    def _capture_report(**kwargs: object) -> dict[str, object]:
+        captured_report_kwargs.update(kwargs)
+        return {}
+
     run_medium_profile_training(
         prepared=prepared,
         utterances=[*prepared.train_utterances, *prepared.test_utterances],
@@ -482,7 +488,7 @@ def test_medium_mlp_fits_float32_without_weights(
         build_dataset_controls=lambda _utterances: {},
         build_medium_noise_controls=lambda **_kwargs: {},
         build_grouped_evaluation_controls=lambda _split: {},
-        build_training_report=lambda **_kwargs: {},
+        build_training_report=_capture_report,
         persist_training_report=lambda _report, _path: None,
     )
 
@@ -490,6 +496,16 @@ def test_medium_mlp_fits_float32_without_weights(
     assert isinstance(classifier, MLPClassifier)
     assert classifier.early_stopping is early_stopping
     assert all(layer.dtype == np.float32 for layer in classifier.coefs_)
+    data_controls = captured_report_kwargs["data_controls"]
+    assert isinstance(data_controls, dict)
+    assert data_controls["classifier"] == {
+        "hidden_layer_sizes": (300,),
+        "alpha": 0.01,
+        "early_stopping": early_stopping,
+        "n_iter_no_change": 10,
+        "sample_weighting": "unweighted",
+        "fit_dtype": "float32",
+    }
 
 
 def test_run_accurate_profile_training_executes_and_persists_report(
