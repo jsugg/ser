@@ -411,11 +411,30 @@ class DatasetCard(TypedDict):
     that is not a key is ``label_not_scored``. Empty for a training-only dataset."""
 
 
+class EncoderRuntimeRef(TypedDict):
+    kind: Literal["onnx-int8"]
+    onnx_sha256: str
+    onnx_size_bytes: int
+
+
+class CalibrationRef(TypedDict):
+    """Temperature and ECE from the artifact as ``repr(float)`` strings, with zero as ``0.0``."""
+
+    method: Literal["temperature_scaling"]
+    fitted_on: Literal["dev"]
+    n_samples: int
+    temperature: str
+    pre_ece: str
+    post_ece: str
+
+
 class ArtifactRef(TypedDict):
     path: str
     sha256: str
     profile: ProfileName
     allow_legacy_baseline: bool
+    encoder_runtime: NotRequired[EncoderRuntimeRef]
+    calibration: NotRequired[CalibrationRef]
 
 
 class LabelSetRef(TypedDict):
