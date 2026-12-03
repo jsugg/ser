@@ -7,6 +7,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- Package a strict Draft 2020-12 schema for `ser.utterance/v2` records.
+
 ### Added
 
 - `python -m perf.summarize_release DIR` validates paired U7/U8 release verdicts and prints a readiness summary.

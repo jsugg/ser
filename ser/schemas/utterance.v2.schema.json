@@ -1,0 +1,320 @@
+{
+  "$id": "https://github.com/jsugg/ser/schemas/ser.utterance/v2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "else": {
+    "else": {
+      "properties": {
+        "unaccepted_model_output": false
+      }
+    },
+    "if": {
+      "properties": {
+        "status": {
+          "enum": [
+            "low_confidence",
+            "language_unproven"
+          ]
+        }
+      }
+    },
+    "properties": {
+      "confidence": {
+        "type": "null"
+      },
+      "frames": {
+        "type": "null"
+      },
+      "labels": {
+        "type": "null"
+      },
+      "top_label": {
+        "type": "null"
+      }
+    },
+    "then": {
+      "else": {
+        "properties": {
+          "proven_language_set_id": {
+            "pattern": "^\\S+$",
+            "type": "string"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "low_confidence"
+          }
+        }
+      },
+      "required": [
+        "unaccepted_model_output"
+      ],
+      "then": {
+        "properties": {
+          "confidence_floor": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "status": {
+        "const": "ok"
+      }
+    }
+  },
+  "properties": {
+    "audio": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_s": {
+          "minimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "input_sample_rate_hz": {
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "duration_s",
+        "input_sample_rate_hz"
+      ],
+      "type": "object"
+    },
+    "confidence": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "confidence_floor": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "dimensions": {
+      "type": "null"
+    },
+    "frames": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "label_set_id": {
+      "pattern": "^\\S+$",
+      "type": "string"
+    },
+    "labels": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "model_id": {
+      "pattern": "^\\S+$",
+      "type": "string"
+    },
+    "model_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "proven_language_set_id": {
+      "pattern": "^\\S+$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "const": "ser.utterance/v2"
+    },
+    "ser_version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "too_short",
+        "too_long",
+        "silent",
+        "unreadable",
+        "timeout",
+        "model_error",
+        "low_confidence",
+        "language_unproven"
+      ]
+    },
+    "timing_ms": {
+      "additionalProperties": false,
+      "properties": {
+        "features": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "predict": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "features",
+        "predict"
+      ],
+      "type": "object"
+    },
+    "top_label": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "unaccepted_model_output": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "language": {
+          "enum": [
+            "en",
+            "es",
+            "pt",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scores": {
+          "additionalProperties": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "minLength": 1
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "scores",
+        "confidence",
+        "language"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "ser_version",
+    "model_id",
+    "model_sha256",
+    "label_set_id",
+    "labels",
+    "top_label",
+    "confidence",
+    "frames",
+    "dimensions",
+    "audio",
+    "status",
+    "timing_ms",
+    "confidence_floor",
+    "proven_language_set_id"
+  ],
+  "then": {
+    "properties": {
+      "audio": {
+        "properties": {
+          "duration_s": {
+            "type": "number"
+          },
+          "input_sample_rate_hz": {
+            "type": "integer"
+          }
+        }
+      },
+      "confidence": {
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "frames": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "end_s": {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "labels": {
+              "additionalProperties": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            "start_s": {
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "start_s",
+            "end_s",
+            "labels"
+          ],
+          "type": "object"
+        },
+        "minItems": 1,
+        "type": "array"
+      },
+      "labels": {
+        "additionalProperties": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "minProperties": 1,
+        "propertyNames": {
+          "minLength": 1
+        },
+        "type": "object"
+      },
+      "top_label": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "unaccepted_model_output": false
+    }
+  },
+  "title": "ser.utterance/v2",
+  "type": "object"
+}

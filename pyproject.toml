@@ -111,7 +111,7 @@ exclude = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["ser"]
-include = ["ser/profile_defs.yaml", "ser/py.typed"]
+include = ["ser/profile_defs.yaml", "ser/py.typed", "ser/schemas/utterance.v2.schema.json"]
 exclude = [
   "ser/.gitignore",
   "ser/configure",

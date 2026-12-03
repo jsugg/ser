@@ -107,7 +107,7 @@ _V2_PROPERTIES: dict[str, object] = {
 }
 _V2_SCHEMA: dict[str, object] = {
     **_V1_SCHEMA,
-    "$id": "urn:ser:schema:ser.utterance:v2",
+    "$id": "https://github.com/jsugg/ser/schemas/ser.utterance/v2",
     "title": "ser.utterance/v2",
     "required": [key for key in _V2_PROPERTIES if key != "unaccepted_model_output"],
     "properties": _V2_PROPERTIES,
@@ -115,7 +115,12 @@ _V2_SCHEMA: dict[str, object] = {
     "else": {
         "properties": _NULL_VERDICT,
         "if": {"properties": {"status": {"enum": list(_NO_READING_STATUSES)}}},
-        "then": {"required": ["unaccepted_model_output"]},
+        "then": {
+            "required": ["unaccepted_model_output"],
+            "if": {"properties": {"status": {"const": "low_confidence"}}},
+            "then": {"properties": {"confidence_floor": _PROBABILITY}},
+            "else": {"properties": {"proven_language_set_id": _IDENTIFIER}},
+        },
         "else": _FORBID_UNACCEPTED,
     },
 }
