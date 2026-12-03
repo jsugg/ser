@@ -2,15 +2,125 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
+from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 from perf import contention as benchmark
+
+
+@pytest.fixture
+def contention_args(tmp_path: Path) -> list[str]:
+    return [
+        "contention",
+        "--model",
+        str(tmp_path / "model.ser"),
+        "--output",
+        str(tmp_path / "report.json"),
+        "--durations",
+        "0.3",
+        "--repeats",
+        "1",
+    ]
+
+
+@pytest.fixture
+def stub_analyzer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    analyzer = MagicMock()
+    analyzer.__enter__.return_value = analyzer
+    analyzer.analyze.return_value = {"status": "ok"}
+    api = SimpleNamespace(
+        inspect_model=Mock(
+            return_value=SimpleNamespace(
+                identity=SimpleNamespace(model_sha256="a" * 64), proven_languages=()
+            )
+        ),
+        load=Mock(return_value=analyzer),
+    )
+    monkeypatch.setattr(benchmark, "UtteranceAnalyzer", api)
+    monkeypatch.setattr(benchmark, "_get_affinity", lambda: {0, 1, 2, 3})
+    monkeypatch.setattr(benchmark, "_core_members", lambda cpu: {cpu})
+    monkeypatch.setattr(benchmark, "_affinity", lambda cpus: nullcontext())
+    monkeypatch.setattr(benchmark, "contender_process", lambda *args: nullcontext())
+    children = cycle(([], [SimpleNamespace(pid=123)]))
+    monkeypatch.setattr(benchmark.mp, "active_children", lambda: next(children))
+    monkeypatch.setattr(benchmark.os, "getpriority", lambda *_: benchmark.SER_NICE)
+    monkeypatch.setattr(benchmark, "_rss_kib", lambda _: 1024)
+    return api
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="contention requires Linux")
+@pytest.mark.parametrize(
+    ("profile_args", "profile"),
+    [((), "fast"), (("--profile", "medium"), "medium"), (("--profile", "accurate"), "accurate")],
+)
+def test_cli_uses_profile_in_analyzer_and_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    contention_args: list[str],
+    stub_analyzer: SimpleNamespace,
+    profile_args: tuple[str, ...],
+    profile: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", [*contention_args, *profile_args])
+    benchmark.main()
+
+    stub_analyzer.inspect_model.assert_called_once_with(
+        profile=profile, model_path=tmp_path / "model.ser", expected_sha256=None
+    )
+    assert [call.kwargs["profile"] for call in stub_analyzer.load.call_args_list] == [profile] * 3
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["profile"] == profile
+    assert report["schema"] == benchmark.SCHEMA
+    assert [row["condition"] for row in report["results"]] == ["alone", "separate", "shared"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="contention requires Linux")
+def test_cli_resumes_report_written_before_profile_field(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    contention_args: list[str],
+    stub_analyzer: SimpleNamespace,
+) -> None:
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", contention_args)
+    benchmark.main()
+    legacy = json.loads(output.read_text())
+    legacy.pop("profile", None)
+    legacy["results"].pop()
+    output.write_text(json.dumps(legacy))
+    stub_analyzer.load.reset_mock()
+
+    monkeypatch.setattr(sys, "argv", [*contention_args, "--resume"])
+    benchmark.main()
+
+    stub_analyzer.load.assert_called_once()
+    resumed = json.loads(output.read_text())
+    assert resumed["profile"] == "fast"
+    assert resumed["results"][:2] == legacy["results"]
+    assert resumed["results"][2]["condition"] == "shared"
+
+
+def test_cli_rejects_invalid_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    contention_args: list[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", [*contention_args, "--profile", "slow"])
+    with pytest.raises(SystemExit) as exc:
+        benchmark.main()
+
+    assert exc.value.code == 2
+    assert "argument --profile: invalid choice: 'slow'" in capsys.readouterr().err
 
 
 def test_cell_reports_latency_rtf_rss_and_decode_overlap() -> None:
