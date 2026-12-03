@@ -11,7 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `ser doctor --json` prints a machine-readable health report for startup and deployment checks.
+- [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
+  Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
@@ -29,6 +30,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
   complete batch JSONL output, including resumed rows.
+- `ser doctor --json` prints a machine-readable health report for startup and deployment checks.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
