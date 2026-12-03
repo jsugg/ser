@@ -469,6 +469,54 @@ def test_load_verified_onnx_encoder_streams_without_full_graph_buffer_and_cleans
     assert not Path(sessions[0].path_or_bytes).parent.exists()
 
 
+def test_staged_verified_onnx_path_closes_fds_on_buffer_allocation_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"buffer-allocation-failure-payload"
+    onnx_file = tmp_path / "medium.onnx"
+    onnx_file.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    real_open = os.open
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+
+    def tracking_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        opened_fds.append(fd)
+        return fd
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def fail_bytearray(*_args: object, **_kwargs: object) -> bytearray:
+        raise MemoryError("simulated buffer allocation failure")
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(onnx_xlsr, "bytearray", fail_bytearray, raising=False)
+
+    proc_fd = Path("/proc/self/fd")
+    fds_before = set(os.listdir(proc_fd)) if proc_fd.is_dir() else None
+
+    with pytest.raises(MemoryError, match="simulated buffer allocation failure"):
+        with onnx_xlsr._staged_verified_onnx_path(
+            onnx_file,
+            expected_sha256=digest,
+            expected_size_bytes=len(payload),
+        ):
+            pass
+
+    assert len(opened_fds) >= 2
+    if fds_before is not None:
+        assert set(os.listdir(proc_fd)) == fds_before
+    for fd in opened_fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
 def test_onnx_encoder_10s_chunking_short_tail_padding_and_normalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

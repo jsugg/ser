@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Final, Protocol, cast
 
@@ -85,13 +85,14 @@ def _staged_verified_onnx_path(
                 f"{path.name} has size {info.st_size} bytes, "
                 f"not the pinned {expected_size_bytes} bytes."
             )
-        tmpdir_cm = tempfile.TemporaryDirectory(prefix="ser-onnx-")
     except BaseException:
         os.close(descriptor)
         raise
 
-    with tmpdir_cm as tmpdir:
-        try:
+    with ExitStack() as outer_stack:
+        with ExitStack() as io_stack:
+            src = io_stack.enter_context(open(descriptor, "rb", buffering=0))
+            tmpdir = outer_stack.enter_context(tempfile.TemporaryDirectory(prefix="ser-onnx-"))
             os.chmod(tmpdir, 0o700)
             staged_path = Path(tmpdir) / "model.onnx"
             staged_flags = (
@@ -102,32 +103,31 @@ def _staged_verified_onnx_path(
                 | getattr(os, "O_CLOEXEC", 0)
             )
             out_fd = os.open(staged_path, staged_flags, 0o600)
-        except BaseException:
-            os.close(descriptor)
-            raise
+            try:
+                dst = io_stack.enter_context(open(out_fd, "wb"))
+            except BaseException:
+                os.close(out_fd)
+                raise
 
-        hasher = hashlib.sha256()
-        total_bytes = 0
-        buffer = bytearray(min(_READ_CHUNK_BYTES, expected_size_bytes))
-        view = memoryview(buffer)
-        try:
-            with open(descriptor, "rb", buffering=0) as src, open(out_fd, "wb") as dst:
-                remaining = expected_size_bytes
-                while remaining > 0:
-                    target = view[: min(len(buffer), remaining)]
-                    count = src.readinto(target)
-                    if not count:
-                        raise OSError(f"{path.name} became shorter while it was read.")
-                    chunk = target[:count]
-                    total_bytes += count
-                    remaining -= count
-                    hasher.update(chunk)
-                    dst.write(chunk)
-                if src.read(1):
-                    raise OSError(f"{path.name} grew while it was read.")
-                dst.flush()
-        finally:
-            view.release()
+            hasher = hashlib.sha256()
+            total_bytes = 0
+            buffer = bytearray(min(_READ_CHUNK_BYTES, expected_size_bytes))
+            view = memoryview(buffer)
+            io_stack.callback(view.release)
+            remaining = expected_size_bytes
+            while remaining > 0:
+                target = view[: min(len(buffer), remaining)]
+                count = src.readinto(target)
+                if not count:
+                    raise OSError(f"{path.name} became shorter while it was read.")
+                chunk = target[:count]
+                total_bytes += count
+                remaining -= count
+                hasher.update(chunk)
+                dst.write(chunk)
+            if src.read(1):
+                raise OSError(f"{path.name} grew while it was read.")
+            dst.flush()
 
         if total_bytes != expected_size_bytes:
             raise OSError(f"{path.name} became shorter while it was read.")
