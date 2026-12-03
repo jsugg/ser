@@ -19,6 +19,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
   10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension
   validation in safe `.ser` artifacts (`ser models show` and `ser models set-policy` preserve it).
+- `scripts/export_medium_onnx.py --cache-dir DIR --out DIR [--force]` exports the
+  pinned XLS-R 300M encoder offline to a self-contained Dynamic Int8 ONNX graph
+  (`medium-xlsr-int8.onnx`) and companion `export-record.json` after refusing external
+  tensor references and verifying CPU inference on short and full 10 s chunks.
 - [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
   Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
