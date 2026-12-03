@@ -53,7 +53,12 @@ def _make_fake_ort(
             if callable(on_session_create):
                 on_session_create(path_or_bytes, sess_options, providers)
             self.path_or_bytes = path_or_bytes
-            self._model_bytes: object = path_or_bytes
+            self.loaded_bytes = (
+                Path(path_or_bytes).read_bytes()
+                if isinstance(path_or_bytes, str)
+                else path_or_bytes
+            )
+            self._model_bytes: object = None if isinstance(path_or_bytes, str) else path_or_bytes
             self.sess_options = sess_options
             self.providers = providers
             sessions = recorded["sessions"]
@@ -122,8 +127,10 @@ def test_load_verified_onnx_encoder_passes_verified_bytes_and_session_options(
     sessions = recorded["sessions"]
     assert isinstance(sessions, list) and len(sessions) == 1
     session = sessions[0]
-    assert isinstance(session.path_or_bytes, bytes)
-    assert session.path_or_bytes == payload
+    assert isinstance(session.path_or_bytes, str)
+    assert session.loaded_bytes == payload
+    assert not Path(session.path_or_bytes).exists()
+    assert not Path(session.path_or_bytes).parent.exists()
     assert session.providers == ["CPUExecutionProvider"]
     assert session.sess_options.intra_op_num_threads == 2
     assert session.sess_options.inter_op_num_threads == 1
@@ -271,7 +278,6 @@ def test_load_verified_onnx_encoder_file_swap_proof(
     onnx_file.write_bytes(original_bytes)
     expected_sha256 = hashlib.sha256(original_bytes).hexdigest()
 
-    real_sha256 = hashlib.sha256
     real_open = os.open
     open_count = 0
 
@@ -281,15 +287,20 @@ def test_load_verified_onnx_encoder_file_swap_proof(
             open_count += 1
         return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
 
-    def swap_after_read(data: bytes = b"") -> object:
-        # Swap the file on disk as soon as the single read reaches hashing.
+    def swap_before_session(
+        path_or_bytes: object, _sess_options: object, _providers: object
+    ) -> None:
+        # Overwrite the source file on disk right before ORT opens the staged path.
         onnx_file.write_bytes(swapped_bytes)
-        return real_sha256(data)
+        assert isinstance(path_or_bytes, str)
+        staged = Path(path_or_bytes)
+        assert staged != onnx_file
+        assert staged.stat().st_mode & 0o777 == 0o600
+        assert staged.parent.stat().st_mode & 0o777 == 0o700
 
-    fake_ort, recorded = _make_fake_ort()
+    fake_ort, recorded = _make_fake_ort(on_session_create=swap_before_session)
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
     monkeypatch.setattr(os, "open", counting_open)
-    monkeypatch.setattr(hashlib, "sha256", swap_after_read)
 
     onnx_xlsr.load_verified_onnx_encoder(
         onnx_file,
@@ -302,7 +313,8 @@ def test_load_verified_onnx_encoder_file_swap_proof(
     assert onnx_file.read_bytes() == swapped_bytes
     sessions = recorded["sessions"]
     assert isinstance(sessions, list) and len(sessions) == 1
-    assert sessions[0].path_or_bytes == original_bytes
+    assert sessions[0].loaded_bytes == original_bytes
+    assert not Path(sessions[0].path_or_bytes).exists()
 
 
 def test_load_verified_onnx_encoder_refuses_missing_onnxruntime_with_install_hint(
@@ -410,33 +422,39 @@ def test_load_verified_onnx_encoder_accepts_dynamic_batch_and_length_with_1024_h
     assert encoder.feature_dim == 1024
 
 
-def test_load_verified_onnx_encoder_drops_retained_model_bytes_and_avoids_double_buffer(
+def test_load_verified_onnx_encoder_streams_without_full_graph_buffer_and_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import tracemalloc
 
-    size = 2 * 1024 * 1024
+    size = 10 * 1024 * 1024
     payload = b"x" * size
     onnx_file = tmp_path / "medium.onnx"
     onnx_file.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
 
-    fake_ort, recorded = _make_fake_ort()
-    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
-
+    staged_seen: list[Path] = []
     tracemalloc.start()
     try:
-        raw = onnx_xlsr._read_verified_onnx_bytes(
+        with onnx_xlsr._staged_verified_onnx_path(
             onnx_file,
             expected_sha256=digest,
             expected_size_bytes=size,
-        )
+        ) as staged_path:
+            staged_seen.append(staged_path)
+            assert staged_path.is_file()
+            assert staged_path.stat().st_size == size
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert len(raw) == size
-    assert peak < int(size * 1.5), f"expected single-buffer read, got peak={peak} for size={size}"
-    del raw
+
+    assert len(staged_seen) == 1
+    assert not staged_seen[0].exists()
+    assert not staged_seen[0].parent.exists()
+    assert peak < 6 * 1024 * 1024, f"expected chunked streaming peak < 6 MiB, got {peak}"
+
+    fake_ort, recorded = _make_fake_ort()
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
 
     onnx_xlsr.load_verified_onnx_encoder(
         onnx_file,
@@ -447,6 +465,8 @@ def test_load_verified_onnx_encoder_drops_retained_model_bytes_and_avoids_double
     sessions = recorded["sessions"]
     assert isinstance(sessions, list) and len(sessions) == 1
     assert sessions[0]._model_bytes is None
+    assert not Path(sessions[0].path_or_bytes).exists()
+    assert not Path(sessions[0].path_or_bytes).parent.exists()
 
 
 def test_onnx_encoder_10s_chunking_short_tail_padding_and_normalization(

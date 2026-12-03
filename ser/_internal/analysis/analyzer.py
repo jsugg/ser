@@ -377,6 +377,10 @@ def _start(
     loader: backend.BackendLoader,
     settings: AppConfig,
 ) -> _AnalyzerT:
+    if opened.metadata.encoder_runtime is not None:
+        raise AnalysisModelLoadError(
+            "The model declares an ONNX encoder runtime, which is not yet supported for inference."
+        )
     request = backend.BackendLoadRequest(
         manifest.artifact_format,
         opened.payload,

@@ -7,7 +7,9 @@ import importlib
 import os
 import re
 import stat
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final, Protocol, cast
 
@@ -30,6 +32,7 @@ XLSR_CONV_MIN_SAMPLES: Final[int] = 400
 XLSR_HIDDEN_SIZE: Final[int] = 1024
 ONNX_INPUT_NAME: Final[str] = "input_values"
 ONNX_OUTPUT_NAME: Final[str] = "last_hidden_state"
+_READ_CHUNK_BYTES: Final[int] = 4 * 1024 * 1024
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 
 
@@ -56,17 +59,20 @@ class _OnnxSession(Protocol):
     ) -> Sequence[object]: ...
 
 
-def _read_verified_onnx_bytes(
+@contextmanager
+def _staged_verified_onnx_path(
     path: Path,
     *,
     expected_sha256: str,
     expected_size_bytes: int,
-) -> bytes:
-    """Reads a regular ONNX file once into immutable ``bytes`` and verifies size and SHA-256.
+) -> Iterator[Path]:
+    """Reads a regular ONNX file once into a private verified temp file and removes it on exit.
 
-    Opens with ``O_NONBLOCK`` and checks ``fstat`` before allocating so FIFOs, directories,
-    devices, and mismatched file sizes are refused immediately. A final symbolic link is
-    followed when it resolves to a regular file.
+    Opens ``path`` once with ``O_NONBLOCK`` and checks ``fstat`` before reading so FIFOs,
+    directories, devices, and mismatched file sizes are refused immediately. Streams in fixed
+    4 MiB chunks into a private ``0600`` file inside a ``0700`` temporary directory while
+    computing SHA-256, avoiding a full-graph Python bytes buffer during ORT session creation
+    and preventing TOCTOU swaps between verification and session loading.
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     descriptor = os.open(path, flags)
@@ -79,27 +85,63 @@ def _read_verified_onnx_bytes(
                 f"{path.name} has size {info.st_size} bytes, "
                 f"not the pinned {expected_size_bytes} bytes."
             )
+        tmpdir_cm = tempfile.TemporaryDirectory(prefix="ser-onnx-")
     except BaseException:
         os.close(descriptor)
         raise
 
-    with open(descriptor, "rb") as stream:
-        raw_bytes = stream.read(expected_size_bytes)
-        if len(raw_bytes) < expected_size_bytes:
+    with tmpdir_cm as tmpdir:
+        try:
+            os.chmod(tmpdir, 0o700)
+            staged_path = Path(tmpdir) / "model.onnx"
+            staged_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            out_fd = os.open(staged_path, staged_flags, 0o600)
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        buffer = bytearray(min(_READ_CHUNK_BYTES, expected_size_bytes))
+        view = memoryview(buffer)
+        try:
+            with open(descriptor, "rb", buffering=0) as src, open(out_fd, "wb") as dst:
+                remaining = expected_size_bytes
+                while remaining > 0:
+                    target = view[: min(len(buffer), remaining)]
+                    count = src.readinto(target)
+                    if not count:
+                        raise OSError(f"{path.name} became shorter while it was read.")
+                    chunk = target[:count]
+                    total_bytes += count
+                    remaining -= count
+                    hasher.update(chunk)
+                    dst.write(chunk)
+                if src.read(1):
+                    raise OSError(f"{path.name} grew while it was read.")
+                dst.flush()
+        finally:
+            view.release()
+
+        if total_bytes != expected_size_bytes:
             raise OSError(f"{path.name} became shorter while it was read.")
-        if stream.read(1):
-            raise OSError(f"{path.name} grew while it was read.")
 
-    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    if actual_sha256 != expected_sha256:
-        raise RuntimeError(
-            f"{path.name} has SHA-256 digest {actual_sha256}, not the pinned {expected_sha256}."
-        )
-    return raw_bytes
+        actual_sha256 = hasher.hexdigest()
+        if actual_sha256 != expected_sha256:
+            raise RuntimeError(
+                f"{path.name} has SHA-256 digest {actual_sha256}, not the pinned {expected_sha256}."
+            )
+        yield staged_path
 
 
-def _create_onnx_session(raw_bytes: bytes, *, max_threads: int) -> _OnnxSession:
-    """Creates a CPU-only ORT session from verified bytes with arena and pattern disabled."""
+def _create_onnx_session(model_path: Path, *, max_threads: int) -> _OnnxSession:
+    """Creates a CPU-only ORT session from a verified file path with arena/pattern disabled."""
     try:
         ort = importlib.import_module("onnxruntime")
     except ModuleNotFoundError as err:
@@ -114,7 +156,7 @@ def _create_onnx_session(raw_bytes: bytes, *, max_threads: int) -> _OnnxSession:
     sess_options.enable_cpu_mem_arena = False
     sess_options.enable_mem_pattern = False
     session = ort.InferenceSession(
-        raw_bytes,
+        str(model_path),
         sess_options,
         providers=["CPUExecutionProvider"],
     )
@@ -388,15 +430,12 @@ def load_verified_onnx_encoder(
         raise ValueError("max_threads must be a positive integer.")
 
     path = Path(onnx_path)
-    raw_bytes = _read_verified_onnx_bytes(
+    with _staged_verified_onnx_path(
         path,
         expected_sha256=expected_sha256,
         expected_size_bytes=expected_size_bytes,
-    )
-    try:
-        session = _create_onnx_session(raw_bytes, max_threads=max_threads)
-    finally:
-        del raw_bytes
+    ) as staged_path:
+        session = _create_onnx_session(staged_path, max_threads=max_threads)
 
     hidden_size = _validate_session_io(session)
     return OnnxXLSRBackend(

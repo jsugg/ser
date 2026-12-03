@@ -1033,6 +1033,10 @@ def test_medium_refuses_onnx_declared_head_before_torch_or_encoder_factory(
         lambda *_args, **_kwargs: pytest.fail("FP32 encoder factory must not run for ONNX heads."),
     )
 
+    manifest = UtteranceAnalyzer.inspect_model(profile="medium", model_path=model_path)
+    assert manifest.identity.profile == "medium"
+    assert manifest.identity.model_id == "medium-onnx-fixture"
+
     with pytest.raises(AnalysisModelLoadError, match=r"ONNX|encoder runtime"):
         UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config)
 

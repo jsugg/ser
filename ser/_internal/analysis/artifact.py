@@ -120,10 +120,6 @@ class SafeModelFormat:
             raise _ModelRefused(str(err)) from None
         if verified.encoder_spec is None and verified.enabled_features is None:
             raise AnalysisModelNotConformingError("The model does not record its feature subset.")
-        if verified.encoder_runtime is not None:
-            raise _ModelRefused(
-                "The model declares an ONNX encoder runtime, which is not yet supported for inference."
-            )
         return OpenedArtifact(
             ArtifactMetadata(
                 profile=verified.profile,
