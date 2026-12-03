@@ -12,21 +12,30 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
   dataset licences, split digest and optional fitted-row inventory digest.
   `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
+- `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
   training provenance. Inspect it with `ser models show`, declare its reading
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
   `ser --file --profile medium`, or the release quality gate.
   `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+- `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
+  complete batch JSONL output, including resumed rows.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
   Set `SER_FAST_CALIBRATE=false` to disable it. Safe fast models apply the saved temperature
   when scoring, and `ser models show` displays the temperature and dev calibration metrics.
+- Medium training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
+  the temperature and dev calibration metrics.
 
 ### Changed
 
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
   checkout credential persistence, and verify publish CI against the tagged commit.
+- Fast training defaults to a 256-unit MLP with stronger regularization, early stopping
+  when the training split supports it, and sample weights that balance classes and
+  normalize each utterance by its window count. The training report records the fit settings.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.

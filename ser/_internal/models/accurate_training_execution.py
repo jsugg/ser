@@ -150,7 +150,7 @@ def build_prepared_accurate_training_runner(
         frame_stride_seconds: float,
     ) -> None:
         def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
-            return persist_encoder_model(
+            path, _ = persist_encoder_model(
                 model,
                 profile="accurate",
                 settings=settings,
@@ -160,6 +160,7 @@ def build_prepared_accurate_training_runner(
                 train_utterances=prepared.train_utterances,
                 split_digest=current_split_digest(settings),
             )
+            return path
 
         _ = run_accurate_profile_training_from_prepared(
             prepared=prepared,

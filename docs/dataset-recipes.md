@@ -25,6 +25,18 @@ Strict recipe training requires:
 - zero speaker/session component or content overlap across train/dev/test; and
 - exhaustive accepted/remapped/weak/dropped/missing/quarantined accounting.
 
+The default fast training contract uses handcrafted feature version 3 and writes
+a safe `.ser` model. When the speaker-isolated dev partition has eligible classes,
+training also fits temperature calibration on that partition; dev examples are not
+used to fit the classifier. Legacy fast pickles remain supported only through the
+explicit legacy opt-in or safe conversion workflow.
+
+The `medium` profile uses the frozen XLS-R 300M encoder pinned to
+`facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979`.
+The `accurate` profile uses the frozen Whisper large-v3 encoder pinned to
+`openai/whisper-large-v3@06f233fe06e710322aca913c1bc4249a0d71fce1` and canonical
+16 kHz mono audio. Both training paths write safe `.ser` artifacts.
+
 Rows without a defensible speaker/session group are assigned `ssl_only`; they cannot enter
 supervised validation or test. Approximate mappings are routed to `raw_emotion`, never the public
 eight-class primary head. The `calm` output remains part of the runtime contract and is not inferred

@@ -28,7 +28,7 @@ from ser._internal.analysis.artifact import open_model, read_model_file
 from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelNotConformingError
 from ser._internal.models import artifact_safe
 from ser._internal.models.artifact_envelope import build_model_artifact
-from ser.api import AnalysisConfig, ModelManifest, UtteranceAnalyzer
+from ser.api import AnalysisConfig, ModelCalibration, ModelManifest, UtteranceAnalyzer
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 
@@ -402,6 +402,56 @@ def test_public_manifest_matches_snapshot(
     contract = json.loads(snapshot.read_text())["modules"]["ser.api"]["exports"]["ModelManifest"]
     assert type(manifest) is ModelManifest
     assert {field.name for field in fields(manifest)} == set(contract["contract"]["members"])
+
+
+def test_inspect_model_exposes_verified_calibration(safe_bytes: bytes, tmp_path: Path) -> None:
+    verified = artifact_safe.verify_artifact(safe_bytes)
+    calibration = artifact_safe.Calibration(
+        method="temperature_scaling",
+        temperature=1.25,
+        fitted_on="dev",
+        n_samples=42,
+        pre_ece=0.2,
+        post_ece=0.1,
+    )
+    path = tmp_path / "calibrated.ser"
+    path.write_bytes(artifact_safe.declare_calibration(verified, calibration))
+
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
+
+    assert manifest.calibration == ModelCalibration(
+        method="temperature_scaling",
+        temperature=1.25,
+        fitted_on="dev",
+        n_samples=42,
+        pre_ece=0.2,
+        post_ece=0.1,
+    )
+
+
+def test_inspect_model_has_no_calibration_when_not_declared(
+    safe_bytes: bytes, tmp_path: Path
+) -> None:
+    path = tmp_path / "uncalibrated.ser"
+    path.write_bytes(safe_bytes)
+
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
+
+    assert manifest.calibration is None
+
+
+def test_public_inspection_imports_no_torch_or_scipy(safe_bytes: bytes, tmp_path: Path) -> None:
+    path = tmp_path / "model.ser"
+    path.write_bytes(safe_bytes)
+    script = (
+        "import sys; from ser.api import UtteranceAnalyzer; "
+        f"UtteranceAnalyzer.inspect_model(profile='fast', model_path={str(path)!r}); "
+        "assert not {'torch', 'scipy'} & sys.modules.keys()"
+    )
+
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.parametrize("subset", [None, ["mfcc"]], ids=["missing", "wrong-width"])
@@ -841,7 +891,7 @@ def test_encoder_training_publishes_fitted_rows(
     inventory = tmp_path / "inventory"
     monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(inventory))
     sample = Utterance(1, "fitted", "crema-d", tmp_path / "x.wav", "happy")
-    result = persist_encoder_model(
+    result, calibration = persist_encoder_model(
         _fit(16),
         profile=profile,
         settings=settings,
@@ -851,6 +901,7 @@ def test_encoder_training_publishes_fitted_rows(
         train_utterances=[sample, replace(sample, sample_id="dropped")],
         split_digest="b" * 64,
     )
+    assert calibration is None
     assert result.suffix == ".ser"
     manifest = UtteranceAnalyzer.inspect_model(profile=profile, settings=settings)
     assert manifest.identity.model_sha256 == hashlib.sha256(result.read_bytes()).hexdigest()
@@ -981,3 +1032,41 @@ def test_calibrated_safe_classifier_scales_logits(
     expected /= expected.sum(axis=1, keepdims=True)
     calibrated = artifact_safe.verify_artifact(changed).classifier
     np.testing.assert_allclose(calibrated.predict_proba(probe), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_medium_cli_preserves_and_displays_calibration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_cli import run_models_command
+
+    data = artifact_safe.encode_model(
+        _fit(16),
+        encoder_model_id=default_profile_model_id("medium"),
+        model_id="medium-head",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=0.5,
+    )
+    source = tmp_path / "medium.ser"
+    source.write_bytes(_calibration_artifact(data, {"calibration": _CALIBRATION}, ["calibration"]))
+    output = tmp_path / "declared.ser"
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"confidence_floor":0.6}')
+    assert (
+        run_models_command(["set-policy", "--policy", str(policy), str(source), str(output)]) == 0
+    )
+    capsys.readouterr()
+    assert run_models_command(["show", str(output)]) == 0
+    manifest = json.loads(capsys.readouterr().out)["manifest"]
+    assert manifest["calibration"] == _CALIBRATION
+    assert manifest["required"] == ["confidence_floor", "calibration"]
+
+    source.write_bytes(
+        _calibration_artifact(
+            data, {"calibration": {**_CALIBRATION, "temperature": 0}}, ["calibration"]
+        )
+    )
+    assert run_models_command(["show", str(source)]) == 2
+    assert "calibration" in capsys.readouterr().err

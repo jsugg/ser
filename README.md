@@ -35,7 +35,7 @@ sequenceDiagram;
     participant C as CLI
     participant R as Runtime Profile
     participant O as Output
-    U->>C: ser --file audio.wav --profile medium
+    U->>C: ser analyze --dir recordings/ --out results/ --profile medium
     C->>R: Load matching artifact and backend
     R->>O: Predict labels and timestamps
     O-->>U: Emotion result (+ transcript if enabled)
@@ -43,31 +43,30 @@ sequenceDiagram;
 
 ## Quickstart
 ### 1) Install
-Requirements: Python `3.12` or `3.13` and Git. Install the emotion-only `fast` core
-from Git into an active virtual environment using pip or uv:
+Requirements: Python `3.12` or `3.13` and Git. The base Git install is core-only:
+it includes the `fast` profile and does not install transcription or the `medium`
+and `accurate` encoder dependencies. Install into an active virtual environment:
 
 ```bash
-pip install "git+https://github.com/jsugg/ser.git"
+pip install "git+https://github.com/jsugg/ser.git@v1.2.0"
 ```
 
 ```bash
-uv pip install --compile-bytecode "git+https://github.com/jsugg/ser.git"
+uv pip install --compile-bytecode "git+https://github.com/jsugg/ser.git@v1.2.0"
 ```
 
 The analysis worker never writes bytecode, so it uses what the installer compiled: `pip` compiles it at install, while `uv` needs `--compile-bytecode`. Without it each start compiles the installed modules again; on one 8-core Linux machine, a start with a prepared compile cache took 5.6 s instead of 2.6 s, and a first start 30.4 s instead of 24.7 s.
 
 This project is not published on PyPI. The PyPI package named `ser` is a
-different project. There are no Git tags yet; tagged versions will be listed
-here once the first tag is cut.
+different project. The repository's Git tags are the supported release source.
 
-When upgrading to 1.1.0, install `ser[transcript]` to keep transcription, which a plain install no longer includes.
-
-To install an extra, pass a requirement such as
-`"ser[transcript] @ git+https://github.com/jsugg/ser.git"` to either installer.
-Transcription is requested by default for batch inference; install `transcript`
-and put `ffmpeg` on `PATH`, or pass `--no-transcript` (`include_transcript=False`
-in Python). Install `medium` for the `medium` and `accurate` emotion profiles, or
-`full` for all profiles and transcription. `all` is an alias for `full`.
+Install the optional features from the same tag with a requirement such as
+`"ser[transcript] @ git+https://github.com/jsugg/ser.git@v1.2.0"`.
+Transcription is requested by default for batch inference; install the
+`transcript` extra and put `ffmpeg` on `PATH`, or pass `--no-transcript`
+(`include_transcript=False` in Python). Install the `medium` extra for the
+`medium` and `accurate` profiles, or `full` for all profiles and transcription.
+`all` is an alias for `full`.
 
 For development, with uv and Make installed, clone the repo and run `make setup`
 to install the runtime and development dependencies and configure Git hooks:
@@ -84,9 +83,9 @@ encoders are not substitutes for a trained SER classifier.
 
 | Profile | How it works | Trained SER classifier on real data | What you need to use it |
 |---|---|---|---|
-| `fast` (default) | Handcrafted librosa audio features and a scikit-learn neural classifier | Yes, trained on RAVDESS alone. Reported test accuracy was 58.6% on a split by clip, not by speaker. | Train it. No extra or backend consent required. |
-| `medium` | Frozen XLS-R 300M encoder, pooled embeddings, and a classifier | None documented | Select `medium` and train it. Install the `medium` or `full` extra for Transformers; no backend consent required. |
-| `accurate` | Frozen Whisper large-v3 encoder, pooled embeddings, and a classifier | None documented | Select `accurate` and train it. Install the `medium` or `full` extra for Transformers; no backend consent required. |
+| `fast` (default) | Handcrafted features v3 and a scikit-learn neural classifier; dev-set temperature calibration is recorded when eligible dev data is available | No classifier ships with the package | Train it. Training writes a safe `.ser` artifact by default; no extra or backend consent required. |
+| `medium` | Frozen XLS-R 300M encoder (`facebook/wav2vec2-xls-r-300m`, pinned revision `13c621bf60edceade45b15915ef17bfbe73e4979`), pooled embeddings, and a classifier | No classifier ships with the package | Select `medium` and train it. Install the `medium` or `full` extra; no backend consent required. |
+| `accurate` | Frozen Whisper large-v3 encoder (`openai/whisper-large-v3`, pinned revision `06f233fe06e710322aca913c1bc4249a0d71fce1`), pooled embeddings, and a classifier; canonical audio is 16 kHz mono | No classifier ships with the package | Select `accurate` and train it. Install the `medium` or `full` extra; no backend consent required. |
 | `accurate-research` | emotion2vec+ large embeddings via FunASR and a classifier | None documented | Select `accurate-research` and train it. Install the `full` extra for FunASR and ModelScope, and explicitly opt in to the restricted backend. |
 
 The only reported result on real data is for acted English speech. The historical
@@ -104,8 +103,15 @@ Illustrative: run with an artifact trained for the same profile and backend.
 input for the canonical `fast` workflow.
 
 ```bash
-ser --file sample.wav --profile fast --no-transcript
+ser analyze --dir recordings/ --out results/ --profile fast --no-transcript
+ser models show ser_model.ser
+ser doctor --profile fast
+ser bench --help
 ```
+
+Use `ser models convert` to convert a trusted legacy pickle, and
+`ser models set-policy` to declare a reading policy on a safe model. See each
+command's `--help` for its required options.
 
 ### 4) Train
 Illustrative: prepare a dataset and review and acknowledge its applicable
@@ -120,7 +126,8 @@ ser --train --profile accurate
 ser --train --profile accurate-research --accept-restricted-backends
 ```
 
-Fast training writes `ser_model.ser` in the models directory. The file records
+Fast training defaults to feature v3 and writes `ser_model.ser` in the models directory.
+Eligible speaker-isolated dev data is used for temperature calibration. The file records
 the dataset licences, feature subset, canonical 16 kHz mono audio and split
 digest. Inspect it with `ser models show ser_model.ser` from that directory.
 
@@ -133,8 +140,9 @@ model to the safe format. A fast pickle trained on canonical 16 kHz audio can
 instead be converted into the models directory with
 `ser models convert --trust-pickle --provenance FILE OLD.pkl ser_model.ser`; the
 command says when that applies. If `SER_MODEL_FILE_NAME` is set or
-`ser_model.ser` exists, convert to a new name and set `SER_MODEL_FILE_NAME` to it. Medium and accurate training still write pickle
-files, and their prediction loads them as before, without the opt-in.
+`ser_model.ser` exists, convert to a new name and set `SER_MODEL_FILE_NAME` to it.
+Medium and accurate training also write safe `.ser` artifacts; the medium artifact
+can be loaded with `UtteranceAnalyzer`.
 
 After `make setup`, prefix `ser` commands with `uv run --no-sync` if the checkout's
 environment is not activated.

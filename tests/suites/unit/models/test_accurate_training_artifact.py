@@ -412,7 +412,7 @@ def test_train_accurate_model_uses_configured_model_id(
     monkeypatch.setattr(
         accurate_training_execution,
         "persist_encoder_model",
-        lambda *args, **kwargs: tmp_path / "head.ser",
+        lambda *args, **kwargs: (tmp_path / "head.ser", None),
     )
     monkeypatch.setattr(
         accurate_training_execution,
