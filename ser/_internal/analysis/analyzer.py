@@ -386,6 +386,7 @@ def _start(
         enabled_features=opened.metadata.enabled_features,
         feature_version=opened.metadata.feature_version,
         encoder_spec=opened.metadata.encoder_spec,
+        encoder_runtime=opened.metadata.encoder_runtime,
         temperature=opened.metadata.temperature,
     )
     worker_runner: worker.WorkerSupervisor | None = None

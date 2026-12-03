@@ -1286,3 +1286,26 @@ def test_medium_cli_preserves_and_displays_encoder_runtime(
     )
     assert run_models_command(["show", str(source)]) == 2
     assert "encoder runtime" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "source_file",
+    ["config.json", "preprocessor_config.json", "model.safetensors"],
+)
+def test_encoder_runtime_source_sha256_must_match_project_pins(source_file: str) -> None:
+    mismatched_sources = {**_ENCODER_RUNTIME_SOURCES, source_file: "0" * 64}
+    runtime = artifact_safe.EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=354_942_976,
+        source_sha256=mismatched_sources,
+    )
+    with pytest.raises(ValueError, match="encoder runtime source_sha256"):
+        _medium_bytes(encoder_runtime=runtime)
+
+    tampered = _calibration_artifact(
+        _medium_bytes(),
+        {"encoder_runtime": {**_ENCODER_RUNTIME, "source_sha256": mismatched_sources}},
+        ["encoder_runtime"],
+    )
+    with pytest.raises(ValueError, match="encoder runtime source_sha256"):
+        artifact_safe.verify_artifact(tampered)

@@ -53,6 +53,7 @@ def _make_fake_ort(
             if callable(on_session_create):
                 on_session_create(path_or_bytes, sess_options, providers)
             self.path_or_bytes = path_or_bytes
+            self._model_bytes: object = path_or_bytes
             self.sess_options = sess_options
             self.providers = providers
             sessions = recorded["sessions"]
@@ -342,9 +343,15 @@ def test_load_verified_onnx_encoder_refuses_missing_onnxruntime_with_install_hin
     [
         {"input_name": "wrong_input"},
         {"input_shape": [1, 1, "samples"]},
+        {"input_shape": [2, "samples"]},
+        {"input_shape": [1, 160_000]},
         {"input_type": "tensor(float16)"},
         {"output_name": "wrong_output"},
         {"output_shape": [1, 1024]},
+        {"output_shape": [2, "frames", 1024]},
+        {"output_shape": [1, 499, 1024]},
+        {"output_shape": [1, "frames", 8]},
+        {"output_shape": [1, "frames", "hidden"]},
         {"output_type": "tensor(int8)"},
     ],
 )
@@ -362,7 +369,8 @@ def test_load_verified_onnx_encoder_refuses_invalid_graph_io(
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
 
     with pytest.raises(
-        RuntimeError, match="input_values|last_hidden_state|tensor\\(float\\)|shape"
+        RuntimeError,
+        match="input_values|last_hidden_state|tensor\\(float\\)|shape|hidden|batch|length|frame",
     ):
         onnx_xlsr.load_verified_onnx_encoder(
             onnx_file,
@@ -370,6 +378,75 @@ def test_load_verified_onnx_encoder_refuses_invalid_graph_io(
             expected_size_bytes=len(payload),
             max_threads=1,
         )
+
+
+@pytest.mark.parametrize(
+    ("input_shape", "output_shape"),
+    [
+        (["batch", "samples"], ["batch", "frames", 1024]),
+        ([None, None], [None, None, 1024]),
+    ],
+)
+def test_load_verified_onnx_encoder_accepts_dynamic_batch_and_length_with_1024_hidden(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    input_shape: list[object],
+    output_shape: list[object],
+) -> None:
+    payload = b"graph-with-dynamic-batch"
+    onnx_file = tmp_path / "medium.onnx"
+    onnx_file.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    fake_ort, _ = _make_fake_ort(input_shape=input_shape, output_shape=output_shape)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    encoder = onnx_xlsr.load_verified_onnx_encoder(
+        onnx_file,
+        expected_sha256=digest,
+        expected_size_bytes=len(payload),
+        max_threads=1,
+    )
+    assert encoder.feature_dim == 1024
+
+
+def test_load_verified_onnx_encoder_drops_retained_model_bytes_and_avoids_double_buffer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tracemalloc
+
+    size = 2 * 1024 * 1024
+    payload = b"x" * size
+    onnx_file = tmp_path / "medium.onnx"
+    onnx_file.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    fake_ort, recorded = _make_fake_ort()
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    tracemalloc.start()
+    try:
+        raw = onnx_xlsr._read_verified_onnx_bytes(
+            onnx_file,
+            expected_sha256=digest,
+            expected_size_bytes=size,
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(raw) == size
+    assert peak < int(size * 1.5), f"expected single-buffer read, got peak={peak} for size={size}"
+    del raw
+
+    onnx_xlsr.load_verified_onnx_encoder(
+        onnx_file,
+        expected_sha256=digest,
+        expected_size_bytes=size,
+        max_threads=2,
+    )
+    sessions = recorded["sessions"]
+    assert isinstance(sessions, list) and len(sessions) == 1
+    assert sessions[0]._model_bytes is None
 
 
 def test_onnx_encoder_10s_chunking_short_tail_padding_and_normalization(
@@ -380,7 +457,7 @@ def test_onnx_encoder_10s_chunking_short_tail_padding_and_normalization(
     onnx_file.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
 
-    fake_ort, recorded = _make_fake_ort(hidden_size=16)
+    fake_ort, recorded = _make_fake_ort(hidden_size=1024)
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
 
     encoder = onnx_xlsr.load_verified_onnx_encoder(
@@ -403,7 +480,7 @@ def test_onnx_encoder_10s_chunking_short_tail_padding_and_normalization(
     ).astype(np.float32)[np.newaxis, :]
     np.testing.assert_allclose(run_inputs[0], expected_norm, rtol=1e-6, atol=1e-6)
     assert short_encoded.embeddings.dtype == np.float32
-    assert short_encoded.embeddings.shape[1] == 16
+    assert short_encoded.embeddings.shape[1] == 1024
     assert short_encoded.frame_start_seconds[0] == pytest.approx(0.0)
     assert short_encoded.frame_end_seconds[-1] == pytest.approx(100 / 16_000)
 
@@ -423,7 +500,7 @@ def test_onnx_encoder_10s_chunking_short_tail_padding_and_normalization(
     assert np.all(np.diff(long_encoded.frame_end_seconds) >= 0.0)
 
     pooled = encoder.pool(long_encoded, [PoolingWindow(0.0, 5.0), PoolingWindow(9.5, 10.0075)])
-    assert pooled.shape == (2, 16)
+    assert pooled.shape == (2, 1024)
     assert pooled.dtype == np.float64
 
     encoder.close()
@@ -439,7 +516,7 @@ def test_onnx_encoder_imports_zero_torch_or_transformers(
     onnx_file.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
 
-    fake_ort, _ = _make_fake_ort(hidden_size=8)
+    fake_ort, _ = _make_fake_ort(hidden_size=1024)
     real_import = builtins.__import__
 
     def forbid_torch_and_transformers(
@@ -470,5 +547,5 @@ def test_onnx_encoder_imports_zero_torch_or_transformers(
             max_threads=1,
         )
         encoded = encoder.encode_sequence(np.ones(1600, dtype=np.float32), 16_000)
-        assert encoded.embeddings.shape[1] == 8
+        assert encoded.embeddings.shape[1] == 1024
         encoder.close()

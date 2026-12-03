@@ -443,7 +443,7 @@ def _calibration(value: object) -> Calibration:
     )
 
 
-def _encoder_runtime(value: object) -> EncoderRuntime:
+def _encoder_runtime(value: object, *, encoder_model_id: str) -> EncoderRuntime:
     block = _obj(value, "encoder runtime")
     if (
         block.keys()
@@ -467,6 +467,12 @@ def _encoder_runtime(value: object) -> EncoderRuntime:
         if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
             raise _invalid("encoder runtime source_sha256")
         validated_sources[filename] = digest
+    from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+
+    repo_id, _, revision = encoder_model_id.rpartition("@")
+    pinned = PINNED_FILE_SHA256.get((repo_id, revision))
+    if pinned is not None and validated_sources != pinned:
+        raise _invalid("encoder runtime source_sha256")
     return EncoderRuntime(
         onnx_sha256=onnx_sha256,
         onnx_size_bytes=onnx_size_bytes,
@@ -630,9 +636,12 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         raise _invalid("profile")
     encoder_runtime: EncoderRuntime | None = None
     if "encoder_runtime" in manifest:
-        if profile != "medium":
+        if profile != "medium" or encoder_spec is None:
             raise _invalid("encoder runtime profile")
-        encoder_runtime = _encoder_runtime(manifest["encoder_runtime"])
+        encoder_runtime = _encoder_runtime(
+            manifest["encoder_runtime"],
+            encoder_model_id=encoder_spec.model_id,
+        )
     training_audio = _audio(features.get("training_audio"))
     if profile == "accurate" and training_audio != TrainingAudioForm(16000, 1, True):
         raise _invalid("accurate training audio")

@@ -83,23 +83,12 @@ def _read_verified_onnx_bytes(
         os.close(descriptor)
         raise
 
-    with open(descriptor, "rb", buffering=0) as stream:
-        buffer = bytearray(expected_size_bytes)
-        view = memoryview(buffer)
-        filled = 0
-        try:
-            while filled < expected_size_bytes:
-                count = stream.readinto(view[filled:])
-                if not count:
-                    raise OSError(f"{path.name} became shorter while it was read.")
-                filled += count
-        finally:
-            view.release()
+    with open(descriptor, "rb") as stream:
+        raw_bytes = stream.read(expected_size_bytes)
+        if len(raw_bytes) < expected_size_bytes:
+            raise OSError(f"{path.name} became shorter while it was read.")
         if stream.read(1):
             raise OSError(f"{path.name} grew while it was read.")
-
-    raw_bytes = bytes(buffer)
-    del buffer
 
     actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     if actual_sha256 != expected_sha256:
@@ -124,14 +113,22 @@ def _create_onnx_session(raw_bytes: bytes, *, max_threads: int) -> _OnnxSession:
     sess_options.inter_op_num_threads = 1
     sess_options.enable_cpu_mem_arena = False
     sess_options.enable_mem_pattern = False
-    return cast(
-        _OnnxSession,
-        ort.InferenceSession(
-            raw_bytes,
-            sess_options,
-            providers=["CPUExecutionProvider"],
-        ),
+    session = ort.InferenceSession(
+        raw_bytes,
+        sess_options,
+        providers=["CPUExecutionProvider"],
     )
+    if hasattr(session, "_model_bytes"):
+        session._model_bytes = None
+    return cast(_OnnxSession, session)
+
+
+def _is_dynamic_dim(dim: object) -> bool:
+    return dim is None or isinstance(dim, str)
+
+
+def _is_batch_one_or_dynamic(dim: object) -> bool:
+    return _is_dynamic_dim(dim) or (type(dim) is int and dim == 1)
 
 
 def _validate_session_io(session: _OnnxSession) -> int:
@@ -141,11 +138,22 @@ def _validate_session_io(session: _OnnxSession) -> int:
         raise RuntimeError(
             f"ONNX XLS-R graph must declare a single input named {ONNX_INPUT_NAME!r}."
         )
-    if len(inputs[0].shape) != 2:
+    input_shape = inputs[0].shape
+    if len(input_shape) != 2:
         raise RuntimeError(
             "ONNX XLS-R graph input `input_values` must have rank-2 shape [1, samples]."
         )
-    if inputs[0].type and inputs[0].type != "tensor(float)":
+    if not _is_batch_one_or_dynamic(input_shape[0]):
+        raise RuntimeError(
+            "ONNX XLS-R graph input `input_values` must have batch dimension 1 or dynamic, "
+            f"not {input_shape[0]!r}."
+        )
+    if not _is_dynamic_dim(input_shape[1]):
+        raise RuntimeError(
+            "ONNX XLS-R graph input `input_values` must have a dynamic variable sample length, "
+            f"not {input_shape[1]!r}."
+        )
+    if inputs[0].type != "tensor(float)":
         raise RuntimeError(
             f"ONNX XLS-R graph input `input_values` must be tensor(float), not {inputs[0].type!r}."
         )
@@ -155,26 +163,34 @@ def _validate_session_io(session: _OnnxSession) -> int:
         raise RuntimeError(
             f"ONNX XLS-R graph must declare a single output named {ONNX_OUTPUT_NAME!r}."
         )
-    if len(outputs[0].shape) != 3:
+    output_shape = outputs[0].shape
+    if len(output_shape) != 3:
         raise RuntimeError(
-            "ONNX XLS-R graph output `last_hidden_state` must have rank-3 shape [1, frames, hidden]."
+            "ONNX XLS-R graph output `last_hidden_state` must have rank-3 shape [1, frames, 1024]."
         )
-    if outputs[0].type and outputs[0].type != "tensor(float)":
+    if not _is_batch_one_or_dynamic(output_shape[0]):
+        raise RuntimeError(
+            "ONNX XLS-R graph output `last_hidden_state` must have batch dimension 1 or dynamic, "
+            f"not {output_shape[0]!r}."
+        )
+    if not _is_dynamic_dim(output_shape[1]):
+        raise RuntimeError(
+            "ONNX XLS-R graph output `last_hidden_state` must have a dynamic frame dimension, "
+            f"not {output_shape[1]!r}."
+        )
+    if outputs[0].type != "tensor(float)":
         raise RuntimeError(
             "ONNX XLS-R graph output `last_hidden_state` must be tensor(float), "
             f"not {outputs[0].type!r}."
         )
 
-    hidden_dim = outputs[0].shape[2]
-    if isinstance(hidden_dim, bool):
-        raise RuntimeError("ONNX XLS-R graph output hidden dimension must be a positive integer.")
-    if isinstance(hidden_dim, int):
-        if hidden_dim <= 0:
-            raise RuntimeError(
-                "ONNX XLS-R graph output hidden dimension must be a positive integer."
-            )
-        return hidden_dim
-    return XLSR_HIDDEN_SIZE
+    hidden_dim = output_shape[2]
+    if type(hidden_dim) is not int or hidden_dim != XLSR_HIDDEN_SIZE:
+        raise RuntimeError(
+            "ONNX XLS-R graph output `last_hidden_state` must have static hidden width "
+            f"{XLSR_HIDDEN_SIZE}, not {hidden_dim!r}."
+        )
+    return hidden_dim
 
 
 def prepare_onnx_chunk_input(

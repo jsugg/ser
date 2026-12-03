@@ -989,3 +989,92 @@ def test_medium_safe_calibration_matches_inline_and_worker(
             {label: value / total for label, value in root.items()}
         )
     assert inline["labels"] != before["labels"]
+
+
+@pytest.mark.parametrize("config", [INLINE, UNHURRIED], ids=["inline", "worker"])
+def test_medium_refuses_onnx_declared_head_before_torch_or_encoder_factory(
+    config: AnalysisConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.unit.models.test_safe_artifact import _ENCODER_RUNTIME_SOURCES, _fit
+
+    import ser._internal.analysis.medium as medium_module
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_safe import EncoderRuntime, encode_model
+    from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
+    runtime = EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=354_942_976,
+        source_sha256=dict(_ENCODER_RUNTIME_SOURCES),
+    )
+    data = encode_model(
+        _fit(2 * TINY_HIDDEN_SIZE),
+        model_id="medium-onnx-fixture",
+        encoder_model_id=default_profile_model_id("medium"),
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=0.5,
+        feature_version=1,
+        training_audio=TrainingAudioForm(CANONICAL_RATE_HZ, 1, True),
+        datasets=(LicenceRecord("fixture", "test", "open", "fixture"),),
+        encoder_runtime=runtime,
+    )
+    model_path = tmp_path / "medium-onnx.ser"
+    model_path.write_bytes(data)
+
+    monkeypatch.setattr(
+        medium_module,
+        "_require_medium_dependencies",
+        lambda: pytest.fail("Torch/Transformers dependency probe must not run for ONNX heads."),
+    )
+    monkeypatch.setattr(
+        medium_module,
+        "build_offline_xlsr_encoder",
+        lambda *_args, **_kwargs: pytest.fail("FP32 encoder factory must not run for ONNX heads."),
+    )
+
+    with pytest.raises(AnalysisModelLoadError, match=r"ONNX|encoder runtime"):
+        UtteranceAnalyzer.load(profile="medium", model_path=model_path, config=config)
+
+
+def test_load_medium_refuses_onnx_runtime_request_before_dependency_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.suites.unit.models.test_safe_artifact import _ENCODER_RUNTIME_SOURCES
+
+    import ser._internal.analysis.medium as medium_module
+    from ser._internal.models.artifact_safe import EncoderRuntime
+    from ser.runtime.contracts import ModelIdentity, ModelManifest
+
+    runtime = EncoderRuntime(
+        onnx_sha256="b" * 64,
+        onnx_size_bytes=354_942_976,
+        source_sha256=dict(_ENCODER_RUNTIME_SOURCES),
+    )
+    manifest = ModelManifest(
+        identity=ModelIdentity("medium", "medium-onnx", "a" * 64, "labels:x", MEDIUM_LABELS),
+        artifact_format="safe",
+        training_audio=None,
+        provenance=None,
+        baseline=False,
+    )
+    request = BackendLoadRequest(
+        artifact_format="safe",
+        payload=b"{}",
+        manifest=manifest,
+        max_threads=None,
+        encoder_runtime=runtime,
+    )
+    monkeypatch.setattr(
+        medium_module,
+        "_require_medium_dependencies",
+        lambda: pytest.fail("Torch/Transformers dependency probe must not run for ONNX heads."),
+    )
+    monkeypatch.setattr(
+        medium_module,
+        "build_offline_xlsr_encoder",
+        lambda *_args, **_kwargs: pytest.fail("FP32 encoder factory must not run for ONNX heads."),
+    )
+
+    with pytest.raises(AnalysisModelLoadError, match=r"ONNX|encoder runtime"):
+        medium_module.load_medium(request)

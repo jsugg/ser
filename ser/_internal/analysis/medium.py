@@ -18,7 +18,7 @@ from ser._internal.analysis.backend import (
     BackendScores,
     coverage_weighted_mean,
 )
-from ser._internal.analysis.errors import _MediumExtraRequired
+from ser._internal.analysis.errors import AnalysisModelLoadError, _MediumExtraRequired
 from ser._internal.analysis.medium_head import (
     DEFAULT_MEDIUM_MAX_CHUNK_S,
     LoadedMediumHead,
@@ -244,6 +244,10 @@ def _compiler_cache(root: str | None, *, worker: bool) -> Iterator[None]:
 
 def load_medium(request: BackendLoadRequest) -> MediumBackend:
     """Loads the medium head and offline XLS-R encoder once for the process."""
+    if request.encoder_runtime is not None:
+        raise AnalysisModelLoadError(
+            "The model declares an ONNX encoder runtime, which is not yet supported for inference."
+        )
     _require_medium_dependencies()
     with _compiler_cache(request.compile_cache_root, worker=request.max_threads is not None):
         if request.max_threads is not None:
