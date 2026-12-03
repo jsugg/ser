@@ -38,6 +38,18 @@ For this integration, import SER's analysis functions and types from `ser.api`; 
 policy ([api-stability.md](api-stability.md)) for the full public surface. Anything under
 `ser._internal` can change without notice.
 
+## Check deployment health
+
+Run `ser doctor --json` for startup or deployment checks. It writes one JSON object to stdout
+with the installed `ser_version`, a boolean `ok`, and a `findings` array. Each finding has a
+`code`, `severity`, and `message`. The `summary` object counts `info`, `warning`, and `error`
+findings, including zero counts.
+
+`ok` is true when the exit code is 0. Errors or blocking findings return 2. With `--strict`,
+warnings alone return 1. The checks include training readiness, so a deployment without training
+data can report training findings. The existing `ser doctor --format json` report uses its own
+schema.
+
 ## Get a model
 
 The package does not ship a model. There are two ways to get one, and the rest of the guide works the
