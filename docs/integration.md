@@ -721,8 +721,9 @@ Why:
   60 s start limit (D13). With no writable cache location, `load` failed after 3.0 s with
   `worker_start_timeout_s=60`.
 - **Worker mode (the default).** `load` returns only after the worker has warmed up: it extracts and
-  scores a canonical 3 s, 440 Hz tone at 16 kHz. Decoding, resampling and other input shapes can still
-  cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
+  scores a canonical 3 s, 440 Hz tone at 16 kHz. Medium workers prepare the resampling path for
+  44.1 and 48 kHz audio before reporting ready. Decoding, resampling and other input shapes can
+  still cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
 - **In-process mode (`AnalysisConfig(isolation="inline")`).** It has no extra process. It loads the model
   synchronously without worker warm-up. Inline `load` does not warm the feature path. The first
   `analyze` can compile and write cache files when the cache is cold (see
