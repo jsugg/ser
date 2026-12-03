@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
+  a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
+  replaces an existing card.
 - `python -m perf.summarize_release DIR` validates paired U7/U8 release verdicts and prints a readiness summary.
 - `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and

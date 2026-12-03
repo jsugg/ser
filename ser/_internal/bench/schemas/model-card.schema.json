@@ -38,6 +38,10 @@
       ],
       "type": "object"
     },
+    "card_id": {
+      "pattern": "^[a-z0-9][a-z0-9-]*$(?!\\n)",
+      "type": "string"
+    },
     "distribution": {
       "enum": [
         "public",
@@ -73,6 +77,10 @@
       "type": "object"
     },
     "model_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "notes": {
       "minLength": 1,
       "type": "string"
     },
