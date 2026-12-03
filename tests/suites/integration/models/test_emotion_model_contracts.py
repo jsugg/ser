@@ -12,6 +12,7 @@ from typing import cast
 import numpy as np
 import pytest
 from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
 
 import ser._internal.data.data_loader as data_loader
 import ser._internal.license_check as license_check
@@ -28,6 +29,7 @@ import ser._internal.models.training_reporting as training_reporting
 import ser._internal.models.training_support as training_support
 from ser._internal.features import FeatureFrame
 from ser._internal.models.fast_training import FastTrainingHooks
+from ser.config import NeuralNetConfig
 from ser.runtime.schema import InferenceResult
 
 
@@ -211,6 +213,7 @@ def test_training_entrypoints_train_medium_model_uses_canonical_helpers(
     settings = cast(
         em.AppConfig,
         SimpleNamespace(
+            nn=NeuralNetConfig(),
             models=SimpleNamespace(
                 huggingface_cache_root=tmp_path / "hf-cache",
                 training_report_file=tmp_path / "training_report.json",
@@ -262,7 +265,15 @@ def test_training_entrypoints_train_medium_model_uses_canonical_helpers(
     build_feature_dataset = captured["build_feature_dataset"]
     assert isinstance(build_feature_dataset, partial)
     assert build_feature_dataset.func is medium_feature_dataset.build_medium_feature_dataset
-    assert callable(captured["create_classifier"])
+    create_classifier = cast(Callable[[], object], captured["create_classifier"])
+    pipeline = create_classifier()
+    assert isinstance(pipeline, Pipeline)
+    classifier = pipeline.named_steps["classifier"]
+    assert isinstance(classifier, MLPClassifier)
+    assert classifier.hidden_layer_sizes == (300,)
+    assert classifier.alpha == 0.01
+    assert classifier.early_stopping is True
+    assert classifier.n_iter_no_change == 10
     assert captured["min_support"] == training_support.group_metrics_min_support()
     assert captured["evaluate_predictions"] is training_support.evaluate_training_predictions
     assert captured["attach_grouped_metrics"] is training_support.attach_grouped_training_metrics

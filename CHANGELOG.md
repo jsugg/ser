@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
+  using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
+  for its runtime dependencies.
 - [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
   Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
@@ -45,14 +48,23 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Set `SER_ACCURATE_CALIBRATE=false` to disable it. The safe Whisper head and training
   report record the temperature and dev calibration metrics, and inference uses the saved
   temperature when scoring.
+- MSP-Podcast mirror preparation supports offline rebuilds from existing local
+  `repo/data/*.parquet` shards via `HF_HUB_OFFLINE=1` or `local_only=True`, skipping Hugging
+  Face API and `snapshot_download` calls and failing closed when shards or `pyarrow` are missing.
 
 ### Changed
 
+- `python -m perf.contention` accepts `--profile {fast,medium,accurate}` and records the
+  selected profile in its JSON report. It defaults to `fast`. Accurate measurements
+  require an `UtteranceAnalyzer` backend for that profile.
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
   checkout credential persistence, and verify publish CI against the tagged commit.
 - Fast training defaults to a 256-unit MLP with stronger regularization, early stopping
   when the training split supports it, and sample weights that balance classes and
   normalize each utterance by its window count. The training report records the fit settings.
+- Medium training fits its unweighted 300-unit MLP in float32 with `alpha=0.01` and
+  uses early stopping with a patience of 10 iterations when the training windows support
+  stratified validation.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.

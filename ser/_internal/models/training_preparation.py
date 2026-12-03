@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import TypeVar
 
@@ -23,6 +25,16 @@ _MetaT = TypeVar("_MetaT")
 _NoiseStatsT = TypeVar("_NoiseStatsT")
 _BackendT = TypeVar("_BackendT")
 _CacheT = TypeVar("_CacheT")
+
+
+def can_early_stop(labels: Sequence[str], validation_fraction: float) -> bool:
+    """Checks whether the MLP can split training windows for stratified validation."""
+    counts = Counter(labels)
+    validation_rows = math.ceil(len(labels) * validation_fraction)
+    return (
+        2 <= len(counts) <= min(validation_rows, len(labels) - validation_rows)
+        and min(counts.values()) >= 2
+    )
 
 
 def evaluate_training_predictions(
