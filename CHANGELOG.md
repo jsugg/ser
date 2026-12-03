@@ -12,6 +12,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ser doctor` reports optional runtime dependency availability for `medium`,
+  `accurate`, and `medium-onnx` as informational findings.
+
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.
@@ -19,6 +22,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
   10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension
   validation in safe `.ser` artifacts (`ser models show` and `ser models set-policy` preserve it).
+- `scripts/export_medium_onnx.py --cache-dir DIR --out DIR [--force]` exports the
+  pinned XLS-R 300M encoder offline to a self-contained Dynamic Int8 ONNX graph
+  (`medium-xlsr-int8.onnx`) and companion `export-record.json` after refusing external
+  tensor references and verifying CPU inference on short and full 10 s chunks.
 - `python -B -m perf.run` and `python -B -m perf.cold_start` accept
   `--profile {fast,medium,accurate}` (default `fast`), forwarding the requested profile
   through benchmark, budget, cold-start, and release-check paths and recording `"profile"`
@@ -91,6 +98,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stderr line.
 - Fast data-only workers skip unused audio kernels at startup and use the same harmonic
   filters without importing the general decomposition module.
+
+### Fixed
+
+- `ser --train` now exits 2 for dataset consent (`DatasetConsentError`) and restricted-backend
+  policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
+  `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
+  `fast`).
 
 ## [1.3.0] - 2026-12-01
 
