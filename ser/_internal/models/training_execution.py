@@ -354,11 +354,7 @@ def run_medium_profile_training(
         provenance=provenance,
         data_controls={
             "dataset": build_dataset_controls(utterances),
-            **(
-                {"classifier": dict(classifier_controls)}
-                if classifier_controls
-                else {}
-            ),
+            **({"classifier": dict(classifier_controls)} if classifier_controls else {}),
             "medium_noise_controls": build_medium_noise_controls(
                 min_window_std=settings.medium_training.min_window_std,
                 max_windows_per_clip=settings.medium_training.max_windows_per_clip,
