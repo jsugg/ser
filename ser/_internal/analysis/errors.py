@@ -36,11 +36,16 @@ class AnalysisModelLoadError(AnalysisError):
     """
 
 
+def backend_extra_message(profile: Literal["medium", "accurate"]) -> str:
+    """The public refusal when a profile's optional dependencies are absent."""
+    return f"Install `ser[{profile}]` to use {profile} analysis."
+
+
 class _BackendExtraRequired(AnalysisModelLoadError):
     """An encoder backend's optional dependencies are absent."""
 
     def __init__(self, profile: Literal["medium", "accurate"], missing: list[str]) -> None:
-        self.public_message = f"Install `ser[{profile}]` to use {profile} analysis."
+        self.public_message = backend_extra_message(profile)
         super().__init__(
             f"{profile.capitalize()} analysis requires {', '.join(missing)}. "
             f"{self.public_message}"

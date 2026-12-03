@@ -35,7 +35,7 @@ sequenceDiagram;
     participant C as CLI
     participant R as Runtime Profile
     participant O as Output
-    U->>C: ser analyze --dir recordings/ --out results/ --profile medium
+    U->>C: ser analyze --dir recordings/ --out results/readings.jsonl --profile medium
     C->>R: Load matching artifact and backend
     R->>O: Predict labels and timestamps
     O-->>U: Emotion result (+ transcript if enabled)
@@ -103,7 +103,7 @@ Illustrative: run with an artifact trained for the same profile and backend.
 input for the canonical `fast` workflow.
 
 ```bash
-ser analyze --dir recordings/ --out results/ --profile fast --no-transcript
+ser analyze --dir recordings/ --out results/readings.jsonl --profile fast
 ser models show ser_model.ser
 ser doctor --profile fast
 ser bench --help

@@ -853,6 +853,11 @@ What you must know before you run it on your own backlog:
   publishes up to 32 more rows; after a process crash at most one chunk is recomputed. Keep each
   manifest to at most 5,000 rows; split larger jobs. This is a recommendation from ADR 0002, not an
   enforced limit.
+- **Profile.** `--profile fast|medium|accurate` selects the analysis profile, `fast` by default.
+  `--model` overrides that profile's configured model. `accurate` accepts only safe `.ser` models:
+  it refuses a legacy pickle unopened, even with `--allow-legacy-baseline`, and exits 2. Without
+  the profile's extra installed, the command prints
+  ``ser: error: Install `ser[accurate]` to use accurate analysis.`` and exits 2.
 - **The worker.** The command analyses one file at a time in the same worker mode as the API, with
   a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of
   `max(10 s, 2 × audio duration)` ([ADR 0002](adr/0002-batch-analysis.md)). `--progress` and

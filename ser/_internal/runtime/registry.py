@@ -79,7 +79,7 @@ def resolve_runtime_capability(
 
     if missing_modules:
         dependency_list: str = ", ".join(missing_modules)
-        extra = "full" if profile == "accurate-research" else "medium"
+        extra = {"accurate-research": "full", "accurate": "accurate"}.get(profile, "medium")
         disable_hint = f" Disable `{profile_flag}` or keep `fast` profile." if profile_flag else ""
         return RuntimeCapability(
             profile=profile,

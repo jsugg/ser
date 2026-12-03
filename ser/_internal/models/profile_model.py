@@ -32,6 +32,8 @@ from ser.config import AppConfig
 
 _LOGGER = logging.getLogger(__name__)
 
+_ACCURATE_SAFE_ONLY = "The accurate profile requires a safe model."
+
 type LoadProfileModel[ModelT] = Callable[[AppConfig, bool, str | None], ModelT]
 """Loads the configured model for a profile.
 
@@ -79,7 +81,7 @@ def choose_isolated_profile_model(
     named = _named_model(settings, (_default_name(settings, profile),))
     if named is None and profile in ("medium", "accurate"):
         safe = encoder_analysis_file(settings.models, profile)
-        if safe.is_file():
+        if safe.is_file() or profile == "accurate":
             named = safe
     if named is None:
         return FastModelChoice(named=False)
@@ -174,8 +176,11 @@ def _load_exactly[ModelT](
 
 def _refuse_safe_format(file: Path, data: bytes, profile: str) -> None:
     if profile in ("medium", "accurate"):
-        if file.suffix == ".ser" and not SafeModelFormat().claims(data):
-            raise _refusal(file, "The configured model does not use the safe model format.")
+        if not SafeModelFormat().claims(data):
+            if file.suffix == ".ser":
+                raise _refusal(file, "The configured model does not use the safe model format.")
+            if profile == "accurate":
+                raise _refusal(file, _ACCURATE_SAFE_ONLY)
         return
     if file.suffix == ".ser" or SafeModelFormat().claims(data):
         raise _refusal(

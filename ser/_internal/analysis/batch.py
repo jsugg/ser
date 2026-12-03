@@ -21,11 +21,11 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Never, cast, get_args
+from typing import BinaryIO, Literal, Never, cast, get_args
 
 from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser._internal.analysis.artifact import _ModelRefused
-from ser._internal.analysis.errors import AnalysisFeatureVersionError
+from ser._internal.analysis.errors import AnalysisFeatureVersionError, backend_extra_message
 from ser._internal.analysis.worker import START_TIMEOUT_MESSAGE
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
@@ -73,6 +73,7 @@ class _BatchArgs(argparse.Namespace):
     directory: Path | None
     out: Path
     model: Path | None
+    profile: Literal["fast", "medium", "accurate"]
     language: LanguageHint | None
     allow_legacy_baseline: bool
     threads: int
@@ -132,7 +133,13 @@ def _parser() -> _BatchParser:
         choices=_LANGUAGES,
         help="Language hint for every recording without its own (en, es or pt)",
     )
-    parser.add_argument("--model", type=Path, help="Override the configured fast model")
+    parser.add_argument(
+        "--profile",
+        choices=("fast", "medium", "accurate"),
+        default="fast",
+        help="Analysis profile (default: %(default)s)",
+    )
+    parser.add_argument("--model", type=Path, help="Override the profile's configured model")
     parser.add_argument(
         "--allow-legacy-baseline", action="store_true", help="Allow a trusted legacy model"
     )
@@ -498,7 +505,7 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
     if skipped < len(rows):
         loaded = load_reporting_legacy_notice(
             legacy_notice=_print_notice,
-            profile="fast",
+            profile=args.profile,
             model_path=args.model,
             expected_sha256=checkpoint.model_sha256 if checkpoint is not None else None,
             allow_legacy_baseline=args.allow_legacy_baseline,
@@ -560,6 +567,9 @@ def run_analyze_command(argv: Sequence[str], *, settings: AppConfig) -> int:
         print(f"ser: error: {error}", file=sys.stderr)
         return 2
     except AnalysisError as error:
+        if args.profile != "fast" and str(error) == backend_extra_message(args.profile):
+            print(f"ser: error: {error}", file=sys.stderr)
+            return 2
         if isinstance(error, AnalysisModelLoadError) and str(error) == START_TIMEOUT_MESSAGE:
             print(
                 "ser analyze: the analysis worker did not start within"
