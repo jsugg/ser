@@ -613,4 +613,6 @@ def test_prepared_medium_calibration_requires_windows_for_each_dev_utterance() -
     )
     logger = mtp.logging.getLogger(__name__)
     with pytest.raises(ValueError, match="missing dev windows"):
-        mtp._prepared_dev_examples(payload, [first, second], [first.sample_id] * 2, logger)
+        mtp.prepared_dev_examples(
+            payload, [first, second], [first.sample_id] * 2, logger, profile="medium"
+        )
