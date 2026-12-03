@@ -7,6 +7,7 @@ formats and the reasons behind each rule are in [ADR 0003](adr/0003-benchmark-ha
 ser bench audit  --bundle DIR
 ser bench run    --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH]
                  [--own-recordings FILE] [--native-archive FILE] [--attempt ID] --out DIR
+ser bench eval-policy --bundle DIR --model PATH --out DIR [--split {test,dev}] [--force]
 ser bench replay --bundle DIR --run DIR --out DIR
 ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common}
                   --run-log COMMIT:PATH --out DIR
@@ -14,7 +15,7 @@ ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE --run-log 
                  --run DIR [--run DIR ...] --out DIR
 ```
 
-`--model` and `--comparator` take a model card (`ser.bench.model-card/v1`), never a model file.
+For `run`, both `--model` and `--comparator` take a model card (`ser.bench.model-card/v1`).
 
 The bundle's `preprocessing.call.analysis_config` must keep `worker_start_timeout_s`,
 `timeout_floor_s` and `timeout_per_audio_second` above 0 and at most 86400, as the analysis
@@ -46,6 +47,29 @@ must be the pinned legacy pickle (SHA-256 `90f925f1…68a0`). The default model 
 put the pinned pickle in the models folder (`SER_MODELS_DIR`) and set
 `SER_MODEL_FILE_NAME=ser_model.pkl`, or write a card for it and pass `--comparator CARD`.
 
+## Evaluating a reading policy
+
+Pass the safe model artifact directly. For example, to inspect a policy on development data, run
+
+```sh
+ser bench eval-policy --bundle ./bench-v1 --model ./models/candidate.ser --split dev --out ./policy-dev
+```
+
+The default split is `test`. The command audits the bundle, verifies each evaluated clip
+against its source and PCM digests, and passes its ledger language to the public analyser.
+The model applies its own confidence floor and proven-language set. The audit covers
+bundle leakage only. Evaluating training overlap requires a model card and inventory.
+
+`policy-eval.json` and `policy-eval.md` give counts for each dataset and for all rows pooled.
+Coverage is the fraction of labelled split rows with status `ok`. Each other status has
+a count under `withheld_by_status`. Selective accuracy uses the public top label on kept rows.
+UAR and macro-F1 average over labels with kept ground-truth rows. ECE compares confidence to
+accuracy in ten equal-width bins, weighted by kept-row count. A score with no kept rows
+is `null` in JSON, as is coverage for a dataset with no rows in the split.
+
+Use a new or empty output directory, or pass `--force` to replace the two reports in an
+existing directory. On success stdout gives the SHA-256 of `policy-eval.json`.
+
 ## A verified model
 
 A card reaches provenance level `verified` only when the model file itself records the list of rows it was
@@ -64,7 +88,7 @@ row of the bundle's identity ledger.
 ## Output
 
 On success a command prints its result on stdout and exits 0. When the leakage audit fails,
-`audit` and `run` print the audit block and the offending ids on stdout and exit 2, writing
+`audit`, `run` and `eval-policy` print the audit block and the offending ids on stdout and exit 2, writing
 nothing. Any other refusal exits 1 with nothing on stdout and one line on stderr:
 
 ```text
@@ -83,7 +107,9 @@ A malformed command line prints the usage before that line, with the code `usage
 | `comparator_invalid` | The comparator is not the pinned legacy `fast` artifact, or its card does not have profile `fast` and `allow_legacy_baseline` true, or its label set is not the one the bundle names for those labels. | See [The comparator](#the-comparator). |
 | `model_card_required` | `--model` or `--comparator` names a model file instead of a card. | Pass the card. |
 | `model_card_invalid` | A card breaks its schema or rules, for example an absolute `artifact.path` (it is relative to the card), or a label set id that the bundle gives other labels. | Fix the card; ADR 0003 decision 3 lists the rules. |
-| `model_reading_policy` | The model declares a confidence floor or a set of proven languages. | Benchmark the copy of the same weights without a reading policy. |
+| `model_reading_policy` | The model declares a confidence floor or a set of proven languages. | Use `eval-policy` to evaluate withholding. To benchmark the underlying classifier, run the copy of the same weights without a reading policy. |
+| `model_load_failed` | The analyser could not load the model. | Check the model path, artifact and profile dependencies. |
+| `analysis_failed` | The analyser raised an error while evaluating a policy. | Check the analyser installation and retry. |
 | `environment_mismatch` | The installed `soundfile`, `libsndfile`, `librosa` or `soxr` is not the version the bundle pins. | Install the pinned versions. |
 | `audio_identity_mismatch` | A scored file does not decode to the audio the ledger records, or it changed during the run. | Check the bundle's audio files and the decoder versions. |
 | `plan_uncommitted` | The plan is not read from its designated commit, or the checkout is not clean at the scoring revision: uncommitted or untracked files, files rewritten by line-ending conversion (`core.autocrlf` or an `eol` attribute), or a filesystem that does not keep Git's executable bit. | Commit or remove the changes; clone again with `git -c core.autocrlf=false clone`; use a filesystem that keeps the executable bit. |
