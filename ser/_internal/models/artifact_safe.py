@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import sys
@@ -26,7 +27,11 @@ _HEADER = struct.Struct(">10sII")
 _DIGEST_SIZE = hashlib.sha256().digest_size
 MAX_FILE_SIZE = 8 * 1024 * 1024
 _MAX_MANIFEST = 256 * 1024
+MODEL_CREATED_AT_ENV = "SER_MODEL_CREATED_AT"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_UTC_TIMESTAMP = re.compile(
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)\Z"
+)
 _ENCODER_BACKENDS = {"medium": "hf_xlsr", "accurate": "hf_whisper"}
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
@@ -73,6 +78,33 @@ def _positive(value: object, part: str) -> int:
     if type(value) is not int or value < 1:
         raise _invalid(part)
     return value
+
+
+def _valid_utc_timestamp(value: str) -> bool:
+    if "\n" in value or "\r" in value or _UTC_TIMESTAMP.fullmatch(value) is None:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.utcoffset() == UTC.utcoffset(None)
+
+
+def model_created_at() -> str | None:
+    """The UTC timestamp ``SER_MODEL_CREATED_AT`` names, or ``None`` when unset or blank.
+
+    Raises:
+        ValueError: ``SER_MODEL_CREATED_AT`` is not an RFC 3339 / ISO-8601 UTC timestamp.
+    """
+    raw = os.environ.get(MODEL_CREATED_AT_ENV, "")
+    if not raw.strip():
+        return None
+    if raw != raw.strip() or not _valid_utc_timestamp(raw):
+        raise ValueError(
+            f"{MODEL_CREATED_AT_ENV} must be a valid RFC 3339 / ISO-8601 UTC timestamp "
+            "(for example 2026-01-01T00:00:00Z)."
+        )
+    return raw
 
 
 def _encode_json(value: object) -> bytes:
@@ -796,6 +828,11 @@ def encode_model(
             if policy is None or repo != default_profile_model_id(profile).partition("@")[0]:
                 raise _invalid("encoder licence")
             encoder_licence = LicenceRecord(repo, policy.license_id, "open", policy.source_url)
+    resolved_created_at = (
+        created_at
+        if created_at is not None
+        else model_created_at() or datetime.now(UTC).isoformat()
+    )
     return _frame(
         {
             "format_version": VERSION,
@@ -816,7 +853,7 @@ def encode_model(
                     else {}
                 ),
                 "ser_version": ser_version,
-                "created_at": created_at or datetime.now(UTC).isoformat(),
+                "created_at": resolved_created_at,
             },
             "payload_sha256": hashlib.sha256(payload).hexdigest(),
         },

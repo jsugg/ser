@@ -75,7 +75,7 @@ _DATASET_COMMAND_HELP = (
     "\n"
     "Diagnostics commands:\n"
     "  ser doctor [--profile fast|medium|accurate|accurate-research] "
-    "[--format text|json] [--strict]\n"
+    "[--format text|json | --json] [--strict]\n"
     "\n"
     "Batch analysis:\n"
     "  ser analyze (--manifest PATH | --dir PATH) --out PATH\n"
@@ -374,6 +374,7 @@ def _run_preflight_gate(
         return None
     if args.train:
         from ser._internal.config.schema import encoder_analysis_file
+        from ser._internal.models.artifact_safe import model_created_at
         from ser._internal.models.fast_training import training_inventory_destination
 
         profile_name = resolve_profile_name(active_settings)
@@ -389,6 +390,8 @@ def _run_preflight_gate(
         )
         try:
             training_inventory_destination(*outputs, settings=active_settings)
+            if profile_name in {"fast", "medium", "accurate"}:
+                model_created_at()
         except ValueError as error:
             logger.error("%s", error)
             return 2

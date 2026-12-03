@@ -25,6 +25,7 @@ from ser._internal.models.artifact_safe import (
     VerifiedArtifact,
     declare_calibration,
     encode_model,
+    model_created_at,
     scaled_probabilities,
     training_inventory_bytes,
     verify_artifact,
@@ -296,6 +297,7 @@ def persist_encoder_model(
     profile: Literal["medium", "accurate"],
     calibration_examples: Sequence[_CalibrationExample] = (),
 ) -> tuple[Path, Calibration | None]:
+    created_at = model_created_at()
     path = encoder_analysis_file(settings.models, profile)
     runtime = settings.medium_runtime if profile == "medium" else settings.accurate_runtime
     inventory_path = training_inventory_destination(path, settings=settings)
@@ -316,6 +318,7 @@ def persist_encoder_model(
         datasets=_training_licences([*fitted, *(sample for sample, _, _ in calibration_examples)]),
         split_ledger_digest=split_digest,
         ser_version=__version__,
+        created_at=created_at,
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
@@ -486,6 +489,8 @@ def train_medium_profile_model(
     embedding_cache_name: str = "medium_embeddings",
 ) -> None:
     """Runs medium-profile training from settings using delegated hooks."""
+    if persist_model_artifacts is None:
+        model_created_at()
     resolved_model_id = resolve_model_id_for_settings(settings)
     resolved_device, resolved_dtype = resolve_runtime_selectors_for_settings(settings)
     prepare_only = current_training_state().operation.mode is TrainingMode.PREPARE_ONLY
