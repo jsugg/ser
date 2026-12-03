@@ -136,7 +136,7 @@ def run_doctor_diagnostics(
     findings.extend(_check_optional_profile_runtimes())
     findings.extend(_check_installed_bytecode())
     if include_training_readiness:
-        findings.extend(_check_complete_training_readiness(settings=settings, probe_runtime=False))
+        findings.extend(_check_complete_training_readiness(settings=settings))
     return DiagnosticReport(findings=tuple(findings))
 
 
@@ -214,9 +214,7 @@ def _check_installed_bytecode() -> tuple[DiagnosticFinding, ...]:
     )
 
 
-def _check_complete_training_readiness(
-    *, settings: AppConfig, probe_runtime: bool = True
-) -> tuple[DiagnosticFinding, ...]:
+def _check_complete_training_readiness(*, settings: AppConfig) -> tuple[DiagnosticFinding, ...]:
     """Runs the same bounded checker/backend smoke used by every training entrypoint."""
     from ser._internal.data.data_loader import load_utterances
     from ser._internal.models.training_orchestration import (
@@ -236,7 +234,6 @@ def _check_complete_training_readiness(
         try:
             report, _ = ensure_entrypoint_readiness(
                 settings=settings,
-                include_backend_smoke=probe_runtime or resolve_profile_name(settings) == "fast",
                 load_utterances=lambda: load_utterances(
                     settings=settings,
                     allow_prepare=False,

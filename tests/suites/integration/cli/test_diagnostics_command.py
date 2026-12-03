@@ -7,8 +7,10 @@ import json
 import subprocess
 import sys
 from importlib.machinery import ModuleSpec
+from pathlib import Path
 
 import pytest
+from tests.suites.unit.models.test_training_readiness import _inventory, _settings
 
 import ser.config as config_module
 from ser import __version__
@@ -296,3 +298,39 @@ assert not heavy_modules.intersection(sys.modules), heavy_modules.intersection(s
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+def test_doctor_json_fails_when_selected_training_backend_smoke_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    profile: str,
+) -> None:
+    inventory = _inventory(tmp_path)
+
+    def fail_smoke(**_kwargs: object) -> None:
+        raise ImportError("Selected training backend failed to load.")
+
+    monkeypatch.setattr(service, "_run_checks", lambda **kwargs: [])
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: ModuleSpec(name, loader=None))
+    monkeypatch.setattr(
+        "ser._internal.data.data_loader.load_utterances", lambda **kwargs: inventory
+    )
+    monkeypatch.setattr(
+        "ser._internal.models.training_readiness._resource_findings", lambda *args, **kwargs: []
+    )
+    monkeypatch.setattr(
+        "ser._internal.models.training_orchestration.run_selected_backend_smoke", fail_smoke
+    )
+
+    exit_code = run_doctor_command(["--json", "--profile", profile], settings=_settings(tmp_path))
+
+    assert exit_code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert {
+        "code": "training_readiness_backend_unavailable",
+        "severity": "error",
+        "message": "Selected training backend failed to load.",
+    } in payload["findings"]

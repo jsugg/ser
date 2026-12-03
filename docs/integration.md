@@ -50,6 +50,10 @@ warnings alone return 1. The checks include training readiness, so a deployment 
 data can report training findings. The existing `ser doctor --format json` report uses its own
 schema.
 
+Optional profile availability findings come from package discovery. When the selected profile's
+training inventory passes validation, doctor runs the training backend smoke check, which can load
+the selected backend and its dependencies.
+
 ## Get a model
 
 The package does not ship a model. There are two ways to get one, and the rest of the guide works the
