@@ -131,6 +131,12 @@ _INFO = DiagnosticFinding(
     severity="info",
     message="Resolved transcription compatibility lane: cpu.",
 )
+_BLOCKING_WARNING = DiagnosticFinding(
+    code="environment_blocking_warning",
+    severity="warning",
+    message="Blocking warning finding.",
+    blocking=True,
+)
 
 
 @pytest.mark.parametrize(
@@ -139,6 +145,7 @@ _INFO = DiagnosticFinding(
         pytest.param((), [], 0, (0, 0, 0), id="clean"),
         pytest.param((_WARNING,), [], 0, (0, 1, 0), id="warning"),
         pytest.param((_WARNING,), ["--strict"], 1, (0, 1, 0), id="strict-warning"),
+        pytest.param((_BLOCKING_WARNING,), [], 2, (0, 1, 0), id="blocking-warning"),
         pytest.param((_INFO, _WARNING, _ERROR), [], 2, (1, 1, 1), id="error"),
     ],
 )
@@ -176,3 +183,20 @@ def test_doctor_json_health_report(
         ],
         "summary": dict(zip(("info", "warning", "error"), counts, strict=True)),
     }
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_doctor_json_and_format_are_mutually_exclusive(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fmt: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["ser", "doctor", "--json", "--format", fmt])
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not allowed with argument" in captured.err
