@@ -12,12 +12,15 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
+- `python -m perf.summarize_release DIR` validates paired U7/U8 release verdicts and prints a readiness summary.
 - `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
   training provenance. Inspect it with `ser models show`, declare its reading
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
   `ser --file --profile medium`, or the release quality gate.
   `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+- `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
+  checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
   complete batch JSONL output, including resumed rows.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
@@ -25,6 +28,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
   Set `SER_FAST_CALIBRATE=false` to disable it. Safe fast models apply the saved temperature
   when scoring, and `ser models show` displays the temperature and dev calibration metrics.
+- Medium training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
+  the temperature and dev calibration metrics.
 
 ### Changed
 

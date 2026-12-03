@@ -61,6 +61,10 @@ def _items(value: object, part: str) -> list[object]:
 def _text(value: object, part: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _invalid(part)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _invalid(part) from None
     return value
 
 

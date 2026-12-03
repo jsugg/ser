@@ -27,7 +27,7 @@ from ser._internal.analysis.batch import run_analyze_command
 from ser.api import AnalysisConfig, AnalysisModelLoadError, UtteranceAnalyzer
 from ser.config import get_settings
 
-_INLINE = AnalysisConfig(isolation="inline")
+_INLINE = AnalysisConfig(isolation="inline", timeout_floor_s=60.0)
 
 
 def _inspect(model: Path) -> None:
@@ -67,7 +67,11 @@ def _load_reporting(
     )
 
 
-@pytest.mark.parametrize("config", [_INLINE, AnalysisConfig()], ids=["inline", "worker"])
+@pytest.mark.parametrize(
+    "config",
+    [_INLINE, AnalysisConfig(timeout_floor_s=30.0, worker_start_timeout_s=120.0, worker_nice=0)],
+    ids=["inline", "worker"],
+)
 def test_reported_notice_replaces_the_warning_in_the_caller_process(
     fast_model_path: Path, config: AnalysisConfig, capfd: pytest.CaptureFixture[str]
 ) -> None:

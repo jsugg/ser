@@ -4,33 +4,52 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Callable
-from dataclasses import replace
+import os
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Protocol, TypeVar, cast
 
 import numpy as np
+from numpy.typing import NDArray
+from threadpoolctl import threadpool_limits
 
 from ser import __version__
+from ser._internal.analysis.backend import BackendFrame, BackendScores, coverage_weighted_mean
+from ser._internal.analysis.medium import _clamp_window_spans
+from ser._internal.analysis.pipeline import validated_scores
 from ser._internal.config.schema import medium_analysis_file
 from ser._internal.data import EmbeddingCache, Utterance
-from ser._internal.models.artifact_safe import encode_model, training_inventory_bytes
+from ser._internal.models.artifact_safe import (
+    Calibration,
+    VerifiedArtifact,
+    declare_calibration,
+    encode_model,
+    scaled_probabilities,
+    training_inventory_bytes,
+    verify_artifact,
+)
 from ser._internal.models.dataset_splitting import (
     MediumSplitMetadata,
     medium_split_metadata_from_mapping,
 )
 from ser._internal.models.fast_training import (
+    FIT_THREAD_LIMIT,
     _publish,
     _training_licences,
     check_fitted_rows,
+    fit_temperature,
+    prepared_window_ids,
     training_inventory_destination,
 )
+from ser._internal.models.medium_feature_dataset import encode_medium_sequence
 from ser._internal.models.medium_noise_controls import (
     MediumNoiseControlStats,
     merge_medium_noise_stats,
 )
 from ser._internal.models.training_execution import run_medium_profile_training
 from ser._internal.models.training_orchestration import (
+    PreparedFeaturePayload,
     canonical_train_partition,
     current_split_digest,
     current_training_state,
@@ -53,6 +72,7 @@ from ser._internal.models.training_types import (
     PersistedArtifactsLike,
     TrainingEvaluation,
 )
+from ser._internal.pool import mean_std_pool, temporal_pooling_windows
 from ser._internal.repr import XLSRBackend
 from ser.config import AppConfig
 from ser.runtime.contracts import TrainingAudioForm
@@ -69,6 +89,123 @@ class ResolveRuntimeSelectorsForBackend(Protocol):
 
 
 type TrainMediumProfileModelCallable = Callable[..., None]
+type _Span = tuple[float, float]
+type _CalibrationExample = tuple[Utterance, tuple[_Span, ...], NDArray[np.float64]]
+
+
+def _medium_calibration_enabled() -> bool:
+    return os.getenv("SER_MEDIUM_CALIBRATE", "").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _calibration_dev(
+    samples: Sequence[Utterance], train_labels: Sequence[str], logger: logging.Logger
+) -> bool:
+    labels = {sample.require_label() for sample in samples}
+    if len(samples) < 10 or len(labels) < 2:
+        logger.warning(
+            "Skipping medium calibration. Need at least 10 dev utterances and two classes."
+        )
+        return False
+    if not labels.issubset(train_labels):
+        logger.warning("Skipping medium calibration. Dev contains labels absent from training.")
+        return False
+    return True
+
+
+def _pool_dev_example(
+    sample: Utterance,
+    backend: XLSRBackend,
+    cache: EmbeddingCache,
+    model_id: str,
+    settings: AppConfig,
+    logger: logging.Logger,
+) -> _CalibrationExample:
+    encoded = encode_medium_sequence(
+        audio_path=str(sample.audio_path),
+        start_seconds=sample.start_seconds,
+        duration_seconds=sample.duration_seconds,
+        backend=backend,
+        cache=cache,
+        model_id=model_id,
+        settings=settings,
+        backend_id=backend.backend_id,
+        logger=logger,
+    )
+    windows = temporal_pooling_windows(
+        encoded,
+        window_size_seconds=settings.medium_runtime.pool_window_size_seconds,
+        window_stride_seconds=settings.medium_runtime.pool_window_stride_seconds,
+    )
+    spans = _clamp_window_spans(
+        [(window.start_seconds, window.end_seconds) for window in windows],
+        float(encoded.frame_end_seconds[-1]),
+    )
+    return sample, spans, mean_std_pool(encoded, windows)[: len(spans)]
+
+
+def _prepared_dev_examples(
+    payload: PreparedFeaturePayload,
+    samples: Sequence[Utterance],
+    row_ids: Sequence[str],
+    logger: logging.Logger,
+) -> list[_CalibrationExample]:
+    metadata = cast(list[dict[str, object]], payload.metadata["dev_meta"])
+    if all("calibration_span" not in row for row in metadata):
+        logger.warning(
+            "Skipping medium calibration. Prepare the plan again to capture dev windows."
+        )
+        return []
+    indices: dict[str, list[int]] = {sample.sample_id: [] for sample in samples}
+    spans: list[_Span] = []
+    for index, (sample_id, row) in enumerate(zip(row_ids, metadata, strict=True)):
+        span = row.get("calibration_span")
+        if (
+            sample_id not in indices
+            or row.get("sample_id") != sample_id
+            or not isinstance(span, list)
+            or len(span) != 2
+            or any(type(value) not in (int, float) for value in span)
+        ):
+            raise ValueError("Invalid medium calibration window metadata.")
+        spans.append((float(span[0]), float(span[1])))
+        indices[sample_id].append(index)
+    if not all(indices.values()):
+        raise ValueError("Medium calibration is missing dev windows.")
+    examples = []
+    for sample in samples:
+        rows = indices[sample.sample_id]
+        examples.append((sample, tuple(spans[index] for index in rows), payload.x_dev[rows]))
+    return examples
+
+
+def _fit_dev_calibration(
+    verified: VerifiedArtifact, examples: Sequence[_CalibrationExample]
+) -> Calibration:
+    classifier = verified.classifier
+    labels = verified.labels
+    targets = np.asarray(
+        [labels.index(sample.require_label()) for sample, _, _ in examples], dtype=np.intp
+    )
+    frame_logits = classifier.logits(np.concatenate([vectors for _, _, vectors in examples]))
+    boundaries = np.cumsum([len(spans) for _, spans, _ in examples[:-1]])
+
+    def probabilities_at(temperature: float) -> NDArray[np.float64]:
+        scores = np.split(scaled_probabilities(frame_logits, temperature), boundaries)
+        probabilities = []
+        for (_, spans, _), values in zip(examples, scores, strict=True):
+            frames = tuple(
+                BackendFrame(start, end, dict(zip(labels, map(float, row), strict=True)))
+                for (start, end), row in zip(spans, values, strict=True)
+            )
+            duration = spans[-1][1]
+            pooled = BackendScores(coverage_weighted_mean(frames, duration), frames)
+            normalized = validated_scores(pooled, labels, duration)
+            if normalized is None:
+                raise ValueError("Invalid medium dev scores for calibration.")
+            probabilities.append([normalized.labels[label] for label in labels])
+        return np.asarray(probabilities, dtype=np.float64)
+
+    return fit_temperature(probabilities_at, targets)
 
 
 def _partition_noise_stats(sample_ids: set[str]) -> MediumNoiseControlStats:
@@ -141,7 +278,8 @@ def persist_medium_model(
     fitted_count: int,
     train_utterances: list[Utterance],
     split_digest: str,
-) -> Path:
+    calibration_examples: Sequence[_CalibrationExample] = (),
+) -> tuple[Path, Calibration | None]:
     path = medium_analysis_file(settings.models)
     inventory_path = training_inventory_destination(path, settings=settings)
     fitted_ids = set(train_windows)
@@ -157,15 +295,21 @@ def persist_medium_model(
         frame_size_seconds=settings.medium_runtime.pool_window_size_seconds,
         frame_stride_seconds=settings.medium_runtime.pool_window_stride_seconds,
         training_audio=TrainingAudioForm(16000, 1, True),
-        datasets=_training_licences(fitted),
+        datasets=_training_licences([*fitted, *(sample for sample, _, _ in calibration_examples)]),
         split_ledger_digest=split_digest,
         ser_version=__version__,
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
     )
+    calibration = None
+    if calibration_examples:
+        verified = verify_artifact(data)
+        with threadpool_limits(limits=FIT_THREAD_LIMIT):
+            calibration = _fit_dev_calibration(verified, calibration_examples)
+        data = declare_calibration(verified, calibration)
     _publish(path, data, inventory_path, inventory)
-    return path
+    return path, calibration
 
 
 def run_medium_profile_training_from_prepared(
@@ -205,12 +349,29 @@ def run_medium_profile_training_from_prepared(
     ],
     build_training_report: Callable[..., dict[str, object]],
     persist_training_report: Callable[[dict[str, object], Path], None],
+    calibration_examples: Sequence[_CalibrationExample] = (),
 ) -> dict[str, object]:
     """Runs medium-profile training from a prepared payload."""
     encoder = getattr(current_training_state().checked_backend, "encoder_provenance", None)
+    calibration: Calibration | None = None
 
     def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
-        return persist_medium_model(
+        nonlocal calibration
+        examples: Sequence[_CalibrationExample] = ()
+        if (
+            calibration_examples
+            and _medium_calibration_enabled()
+            and _calibration_dev(
+                [sample for sample, _, _ in calibration_examples], prepared.y_train, logger
+            )
+        ):
+            fitted_or_test = set(
+                training_meta_sample_ids([*prepared.train_meta, *prepared.test_meta])
+            )
+            if any(sample.sample_id in fitted_or_test for sample, _, _ in calibration_examples):
+                raise ValueError("Medium calibration dev utterances overlap fitted or test rows.")
+            examples = calibration_examples
+        path, calibration = persist_medium_model(
             model,
             settings=settings,
             encoder_model_id=prepared.model_id,
@@ -218,7 +379,15 @@ def run_medium_profile_training_from_prepared(
             fitted_count=len(prepared.x_train),
             train_utterances=prepared.train_utterances,
             split_digest=current_split_digest(settings),
+            calibration_examples=examples,
         )
+        return path
+
+    def report_with_calibration(**kwargs: object) -> dict[str, object]:
+        report = build_training_report(**kwargs)
+        if calibration is not None:
+            report["calibration"] = asdict(calibration)
+        return report
 
     return run_medium_profile_training(
         prepared=prepared,
@@ -244,7 +413,7 @@ def run_medium_profile_training_from_prepared(
         build_dataset_controls=build_dataset_controls,
         build_medium_noise_controls=build_medium_noise_controls,
         build_grouped_evaluation_controls=build_grouped_evaluation_controls,
-        build_training_report=build_training_report,
+        build_training_report=report_with_calibration,
         persist_training_report=persist_training_report,
     )
 
@@ -297,6 +466,20 @@ def train_medium_profile_model(
     """Runs medium-profile training from settings using delegated hooks."""
     resolved_model_id = resolve_model_id_for_settings(settings)
     resolved_device, resolved_dtype = resolve_runtime_selectors_for_settings(settings)
+    prepare_only = current_training_state().operation.mode is TrainingMode.PREPARE_ONLY
+
+    def get_backend(model_id: str, device: str, dtype: str) -> XLSRBackend:
+        return cast(
+            XLSRBackend,
+            reuse_checked_backend(
+                backend_id=backend_id,
+                model_id=model_id,
+                device=device,
+                dtype=dtype,
+                build=lambda: build_backend(model_id, device, dtype, settings),
+            ),
+        )
+
     plan = validate_operation_plan(
         settings=settings,
         backend_id=backend_id,
@@ -304,6 +487,7 @@ def train_medium_profile_model(
         device=resolved_device,
         dtype=resolved_dtype,
     )
+    calibration_examples: list[_CalibrationExample] = []
     if plan is not None:
         payload = read_prepared_feature_payload(plan)
         metadata = payload.metadata
@@ -335,7 +519,17 @@ def train_medium_profile_model(
                 test_noise_stats=MediumNoiseControlStats(**test_stats_raw),
             ),
         )
+        dev = [
+            by_id[str(row["sample_id"])]
+            for row in plan.sample_ledger
+            if row.get("partition") == "dev" and row.get("disposition") == "included"
+        ]
+        if _medium_calibration_enabled() and _calibration_dev(dev, prepared.y_train, logger):
+            calibration_examples = _prepared_dev_examples(
+                payload, dev, prepared_window_ids(plan.window_ledger, "dev"), logger
+            )
     else:
+
         utterances, prepared = prepare_until_quarantine_stable(
             settings=settings,
             prepare=lambda: prepare_medium_xlsr_training(
@@ -348,21 +542,7 @@ def train_medium_profile_model(
                 split_utterances=split_utterances,
                 resolve_model_id=lambda: resolved_model_id,
                 resolve_runtime_selectors=lambda: (resolved_device, resolved_dtype),
-                build_backend=lambda model_id, runtime_device, runtime_dtype: cast(
-                    XLSRBackend,
-                    reuse_checked_backend(
-                        backend_id=backend_id,
-                        model_id=model_id,
-                        device=runtime_device,
-                        dtype=runtime_dtype,
-                        build=lambda: build_backend(
-                            model_id,
-                            runtime_device,
-                            runtime_dtype,
-                            settings,
-                        ),
-                    ),
-                ),
+                build_backend=get_backend,
                 build_feature_dataset=lambda partition, backend, cache, model_id: (
                     build_feature_dataset(
                         utterances=partition,
@@ -389,11 +569,9 @@ def train_medium_profile_model(
             sample_id=lambda item: training_meta_sample_ids([item])[0],
         )
         canonical_train_ids = {item.sample_id for item in train_utterances}
-        dev_ids = {
-            item.sample_id
-            for item in prepared.train_utterances
-            if item.sample_id not in canonical_train_ids
-        }
+        dev = [
+            item for item in prepared.train_utterances if item.sample_id not in canonical_train_ids
+        ]
         canonical_prepared = replace(
             prepared,
             train_utterances=train_utterances,
@@ -405,20 +583,56 @@ def train_medium_profile_model(
                 _partition_noise_stats(canonical_train_ids),
             ),
         )
-        dev_noise_stats = _partition_noise_stats(dev_ids)
+        dev_noise_stats = _partition_noise_stats({item.sample_id for item in dev})
+        if (
+            persist_model_artifacts is None
+            and (prepare_only or _medium_calibration_enabled())
+            and _calibration_dev(dev, filtered_y, logger)
+        ):
+            cache = EmbeddingCache(settings.tmp_folder / embedding_cache_name)
+            backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)
+            calibration_examples = [
+                _pool_dev_example(sample, backend, cache, resolved_model_id, settings, logger)
+                for sample in dev
+            ]
+            rows = sum(len(spans) for _, spans, _ in calibration_examples)
+            dev_noise_stats = MediumNoiseControlStats(total_windows=rows, kept_windows=rows)
     dropped_windows = 0
     run_noise_stats: tuple[object, ...] = (
         getattr(canonical_prepared, "train_noise_stats", None),
         getattr(prepared, "test_noise_stats", None),
     )
-    if current_training_state().operation.mode is TrainingMode.PREPARE_ONLY:
+    if prepare_only:
         run_noise_stats = (*run_noise_stats, dev_noise_stats)
     for noise_stats in run_noise_stats:
         if isinstance(noise_stats, MediumNoiseControlStats):
             dropped_windows += noise_stats.dropped_low_std_windows
             dropped_windows += noise_stats.dropped_cap_windows
     record_dropped_windows(dropped_windows)
-    if current_training_state().operation.mode is TrainingMode.PREPARE_ONLY:
+    if prepare_only:
+        x_train = np.asarray(prepared.x_train, dtype=np.float64)
+        y_train = prepared.y_train
+        train_meta: Sequence[object] = prepared.train_meta
+        if calibration_examples:
+            x_train = np.concatenate(
+                [canonical_prepared.x_train, *(vectors for _, _, vectors in calibration_examples)]
+            )
+            y_train = [
+                *canonical_prepared.y_train,
+                *(
+                    sample.require_label()
+                    for sample, spans, _ in calibration_examples
+                    for _ in spans
+                ),
+            ]
+            train_meta = [
+                *canonical_prepared.train_meta,
+                *(
+                    {"sample_id": sample.sample_id, "calibration_span": span}
+                    for sample, spans, _ in calibration_examples
+                    for span in spans
+                ),
+            ]
         publish_prepared_features(
             settings=settings,
             backend_id=backend_id,
@@ -426,16 +640,16 @@ def train_medium_profile_model(
             device=prepared.runtime_device,
             dtype=prepared.runtime_dtype,
             utterances=utterances,
-            x_train=np.asarray(prepared.x_train, dtype=np.float64),
+            x_train=x_train,
             x_test=np.asarray(prepared.x_test, dtype=np.float64),
-            y_train=prepared.y_train,
+            y_train=y_train,
             y_test=prepared.y_test,
             metadata={
                 "train_sample_ids": [item.sample_id for item in prepared.train_utterances],
                 "test_sample_ids": [item.sample_id for item in prepared.test_utterances],
                 "split_metadata": prepared.split_metadata,
                 "test_meta": prepared.test_meta,
-                "train_meta": prepared.train_meta,
+                "train_meta": train_meta,
                 "train_noise_stats": canonical_prepared.train_noise_stats,
                 "dev_noise_stats": dev_noise_stats,
                 "test_noise_stats": prepared.test_noise_stats,
@@ -475,6 +689,7 @@ def train_medium_profile_model(
         build_grouped_evaluation_controls=build_grouped_evaluation_controls,
         build_training_report=build_training_report,
         persist_training_report=persist_training_report,
+        calibration_examples=calibration_examples,
     )
 
 
