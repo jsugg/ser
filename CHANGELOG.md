@@ -11,6 +11,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add verified single-read ONNX Runtime Int8 XLS-R encoder loader (`ser._internal.repr.onnx_xlsr`)
+  with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
+  10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension
+  validation in safe `.ser` artifacts (`ser models show` and `ser models set-policy` preserve it).
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
