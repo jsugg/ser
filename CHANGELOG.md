@@ -11,11 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `SER_MODEL_CREATED_AT` overrides `provenance.created_at` with a fixed RFC 3339 / ISO-8601 UTC
-  timestamp (for example `2026-12-03T00:00:00Z`) during training, so repeated deterministic fast,
-  medium and accurate trainings produce byte-identical safe `.ser` model files. Blank or unset
-  values keep the current UTC timestamp; malformed values (including surrounding whitespace or
-  newlines) are refused with `ValueError`.
+- [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
+  Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
@@ -29,6 +26,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
   dataset licences, split digest and optional fitted-row inventory digest.
   `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
+- `SER_MODEL_CREATED_AT` overrides `provenance.created_at` with a fixed RFC 3339 / ISO-8601 UTC
+  timestamp (for example `2026-12-03T00:00:00Z`) during training, so repeated deterministic fast,
+  medium and accurate trainings produce byte-identical safe `.ser` model files. Blank or unset
+  values keep the current UTC timestamp; malformed values (including surrounding whitespace or
+  newlines) are refused with `ValueError`.
 - `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
   checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
