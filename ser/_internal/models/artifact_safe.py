@@ -37,7 +37,12 @@ _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
 _READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
-_REQUIRED_EXTENSIONS = (*_READING_EXTENSIONS, "calibration")
+_REQUIRED_EXTENSIONS = (*_READING_EXTENSIONS, "calibration", "encoder_runtime")
+_ENCODER_RUNTIME_SOURCE_FILES = (
+    "config.json",
+    "model.safetensors",
+    "preprocessor_config.json",
+)
 
 type _Float = np.float32 | np.float64
 type _Array = NDArray[_Float]
@@ -341,6 +346,15 @@ class ConversionProvenance:
 
 
 @dataclass(frozen=True)
+class EncoderRuntime:
+    onnx_sha256: str
+    onnx_size_bytes: int
+    source_sha256: dict[str, str]
+    kind: Literal["onnx-int8"] = "onnx-int8"
+    max_chunk_seconds: Literal[10] = 10
+
+
+@dataclass(frozen=True)
 class EncoderSpec:
     model_id: str
     expected_feature_dim: int
@@ -367,6 +381,7 @@ class VerifiedArtifact:
     calibration: Calibration | None = None
     encoder_spec: EncoderSpec | None = None
     encoder: LicenceRecord | Literal["none"] = "none"
+    encoder_runtime: EncoderRuntime | None = None
 
     @property
     def classifier(self) -> SafeClassifier:
@@ -457,6 +472,43 @@ def _calibration(value: object) -> Calibration:
         raise _invalid("calibration")
     return Calibration(
         temperature, _positive(block["n_samples"], "calibration sample count"), pre_ece, post_ece
+    )
+
+
+def _encoder_runtime(value: object, *, encoder_model_id: str) -> EncoderRuntime:
+    block = _obj(value, "encoder runtime")
+    if (
+        block.keys()
+        != {"kind", "onnx_sha256", "onnx_size_bytes", "source_sha256", "max_chunk_seconds"}
+        or block["kind"] != "onnx-int8"
+    ):
+        raise _invalid("encoder runtime")
+    onnx_sha256 = block["onnx_sha256"]
+    if not isinstance(onnx_sha256, str) or _DIGEST.fullmatch(onnx_sha256) is None:
+        raise _invalid("encoder runtime onnx_sha256")
+    onnx_size_bytes = _positive(block["onnx_size_bytes"], "encoder runtime onnx_size_bytes")
+    max_chunk_seconds = block["max_chunk_seconds"]
+    if type(max_chunk_seconds) is not int or max_chunk_seconds != 10:
+        raise _invalid("encoder runtime max_chunk_seconds")
+    sources = _obj(block["source_sha256"], "encoder runtime source_sha256")
+    if sources.keys() != set(_ENCODER_RUNTIME_SOURCE_FILES):
+        raise _invalid("encoder runtime source_sha256")
+    validated_sources: dict[str, str] = {}
+    for filename in _ENCODER_RUNTIME_SOURCE_FILES:
+        digest = sources[filename]
+        if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
+            raise _invalid("encoder runtime source_sha256")
+        validated_sources[filename] = digest
+    from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+
+    repo_id, _, revision = encoder_model_id.rpartition("@")
+    pinned = PINNED_FILE_SHA256.get((repo_id, revision))
+    if pinned is not None and validated_sources != pinned:
+        raise _invalid("encoder runtime source_sha256")
+    return EncoderRuntime(
+        onnx_sha256=onnx_sha256,
+        onnx_size_bytes=onnx_size_bytes,
+        source_sha256=validated_sources,
     )
 
 
@@ -614,6 +666,14 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         dimension, flags, feature_version = _fast_features(features)
     else:
         raise _invalid("profile")
+    encoder_runtime: EncoderRuntime | None = None
+    if "encoder_runtime" in manifest:
+        if profile != "medium" or encoder_spec is None:
+            raise _invalid("encoder runtime profile")
+        encoder_runtime = _encoder_runtime(
+            manifest["encoder_runtime"],
+            encoder_model_id=encoder_spec.model_id,
+        )
     training_audio = _audio(features.get("training_audio"))
     if profile == "accurate" and training_audio != TrainingAudioForm(16000, 1, True):
         raise _invalid("accurate training audio")
@@ -661,6 +721,7 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         calibration=calibration,
         encoder_spec=encoder_spec,
         encoder=encoder or "none",
+        encoder_runtime=encoder_runtime,
     )
 
 
@@ -752,6 +813,7 @@ def encode_model(
     created_at: str | None = None,
     reading_policy: ReadingPolicy = _NO_READING_POLICY,
     training_rows_sha256: str | None = None,
+    encoder_runtime: EncoderRuntime | None = None,
 ) -> bytes:
     """Converts a fitted estimator's numeric prediction state to safe bytes."""
     from sklearn.neural_network import MLPClassifier
@@ -801,6 +863,10 @@ def encode_model(
     }
     if profile is None:
         profile = "fast" if encoder_model_id is None else "medium"
+    if encoder_runtime is not None:
+        if profile != "medium":
+            raise _invalid("encoder runtime profile")
+        extensions["encoder_runtime"] = asdict(encoder_runtime)
     if profile == "fast":
         if encoder_model_id is not None:
             raise _invalid("fast encoder model id")
@@ -836,7 +902,7 @@ def encode_model(
     return _frame(
         {
             "format_version": VERSION,
-            "required": list(extensions),
+            "required": [key for key in _REQUIRED_EXTENSIONS if key in extensions],
             **extensions,
             "profile": profile,
             "model_id": model_id,

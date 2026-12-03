@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-from ser._internal.models.artifact_safe import EncoderSpec
+from ser._internal.models.artifact_safe import EncoderRuntime, EncoderSpec
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.config import FeatureFlags
@@ -71,6 +71,7 @@ class BackendLoadRequest:
     feature_version: int = LEGACY_FEATURE_VERSION
     compile_cache_root: str | None = None
     encoder_spec: EncoderSpec | None = None
+    encoder_runtime: EncoderRuntime | None = None
     temperature: float | None = None
 
 
