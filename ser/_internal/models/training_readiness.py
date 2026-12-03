@@ -580,9 +580,20 @@ def normalized_pcm_digest(path: Path, *, sample_id: str | None = None) -> str:
     return digest.hexdigest()
 
 
+def medium_embedding_cache_name(settings: AppConfig) -> str:
+    """Returns the medium embedding namespace, bound to the Int8 graph digest when selected."""
+    encoder = getattr(getattr(settings, "medium_training", None), "onnx_encoder", None)
+    if encoder is None:
+        return PROFILE_CACHE_NAMESPACES["medium"]
+    return f"medium_embeddings_onnx_int8_{encoder.onnx_sha256}"
+
+
 def expected_cache_namespace(settings: AppConfig) -> str:
     """Returns the code-owned cache namespace for the selected profile."""
-    return PROFILE_CACHE_NAMESPACES[resolve_profile_name(settings)]
+    profile = resolve_profile_name(settings)
+    if profile == "medium":
+        return medium_embedding_cache_name(settings)
+    return PROFILE_CACHE_NAMESPACES[profile]
 
 
 def validated_cache_root(settings: AppConfig, namespace: str) -> Path:

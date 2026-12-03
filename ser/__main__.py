@@ -195,6 +195,24 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
         help="Consume a digest-validated prepared training plan.",
     )
     parser.add_argument(
+        "--encoder-runtime",
+        choices=("pytorch", "onnx_int8"),
+        default=None,
+        help=(
+            "Encoder that medium training fits the head on: pytorch (default) or onnx_int8, "
+            "the verified ONNX Int8 graph, which needs no torch or transformers."
+        ),
+    )
+    parser.add_argument(
+        "--onnx-model",
+        type=str,
+        default=None,
+        help=(
+            "ONNX Int8 graph for --encoder-runtime onnx_int8, with its export-record.json beside "
+            "it (default: SER_MEDIUM_ONNX_PATH or <SER_MODEL_CACHE_DIR>/onnx/medium-xlsr-int8.onnx)."
+        ),
+    )
+    parser.add_argument(
         "--repair",
         action="store_true",
         help="Enable allowlisted idempotent repairs during dry-run or preparation.",
@@ -459,6 +477,37 @@ def _validate_training_mode_args(
         parser.error("--repair is valid only with --dry-run or --prepare-only.")
     if args.prepared_plan is not None and (args.dry_run or args.prepare_only):
         parser.error("--prepared-plan is valid only for real training.")
+    if args.encoder_runtime is not None and not args.train:
+        parser.error("--encoder-runtime requires --train.")
+    if args.onnx_model is not None and args.encoder_runtime != "onnx_int8":
+        parser.error("--onnx-model requires --encoder-runtime onnx_int8.")
+
+
+def _apply_onnx_encoder_override(
+    parser: argparse.ArgumentParser,
+    settings: AppConfig,
+    args: argparse.Namespace,
+) -> AppConfig:
+    """Selects the verified ONNX Int8 encoder for medium training, refusing other profiles."""
+    if args.encoder_runtime != "onnx_int8":
+        return settings
+    if resolve_profile_name(settings) != "medium":
+        parser.error("--encoder-runtime onnx_int8 requires --profile medium.")
+    from ser._internal.models.medium_onnx_training import onnx_graph_path, read_export_record
+    from ser._internal.models.profile_runtime import resolve_medium_model_id
+
+    try:
+        onnx_path = onnx_graph_path(
+            settings, args.onnx_model if isinstance(args.onnx_model, str) else None
+        )
+        encoder = read_export_record(onnx_path, model_id=resolve_medium_model_id(settings))
+    except ValueError as err:
+        parser.error(str(err))
+    return replace(
+        settings,
+        models=replace(settings.models, medium_onnx_path=onnx_path),
+        medium_training=replace(settings.medium_training, onnx_encoder=encoder),
+    )
 
 
 def _training_operation_from_args(args: argparse.Namespace) -> TrainingOperation:
@@ -598,6 +647,7 @@ def main() -> None:
     )
     if args.fast_feature_version is not None and resolve_profile_name(active_settings) != "fast":
         parser.error("--fast-feature-version requires the fast profile.")
+    active_settings = _apply_onnx_encoder_override(parser, active_settings, args)
     active_settings = apply_cli_timeout_override(
         active_settings,
         disable_timeouts=bool(args.disable_timeouts),

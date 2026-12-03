@@ -10,6 +10,7 @@ import stat
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol, cast
 
@@ -34,6 +35,34 @@ ONNX_INPUT_NAME: Final[str] = "input_values"
 ONNX_OUTPUT_NAME: Final[str] = "last_hidden_state"
 _READ_CHUNK_BYTES: Final[int] = 4 * 1024 * 1024
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class PinnedOnnxGraph:
+    """Approved Int8 graph exported from one pinned XLS-R checkpoint."""
+
+    sha256: str
+    size_bytes: int
+    opset_version: int
+    quantization_options: tuple[tuple[str, object], ...]
+
+
+# scripts/export_medium_onnx.py output for the ADR 0008 checkpoint; two independent exports
+# on lex produced these bytes.
+PINNED_ONNX_GRAPHS: Final[dict[tuple[str, str], PinnedOnnxGraph]] = {
+    ("facebook/wav2vec2-xls-r-300m", "13c621bf60edceade45b15915ef17bfbe73e4979"): PinnedOnnxGraph(
+        sha256="fe9137fac2d62dc0bf17ba54e932b162fd621f9133ab3795821472c07326ba35",
+        size_bytes=354_940_738,
+        opset_version=17,
+        quantization_options=(
+            ("op_types_to_quantize", ("MatMul", "Gemm")),
+            ("per_channel", False),
+            ("reduce_range", False),
+            ("use_external_data_format", False),
+            ("weight_type", "QInt8"),
+        ),
+    ),
+}
 
 
 class OnnxGraphDigestMismatch(RuntimeError):

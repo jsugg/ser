@@ -189,7 +189,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
             globber=glob.glob,
         ),
         persist_training_report=_artifact_persistence.persist_training_report,
-        embedding_cache_name="medium_embeddings",
+        embedding_cache_name=_training_readiness.medium_embedding_cache_name(settings),
         profile_label="Medium",
         backend_id=_profile_runtime.MEDIUM_BACKEND_ID,
         profile_id=_profile_runtime.MEDIUM_PROFILE_ID,

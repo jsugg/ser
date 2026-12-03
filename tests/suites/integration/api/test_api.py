@@ -1153,6 +1153,7 @@ def test_api_public_surface_snapshot_matches_expected_contract() -> None:
         "LanguageHint",
         "LicenceClass",
         "LicenceRecord",
+        "MediumOnnxEncoder",
         "MediumRuntimeConfig",
         "MediumTrainingConfig",
         "ModelCalibration",
