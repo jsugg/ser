@@ -165,19 +165,20 @@ def test_one_hundred_analyses_load_once_and_hold_memory(
 def test_a_legacy_baseline_is_unpickled_once_by_the_caller_and_once_by_its_worker(
     served: Served,
 ) -> None:
-    analyzer, pid = served.background("blocked-scoring")
+    before = served.caller.classes
+    analyzer, pid = served.background("legacy-load-once")
 
     def in_worker() -> int:
         return len(probe_lines(served.watch.probe.read_text(), "FIND_CLASS", pid))
 
-    at_ready = (served.caller.classes, in_worker())
+    at_ready = (served.caller.classes - before, in_worker())
     records = [
         analyzer.analyze(samples_of(0.3), sample_rate_hz=16_000) for _ in range(LEGACY_CALLS)
     ]
 
     assert {r["status"] for r in records} == {"ok"}
     assert at_ready == (1, 1)
-    assert (served.caller.classes, in_worker()) == (1, 1)
+    assert (served.caller.classes - before, in_worker()) == (1, 1)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads process I/O counts from Linux /proc")
