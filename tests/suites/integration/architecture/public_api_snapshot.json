@@ -1127,6 +1127,40 @@
           },
           "kind": "alias"
         },
+        "MediumOnnxEncoder": {
+          "contract": {
+            "bases": [],
+            "kind": "class",
+            "members": {
+              "onnx_sha256": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "onnx_size_bytes": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "opset_version": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "quantization_options": {
+                "annotation": "tuple[tuple[str, object], ...]",
+                "kind": "attribute",
+                "value": null
+              },
+              "source_sha256": {
+                "annotation": "tuple[tuple[str, str], ...]",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
         "MediumRuntimeConfig": {
           "contract": {
             "bases": [
@@ -1207,6 +1241,11 @@
                 "annotation": "float",
                 "kind": "attribute",
                 "value": "0.0"
+              },
+              "onnx_encoder": {
+                "annotation": "MediumOnnxEncoder | None",
+                "kind": "attribute",
+                "value": "None"
               }
             }
           },
@@ -3100,6 +3139,40 @@
           },
           "kind": "alias"
         },
+        "MediumOnnxEncoder": {
+          "contract": {
+            "bases": [],
+            "kind": "class",
+            "members": {
+              "onnx_sha256": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "onnx_size_bytes": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "opset_version": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "quantization_options": {
+                "annotation": "tuple[tuple[str, object], ...]",
+                "kind": "attribute",
+                "value": null
+              },
+              "source_sha256": {
+                "annotation": "tuple[tuple[str, str], ...]",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
         "MediumRuntimeConfig": {
           "contract": {
             "bases": [
@@ -3180,6 +3253,11 @@
                 "annotation": "float",
                 "kind": "attribute",
                 "value": "0.0"
+              },
+              "onnx_encoder": {
+                "annotation": "MediumOnnxEncoder | None",
+                "kind": "attribute",
+                "value": "None"
               }
             }
           },

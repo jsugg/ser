@@ -39,6 +39,7 @@ def test_config_public_surface_snapshot_matches_expected_contract() -> None:
         "FastRuntimeConfig",
         "FeatureFlags",
         "FeatureRuntimePolicyConfig",
+        "MediumOnnxEncoder",
         "MediumRuntimeConfig",
         "MediumTrainingConfig",
         "ModelsConfig",
