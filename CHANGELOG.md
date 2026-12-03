@@ -7,11 +7,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-- Package a strict Draft 2020-12 schema for `ser.utterance/v2` records.
-- Fix PyArrow imports with NumPy 1.26 in the `full` extra.
+## [1.4.0] - 2026-12-03
 
 ### Added
 
+- A strict Draft 2020-12 JSON Schema for `ser.utterance/v2` records is packaged with `ser`.
 - CI checks that a clean `ser[medium-onnx]` wheel install has ONNX Runtime and no Torch or
   Transformers, and that `ser doctor --json` reports the medium-onnx runtime available.
 - `ser doctor` reports optional runtime dependency availability for `medium`,
@@ -123,6 +123,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- PyArrow imports work with NumPy 1.26 in the `full` extra.
 - `ser --train` now exits 2 for dataset consent (`DatasetConsentError`) and restricted-backend
   policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
   `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
@@ -447,7 +448,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/jsugg/ser/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jsugg/ser/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/jsugg/ser/tree/v1.1.0
