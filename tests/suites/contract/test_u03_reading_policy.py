@@ -58,26 +58,9 @@ POLICIES: Mapping[str, tuple[float | None, tuple[str, ...] | None]] = {
 }
 
 
-WARM_UP = AnalysisConfig(isolation="inline", timeout_floor_s=600.0)
-
-
-@pytest.fixture(scope="module")
-def warm_feature_path(tmp_path_factory: pytest.TempPathFactory) -> None:
-    """Compile the feature path once, under a deadline that a cold compile cache cannot reach.
-
-    The first analysis of a process with a cold compile cache takes tens of seconds and returns
-    ``timeout`` under the default deadline. The tests below are about the reading policy, so
-    they must not depend on which test compiled the feature path first.
-    """
-    model = write_safe_model(tmp_path_factory.mktemp("warm-up") / "warm-up.ser", known=True)
-    with UtteranceAnalyzer.load(profile="fast", model_path=model.path, config=WARM_UP) as analyzer:
-        record = analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)
-    assert record["status"] == "ok"
-
-
 @pytest.fixture(scope="module")
 def policy_analyzers(
-    warm_feature_path: None,
+    warm_inline_features: None,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[dict[str, UtteranceAnalyzer]]:
     directory = tmp_path_factory.mktemp("policy-models")
@@ -219,7 +202,7 @@ def test_a_failed_input_keeps_its_status_and_withholds_nothing(
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["data-only", "legacy"])
 def test_a_model_that_declares_no_policy_gives_a_reading_under_every_hint(
-    legacy: bool, models: Models
+    legacy: bool, models: Models, warm_inline_features: None
 ) -> None:
     path = models.legacy_known if legacy else models.known.path
     manifest = UtteranceAnalyzer.inspect_model(
@@ -250,7 +233,7 @@ INLINE = AnalysisConfig(isolation="inline")
 
 @pytest.fixture(scope="module")
 def boundary(
-    warm_feature_path: None, models: Models, tmp_path_factory: pytest.TempPathFactory
+    warm_inline_features: None, models: Models, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[tuple[float, dict[str, UtteranceAnalyzer]]]:
     """The confidence the ``known`` stand-in emits on the test clip, and analysers of the
     same weights whose floor is that confidence (``at``) and the next float above it

@@ -97,7 +97,7 @@ def test_two_legacy_baselines_score_a_turn_each_with_its_own_model(
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["data-only", "legacy"])
 def test_each_score_is_reported_under_its_own_label(
-    legacy: bool, models: Models, tmp_path: Path
+    legacy: bool, models: Models, tmp_path: Path, warm_inline_features: None
 ) -> None:
     wav = write_wav(tmp_path / "turn.wav", noise(5.0, seed=7))
     expected = known_scores()
