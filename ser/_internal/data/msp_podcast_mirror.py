@@ -494,6 +494,7 @@ def _extract_metadata_and_audio(
     files_written = 0
     files_reused = 0
     newly_written_audio_paths: list[Path] = []
+    staged_replacements: dict[Path, Path] = {}
     try:
         with metadata_tmp_path.open("w", encoding="utf-8") as metadata_fp:
             for shard_path, parquet_file in opened_shards:
@@ -550,12 +551,14 @@ def _extract_metadata_and_audio(
                             try:
                                 with partial_path.open("wb") as audio_fp:
                                     audio_fp.write(audio_bytes)
-                                os.replace(partial_path, output_audio_path)
+                                if existed_before:
+                                    staged_replacements[output_audio_path] = partial_path
+                                else:
+                                    os.replace(partial_path, output_audio_path)
+                                    newly_written_audio_paths.append(output_audio_path)
                             except BaseException:
                                 partial_path.unlink(missing_ok=True)
                                 raise
-                            if not existed_before:
-                                newly_written_audio_paths.append(output_audio_path)
                             files_written += 1
 
                         metadata_record: dict[str, Any] = {
@@ -574,9 +577,13 @@ def _extract_metadata_and_audio(
                     )
         if rows_seen == 0:
             raise RuntimeError(f"MSP mirror parquet shards produced zero rows: {repo_dir / 'data'}")
+        for target_path, partial_path in staged_replacements.items():
+            os.replace(partial_path, target_path)
         os.replace(metadata_tmp_path, metadata_jsonl_path)
     except BaseException:
         metadata_tmp_path.unlink(missing_ok=True)
+        for partial_path in staged_replacements.values():
+            partial_path.unlink(missing_ok=True)
         for written_path in reversed(newly_written_audio_paths):
             written_path.unlink(missing_ok=True)
             _cleanup_empty_dirs(

@@ -716,7 +716,12 @@ def test_prepare_msp_podcast_offline_cleans_staging_and_new_wavs_on_malformed_la
     assert not list(dataset_root.glob("*.tmp"))
     assert not list(dataset_root.glob("*.stage*"))
 
-    # Case B: shard 2 opens cleanly but fails mid-iteration after shard 1 wrote a new WAV.
+    # Case B: shard 2 opens cleanly but fails mid-iteration after shard 1 wrote a new WAV
+    # and staged a replacement for an already-published WAV.
+    published_wav = dataset_root / "audio" / "published.wav"
+    published_wav.parent.mkdir(parents=True, exist_ok=True)
+    published_wav.write_bytes(b"RIFF-original-published-wav")
+
     class _FailingIterParquetFile:
         def __init__(self, shard_path: Path) -> None:
             self._name = shard_path.name
@@ -729,10 +734,15 @@ def test_prepare_msp_podcast_offline_cleans_staging_and_new_wavs_on_malformed_la
                 _FakeBatch(
                     [
                         {
+                            "file": "published.wav",
+                            "audio": {"path": "published.wav", "bytes": b"RIFF-replacement-bytes!"},
+                            "major_emotion": "happy",
+                        },
+                        {
                             "file": "sub/new_clip.wav",
                             "audio": {"path": "sub/new_clip.wav", "bytes": b"RIFF-new-wav"},
                             "major_emotion": "sad",
-                        }
+                        },
                     ]
                 )
             ]
@@ -749,6 +759,8 @@ def test_prepare_msp_podcast_offline_cleans_staging_and_new_wavs_on_malformed_la
     assert (dataset_root / "metadata.jsonl").read_text(encoding="utf-8") == existing_metadata
     assert (dataset_root / "labels.csv").read_text(encoding="utf-8") == existing_labels
     assert (dataset_root / "manifest.json").read_text(encoding="utf-8") == existing_manifest
+    assert published_wav.read_bytes() == b"RIFF-original-published-wav"
     assert not (dataset_root / "audio" / "sub" / "new_clip.wav").exists()
+    assert not list(dataset_root.rglob("*.partial"))
     assert not list(dataset_root.glob("*.tmp"))
     assert not list(dataset_root.glob("*.stage*"))
