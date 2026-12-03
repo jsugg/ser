@@ -31,7 +31,7 @@ def _highest(labels: Mapping[str, float]) -> str:
     return min(labels, key=lambda name: (-labels[name], name))
 
 
-def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Path) -> None:
+def test_a_wav_path_and_an_array_are_both_accepted(contract_served: Served, tmp_path: Path) -> None:
     samples = samples_of(1.0)
     float_wav = write_wav(tmp_path / "clip.wav", samples)
     pcm_wav = write_wav(tmp_path / "clip-pcm16.wav", samples, subtype="PCM_16")
@@ -39,12 +39,12 @@ def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Pat
     stereo_wav = write_wav(tmp_path / "clip-stereo.wav", np.stack([samples, right], axis=1))
     downmix = (samples + right) / np.float32(2)
 
-    from_array = served.analyzer.analyze(samples, sample_rate_hz=16_000)
-    from_path = served.analyzer.analyze(float_wav)
-    from_str = served.analyzer.analyze(str(float_wav))
-    from_pcm = served.analyzer.analyze(pcm_wav)
-    from_stereo = served.analyzer.analyze(stereo_wav)
-    from_downmix = served.analyzer.analyze(downmix, sample_rate_hz=16_000)
+    from_array = contract_served.analyzer.analyze(samples, sample_rate_hz=16_000)
+    from_path = contract_served.analyzer.analyze(float_wav)
+    from_str = contract_served.analyzer.analyze(str(float_wav))
+    from_pcm = contract_served.analyzer.analyze(pcm_wav)
+    from_stereo = contract_served.analyzer.analyze(stereo_wav)
+    from_downmix = contract_served.analyzer.analyze(downmix, sample_rate_hz=16_000)
 
     records = (from_array, from_path, from_str, from_pcm, from_stereo)
     assert [r["status"] for r in records] == ["ok"] * 5
@@ -60,14 +60,14 @@ def test_a_wav_path_and_an_array_are_both_accepted(served: Served, tmp_path: Pat
 
 @pytest.mark.parametrize("language", ["en", "es", "pt", None])
 def test_a_valid_clip_is_scored_under_every_language_hint(
-    served: Served, tmp_path: Path, language: LanguageHint | None
+    contract_served: Served, tmp_path: Path, language: LanguageHint | None
 ) -> None:
     samples = samples_of(1.0)
     wav = write_wav(tmp_path / "clip.wav", samples)
 
     records = [
-        served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language),
-        served.analyzer.analyze(wav, language=language),
+        contract_served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language),
+        contract_served.analyzer.analyze(wav, language=language),
     ]
 
     assert [record["status"] for record in records] == ["ok", "ok"]
@@ -76,18 +76,24 @@ def test_a_valid_clip_is_scored_under_every_language_hint(
 
 @pytest.mark.parametrize("source", ["array", "wav"])
 def test_every_rate_gives_the_same_top_label_and_scores(
-    served: Served, tmp_path: Path, source: str
+    contract_served: Served, tmp_path: Path, source: str
 ) -> None:
     def analyze(rate: int) -> UtteranceRecord:
         samples = samples_of(CLIP_S, sample_rate_hz=rate)
         if source == "array":
-            record = served.analyzer.analyze(samples, sample_rate_hz=rate)
+            record = contract_served.analyzer.analyze(samples, sample_rate_hz=rate)
         else:
             path = write_wav(tmp_path / f"clip-{rate}.wav", samples, sample_rate_hz=rate)
-            record = served.analyzer.analyze(path)
+            record = contract_served.analyzer.analyze(path)
         assert record["status"] == "ok", rate
         assert record["audio"] == {"duration_s": CLIP_S, "input_sample_rate_hz": rate}
-        assert frame_spans(record) == expected_frames(CLIP_S), rate
+        analyzer = contract_served.analyzer
+        expected = (
+            expected_frames(CLIP_S)
+            if analyzer.model_manifest.identity.profile == "fast"
+            else [(0.0, 1.0), (1.0, 2.0)]
+        )
+        assert frame_spans(record) == expected, rate
         return record
 
     reference = analyze(16_000)

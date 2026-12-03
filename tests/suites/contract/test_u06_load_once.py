@@ -34,10 +34,11 @@ from tests.suites.contract._support import (
     clean_environment,
     peak_and_current_rss_bytes,
     probe_lines,
+    probe_onnx_sessions,
     samples_of,
     without_timing,
 )
-from tests.suites.contract.conftest import Models, Served
+from tests.suites.contract.conftest import ContractModel, Models, Served
 
 CALLS = 100
 WARM_UP_CALLS = 10
@@ -118,11 +119,15 @@ def test_load_reads_the_model_file_once_and_never_maps_it(tmp_path: Path) -> Non
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads worker memory from Linux /proc")
-def test_one_hundred_analyses_load_once_and_hold_memory(served: Served, models: Models) -> None:
+def test_one_hundred_analyses_load_once_and_hold_memory(
+    contract_served: Served, contract_model: ContractModel
+) -> None:
+    served = contract_served
     worker = psutil.Process(served.worker_pid)
     started_at = worker.create_time()
     samples = samples_of(0.3)
-    assert not (models.model_dir / "served.ser").exists()
+    if contract_model.graph is None:
+        assert not contract_model.artifact.path.with_name("served.ser").exists()
 
     def footprint() -> int:
         caller_rss = int(psutil.Process().memory_info().rss)
@@ -147,6 +152,12 @@ def test_one_hundred_analyses_load_once_and_hold_memory(served: Served, models: 
     assert all(without_timing(r) == without_timing(records[0]) for r in records)
     assert (served.caller_payloads_at_load, served.worker_payloads_at_ready) == (1, 1)
     assert (served.caller.payloads - in_caller, in_worker()) == (0, 1)
+    sessions = int(served.analyzer.model_manifest.identity.profile == "medium")
+    assert (
+        served.worker_sessions_at_ready
+        == probe_onnx_sessions(served.watch, served.worker_pid)
+        == sessions
+    )
     assert worker.is_running() and worker.create_time() == started_at
     assert (grown - warm) / warm < MAX_GROWTH
 

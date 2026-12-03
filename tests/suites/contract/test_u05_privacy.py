@@ -73,13 +73,14 @@ def _error_text(error: BaseException) -> str:
 
 
 def test_no_path_or_content_reaches_records_errors_or_logs(
-    served: Served,
+    contract_served: Served,
     models: Models,
-    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer],
+    contract_inline: UtteranceAnalyzer,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
+    served = contract_served
     inputs, statuses = _marked_inputs(tmp_path)
     assert MARKER.encode() in inputs[0].read_bytes()
     corrupt_model = tmp_path / f"{MODEL_MARKER}-corrupt.pkl"
@@ -88,7 +89,7 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
     capfd.readouterr()
     mark = served.watch.mark()
     errors: list[BaseException] = []
-    analyzers = (served.analyzer, inline_analyzers[0])
+    analyzers = (served.analyzer, contract_inline)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

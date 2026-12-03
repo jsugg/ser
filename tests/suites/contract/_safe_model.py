@@ -25,6 +25,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -104,13 +105,9 @@ def fix_output(classifier: MLPClassifier) -> None:
     classifier.intercepts_[-1][:] = np.log([known_scores()[label] for label in LABELS])
 
 
-def fitted_weights(
-    features: Sequence[str], seed: int, hidden: int = 8, *, known: bool = False
-) -> dict[str, object]:
-    """The payload of a perceptron fitted on seeded random vectors, one class per label;
-    with ``known``, one whose scores are ``known_scores()`` whatever the input."""
+def fit_classifier(width: int, seed: int, hidden: int, *, known: bool = False) -> MLPClassifier:
     rng = np.random.default_rng(seed)
-    vectors = rng.normal(size=(4 * len(LABELS), dimension(features)))
+    vectors = rng.normal(size=(4 * len(LABELS), width))
     targets = [LABELS[index % len(LABELS)] for index in range(vectors.shape[0])]
     classifier = MLPClassifier(hidden_layer_sizes=(hidden,), max_iter=50, random_state=seed)
     with warnings.catch_warnings():
@@ -119,6 +116,22 @@ def fitted_weights(
     assert tuple(classifier.classes_) == LABELS
     if known:
         fix_output(classifier)
+    return classifier
+
+
+@dataclass(frozen=True)
+class FixturePolicy:
+    confidence_floor: float | None = None
+    proven_languages: tuple[Literal["en", "es", "pt"], ...] | None = None
+    proven_language_set_id: str = "contract-set/v1"
+
+
+def fitted_weights(
+    features: Sequence[str], seed: int, hidden: int = 8, *, known: bool = False
+) -> dict[str, object]:
+    """The payload of a perceptron fitted on seeded random vectors, one class per label;
+    with ``known``, one whose scores are ``known_scores()`` whatever the input."""
+    classifier = fit_classifier(dimension(features), seed, hidden, known=known)
     return {
         "activation": classifier.activation,
         "output": classifier.out_activation_,

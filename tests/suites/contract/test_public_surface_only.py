@@ -1,10 +1,8 @@
 """The suite reaches SER only through ``ser.api``, ``ser`` itself and the ``ser`` command.
 
-``_model_files.py`` is the one exception: it writes the legacy pickles and imports
-private code inside its function (see the README). Only the ``models`` fixture of
-``conftest.py`` imports it, inside the fixture, so importing any other module of the
-suite imports no private code. The two unit-suite helpers the suite reuses are held
-to the same rule.
+``_model_files.py`` writes legacy pickles and safe medium heads using private code.
+Only model fixtures import it. The reused unit-suite assertion helpers follow the
+public import rule.
 
 Every import is resolved before it is checked: ``from ser import _internal`` names
 ``ser._internal``, and a relative import is resolved against its package.
@@ -76,7 +74,11 @@ def _allowed(path: Path, name: str, function: str | None) -> bool:
         private = [a for a in attributes if a.startswith("_") and a not in dunder]
         return module in _PUBLIC and not private
     if name == _MODEL_FILES or name.startswith(_MODEL_FILES + "."):
-        return path.name == "conftest.py" and function == "models"
+        return path.name == "conftest.py" and function in {
+            "models",
+            "generated_medium",
+            "variant_model_writer",
+        }
     if name.startswith("tests."):
         return (
             name.startswith("tests.suites.contract.")

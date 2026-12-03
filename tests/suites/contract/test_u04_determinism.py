@@ -98,7 +98,8 @@ def _assert_agree_across_thread_counts(records: dict[int, UtteranceRecord]) -> N
         assert beyond == {}, (one, other)
 
 
-def test_the_same_file_twice_gives_the_same_record(served: Served, tmp_path: Path) -> None:
+def test_the_same_file_twice_gives_the_same_record(contract_served: Served, tmp_path: Path) -> None:
+    served = contract_served
     samples = noise(2.0, seed=4)
     wav = write_wav(tmp_path / "noise.wav", samples)
 
@@ -110,8 +111,9 @@ def test_the_same_file_twice_gives_the_same_record(served: Served, tmp_path: Pat
 
 
 def test_another_worker_with_the_same_configuration_gives_the_same_record(
-    served: Served, tmp_path: Path
+    contract_served: Served, tmp_path: Path
 ) -> None:
+    served = contract_served
     wav = write_wav(tmp_path / "noise.wav", noise(2.0, seed=5))
 
     first = served.analyzer.analyze(wav)
@@ -122,10 +124,10 @@ def test_another_worker_with_the_same_configuration_gives_the_same_record(
 
 
 def test_a_clear_winner_is_the_same_at_one_two_and_four_threads(
-    served: Served, tmp_path: Path
+    contract_served: Served, tmp_path: Path
 ) -> None:
     records = _records_by_thread_count(
-        served, write_wav(tmp_path / "clear.wav", noise(2.0, seed=5))
+        contract_served, write_wav(tmp_path / "clear.wav", noise(2.0, seed=5))
     )
 
     reference_labels = records[1]["labels"]

@@ -43,7 +43,7 @@ from tests.suites.contract._support import (
     samples_of,
     writes,
 )
-from tests.suites.contract.conftest import Models, Served
+from tests.suites.contract.conftest import ContractModel, Served
 
 from ser.api import AnalysisModelLoadError, UtteranceAnalyzer
 
@@ -51,12 +51,13 @@ _OBSERVED_FROM_START = ("blocking-read", "blocked-scoring", "default-features")
 
 
 def test_analysis_prints_writes_and_connects_nothing(
-    served: Served,
-    inline_analyzers: tuple[UtteranceAnalyzer, UtteranceAnalyzer],
+    contract_served: Served,
+    contract_inline: UtteranceAnalyzer,
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    served = contract_served
     wav = write_wav(tmp_path / "clip.wav", samples_of(1.0))
     empty = tmp_path / "empty.wav"
     empty.touch()
@@ -77,7 +78,7 @@ def test_analysis_prints_writes_and_connects_nothing(
                 ],
                 analyzer.analyze(empty)["status"],
             ]
-            for analyzer in (served.analyzer, inline_analyzers[0])
+            for analyzer in (served.analyzer, contract_inline)
         ]
 
     worker_output, probe = served.watch.since(mark)
@@ -124,20 +125,24 @@ def test_a_worker_writes_only_its_compile_cache_before_ready_and_nothing_after(
 
 
 _TRACED_HOST = """
-import sys
+import multiprocessing, sys
 import numpy as np
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 # The trace slows a cold compile; how long start-up takes is U7's concern, not this one's.
 config = AnalysisConfig(worker_start_timeout_s=600.0)
 t = np.arange(16_000) / 16_000
 clip = (0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-with UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1], config=config) as analyzer:
+with UtteranceAnalyzer.load(profile=sys.argv[2], model_path=sys.argv[1], config=config) as analyzer:
+    assert len(multiprocessing.active_children()) == 1
+    if len(sys.argv) > 3:
+        with open(sys.argv[3], "rb"):
+            pass
     print(analyzer.analyze(clip, sample_rate_hz=16_000)["status"])
 """
 
 
-def test_the_process_tree_changes_only_the_compile_cache_before_ready_and_nothing_after(
-    models: Models, tmp_path: Path
+def test_the_process_tree_writes_only_for_startup(
+    contract_model: ContractModel, tmp_path: Path
 ) -> None:
     """A fresh caller loads the default worker and analyses once under ``strace``, which
     sees every file system change of every process of the tree, native ones too. Until
@@ -156,20 +161,56 @@ def test_the_process_tree_changes_only_the_compile_cache_before_ready_and_nothin
         "NUMBA_CACHE_DIR": str(numba_dir),
         "TMPDIR": str(quiet),
     }
+    command = [
+        sys.executable,
+        "-B",
+        "-c",
+        _TRACED_HOST,
+        str(contract_model.artifact.path),
+        contract_model.profile,
+    ]
+    load_marker = None
+    if contract_model.graph is not None:
+        # Mark load's return without recording the bytes written during graph verification.
+        load_marker = tmp_path / "loaded"
+        load_marker.touch()
+        command.append(str(load_marker))
     result, found = fs_trace.trace(
-        [sys.executable, "-c", _TRACED_HOST, str(models.primary.path)],
-        env=env,
+        command,
+        env=contract_model.environment(env),
         cwd=quiet,
         log_dir=tmp_path / "strace",
         timeout_s=600,
+        load_marker=load_marker,
     )
     assert (result.returncode, result.stdout) == (0, "ok\n"), result.stderr
-    assert len(found.workers) == 1, found.workers
-    assert set(found.ready) == found.workers, "no ready message from the worker was seen"
-    before = found.before_ready()
+    if load_marker is None:
+        assert len(found.workers) == 1, found.workers
+        assert set(found.ready) == found.workers, "no ready message from the worker was seen"
+        before = found.before_ready()
+        after = found.after_ready()
+    else:
+        ready = found.load_returned
+        assert ready is not None, "the load return was not traced"
+        before = [change for change in found.changes if change.ts < ready]
+        after = [change for change in found.changes if change.ts >= ready]
+        roots = {
+            path
+            for change in before
+            if change.call in {"mkdir", "mkdirat"}
+            for name in change.paths
+            if (path := Path(name)).parent == quiet and path.name.startswith("ser-onnx-worker-")
+        }
+        (root,) = roots
+        before = [
+            change
+            for change in before
+            if not all(Path(name).is_relative_to(root) for name in change.paths)
+        ]
     print(f"U5 traced tree: {len(found.processes)} processes, {len(before)} changes before ready")
     assert fs_trace.not_compile_cache(before, numba_dir) == []
-    assert found.after_ready() == []
+    assert after == []
+    assert found.network_calls == []
     assert sorted(p.name for p in quiet.iterdir()) == []
 
 
@@ -201,7 +242,7 @@ import numpy as np
 from ser.api import AnalysisConfig, UtteranceAnalyzer
 # A cold compile cache can make that first analysis outlast the default 10 s floor.
 config = AnalysisConfig(isolation="inline", timeout_floor_s=120.0)
-analyzer = UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1], config=config)
+analyzer = UtteranceAnalyzer.load(profile=sys.argv[2], model_path=sys.argv[1], config=config)
 loaded = time.monotonic_ns()
 t = np.arange(16_000) / 16_000
 record = analyzer.analyze((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sample_rate_hz=16_000)
@@ -209,7 +250,9 @@ print(loaded, time.monotonic_ns(), record["status"])
 """
 
 
-def test_a_first_inline_analysis_writes_nothing(models: Models, tmp_path: Path) -> None:
+def test_a_first_inline_analysis_writes_nothing(
+    contract_model: ContractModel, tmp_path: Path
+) -> None:
     """An inline analyser compiles at load, so its first analysis writes nothing; if it
     compiled then instead, the compile cache would be written during that analysis, and
     with a cold cache that analysis could outlast its own deadline."""
@@ -220,8 +263,14 @@ def test_a_first_inline_analysis_writes_nothing(models: Models, tmp_path: Path) 
         "XDG_CACHE_HOME": str(tmp_path),
     }
     result = subprocess.run(
-        [sys.executable, "-c", _FIRST_INLINE, str(models.primary.path)],
-        env=env,
+        [
+            sys.executable,
+            "-c",
+            _FIRST_INLINE,
+            str(contract_model.artifact.path),
+            contract_model.profile,
+        ],
+        env=contract_model.environment(env),
         capture_output=True,
         text=True,
         timeout=120,

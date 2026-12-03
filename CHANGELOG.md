@@ -12,6 +12,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Run the consumer contract against a generated medium ONNX model in CI and the
+  recorded head and graph at release.
 - CI checks that a clean `ser[medium-onnx]` wheel install has ONNX Runtime and no Torch or
   Transformers, and that `ser doctor --json` reports the medium-onnx runtime available.
 - `ser doctor` reports optional runtime dependency availability for `medium`,

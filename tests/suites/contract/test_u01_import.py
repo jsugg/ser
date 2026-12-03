@@ -18,7 +18,7 @@ from tests.suites.contract._release_checks import check_core_install
 from tests.suites.contract._support import clean_environment
 
 IMPORT_LIMIT_S = 2.0
-_GPU_STACKS = ("torch", "tensorflow", "jax", "transformers")
+_OPTIONAL_RUNTIMES = ("torch", "tensorflow", "jax", "transformers", "onnxruntime")
 _PROBE = f"""
 import json, sys, time
 started = time.perf_counter()
@@ -29,7 +29,7 @@ after_api = time.perf_counter()
 print(json.dumps({{
     "import_ser_s": after_ser - started,
     "import_api_s": after_api - started,
-    "gpu_stacks": sorted(name for name in {_GPU_STACKS!r} if name in sys.modules),
+    "optional_runtimes": sorted(name for name in {_OPTIONAL_RUNTIMES!r} if name in sys.modules),
 }}))
 """
 
@@ -51,7 +51,7 @@ def test_import_ser_is_quick_and_loads_no_gpu_stack() -> None:
     )
     assert measured["import_ser_s"] < IMPORT_LIMIT_S
     assert measured["import_api_s"] < IMPORT_LIMIT_S
-    assert measured["gpu_stacks"] == []
+    assert measured["optional_runtimes"] == []
 
 
 @pytest.mark.release_pending

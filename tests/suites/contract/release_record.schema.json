@@ -13,6 +13,16 @@
     "model_sha256": {
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
+    },
+    "onnx_graph": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string", "pattern": "^/"},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "size_bytes": {"type": "integer", "minimum": 1}
+      },
+      "required": ["path", "sha256", "size_bytes"]
     }
   },
   "required": [

@@ -29,7 +29,7 @@ from tests.suites.contract._support import (
     peak_and_current_rss_bytes,
     samples_of,
 )
-from tests.suites.contract.conftest import Models, Served
+from tests.suites.contract.conftest import ContractModel, Served
 
 from ser.api import UtteranceAnalyzer
 
@@ -44,7 +44,9 @@ from tests.suites.contract._support import peak_and_current_rss_bytes, samples_o
 
 Path("/proc/self/clear_refs").write_text("5")
 _, before = peak_and_current_rss_bytes(os.getpid())
-analyzer = UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1])
+analyzer = UtteranceAnalyzer.load(
+    profile=sys.argv[2], model_path=sys.argv[1], expected_sha256=sys.argv[3]
+)
 status = analyzer.analyze(samples_of(6.0), sample_rate_hz=16_000)["status"]
 descendants = {
     child.pid: peak_and_current_rss_bytes(child.pid)[0]
@@ -79,10 +81,24 @@ def test_a_worker_of_every_feature_group_peaks_within_the_limit(served: Served) 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads process memory from Linux /proc")
-def test_the_process_tree_from_before_load_peaks_within_the_limit(models: Models) -> None:
+def test_the_process_tree_from_before_load_peaks_within_the_limit(
+    request: pytest.FixtureRequest, contract_model: ContractModel
+) -> None:
+    model = contract_model
+    if model.graph is None:
+        # Fast peak memory includes all handcrafted feature groups.
+        models = request.getfixturevalue("models")
+        model = ContractModel(models.default_features)
     result = subprocess.run(
-        [sys.executable, "-c", _TREE_PEAK_FROM_LOAD, str(models.default_features.path)],
-        env=clean_environment(),
+        [
+            sys.executable,
+            "-c",
+            _TREE_PEAK_FROM_LOAD,
+            str(model.artifact.path),
+            model.profile,
+            model.artifact.sha256,
+        ],
+        env=model.environment(clean_environment()),
         cwd=Path(__file__).parents[3],
         capture_output=True,
         text=True,

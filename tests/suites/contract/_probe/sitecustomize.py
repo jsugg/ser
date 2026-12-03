@@ -43,6 +43,7 @@ _PROBE_LOG = os.environ.get("SER_CONTRACT_PROBE_LOG", "")
 _COUNTED_CLASS = os.environ.get("SER_CONTRACT_COUNT_CLASS", "")
 _COUNTED_PAYLOAD = os.environ.get("SER_CONTRACT_COUNT_PAYLOAD", "")
 _DENY_WRITES = os.environ.get("SER_CONTRACT_DENY_WRITES") == "1"
+_ONNX_OBSERVATION = os.environ.get("SER_CONTRACT_ONNX", "")
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _WRITE_EVENTS = frozenset(
     {"os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.truncate", "os.link", "os.symlink"}
@@ -138,3 +139,22 @@ def _install(probe_path: str) -> None:
 
 if _PROBE_LOG:
     _install(_PROBE_LOG)
+
+if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_argv:
+    import threading
+    from typing import Any
+
+    import onnxruntime
+
+    class ObservedSession(onnxruntime.InferenceSession):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            sys.audit("ser.contract.onnx_session")
+
+        def run(self, output_names: Any, input_feed: Any, *args: Any, **kwargs: Any) -> Any:
+            if _ONNX_OBSERVATION == "block" and input_feed["input_values"].shape[-1] >= 64_000:
+                sys.audit("ser.contract.scoring")
+                threading.Event().wait(60)
+            return super().run(output_names, input_feed, *args, **kwargs)
+
+    onnxruntime.InferenceSession = ObservedSession

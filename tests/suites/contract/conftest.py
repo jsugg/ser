@@ -26,19 +26,33 @@ worker, so each deadline overrun has its own analyser.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from tests.suites.contract._audio import tone
-from tests.suites.contract._safe_model import ALL_FEATURES, SafeModel, write_safe_model
+from tests.suites.contract._release_checks import (
+    ONNX_PATH_ENV,
+    RECORD_ENV,
+    OnnxGraph,
+    release_record,
+)
+from tests.suites.contract._safe_model import (
+    ALL_FEATURES,
+    FixturePolicy,
+    SafeModel,
+    read_safe_model,
+    write_safe_model,
+)
 from tests.suites.contract._support import (
     MODEL_MARKER,
     SPAWN_WAIT_S,
@@ -50,12 +64,13 @@ from tests.suites.contract._support import (
     light_settings,
     observed_spawns,
     probe_lines,
+    probe_onnx_sessions,
     read_only_directory,
     start_load,
     worker_pids,
 )
 
-from ser.api import AnalysisConfig, AppConfig, UtteranceAnalyzer, UtteranceRecord
+from ser.api import AnalysisConfig, AppConfig, UtteranceAnalyzer, UtteranceRecord, reload_settings
 
 _CONTRACT_DIR = Path(__file__).parent
 DEADLINE_CONFIG = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.001)
@@ -99,6 +114,7 @@ class Served:
     worker_payloads_at_ready: int
     _starters: dict[str, Callable[[], PendingLoad]]
     _pending: dict[str, PendingLoad]
+    worker_sessions_at_ready: int = 0
 
     def background(self, name: str) -> tuple[UtteranceAnalyzer, int]:
         """Starts the named analyser unless it has started and waits for it; returns it
@@ -123,6 +139,231 @@ class Served:
         self.prepare(name)
         self._pending[name].thread.join(SPAWN_WAIT_S)
         return self._pending[name]
+
+
+@dataclass(frozen=True)
+class ContractModel:
+    artifact: SafeModel
+    graph: OnnxGraph | None = None
+
+    @property
+    def profile(self) -> Literal["fast", "medium"]:
+        return "medium" if self.graph is not None else "fast"
+
+    @property
+    def settings(self) -> AppConfig | None:
+        if self.graph is None:
+            return None
+        settings = reload_settings()
+        return replace(settings, models=replace(settings.models, medium_onnx_path=self.graph.path))
+
+    def environment(self, env: dict[str, str]) -> dict[str, str]:
+        return env if self.graph is None else {**env, ONNX_PATH_ENV: str(self.graph.path)}
+
+    def load(self, config: AnalysisConfig | None = None) -> UtteranceAnalyzer:
+        return UtteranceAnalyzer.load(
+            profile=self.profile,
+            model_path=self.artifact.path,
+            expected_sha256=self.artifact.sha256,
+            config=config,
+            settings=self.settings,
+        )
+
+
+@pytest.fixture(scope="package")
+def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
+    from onnx import TensorProto, checker, helper
+    from tests.suites.contract._model_files import write_medium_model
+
+    directory = tmp_path_factory.mktemp(MODEL_MARKER + "-medium")
+    graph_path = directory / "encoder.onnx"
+    graph = helper.make_graph(
+        [
+            helper.make_node("Unsqueeze", ["input_values", "axis"], ["channels"]),
+            helper.make_node(
+                "AveragePool", ["channels"], ["pooled"], kernel_shape=[320], strides=[320]
+            ),
+            helper.make_node("Transpose", ["pooled"], ["frames"], perm=[0, 2, 1]),
+            helper.make_node("Tile", ["frames", "width"], ["last_hidden_state"]),
+        ],
+        "contract-medium",
+        [helper.make_tensor_value_info("input_values", TensorProto.FLOAT, [1, "samples"])],
+        [
+            helper.make_tensor_value_info(
+                "last_hidden_state", TensorProto.FLOAT, [1, "frames", 1024]
+            )
+        ],
+        [
+            helper.make_tensor("axis", TensorProto.INT64, [1], [1]),
+            helper.make_tensor("width", TensorProto.INT64, [3], [1, 1, 1024]),
+        ],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    checker.check_model(model)
+    data = model.SerializeToString()
+    assert len(data) < 4096
+    graph_path.write_bytes(data)
+    pin = OnnxGraph(graph_path, hashlib.sha256(data).hexdigest(), len(data))
+    return ContractModel(write_medium_model(directory / "head.ser", pin), pin)
+
+
+@pytest.fixture(scope="package")
+def release_model() -> ContractModel:
+    record = release_record()
+    manifest, payload = read_safe_model(record.model_path.read_bytes())
+    graph = record.onnx_graph
+    if graph is not None:
+        pin = manifest.get("encoder_runtime")
+        assert isinstance(pin, dict) and pin["kind"] == "onnx-int8", "expected an ONNX Int8 head"
+        assert (pin["onnx_sha256"], pin["onnx_size_bytes"]) == (
+            graph.sha256,
+            graph.size_bytes,
+        ), "the record's graph does not match the head's pin"
+    assert manifest["profile"] == record.profile
+    return ContractModel(
+        SafeModel(
+            record.model_path, record.model_sha256, hashlib.sha256(payload).hexdigest(), manifest
+        ),
+        graph,
+    )
+
+
+@pytest.fixture(scope="package")
+def medium_model(request: pytest.FixtureRequest) -> ContractModel:
+    if os.environ.get(RECORD_ENV):
+        release: ContractModel = request.getfixturevalue("release_model")
+        if release.graph is not None:
+            return release
+    generated: ContractModel = request.getfixturevalue("generated_medium")
+    return generated
+
+
+@pytest.fixture(scope="package", params=["fast", "medium"])
+def contract_model(request: pytest.FixtureRequest) -> ContractModel:
+    if request.param == "fast":
+        fast: Models = request.getfixturevalue("models")
+        return ContractModel(fast.primary)
+    medium: ContractModel = request.getfixturevalue("medium_model")
+    return medium
+
+
+type ModelWriter = Callable[[Path, bool, FixturePolicy], ContractModel]
+
+
+@pytest.fixture(scope="package")
+def variant_model_writer(
+    request: pytest.FixtureRequest, contract_model: ContractModel
+) -> ModelWriter:
+    from tests.suites.contract._model_files import write_medium_model
+
+    if contract_model.graph is not None:
+        generated: ContractModel = request.getfixturevalue("generated_medium")
+        graph = generated.graph
+        assert graph is not None
+
+        def medium(path: Path, known: bool, policy: FixturePolicy) -> ContractModel:
+            return ContractModel(write_medium_model(path, graph, known=known, policy=policy), graph)
+
+        return medium
+
+    def fast(path: Path, known: bool, policy: FixturePolicy) -> ContractModel:
+        return ContractModel(
+            write_safe_model(
+                path,
+                known=known,
+                confidence_floor=policy.confidence_floor,
+                proven_languages=policy.proven_languages,
+                proven_language_set_id=policy.proven_language_set_id,
+            )
+        )
+
+    return fast
+
+
+@pytest.fixture(scope="package")
+def contract_served(request: pytest.FixtureRequest, contract_model: ContractModel) -> Served:
+    name = "served" if contract_model.graph is None else "medium_served"
+    result: Served = request.getfixturevalue(name)
+    return result
+
+
+@pytest.fixture(scope="package")
+def contract_inline(
+    request: pytest.FixtureRequest, contract_model: ContractModel
+) -> Iterator[UtteranceAnalyzer]:
+    if contract_model.graph is None:
+        primary, _ = request.getfixturevalue("inline_analyzers")
+        yield primary
+    else:
+        with contract_model.load(AnalysisConfig(isolation="inline")) as analyzer:
+            yield analyzer
+
+
+@pytest.fixture(scope="package")
+def medium_served(
+    medium_model: ContractModel, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Served]:
+    base = tmp_path_factory.mktemp("served-medium")
+    watch = WorkerWatch(base / "worker-output.txt", base / "worker-probe.txt", base / "cache")
+    watch.tap.touch()
+    watch.probe.touch()
+    watch.cache_home.mkdir()
+    quiet_dir = read_only_directory(base / "quiet")
+    before = worker_pids()
+    background: dict[str, PendingLoad] = {}
+    analyzers: list[UtteranceAnalyzer] = []
+    artifact = medium_model.artifact
+
+    def start(config: AnalysisConfig, observation: str = "count") -> PendingLoad:
+        with observed_spawns(
+            watch, quiet_dir, payload_sha256=artifact.payload_sha256, onnx_observation=observation
+        ):
+            return start_load(
+                artifact.path,
+                config,
+                medium_model.settings,
+                profile="medium",
+                expected_sha256=artifact.sha256,
+            )
+
+    with ExitStack() as stack:
+        stack.callback(quiet_dir.chmod, 0o755)
+        stack.callback(_close_all, analyzers, background, before)
+        caller = CallerDeserialisations(artifact.payload_sha256)
+        stack.callback(caller.close)
+        started = time.monotonic()
+        # Rate parity can trigger a cold resampler. The timed checks set their own deadlines.
+        pending = start(AnalysisConfig(timeout_floor_s=60.0))
+        analyzer = finish_load(pending)
+        analyzers.append(analyzer)
+        worker_payloads_at_ready = len(
+            probe_lines(watch.probe.read_text(), "DECODE", pending.worker_pid)
+        )
+        worker_sessions_at_ready = probe_onnx_sessions(watch, pending.worker_pid)
+        caller_payloads_at_load = caller.payloads
+        first = analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
+        starters: dict[str, Callable[[], PendingLoad]] = {
+            "blocking-read": partial(start, DEADLINE_CONFIG),
+            "blocked-scoring": partial(start, SCORING_CONFIG, "block"),
+            **{
+                name: partial(start, AnalysisConfig(max_threads=threads))
+                for name, threads in (("one-thread", 1), ("two-threads", 2), ("four-threads", 4))
+            },
+        }
+        yield Served(
+            analyzer,
+            pending.worker_pid,
+            pending.ready_ns,
+            watch,
+            time.monotonic() - started,
+            first,
+            caller,
+            caller_payloads_at_load,
+            worker_payloads_at_ready,
+            starters,
+            background,
+            worker_sessions_at_ready,
+        )
 
 
 @pytest.fixture(scope="package")

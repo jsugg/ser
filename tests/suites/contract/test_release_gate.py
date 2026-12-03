@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.suites.contract._release_checks import RECORD_ENV, release_record
 from tests.suites.contract._release_gate import RELEASE_CHECKS
 from tests.suites.contract._support import clean_environment
 
@@ -435,6 +436,10 @@ commit = subprocess.run(
 verdict = json.loads({template!r})
 verdict.update(check=check, requested_model_sha256=sha)
 verdict["model"]["model_sha256"] = sha
+if "--profile" in args:
+    verdict["model"]["profile"] = args[args.index("--profile") + 1]
+if expected := os.environ.get("STAND_IN_GRAPH"):
+    assert os.environ.get("SER_MEDIUM_ONNX_PATH") == expected
 verdict["ser"]["commit"] = commit
 for path, value in json.loads(os.environ.get("STAND_IN_PATCH", "[]")):
     target = verdict
@@ -624,6 +629,68 @@ def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
         "u8.json",
         "u8.log",
     ]
+
+
+def _graph_record(record: Path) -> dict[str, object]:
+    path = record.with_name("encoder.onnx")
+    graph = b"release graph"
+    path.write_bytes(graph)
+    return {
+        "path": str(path),
+        "sha256": hashlib.sha256(graph).hexdigest(),
+        "size_bytes": len(graph),
+    }
+
+
+@_needs_make
+def test_the_release_target_runs_u7_and_u8_with_the_recorded_medium_graph(tmp_path: Path) -> None:
+    project, record = _release_project(tmp_path)
+    model, graph = json.loads(record.read_text()), _graph_record(record)
+    record.write_text(json.dumps({**model, "onnx_graph": graph}))
+    result = _make(
+        project,
+        "test-release-gate",
+        f"RELEASE_RECORD={record}",
+        env={"STAND_IN_GRAPH": str(graph["path"]), "SER_MEDIUM_ONNX_PATH": "wrong.onnx"},
+    )
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    for check in ("u7", "u8"):
+        verdict = json.loads((project / "reports" / "release-gate" / f"{check}.json").read_text())
+        assert verdict["model"]["profile"] == "medium"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"path": "relative.onnx"}, "fails release_record.schema.json"),
+        ({"sha256": "bad"}, "fails release_record.schema.json"),
+        ({"size_bytes": 0}, "fails release_record.schema.json"),
+        ({"size_bytes": True}, "fails release_record.schema.json"),
+        ({"extra": "bad"}, "fails release_record.schema.json"),
+        ({"sha256": "0" * 64}, "graph file's SHA-256"),
+        ({"size_bytes": 1}, "graph file's size"),
+    ],
+)
+def test_the_release_record_rejects_an_invalid_graph_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object], message: str
+) -> None:
+    path = tmp_path / "record.json"
+    model_path = tmp_path / "head.ser"
+    model_path.write_bytes(b"head")
+    graph = _graph_record(path)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "ser.release.record/v1",
+                "model_path": str(model_path),
+                "model_sha256": hashlib.sha256(b"head").hexdigest(),
+                "onnx_graph": {**graph, **change},
+            }
+        )
+    )
+    monkeypatch.setenv(RECORD_ENV, str(path))
+    with pytest.raises(pytest.fail.Exception, match=re.escape(message)):
+        release_record()
 
 
 @_needs_make
