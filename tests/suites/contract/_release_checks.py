@@ -52,11 +52,8 @@ class OnnxGraph:
 class ReleaseRecord:
     model_path: Path
     model_sha256: str
+    profile: Literal["fast", "medium"]
     onnx_graph: OnnxGraph | None = None
-
-    @property
-    def profile(self) -> Literal["fast", "medium"]:
-        return "fast" if self.onnx_graph is None else "medium"
 
 
 def _fail(message: str) -> NoReturn:
@@ -100,6 +97,12 @@ def release_record() -> ReleaseRecord:
     errors = validate(record, json.loads(RECORD_SCHEMA.read_text(encoding="utf-8")))
     if errors:
         _fail(f"the release record {given} fails {RECORD_SCHEMA.name}: {'; '.join(errors)}")
+    details = record.get("onnx_graph")
+    profile = record.get("profile", "medium" if details is not None else "fast")
+    if profile == "medium" and details is None:
+        _fail("the medium profile requires onnx_graph")
+    if profile == "fast" and details is not None:
+        _fail("the fast profile cannot name onnx_graph")
     model = Path(record["model_path"])
     try:
         model_bytes = model.read_bytes()
@@ -109,7 +112,7 @@ def release_record() -> ReleaseRecord:
     if digest != record["model_sha256"]:
         _fail(f"the model file's SHA-256 is {digest}, the record says {record['model_sha256']}")
     graph = None
-    if details := record.get("onnx_graph"):
+    if details is not None:
         graph = OnnxGraph(Path(details["path"]), details["sha256"], details["size_bytes"])
         try:
             with graph.path.open("rb") as stream:
@@ -122,7 +125,7 @@ def release_record() -> ReleaseRecord:
         if graph_digest != graph.sha256:
             _fail(f"the graph file's SHA-256 is {graph_digest}, the record says {graph.sha256}")
         _check_release_graph(model_bytes, graph)
-    return ReleaseRecord(model, digest, graph)
+    return ReleaseRecord(model, digest, profile, graph)
 
 
 def _artefacts() -> Path:
@@ -252,8 +255,9 @@ def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
     measured = verdict["model"]["model_sha256"]
     if measured != record.model_sha256:
         _fail(f"the {check} verdict measured model {measured}, the record names another")
-    if verdict["model"]["profile"] != record.profile:
-        _fail(f"the {check} verdict measured another profile, the record names {record.profile}")
+    profile = verdict["model"]["profile"]
+    if profile != record.profile:
+        _fail(f"the {check} verdict measured profile {profile}, the record names {record.profile}")
     head = _git("rev-parse", "HEAD")
     if verdict["ser"]["commit"] != head:
         _fail(f"the {check} verdict is for commit {verdict['ser']['commit']}, not HEAD {head}")

@@ -14,6 +14,10 @@
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
     },
+    "profile": {
+      "type": "string",
+      "enum": ["fast", "medium"]
+    },
     "onnx_graph": {
       "type": "object",
       "additionalProperties": false,

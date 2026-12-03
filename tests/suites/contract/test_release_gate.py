@@ -611,10 +611,13 @@ def _release_project(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @_needs_make
+@pytest.mark.parametrize("explicit_profile", [False, True], ids=["implicit-fast", "explicit-fast"])
 def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
-    tmp_path: Path,
+    tmp_path: Path, explicit_profile: bool
 ) -> None:
     project, record = _release_project(tmp_path)
+    if explicit_profile:
+        record.write_text(json.dumps({**json.loads(record.read_text()), "profile": "fast"}))
     artefacts = project / "reports" / "release-gate"
     artefacts.mkdir(parents=True)
     (artefacts / "u7.json").write_text("a verdict of an earlier run")
@@ -624,6 +627,7 @@ def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
     for check in ("u7", "u8"):
         verdict = json.loads((artefacts / f"{check}.json").read_text())
         assert verdict["check"] == check and verdict["passed"] is True
+        assert verdict["model"]["profile"] == "fast"
     assert sorted(path.name for path in artefacts.iterdir()) == [
         "u1-core-install-check.log",
         "u1-core-install-reference.log",
@@ -694,13 +698,19 @@ def test_the_release_record_checks_the_graph_against_both_pins(
 
 
 @_needs_make
+@pytest.mark.parametrize(
+    "explicit_profile", [False, True], ids=["implicit-medium", "explicit-medium"]
+)
 def test_the_release_target_runs_u7_and_u8_with_the_recorded_medium_graph(
-    tmp_path: Path, generated_medium: ContractModel
+    tmp_path: Path, generated_medium: ContractModel, explicit_profile: bool
 ) -> None:
     project, record = _release_project(tmp_path)
     graph = generated_medium.graph
     assert graph is not None
-    record.write_text(json.dumps(_recorded_medium(generated_medium)))
+    fields = _recorded_medium(generated_medium)
+    if explicit_profile:
+        fields["profile"] = "medium"
+    record.write_text(json.dumps(fields))
     suite = project / "tests" / "suites" / "contract"
     (suite / "conftest.py").write_text(f"""from dataclasses import replace
 from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
@@ -755,6 +765,33 @@ def test_the_release_record_rejects_an_invalid_graph_entry(
     )
     monkeypatch.setenv(RECORD_ENV, str(path))
     with pytest.raises(pytest.fail.Exception, match=re.escape(message)):
+        release_record()
+
+
+@pytest.mark.parametrize(
+    ("profile", "has_graph", "message"),
+    [
+        ("medium", False, "medium profile requires onnx_graph"),
+        ("fast", True, "fast profile cannot name onnx_graph"),
+        ("accurate", False, "fails release_record.schema.json"),
+    ],
+)
+def test_the_release_record_checks_the_explicit_profile(
+    generated_medium: ContractModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+    has_graph: bool,
+    message: str,
+) -> None:
+    fields = _recorded_medium(generated_medium)
+    fields["profile"] = profile
+    if not has_graph:
+        fields.pop("onnx_graph")
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(fields))
+    monkeypatch.setenv(RECORD_ENV, str(path))
+    with pytest.raises(pytest.fail.Exception, match=message):
         release_record()
 
 
@@ -839,6 +876,7 @@ def test_the_release_target_rejects_a_verdict_for_the_other_check(
             ["host was not clean: run=2: load average 2.0"] * 2,
         ),
         ("", _patch((["model", "model_sha256"], "1" * 64)), ["verdict measured model 111"] * 2),
+        ("", _patch((["model", "profile"], "medium")), ["verdict measured profile medium"] * 2),
         ("", _patch((["ser", "commit"], "2" * 40)), ["verdict is for commit 222"] * 2),
         ("", _patch((["ser", "dirty"], True)), ["uncommitted changes"] * 2),
         ("untracked", {}, ["uncommitted changes"] * 2),
@@ -857,6 +895,7 @@ def test_the_release_target_rejects_a_verdict_for_the_other_check(
         "verdict-fails-schema",
         "verdict-host-not-clean",
         "verdict-for-another-digest",
+        "verdict-for-another-profile",
         "verdict-for-another-commit",
         "verdict-from-dirty-tree",
         "checkout-dirty",

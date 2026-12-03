@@ -81,8 +81,9 @@ file outside the repository. Give its path in the make variable `RELEASE_RECORD`
 For a medium ONNX release, add an `onnx_graph` object with the graph's absolute `path`,
 lowercase `sha256` from `sha256sum`, and integer `size_bytes` from `stat -c %s`. The gate checks
 both files and requires the graph digest and size to match both the head's pin and the
-project pin for its encoder. The medium
-contract cases and U7/U8 use this head and graph. A record with no graph selects fast.
+project pin for its encoder. The medium contract cases and U7/U8 use this head and graph.
+The optional `profile` field accepts `fast` or `medium`. A record with an `onnx_graph` selects
+medium, and a record without one selects fast. If supplied, `profile` must agree.
 
 ```sh
 make test-release-gate RELEASE_RECORD=/srv/ser/release/record.json
