@@ -91,7 +91,7 @@ class WindowMeta:
     language: str
 
 
-def create_classifier(settings: AppConfig) -> EmotionClassifier:
+def create_classifier(settings: AppConfig, *, early_stopping: bool = False) -> EmotionClassifier:
     """Builds a reproducible scaler+MLP training pipeline."""
 
     validated_batch_size: int | Literal["auto"] = settings.nn.batch_size
@@ -99,10 +99,12 @@ def create_classifier(settings: AppConfig) -> EmotionClassifier:
         alpha=settings.nn.alpha,
         # NOTE: sklearn stubs narrow this to str; runtime accepts int | "auto".
         batch_size=cast(str, validated_batch_size),
+        early_stopping=early_stopping,
         epsilon=settings.nn.epsilon,
         hidden_layer_sizes=settings.nn.hidden_layer_sizes,
         learning_rate=settings.nn.learning_rate,
         max_iter=settings.nn.max_iter,
+        n_iter_no_change=10,
         random_state=settings.nn.random_state,
     )
     return Pipeline(

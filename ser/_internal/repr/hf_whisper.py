@@ -109,7 +109,12 @@ _DEFAULT_DIGESTS = {
 
 
 def _read_whisper_weights(
-    repo: str, revision: str, cache_dir: Path | None, pinned: Mapping[str, str]
+    repo: str,
+    revision: str,
+    cache_dir: Path | None,
+    pinned: Mapping[str, str],
+    *,
+    local_files_only: bool,
 ) -> bytearray:
     label = f"{repo}@{revision}"
     filename = "model.safetensors"
@@ -126,7 +131,11 @@ def _read_whisper_weights(
             ):
                 raise ValueError("the pinned commit has no SHA-256 for the weights")
         path = _resolve_hub_file(
-            repo, filename, revision=revision, cache_dir=cache_dir, local_files_only=False
+            repo,
+            filename,
+            revision=revision,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
         )
         weights = _read_once(path)
     except Exception as err:
@@ -139,11 +148,18 @@ def _read_whisper_weights(
 
 
 def _load_verified_encoder(
-    repo: str, revision: str, cache_dir: Path | None
+    repo: str, revision: str, cache_dir: Path | None, *, local_files_only: bool = False
 ) -> tuple[_FeatureExtractor, _EncoderModel]:
     label = f"{repo}@{revision}"
     pinned = _DEFAULT_DIGESTS if label == _DEFAULT_MODEL else {}
-    weights = _read_whisper_weights(repo, revision, cache_dir, pinned)
+    if (
+        local_files_only
+        and not {"model.safetensors", "config.json", "preprocessor_config.json"} <= pinned.keys()
+    ):
+        raise RuntimeError(f"{label}: offline Whisper loading requires pinned SHA-256 digests.")
+    weights = _read_whisper_weights(
+        repo, revision, cache_dir, pinned, local_files_only=local_files_only
+    )
     try:
         config_data, _ = _read_json_file(
             repo,
@@ -151,7 +167,7 @@ def _load_verified_encoder(
             "config.json",
             cache_dir,
             pinned.get("config.json"),
-            local_files_only=False,
+            local_files_only=local_files_only,
         )
         extractor_data, _ = _read_json_file(
             repo,
@@ -159,7 +175,7 @@ def _load_verified_encoder(
             "preprocessor_config.json",
             cache_dir,
             pinned.get("preprocessor_config.json"),
-            local_files_only=False,
+            local_files_only=local_files_only,
         )
         if (
             config_data.get("model_type") != "whisper"
@@ -230,6 +246,7 @@ class WhisperBackend:
         model_id: str = _DEFAULT_MODEL,
         max_chunk_seconds: float = 30.0,
         cache_dir: Path | None = None,
+        local_files_only: bool = False,
         device: str = "auto",
         dtype: str = "auto",
         feature_extractor: _FeatureExtractor | None = None,
@@ -240,7 +257,8 @@ class WhisperBackend:
         Args:
             model_id: Hugging Face model id for Whisper backbone loading.
             max_chunk_seconds: Maximum chunk duration for bounded-memory encoding.
-            cache_dir: Optional Hugging Face cache root for model/processor downloads.
+            cache_dir: Optional Hugging Face cache root for model/processor files.
+            local_files_only: Require locally cached files and built-in SHA-256 digests.
             feature_extractor: Optional injected feature extractor for deterministic tests.
             model: Optional injected model for deterministic tests.
 
@@ -267,6 +285,7 @@ class WhisperBackend:
         self._requested_revision = revision
         self._max_chunk_seconds = max_chunk_seconds
         self._cache_dir = cache_dir
+        self._local_files_only = local_files_only
         self._device = device
         self._dtype = dtype
         self._feature_extractor = feature_extractor
@@ -449,7 +468,10 @@ class WhisperBackend:
 
         self._ensure_dependencies_available()
         feature_extractor, model = _load_verified_encoder(
-            self._model_id, self._requested_revision, self._cache_dir
+            self._model_id,
+            self._requested_revision,
+            self._cache_dir,
+            local_files_only=self._local_files_only,
         )
         runtime = self._get_torch_runtime()
         if runtime is not None:
