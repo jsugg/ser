@@ -18,6 +18,7 @@ from ser._internal.models.artifact_persistence import (
     persist_secure_artifact,
     persist_training_report,
 )
+from ser._internal.models.artifact_safe import model_created_at
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
 from ser._internal.models.medium_training_preparation import persist_encoder_model
 from ser._internal.models.training_execution import run_accurate_profile_training
@@ -149,6 +150,9 @@ def build_prepared_accurate_training_runner(
         frame_size_seconds: float,
         frame_stride_seconds: float,
     ) -> None:
+        if profile_id == "accurate":
+            model_created_at()
+
         def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
             path, _ = persist_encoder_model(
                 model,

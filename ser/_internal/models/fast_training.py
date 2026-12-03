@@ -36,6 +36,7 @@ from ser._internal.models.artifact_safe import (
     VerifiedArtifact,
     declare_calibration,
     encode_model,
+    model_created_at,
     scaled_probabilities,
     training_inventory_bytes,
     verify_artifact,
@@ -403,6 +404,7 @@ def persist_fast_model(
     published with its SHA-256 as ``provenance.training_rows_sha256``, and then the
     inventory replaces its destination.
     """
+    created_at = model_created_at()
     inventory_path = training_inventory_destination(path)
     inventory = (
         training_inventory_bytes(item.sample_id for item in fit_utterances)
@@ -420,6 +422,7 @@ def persist_fast_model(
         ),
         split_ledger_digest=split_ledger_digest,
         ser_version=__version__,
+        created_at=created_at,
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
@@ -508,6 +511,7 @@ def _fit_fast_classifier(
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     """Runs the fast-profile training workflow via injected dependencies."""
     settings = hooks.settings
+    model_created_at()
     inventory_requested = training_inventory_destination(settings=settings) is not None
     utterances_for_consent = hooks.load_utterances()
     if not utterances_for_consent:

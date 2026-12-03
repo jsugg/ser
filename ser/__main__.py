@@ -372,11 +372,15 @@ def _run_preflight_gate(
     """Runs startup preflight gate when a concrete config is available."""
     if not isinstance(active_settings, AppConfig):
         return None
-    if args.train and resolve_profile_name(active_settings) == "fast":
+    profile_name = resolve_profile_name(active_settings)
+    if args.train and profile_name in {"fast", "medium", "accurate"}:
+        from ser._internal.models.artifact_safe import model_created_at
         from ser._internal.models.fast_training import training_inventory_destination
 
         try:
-            training_inventory_destination(settings=active_settings)
+            if profile_name == "fast":
+                training_inventory_destination(settings=active_settings)
+            model_created_at()
         except ValueError as error:
             logger.error("%s", error)
             return 2
