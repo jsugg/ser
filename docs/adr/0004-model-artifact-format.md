@@ -47,7 +47,7 @@ time (`datetime.now(UTC).isoformat()`) as `provenance.created_at` (legacy
 conversion preserves an explicit `created_at_utc` from the envelope when
 present). When set, `SER_MODEL_CREATED_AT` must be a valid RFC 3339 / ISO-8601
 UTC timestamp without surrounding whitespace or newlines
-(`YYYY-MM-DDTHH:MM:SS[.ffffff](Z|+00:00)`, for example `2026-12-03T00:00:00Z`);
+(`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+00:00` with optional fractional seconds, for example `2026-12-03T00:00:00Z`);
 malformed values are refused with `ValueError` (and `ser --train` exits with
 code 2 before startup preflight). Version 1 readers keep their existing
 `datetime.fromisoformat` UTC offset check so earlier version 1 files continue
