@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
+from contextlib import nullcontext, redirect_stdout
 from typing import cast
 
+from ser import __version__
 from ser._internal.diagnostics.service import (
     apply_profile_override_for_diagnostics,
     format_report_json,
@@ -36,11 +40,17 @@ def run_doctor_command(argv: list[str], *, settings: AppConfig | None = None) ->
         default=None,
         help=("Profile context for diagnostics (fast, medium, accurate, accurate-research)."),
     )
-    parser.add_argument(
+    output_format = parser.add_mutually_exclusive_group()
+    output_format.add_argument(
         "--format",
         choices=("text", "json"),
         default="text",
         help="Output format for diagnostics findings.",
+    )
+    output_format.add_argument(
+        "--json",
+        action="store_true",
+        help="Print a machine-readable health report.",
     )
     parser.add_argument(
         "--strict",
@@ -59,23 +69,39 @@ def run_doctor_command(argv: list[str], *, settings: AppConfig | None = None) ->
     )
     args = parser.parse_args(argv)
 
-    active_settings = _resolve_boundary_settings(settings)
-    active_settings = apply_profile_override_for_diagnostics(
-        active_settings,
-        profile=cast(ProfileName | None, args.profile),
-    )
-    report = run_doctor_diagnostics(
-        settings=active_settings,
-        include_transcription_checks=not bool(args.skip_transcription_checks),
-        include_noise_findings=bool(args.include_noise_findings),
-        include_training_readiness=True,
-    )
-    formatted_output = (
-        format_report_json(report) if args.format == "json" else format_report_text(report)
-    )
-    print(formatted_output)
+    output_context = redirect_stdout(sys.stderr) if args.json else nullcontext()
+    with output_context:
+        active_settings = _resolve_boundary_settings(settings)
+        active_settings = apply_profile_override_for_diagnostics(
+            active_settings,
+            profile=cast(ProfileName | None, args.profile),
+        )
+        report = run_doctor_diagnostics(
+            settings=active_settings,
+            include_transcription_checks=not bool(args.skip_transcription_checks),
+            include_noise_findings=bool(args.include_noise_findings),
+            include_training_readiness=True,
+        )
+
+    exit_code = 0
     if report.has_blocking_findings or report.has_error:
-        return 2
-    if args.strict and report.has_warning_or_higher:
-        return 1
-    return 0
+        exit_code = 2
+    elif args.strict and report.has_warning_or_higher:
+        exit_code = 1
+
+    if args.json:
+        payload = {
+            "ok": exit_code == 0,
+            "ser_version": __version__,
+            "findings": [
+                {"code": finding.code, "severity": finding.severity, "message": finding.message}
+                for finding in report.findings
+            ],
+            "summary": report.counts_by_severity(),
+        }
+        print(json.dumps(payload))
+    elif args.format == "json":
+        print(format_report_json(report))
+    else:
+        print(format_report_text(report))
+    return exit_code

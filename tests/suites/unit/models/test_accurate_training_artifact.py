@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pytest
@@ -29,10 +33,21 @@ from ser._internal.config.schema import (
 from ser._internal.data import EmbeddingCache
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
 from ser._internal.models import emotion_model as em
-from ser._internal.models.artifact_safe import verify_artifact
+from ser._internal.models.artifact_safe import scaled_probabilities, verify_artifact
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
+from ser._internal.models.fast_training import expected_calibration_error
 from ser._internal.models.profile_runtime import resolve_accurate_research_model_id
+from ser._internal.models.training_orchestration import training_operation_scope
+from ser._internal.models.training_readiness import (
+    ReadinessReport,
+    TrainingMode,
+    TrainingOperation,
+    default_prepared_plan_path,
+)
+from ser._internal.pool import mean_std_pool
+from ser._internal.repr import EncodedSequence, FeatureBackend, PoolingWindow
 from ser._internal.repr.runtime_policy import resolve_feature_runtime_policy
+from ser.api import UtteranceAnalyzer
 from ser.config import AppConfig
 
 
@@ -297,6 +312,121 @@ def test_train_accurate_model_persists_whisper_profile_metadata(
 
     report_path = captured.get("report_path")
     assert report_path == settings.models.training_report_file
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["fresh", "replay"])
+@pytest.mark.parametrize("calibrate", [True, False], ids=["default", "disabled"])
+def test_accurate_dev_calibration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replay: bool, calibrate: bool
+) -> None:
+    settings = _settings_stub(tmp_path)
+    settings = replace(settings, runtime_flags=RuntimeFlags(accurate_profile=True))
+    monkeypatch.delenv("SER_ACCURATE_CALIBRATE", raising=False)
+
+    samples = _utterances_from_samples(
+        [(f"{i}.wav", "happy" if i % 2 else "sad") for i in range(18)]
+    )
+    train = [replace(item, split="train") for item in samples[:4]]
+    dev = [replace(item, split="dev") for item in samples[4:14]]
+    test = [replace(item, split="test") for item in samples[14:]]
+    utterances = [*train, *dev, *test]
+    ids = tuple(item.sample_id for item in utterances)
+    readiness = ReadinessReport(
+        1,
+        "2026-12-02T00:00:00Z",
+        "accurate",
+        "settings",
+        "registry",
+        "manifest",
+        "media",
+        ids,
+        (),
+        effective_sample_ids=ids,
+    )
+    _stub_training_readiness(monkeypatch)
+    monkeypatch.setattr(
+        training_entrypoints._data_loader, "load_utterances", lambda **_: utterances
+    )
+    backend = SimpleNamespace(model_revision=settings.models.accurate_model_id.split("@")[-1])
+    monkeypatch.setattr(profile_runtime, "WhisperBackend", lambda **_: backend)
+    monkeypatch.setattr(
+        training_support,
+        "create_classifier",
+        lambda _: MLPClassifier(
+            solver="lbfgs", activation="tanh", hidden_layer_sizes=(3,), random_state=0
+        ),
+    )
+    rng = np.random.default_rng(42)
+    times = np.arange(6, dtype=np.float64) * 0.5
+    sequences = {
+        str(item.audio_path): EncodedSequence(
+            rng.normal(size=(6, 2)).astype(np.float32), times, times + 0.5, em.ACCURATE_BACKEND_ID
+        )
+        for item in utterances
+    }
+    encodes: Counter[str] = Counter()
+
+    def encode(*, audio_path: str, **_: object) -> EncodedSequence:
+        encodes[audio_path] += 1
+        return sequences[audio_path]
+
+    monkeypatch.setattr(accurate_feature_dataset, "encode_sequence_with_cache", encode)
+
+    plan = None
+    if replay:
+        with training_operation_scope(TrainingOperation(mode=TrainingMode.PREPARE_ONLY)) as state:
+            state.readiness = readiness
+            em.train_accurate_model(settings)
+        plan = default_prepared_plan_path(settings)
+        encodes.clear()
+    if not calibrate:
+        monkeypatch.setenv("SER_ACCURATE_CALIBRATE", "false")
+    with training_operation_scope(TrainingOperation(prepared_plan=plan)) as state:
+        state.readiness = readiness
+        if replay:
+            state.checked_backend = cast(FeatureBackend, backend)
+            state.checked_backend_id = em.ACCURATE_BACKEND_ID
+            state.checked_model_id = settings.models.accurate_model_id
+        em.train_accurate_model(settings)
+
+    (path,) = settings.models.folder.glob("ser_model*.ser")
+    artifact = verify_artifact(path.read_bytes())
+    manifest = UtteranceAnalyzer.inspect_model(profile="accurate", model_path=path)
+    report = json.loads(settings.models.training_report_file.read_text())
+    assert report["train_samples"] == 3 * len(train)
+    if replay:
+        assert not encodes
+    if calibrate:
+        assert artifact.calibration is not None
+        assert manifest.calibration is not None
+        assert manifest.calibration.fitted_on == "dev"
+        assert manifest.calibration.n_samples == len(dev)
+        assert manifest.calibration.temperature != pytest.approx(1.0)
+        assert report["calibration"] == artifact.manifest["calibration"]
+        windows = [PoolingWindow(0.0, 2.0), PoolingWindow(0.5, 2.5), PoolingWindow(1.0, 3.0)]
+        coverage_weights = np.asarray([13.0, 10.0, 13.0]) / 36.0
+        dev_logits = [
+            artifact.classifier.logits(mean_std_pool(sequences[str(item.audio_path)], windows))
+            for item in dev
+        ]
+        targets = np.asarray([artifact.labels.index(item.require_label()) for item in dev])
+        for temperature, ece in (
+            (1.0, manifest.calibration.pre_ece),
+            (manifest.calibration.temperature, manifest.calibration.post_ece),
+        ):
+            probabilities = np.stack(
+                [
+                    coverage_weights @ scaled_probabilities(logits, temperature)
+                    for logits in dev_logits
+                ]
+            )
+            assert ece == pytest.approx(expected_calibration_error(probabilities, targets))
+    else:
+        assert artifact.calibration is None
+        assert manifest.calibration is None
+        assert "calibration" not in report
+        if not replay:
+            assert encodes == Counter(str(item.audio_path) for item in utterances)
 
 
 def test_train_accurate_model_uses_configured_model_id(

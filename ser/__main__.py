@@ -75,7 +75,7 @@ _DATASET_COMMAND_HELP = (
     "\n"
     "Diagnostics commands:\n"
     "  ser doctor [--profile fast|medium|accurate|accurate-research] "
-    "[--format text|json] [--strict]\n"
+    "[--format text|json | --json] [--strict]\n"
     "\n"
     "Batch analysis:\n"
     "  ser analyze (--manifest PATH | --dir PATH) --out PATH\n"

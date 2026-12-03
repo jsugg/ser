@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import sys
+
 import pytest
 
 import ser.config as config_module
+from ser import __version__
+from ser.__main__ import main
 from ser._internal.diagnostics.command import run_doctor_command
 from ser.diagnostics.domain import DiagnosticFinding, DiagnosticReport
 
@@ -59,6 +64,7 @@ def test_run_doctor_command_strict_returns_zero_for_info(
 
 def test_run_doctor_command_returns_two_for_blocking_findings(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Blocking diagnostics findings should return exit code 2."""
     settings = config_module.reload_settings()
@@ -68,6 +74,7 @@ def test_run_doctor_command_returns_two_for_blocking_findings(
                 code="runtime_capability_unavailable",
                 severity="error",
                 message="Missing dependency",
+                remediation=("Install the dependency.",),
                 blocking=True,
             ),
         )
@@ -80,6 +87,12 @@ def test_run_doctor_command_returns_two_for_blocking_findings(
 
     exit_code = run_doctor_command([], settings=settings)
     assert exit_code == 2
+    assert capsys.readouterr().out == (
+        "SER diagnostics report\n"
+        "summary: info=0 warning=0 error=1\n"
+        "[ERROR] runtime_capability_unavailable: blocking Missing dependency\n"
+        "  remediation: Install the dependency.\n"
+    )
 
 
 def test_run_doctor_command_json_output(
@@ -100,3 +113,90 @@ def test_run_doctor_command_json_output(
     assert exit_code == 0
     assert '"summary"' in output
     assert '"findings"' in output
+
+
+_WARNING = DiagnosticFinding(
+    code="environment_bytecode_missing",
+    severity="warning",
+    message="Missing compiled bytecode.",
+    remediation=("Check the installation under /home/example/private.",),
+)
+_ERROR = DiagnosticFinding(
+    code="dataset_registry_source_provenance_mismatch",
+    severity="error",
+    message="Source mismatch.",
+)
+_INFO = DiagnosticFinding(
+    code="environment_transcription_lane",
+    severity="info",
+    message="Resolved transcription compatibility lane: cpu.",
+)
+_BLOCKING_WARNING = DiagnosticFinding(
+    code="environment_blocking_warning",
+    severity="warning",
+    message="Blocking warning finding.",
+    blocking=True,
+)
+
+
+@pytest.mark.parametrize(
+    ("findings", "flags", "exit_code", "counts"),
+    [
+        pytest.param((), [], 0, (0, 0, 0), id="clean"),
+        pytest.param((_WARNING,), [], 0, (0, 1, 0), id="warning"),
+        pytest.param((_WARNING,), ["--strict"], 1, (0, 1, 0), id="strict-warning"),
+        pytest.param((_BLOCKING_WARNING,), [], 2, (0, 1, 0), id="blocking-warning"),
+        pytest.param((_INFO, _WARNING, _ERROR), [], 2, (1, 1, 1), id="error"),
+    ],
+)
+def test_doctor_json_health_report(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    findings: tuple[DiagnosticFinding, ...],
+    flags: list[str],
+    exit_code: int,
+    counts: tuple[int, int, int],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["ser", "doctor", "--json", *flags])
+
+    def _run_diagnostics(**_kwargs: object) -> DiagnosticReport:
+        print("A dependency wrote to stdout")
+        return DiagnosticReport(findings=findings)
+
+    monkeypatch.setattr(
+        "ser._internal.diagnostics.command.run_doctor_diagnostics",
+        _run_diagnostics,
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == exit_code
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is (exit_code == 0)
+    assert payload == {
+        "ok": exit_code == 0,
+        "ser_version": __version__,
+        "findings": [
+            {"code": finding.code, "severity": finding.severity, "message": finding.message}
+            for finding in findings
+        ],
+        "summary": dict(zip(("info", "warning", "error"), counts, strict=True)),
+    }
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_doctor_json_and_format_are_mutually_exclusive(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fmt: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["ser", "doctor", "--json", "--format", fmt])
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not allowed with argument" in captured.err

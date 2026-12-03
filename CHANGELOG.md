@@ -16,6 +16,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
+- `ser bench eval-policy` reports coverage, withholding reasons, selective accuracy,
+  UAR, macro-F1 and calibration error for a safe model on a bundle's test or dev split.
 - `python -m perf.summarize_release DIR` validates paired U7/U8 release verdicts and prints a readiness summary.
 - `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
@@ -30,6 +32,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
   complete batch JSONL output, including resumed rows.
+- `ser doctor --json` prints a machine-readable health report for startup and deployment checks.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
@@ -38,9 +41,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Medium training fits temperature scaling on eligible held-out dev utterances by default.
   Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
   the temperature and dev calibration metrics.
+- Accurate training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_ACCURATE_CALIBRATE=false` to disable it. The safe Whisper head and training
+  report record the temperature and dev calibration metrics, and inference uses the saved
+  temperature when scoring.
 
 ### Changed
 
+- `python -m perf.contention` accepts `--profile {fast,medium,accurate}` and records the
+  selected profile in its JSON report. It defaults to `fast`. Accurate measurements
+  require an `UtteranceAnalyzer` backend for that profile.
 - `scripts/own_recordings_eval.py` accepts `--profile {fast,medium,accurate}` and records the
   selected profile in its JSON export. `--language CODE` supplies a hint for rows without a language.
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
@@ -48,6 +58,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fast training defaults to a 256-unit MLP with stronger regularization, early stopping
   when the training split supports it, and sample weights that balance classes and
   normalize each utterance by its window count. The training report records the fit settings.
+- Medium training fits its unweighted 300-unit MLP in float32 with `alpha=0.01` and
+  uses early stopping with a patience of 10 iterations when the training windows support
+  stratified validation.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.
