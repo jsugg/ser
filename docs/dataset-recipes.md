@@ -33,6 +33,9 @@ explicit legacy opt-in or safe conversion workflow.
 
 The `medium` profile uses the frozen XLS-R 300M encoder pinned to
 `facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979`.
+Its default MLP head fits pooled windows in float32 without sample weights. It uses 300 hidden
+units, `alpha=0.01`, and early stopping with a patience of 10 iterations when the training
+windows can support a stratified validation split.
 The `accurate` profile uses the frozen Whisper large-v3 encoder pinned to
 `openai/whisper-large-v3@06f233fe06e710322aca913c1bc4249a0d71fce1` and canonical
 16 kHz mono audio. Both training paths write safe `.ser` artifacts.
@@ -65,6 +68,20 @@ The training loader excludes MESD. Load its JSONL with the MESD dataset root as
 has the project-assigned `split: test`, not a source `native_split`. The recipe audit
 honors a complete explicit split assignment even without speaker IDs; without it, these
 rows land in `ssl_only`. MESD alone cannot satisfy strict training audit requirements.
+
+## MSP-Podcast offline rebuild
+
+When local mirror parquet shards already exist under `<dataset_root>/repo/data/*.parquet`,
+run `HF_HUB_OFFLINE=1 ser data download --dataset msp-podcast --dataset-root <dataset_root> --accept-license`
+(or pass `local_only=True` to `ser._internal.api.data.prepare_msp_podcast_mirror` /
+`ser._internal.data.msp_podcast_mirror.prepare_msp_podcast_from_hf_mirror`) to rebuild
+`audio/`, `metadata.jsonl`, `labels.csv`, and `manifest.json` with zero Hugging Face API or
+`snapshot_download` calls. Extracted WAV files, `metadata.jsonl`, and `labels.csv` are
+byte-identical across rebuilds (while `manifest.json` retains `generated_at_utc` for
+backwards compatibility and preserves an existing `source.commit_sha` pin when `repo_id`
+matches). Offline mode fails closed if `repo/data/*.parquet` is missing or invalid, or if
+`pyarrow` cannot be imported; Parquet extraction requires a `pyarrow`-compatible runtime
+(current `pyarrow` wheels require NumPy >= 2.0).
 
 ## Reproducibility artifacts
 

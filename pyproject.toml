@@ -73,6 +73,7 @@ medium = [
   "torch>=2.6,<3.0.0; python_version >= '3.13' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
   "torch>=2.2,<3.0.0; python_version < '3.13' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
 ]
+accurate = ["ser[medium]"]
 full = [
   "ser[transcript,medium]",
   "pyarrow>=26.0.1,<27.0.0",
