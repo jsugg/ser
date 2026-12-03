@@ -250,8 +250,8 @@ def load_medium_head(request: BackendLoadRequest) -> LoadedMediumHead:
         if not request.manifest.baseline:
             raise ValueError("Legacy medium pickle requires baseline opt-in.")
         loaded = _load_legacy_medium_head(request.payload)
-    elif request.medium is not None:
-        spec = request.medium
+    elif request.encoder_spec is not None:
+        spec = request.encoder_spec
         labels = request.manifest.identity.labels
         classifier = load_classifier_payload(
             request.payload,

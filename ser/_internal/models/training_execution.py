@@ -363,7 +363,7 @@ def run_accurate_profile_training(
     extract_artifact_metadata: Callable[[dict[str, object]], dict[str, object]],
     persist_model_artifacts: Callable[
         [_ModelT, dict[str, object]],
-        PersistedArtifactsLike,
+        PersistedArtifactsLike | Path,
     ],
     build_provenance_metadata: Callable[..., dict[str, object]],
     build_dataset_controls: Callable[[list[_UtteranceT]], dict[str, object]],

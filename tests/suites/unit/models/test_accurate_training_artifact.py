@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from sklearn.dummy import DummyClassifier
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -28,6 +29,7 @@ from ser._internal.config.schema import (
 from ser._internal.data import EmbeddingCache
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
 from ser._internal.models import emotion_model as em
+from ser._internal.models.artifact_safe import verify_artifact
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
 from ser._internal.models.profile_runtime import resolve_accurate_research_model_id
 from ser._internal.repr.runtime_policy import resolve_feature_runtime_policy
@@ -204,7 +206,7 @@ def test_train_accurate_model_persists_whisper_profile_metadata(
                 training_support.WindowMeta(
                     sample_id=item.sample_id, corpus=item.corpus, language="en"
                 )
-                for item in train_utterances
+                for item in train_utterances * 2
             ]
             return x_train, y_train, train_meta
         if utterances == test_utterances:
@@ -225,7 +227,9 @@ def test_train_accurate_model_persists_whisper_profile_metadata(
     monkeypatch.setattr(
         training_support,
         "create_classifier",
-        lambda _settings=None: _dummy_classifier(),
+        lambda _settings=None: MLPClassifier(
+            solver="lbfgs", activation="tanh", hidden_layer_sizes=(3,), random_state=0
+        ),
     )
     monkeypatch.setattr(
         accurate_training_execution.glob,
@@ -233,26 +237,11 @@ def test_train_accurate_model_persists_whisper_profile_metadata(
         lambda _pattern: [f"corpus_{index}.wav" for index in range(6)],
     )
 
-    def _persist_artifacts(
-        model: training_support.EmotionClassifier,
-        artifact: dict[str, object],
-        *,
-        settings: AppConfig,
-        persist_pickle: object = None,
-        persist_secure: object = None,
-    ) -> training_support.PersistedArtifacts:
-        del model, settings, persist_pickle, persist_secure
-        captured["artifact"] = artifact
-        return training_support.PersistedArtifacts(
-            pickle_path=tmp_path / "ser_model_accurate.pkl",
-            secure_path=None,
-        )
-
     def _persist_report(report: dict[str, object], path: Path) -> None:
         captured["report"] = report
         captured["report_path"] = path
 
-    monkeypatch.setattr(training_support, "persist_model_artifacts", _persist_artifacts)
+    monkeypatch.setattr(accurate_training_execution, "current_split_digest", lambda _: "b" * 64)
     monkeypatch.setattr(
         accurate_training_execution,
         "persist_training_report",
@@ -261,23 +250,24 @@ def test_train_accurate_model_persists_whisper_profile_metadata(
 
     em.train_accurate_model()
 
-    artifact = captured.get("artifact")
-    assert isinstance(artifact, dict)
-    metadata = artifact.get("metadata")
-    assert isinstance(metadata, dict)
-    assert metadata["backend_id"] == "hf_whisper"
-    assert metadata["profile"] == "accurate"
-    assert metadata["backend_model_id"] == settings.models.accurate_model_id
-    assert metadata["pooling_strategy"] == "mean_std"
-    assert metadata["feature_dim"] == 4
-    assert metadata["torch_device"] == settings.torch_runtime.device
-    assert metadata["torch_dtype"] == settings.torch_runtime.dtype
-    assert metadata["frame_size_seconds"] == pytest.approx(
-        settings.accurate_runtime.pool_window_size_seconds
+    (head,) = settings.models.folder.glob("ser_model*.ser")
+    artifact = verify_artifact(head.read_bytes())
+    assert artifact.profile == "accurate"
+    assert artifact.encoder_spec is not None
+    assert artifact.encoder_spec.model_id == settings.models.accurate_model_id
+    assert artifact.encoder_spec.expected_feature_dim == 4
+    assert (
+        artifact.encoder_spec.frame_size_seconds
+        == settings.accurate_runtime.pool_window_size_seconds
     )
-    assert metadata["frame_stride_seconds"] == pytest.approx(
-        settings.accurate_runtime.pool_window_stride_seconds
+    assert (
+        artifact.encoder_spec.frame_stride_seconds
+        == settings.accurate_runtime.pool_window_stride_seconds
     )
+    provenance = artifact.manifest["provenance"]
+    assert isinstance(provenance, dict)
+    assert provenance["split_ledger_digest"] == "b" * 64
+    assert artifact.encoder != "none" and artifact.encoder.licence == "MIT"
 
     report = captured.get("report")
     assert isinstance(report, dict)
@@ -418,15 +408,11 @@ def test_train_accurate_model_uses_configured_model_id(
         "glob",
         lambda _pattern: [f"corpus_{index}.wav" for index in range(4)],
     )
+    monkeypatch.setattr(accurate_training_execution, "current_split_digest", lambda _: "b" * 64)
     monkeypatch.setattr(
-        training_support,
-        "persist_model_artifacts",
-        lambda _model, _artifact, *, settings, persist_pickle, persist_secure: (
-            training_support.PersistedArtifacts(
-                pickle_path=tmp_path / "ser_model_accurate.pkl",
-                secure_path=None,
-            )
-        ),
+        accurate_training_execution,
+        "persist_encoder_model",
+        lambda *args, **kwargs: (tmp_path / "head.ser", None),
     )
     monkeypatch.setattr(
         accurate_training_execution,

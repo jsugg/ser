@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from ser._internal.runtime.accurate_retry_operation import (
     run_accurate_retry_operation as _run_accurate_retry_operation_impl,
 )
+from ser._internal.runtime.medium_worker_operation import ensure_model_matches_loaded_encoder
 from ser._internal.runtime.retry_scaffold import (
     finalize_in_process_setup as _finalize_in_process_setup_impl,
 )
@@ -204,6 +205,12 @@ def prepare_in_process_operation(
     audio, sample_rate = read_audio_file(request.file_path)
     audio_array = np.asarray(audio, dtype=np.float32)
     active_backend = backend if backend is not None else build_backend_for_profile(settings)
+    ensure_model_matches_loaded_encoder(
+        active_loaded_model,
+        active_backend,
+        unavailable_error_factory=model_unavailable_error_factory,
+        profile="accurate",
+    )
     return PreparedAccurateOperation(
         loaded_model=active_loaded_model,
         backend=active_backend,
@@ -243,6 +250,12 @@ def prepare_process_operation(
     audio_array = np.asarray(audio, dtype=np.float32)
     backend = build_backend_for_payload(payload)
     prepare_accurate_backend_runtime(backend)
+    ensure_model_matches_loaded_encoder(
+        loaded_model,
+        backend,
+        unavailable_error_factory=model_unavailable_error_factory,
+        profile=payload.expected_profile,
+    )
     return PreparedAccurateOperation(
         loaded_model=loaded_model,
         backend=backend,

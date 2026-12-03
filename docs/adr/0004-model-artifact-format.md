@@ -1,4 +1,4 @@
-# ADR 0004: Data-only fast and medium model artifacts
+# ADR 0004: Data-only model artifacts
 
 ## Decision
 
@@ -17,7 +17,7 @@ The manifest records the model and label-set ids, ordered class labels, the
 handcrafted feature set and version, dimension and training audio form,
 and provenance: dataset identifiers, licence ids, classes and sources,
 encoder licence or `none`, split ledger digest, SER version and creation
-time. Conversions without a provenance file leave the training audio form
+time. Fast and medium conversions without a provenance file leave the training audio form
 null and the dataset list empty. The weights remain available for parity
 checks. A conforming analysis model requires complete dataset licences,
 canonical training audio and a feature subset that matches the weights.
@@ -167,8 +167,8 @@ line on stderr.
 
 ## Training rows
 
-With `SER_TRAINING_INVENTORY_FILE=PATH`, fast training records the SHA-256 of the inventory of the rows it fitted as
-`provenance.training_rows_sha256` and writes that inventory to `PATH`. The rows are the included `train` windows that
+With `SER_TRAINING_INVENTORY_FILE=PATH`, fast, medium and accurate training record the SHA-256 of the inventory of the rows they fitted as
+`provenance.training_rows_sha256` and write that inventory to `PATH`. The rows are the included `train` windows that
 entered the fit, never a dropped window of a prepared plan; training refuses to publish when their count differs from
 the fitted windows or when they name a sample outside the fitted train partition. The inventory holds one line per
 distinct `sample_id`, in code-point order: the UTF-8 bytes of `json.dumps({"audio_sha256": None, "sample_id": ID,
@@ -176,8 +176,7 @@ distinct `sample_id`, in code-point order: the UTF-8 bytes of `json.dumps({"audi
 is a `ser.bench.training-inventory/v1` file, which a model card can name to reach the `verified` level (ADR 0003,
 decision 3). Without the variable, or with it blank, the key is absent and nothing else changes.
 
-`PATH`, with its parent directory resolved, may not be the model file or the training report; training refuses
-before it reads any data. The inventory is staged beside `PATH`, the model is published, and only then does the
+`PATH`, with its parent directory resolved, may not be the model file or the training report; training refuses a conflicting destination. The inventory is staged beside `PATH`, the model is published, and only then does the
 inventory replace `PATH`. If publishing the model fails, the staged file is removed and an existing inventory at
 `PATH` is left as it was.
 
@@ -218,8 +217,7 @@ been checked. Since 2026-11-30 it writes feature version 3 unless
 `--fast-feature-version 2` is given (ADR 0007). Dataset provenance comes from the utterances used for fitting,
 with known catalogue records as defaults. Missing or conflicting licence
 information stops publication. The encoder is `none`. Fast training emits
-the safe artifact and training report. Accurate and accurate-research
-keep their existing pickle and optional skops writers.
+the safe artifact and training report. Accurate-research keeps its pickle and optional skops writers.
 
 The old prediction command and release quality gate load safe artifacts with
 the analyser's verification and fast backend. They use the scores from the
@@ -359,28 +357,30 @@ absolute `SER_MODEL_FILE_NAME` selects a file outside the models directory:
 
 ## Medium, accurate and accurate-research
 
-Medium training publishes the fitted scaler and MLP in the v1 envelope. Its
+Medium and accurate training publish the fitted scaler and MLP in the v1 envelope. Each
 profile-specific default file ends in `.ser`. The `features` object records
-`backend_id` (`hf_xlsr`), the encoder `model_id` as a repository and full
+`backend_id` (`hf_xlsr` for medium, `hf_whisper` for accurate), the encoder `model_id` as a repository and full
 40-character lowercase hexadecimal commit separated by `@`, `mean_std` pooling,
 the window size and stride in seconds, the pooled `expected_feature_dim`, and
-training audio. The pooled width must match the first weight matrix and be
+training audio. Both window lengths must be finite and span at least one sample at
+16 kHz. The stride cannot exceed the window size. The pooled width must match the first weight matrix and be
 twice the encoder output width. The file contains only the head weights. The
 analyser loads the pinned encoder from its verified local cache.
 
 The encoder licence record, fitted datasets, split ledger digest and optional
 training inventory digest are in `provenance`. The same reading-policy keys
-and `ser models` commands apply to both profiles. Conversion requires a pinned
-encoder in the legacy metadata. For an encoder outside the XLS-R catalogue,
+and `ser models` commands apply to all three production profiles. Conversion requires a pinned
+encoder in the legacy metadata. For accurate conversion, supply canonical 16 kHz mono training audio and dataset licences
+in the provenance JSON. For an encoder outside the profile catalogue,
 supply its licence record as `encoder` in the conversion provenance JSON.
-An older v1 reader refuses the medium profile.
+Readers that predate a profile refuse its head.
 
 After `ser --train --profile medium`, `ser --file FILE --profile medium` loads
 the safe head by its profile-specific filename in both inline and worker modes.
 The release gate accepts the same file with `--medium-model-file-name`.
 Both use the pinned encoder and the head's recorded pooling window and stride.
 Without a safe default, medium prediction still discovers historical model files.
-Accurate and accurate-research training still write their legacy formats.
+Accurate prediction also discovers its profile-specific safe head.
 
 A named model follows [the rule above](#a-named-model). Besides a missing,
 unreadable or changed file, prediction refuses a safe model from another

@@ -27,6 +27,7 @@ _DIGEST_SIZE = hashlib.sha256().digest_size
 MAX_FILE_SIZE = 8 * 1024 * 1024
 _MAX_MANIFEST = 256 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_ENCODER_BACKENDS = {"medium": "hf_xlsr", "accurate": "hf_whisper"}
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
@@ -201,10 +202,10 @@ class SafeClassifier:
         labels: tuple[str, ...],
         dimension: int,
         *,
-        medium: MediumEncoderSpec | None = None,
+        encoder_spec: EncoderSpec | None = None,
         temperature: float | None = None,
     ) -> None:
-        self.medium = medium
+        self.encoder_spec = encoder_spec
         self._weights = weights
         self._temperature = temperature
         self.classes_ = np.asarray(labels, dtype=np.str_)
@@ -308,7 +309,7 @@ class ConversionProvenance:
 
 
 @dataclass(frozen=True)
-class MediumEncoderSpec:
+class EncoderSpec:
     model_id: str
     expected_feature_dim: int
     frame_size_seconds: float
@@ -329,9 +330,10 @@ class VerifiedArtifact:
     feature_version: int
     reading_policy: ReadingPolicy
     _weights: _Weights
+    profile: Literal["fast", "medium", "accurate"]
     training_rows_sha256: str | None = None
     calibration: Calibration | None = None
-    medium: MediumEncoderSpec | None = None
+    encoder_spec: EncoderSpec | None = None
     encoder: LicenceRecord | Literal["none"] = "none"
 
     @property
@@ -340,7 +342,7 @@ class VerifiedArtifact:
             self._weights,
             self.labels,
             self.dimension,
-            medium=self.medium,
+            encoder_spec=self.encoder_spec,
             temperature=self.calibration.temperature if self.calibration is not None else None,
         )
 
@@ -495,30 +497,33 @@ def _fast_features(features: dict[str, object]) -> tuple[int, object, int]:
     return dimension, flags, feature_version
 
 
-def _frame_seconds(value: object) -> float:
+def _frame_seconds(value: object, profile: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or not 1 / 16000 <= value <= sys.float_info.max
     ):
-        raise _invalid("medium frame layout")
+        raise _invalid(f"{profile} frame layout")
     return float(value)
 
 
-def _medium_spec(features: dict[str, object]) -> MediumEncoderSpec:
+def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
     identifier = _text(features.get("model_id"), "encoder model id")
     if not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?@[0-9a-f]{40}", identifier, re.ASCII):
         raise _invalid("pinned encoder model id")
-    if features.get("backend_id") != "hf_xlsr" or features.get("pooling_strategy") != "mean_std":
-        raise _invalid("medium encoder or pooling strategy")
+    if (
+        features.get("backend_id") != _ENCODER_BACKENDS[profile]
+        or features.get("pooling_strategy") != "mean_std"
+    ):
+        raise _invalid(f"{profile} encoder or pooling strategy")
     dimension = _positive(features.get("expected_feature_dim"), "feature dimension")
     if dimension % 2:
         raise _invalid("mean/std pooled dimension")
-    size = _frame_seconds(features.get("frame_size_seconds"))
-    stride = _frame_seconds(features.get("frame_stride_seconds"))
+    size = _frame_seconds(features.get("frame_size_seconds"), profile)
+    stride = _frame_seconds(features.get("frame_stride_seconds"), profile)
     if stride > size:
-        raise _invalid("medium frame layout")
-    return MediumEncoderSpec(identifier, dimension, size, stride)
+        raise _invalid(f"{profile} frame layout")
+    return EncoderSpec(identifier, dimension, size, stride)
 
 
 def verify_artifact(data: bytes) -> VerifiedArtifact:
@@ -566,21 +571,24 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     if label_set_id != _label_set_id(labels):
         raise _invalid("label set id")
     features = _obj(manifest.get("features"), "feature contract")
-    medium = None
-    if manifest.get("profile") == "medium":
-        medium = _medium_spec(features)
-        dimension = medium.expected_feature_dim
+    encoder_spec = None
+    profile = manifest.get("profile")
+    if isinstance(profile, str) and profile in _ENCODER_BACKENDS:
+        encoder_spec = _encoder_spec(features, profile)
+        dimension = encoder_spec.expected_feature_dim
         flags = None
         feature_version = 1
-    elif manifest.get("profile") == "fast":
+    elif profile == "fast":
         dimension, flags, feature_version = _fast_features(features)
     else:
         raise _invalid("profile")
     training_audio = _audio(features.get("training_audio"))
+    if profile == "accurate" and training_audio != TrainingAudioForm(16000, 1, True):
+        raise _invalid("accurate training audio")
 
     provenance = _obj(manifest.get("provenance"), "provenance")
-    encoder = _licence(provenance.get("encoder")) if medium is not None else None
-    if medium is None and provenance.get("encoder") != "none":
+    encoder = _licence(provenance.get("encoder")) if encoder_spec is not None else None
+    if encoder_spec is None and provenance.get("encoder") != "none":
         raise _invalid("encoder licence")
     datasets = tuple(
         _licence(record) for record in _items(provenance.get("datasets"), "dataset licences")
@@ -616,9 +624,10 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         feature_version,
         reading_policy,
         weights,
+        cast(Literal["fast", "medium", "accurate"], profile),
         cast(str | None, rows),
         calibration=calibration,
-        medium=medium,
+        encoder_spec=encoder_spec,
         encoder=encoder or "none",
     )
 
@@ -628,7 +637,7 @@ def load_classifier_payload(
     *,
     labels: tuple[str, ...],
     dimension: int,
-    medium: MediumEncoderSpec | None = None,
+    encoder_spec: EncoderSpec | None = None,
     temperature: float | None = None,
 ) -> SafeClassifier:
     """Rebuilds a classifier from the analyser's previously verified payload."""
@@ -636,7 +645,7 @@ def load_classifier_payload(
         _read_weights(payload, dimension=dimension, labels=labels),
         labels,
         dimension,
-        medium=medium,
+        encoder_spec=encoder_spec,
         temperature=temperature,
     )
 
@@ -697,6 +706,7 @@ def encode_model(
     *,
     model_id: str,
     encoder_model_id: str | None = None,
+    profile: Literal["fast", "medium", "accurate"] | None = None,
     encoder_licence: LicenceRecord | None = None,
     training_audio: TrainingAudioForm | None = None,
     enabled_features: tuple[str, ...] | None = None,
@@ -757,7 +767,11 @@ def encode_model(
         "pooling_strategy": pooling_strategy,
         "training_audio": asdict(training_audio) if training_audio is not None else None,
     }
-    if encoder_model_id is None:
+    if profile is None:
+        profile = "fast" if encoder_model_id is None else "medium"
+    if profile == "fast":
+        if encoder_model_id is not None:
+            raise _invalid("fast encoder model id")
         features.update(
             set="handcrafted",
             version=feature_version,
@@ -765,16 +779,21 @@ def encode_model(
             enabled=enabled_features,
         )
     else:
+        if encoder_model_id is None:
+            raise _invalid("pinned encoder model id")
         features.update(
-            backend_id="hf_xlsr", model_id=encoder_model_id, expected_feature_dim=dimension
+            backend_id=_ENCODER_BACKENDS[profile],
+            model_id=encoder_model_id,
+            expected_feature_dim=dimension,
         )
-        _medium_spec(features)
+        _encoder_spec(features, profile)
         if encoder_licence is None:
+            from ser._internal.config.schema import default_profile_model_id
             from ser._internal.license_check import get_backend_policy
 
-            policy = get_backend_policy("hf_xlsr")
+            policy = get_backend_policy(_ENCODER_BACKENDS[profile])
             repo = encoder_model_id.split("@")[0]
-            if policy is None or policy.source_url != f"https://huggingface.co/{repo}":
+            if policy is None or repo != default_profile_model_id(profile).partition("@")[0]:
                 raise _invalid("encoder licence")
             encoder_licence = LicenceRecord(repo, policy.license_id, "open", policy.source_url)
     return _frame(
@@ -782,7 +801,7 @@ def encode_model(
             "format_version": VERSION,
             "required": list(extensions),
             **extensions,
-            "profile": "fast" if encoder_model_id is None else "medium",
+            "profile": profile,
             "model_id": model_id,
             "label_set_id": _label_set_id(labels),
             "labels": labels,

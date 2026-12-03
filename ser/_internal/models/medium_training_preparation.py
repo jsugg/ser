@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Protocol, TypeVar, cast
+from typing import Literal, Protocol, TypeVar, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,7 +18,7 @@ from ser import __version__
 from ser._internal.analysis.backend import BackendFrame, BackendScores, coverage_weighted_mean
 from ser._internal.analysis.medium import _clamp_window_spans
 from ser._internal.analysis.pipeline import validated_scores
-from ser._internal.config.schema import medium_analysis_file
+from ser._internal.config.schema import encoder_analysis_file
 from ser._internal.data import EmbeddingCache, Utterance
 from ser._internal.models.artifact_safe import (
     Calibration,
@@ -269,7 +269,7 @@ def prepare_medium_xlsr_training(
     )
 
 
-def persist_medium_model(
+def persist_encoder_model(
     model: object,
     *,
     settings: AppConfig,
@@ -278,9 +278,11 @@ def persist_medium_model(
     fitted_count: int,
     train_utterances: list[Utterance],
     split_digest: str,
+    profile: Literal["medium", "accurate"],
     calibration_examples: Sequence[_CalibrationExample] = (),
 ) -> tuple[Path, Calibration | None]:
-    path = medium_analysis_file(settings.models)
+    path = encoder_analysis_file(settings.models, profile)
+    runtime = settings.medium_runtime if profile == "medium" else settings.accurate_runtime
     inventory_path = training_inventory_destination(path, settings=settings)
     fitted_ids = set(train_windows)
     fitted = [sample for sample in train_utterances if sample.sample_id in fitted_ids]
@@ -290,10 +292,11 @@ def persist_medium_model(
         model,
         model_id=encoder_model_id,
         encoder_model_id=encoder_model_id,
+        profile=profile,
         feature_version=1,
         pooling_strategy="mean_std",
-        frame_size_seconds=settings.medium_runtime.pool_window_size_seconds,
-        frame_stride_seconds=settings.medium_runtime.pool_window_stride_seconds,
+        frame_size_seconds=runtime.pool_window_size_seconds,
+        frame_stride_seconds=runtime.pool_window_stride_seconds,
         training_audio=TrainingAudioForm(16000, 1, True),
         datasets=_training_licences([*fitted, *(sample for sample, _, _ in calibration_examples)]),
         split_ledger_digest=split_digest,
@@ -371,8 +374,9 @@ def run_medium_profile_training_from_prepared(
             if any(sample.sample_id in fitted_or_test for sample, _, _ in calibration_examples):
                 raise ValueError("Medium calibration dev utterances overlap fitted or test rows.")
             examples = calibration_examples
-        path, calibration = persist_medium_model(
+        path, calibration = persist_encoder_model(
             model,
+            profile="medium",
             settings=settings,
             encoder_model_id=prepared.model_id,
             train_windows=training_meta_sample_ids(prepared.train_meta),

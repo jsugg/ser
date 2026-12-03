@@ -18,6 +18,7 @@ import sys
 
 import ser
 import ser.api
+assert not {"torch", "transformers", "scipy"}.intersection(sys.modules)
 import ser.config
 import ser.domain
 import ser.profiles

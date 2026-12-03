@@ -63,11 +63,11 @@ def run_medium_inference_once(
     """Run the pure medium execution pipeline once for an encoded sequence."""
 
     model = loaded_model.model
-    if isinstance(model, SafeClassifier) and model.medium is not None:
+    if isinstance(model, SafeClassifier) and model.encoder_spec is not None:
         runtime_config = replace(
             runtime_config,
-            pool_window_size_seconds=model.medium.frame_size_seconds,
-            pool_window_stride_seconds=model.medium.frame_stride_seconds,
+            pool_window_size_seconds=model.encoder_spec.frame_size_seconds,
+            pool_window_stride_seconds=model.encoder_spec.frame_stride_seconds,
         )
     windows = pooling_windows_from_encoded_frames(
         encoded,

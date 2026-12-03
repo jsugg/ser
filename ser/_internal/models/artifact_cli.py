@@ -16,7 +16,7 @@ from dataclasses import fields
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import Literal, cast
 
 from ser._internal.analysis.artifact import read_model_file
 from ser._internal.analysis.errors import AnalysisError
@@ -123,7 +123,7 @@ def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
     except OSError as err:
         raise _Refused(str(err)) from None
     with staging as directory:
-        encoded = _encode_legacy(_read(source), metadata)
+        encoded, version_mismatch = _encode_legacy(_read(source), metadata)
         staged = Path(directory) / "model"
         try:
             with staged.open("xb") as stream:
@@ -133,6 +133,13 @@ def _convert(source: Path, destination: Path, provenance: Path | None) -> None:
             os.link(staged, destination)
         except OSError as err:
             raise _Refused(str(err)) from None
+
+    if version_mismatch:
+        print(
+            "Legacy model was saved with a different scikit-learn version; "
+            "check prediction parity with the original environment.",
+            file=sys.stderr,
+        )
 
 
 def _read_provenance(path: Path) -> ConversionProvenance:
@@ -146,7 +153,7 @@ def _read_provenance(path: Path) -> ConversionProvenance:
         raise _Refused(f"Invalid provenance file. {err}") from None
 
 
-def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
+def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> tuple[bytes, bool]:
     from ser._internal.analysis.legacy import load_legacy
 
     try:
@@ -159,18 +166,15 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     if metadata is None or (metadata["profile"], metadata["backend_id"]) not in (
         ("fast", "handcrafted"),
         ("medium", "hf_xlsr"),
+        ("accurate", "hf_whisper"),
     ):
-        raise _Refused("Only fast handcrafted and medium XLS-R envelopes can be converted.")
-    if version_mismatch:
-        print(
-            "Legacy model was saved with a different scikit-learn version; "
-            "check prediction parity with the original environment.",
-            file=sys.stderr,
+        raise _Refused(
+            "Only fast handcrafted, medium XLS-R and accurate Whisper envelopes can be converted."
         )
-    medium = metadata["profile"] == "medium"
-    encoder = metadata.get("backend_model_id") if medium else None
-    if medium and not isinstance(encoder, str):
-        raise _Refused("The medium encoder requires a pinned model id.")
+    with_encoder = metadata["profile"] != "fast"
+    encoder = metadata.get("backend_model_id") if with_encoder else None
+    if with_encoder and not isinstance(encoder, str):
+        raise _Refused("The encoder requires a pinned model id.")
     revision = metadata.get("model_revision")
     model_id = revision if isinstance(revision, str) else (encoder or "fast-handcrafted")
     split = metadata.get("split_ledger_digest")
@@ -178,16 +182,19 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
     if loaded.expected_feature_size != getattr(loaded.model, "n_features_in_", None):
         raise _Refused("Legacy model feature dimensions disagree.")
     try:
-        feature_version = 1 if medium else feature_version_from_revision(revision)
+        feature_version = 1 if with_encoder else feature_version_from_revision(revision)
     except ValueError as err:
         raise _Refused(str(err)) from None
     try:
-        return encode_model(
+        encoded = encode_model(
             loaded.model,
             model_id=cast(str, model_id),
+            profile=cast(Literal["fast", "medium", "accurate"], metadata["profile"]),
             encoder_model_id=cast(str | None, encoder),
             encoder_licence=provenance.encoder,
-            enabled_features=None if medium else _enabled_features(loaded.expected_feature_size),
+            enabled_features=(
+                None if with_encoder else _enabled_features(loaded.expected_feature_size)
+            ),
             feature_version=feature_version,
             frame_size_seconds=cast(float, metadata["frame_size_seconds"]),
             frame_stride_seconds=cast(float, metadata["frame_stride_seconds"]),
@@ -200,6 +207,8 @@ def _encode_legacy(data: bytes, provenance: ConversionProvenance) -> bytes:
         )
     except InvalidModelDataError as err:
         raise _Refused(str(err)) from None
+
+    return encoded, version_mismatch
 
 
 _STAGING = ".{}.set-policy-partial"

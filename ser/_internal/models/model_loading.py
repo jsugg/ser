@@ -6,7 +6,7 @@ import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from functools import partial
-from typing import Protocol, cast
+from typing import Protocol
 
 from ser._internal.analysis.legacy import LegacyModelOptInRequired, warn_legacy_pickle
 from ser._internal.models.artifact_envelope import LoadedModel
@@ -87,17 +87,30 @@ def resolve_model_for_loading_from_public_boundary(
             warned = True
         return load_pickle_model_fn(candidate)
 
-    return cast(
-        ResolveModelFn,
-        partial(
-            resolve_model_for_loading_from_settings_fn,
+    def resolve(
+        active_settings: AppConfig,
+        *,
+        expected_profile: str | None = None,
+        expected_backend_id: str | None = None,
+        expected_backend_model_id: str | None = None,
+    ) -> tuple[ModelCandidate, LoadedModel]:
+        return resolve_model_for_loading_from_settings_fn(
+            active_settings,
             folder=settings.models.folder,
             secure_model_file=settings.models.secure_model_file,
             model_file=settings.models.model_file,
-            candidate_factory=partial(ModelCandidate, sha256=expected_sha256),
+            candidate_factory=partial(
+                ModelCandidate,
+                sha256=expected_sha256,
+                encoder_profile="accurate" if expected_profile == "accurate" else "medium",
+            ),
             load_secure_model_for_settings=load_secure_model_for_settings_fn,
             load_pickle_model=load_trusted_pickle,
             logger=logger,
             named_model_file=named_model_file,
-        ),
-    )
+            expected_profile=expected_profile,
+            expected_backend_id=expected_backend_id,
+            expected_backend_model_id=expected_backend_model_id,
+        )
+
+    return resolve

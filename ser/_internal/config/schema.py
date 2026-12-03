@@ -353,10 +353,12 @@ class ModelsConfig:
         return self.model_cache_dir / "torch"
 
 
-def medium_analysis_file(models: ModelsConfig) -> Path:
-    """Safe medium destination, preserving an explicitly selected file."""
+def encoder_analysis_file(models: ModelsConfig, profile: Literal["medium", "accurate"]) -> Path:
+    """Safe encoder head destination, preserving an explicitly selected file."""
     legacy_name = profile_artifact_file_names(
-        profile="medium", medium_model_id=models.medium_model_id
+        profile=profile,
+        medium_model_id=models.medium_model_id,
+        accurate_model_id=models.accurate_model_id,
     )[0]
     if (
         models.model_file_name in (DEFAULT_FAST_MODEL_FILE_NAME, legacy_name)

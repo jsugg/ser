@@ -11,7 +11,7 @@ from ser._internal.analysis.artifact import SafeModelFormat, read_model_file
 from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelUnavailableError
 from ser._internal.config.schema import (
     ArtifactProfileName,
-    medium_analysis_file,
+    encoder_analysis_file,
     profile_artifact_file_names,
 )
 from ser._internal.models.artifact_loading import (
@@ -77,8 +77,8 @@ def choose_isolated_profile_model(
     and reports it before it scores.
     """
     named = _named_model(settings, (_default_name(settings, profile),))
-    if named is None and profile == "medium":
-        safe = medium_analysis_file(settings.models)
+    if named is None and profile in ("medium", "accurate"):
+        safe = encoder_analysis_file(settings.models, profile)
         if safe.is_file():
             named = safe
     if named is None:
@@ -173,7 +173,7 @@ def _load_exactly[ModelT](
 
 
 def _refuse_safe_format(file: Path, data: bytes, profile: str) -> None:
-    if profile == "medium":
+    if profile in ("medium", "accurate"):
         if file.suffix == ".ser" and not SafeModelFormat().claims(data):
             raise _refusal(file, "The configured model does not use the safe model format.")
         return

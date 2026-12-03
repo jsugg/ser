@@ -69,7 +69,7 @@ class ArtifactMetadata:
     confidence_floor: float | None = None
     proven_language_set_id: str | None = None
     proven_languages: tuple[LanguageHint, ...] | None = None
-    medium: artifact_safe.MediumEncoderSpec | None = None
+    encoder_spec: artifact_safe.EncoderSpec | None = None
     temperature: float | None = None
     calibration: ModelCalibration | None = None
 
@@ -117,13 +117,15 @@ class SafeModelFormat:
             raise AnalysisFeatureVersionError(str(err)) from None
         except ValueError as err:
             raise _ModelRefused(str(err)) from None
-        if verified.medium is None and verified.enabled_features is None:
+        if verified.encoder_spec is None and verified.enabled_features is None:
             raise AnalysisModelNotConformingError("The model does not record its feature subset.")
         return OpenedArtifact(
             ArtifactMetadata(
-                profile="medium" if verified.medium else "fast",
-                backend_id="hf_xlsr" if verified.medium else "handcrafted",
-                medium=verified.medium,
+                profile=verified.profile,
+                backend_id={"medium": "hf_xlsr", "accurate": "hf_whisper", "fast": "handcrafted"}[
+                    verified.profile
+                ],
+                encoder_spec=verified.encoder_spec,
                 model_id=verified.model_id,
                 label_set_id=verified.label_set_id,
                 labels=verified.labels,
