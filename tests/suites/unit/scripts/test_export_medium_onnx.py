@@ -1,0 +1,984 @@
+"""Unit tests for the standalone medium ONNX Dynamic Int8 exporter script."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any, Protocol, cast
+
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+
+from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256, VerifiedEncoder
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "export_medium_onnx.py"
+DEFAULT_REPO = "facebook/wav2vec2-xls-r-300m"
+DEFAULT_REVISION = "13c621bf60edceade45b15915ef17bfbe73e4979"
+DEFAULT_SOURCE_ID = f"{DEFAULT_REPO}@{DEFAULT_REVISION}"
+PINNED_DIGESTS = dict(PINNED_FILE_SHA256[(DEFAULT_REPO, DEFAULT_REVISION)])
+
+
+class _ExporterModule(Protocol):
+    ONNX_FILENAME: str
+    RECORD_FILENAME: str
+    RECORD_SCHEMA: str
+    OPSET_VERSION: int
+    MAX_CHUNK_SECONDS: int
+    QUANTIZE_OP_TYPES: tuple[str, ...]
+    ExportError: type[Exception]
+
+    def validate_no_external_data(self, model_proto: object) -> None: ...
+
+    def validate_export_record(self, record: Mapping[str, object]) -> None: ...
+
+    def export_medium_onnx(
+        self,
+        cache_dir: Path,
+        out_dir: Path,
+        *,
+        force: bool = False,
+    ) -> dict[str, object]: ...
+
+    def main(self, argv: Sequence[str] | None = None) -> int: ...
+
+
+@dataclass
+class _FakeExportHarness:
+    loader_calls: list[dict[str, object]] = field(default_factory=list)
+    export_calls: list[dict[str, object]] = field(default_factory=list)
+    quantize_calls: list[dict[str, object]] = field(default_factory=list)
+    session_bytes: list[bytes] = field(default_factory=list)
+    session_options: list[SimpleNamespace] = field(default_factory=list)
+    session_providers: list[list[str]] = field(default_factory=list)
+    inference_shapes: list[tuple[int, ...]] = field(default_factory=list)
+    staged_paths_seen: list[Path] = field(default_factory=list)
+    out_existed_during_validation: list[bool] = field(default_factory=list)
+    expected_out_dir: Path | None = None
+    quantized_payload: bytes = b"fake-self-contained-int8-onnx-bytes"
+    model_proto: object = field(default_factory=lambda: _clean_model_proto())
+    emit_sidecar_data_file: bool = False
+    file_digests: dict[str, str] = field(default_factory=lambda: dict(PINNED_DIGESTS))
+    input_meta: SimpleNamespace = field(
+        default_factory=lambda: SimpleNamespace(
+            name="input_values",
+            shape=[1, "samples"],
+            type="tensor(float)",
+        )
+    )
+    output_meta: SimpleNamespace = field(
+        default_factory=lambda: SimpleNamespace(
+            name="last_hidden_state",
+            shape=[1, "frames", 1024],
+            type="tensor(float)",
+        )
+    )
+    output_override: Callable[[NDArray[np.float32]], NDArray[np.float32]] | None = None
+
+
+def _clean_model_proto(*, domain: str = "") -> SimpleNamespace:
+    weight_init = SimpleNamespace(name="encoder.weight", data_location=0, external_data=[])
+    const_tensor = SimpleNamespace(name="const_0", data_location=0, external_data=[])
+    const_attr = SimpleNamespace(name="value", t=const_tensor, tensors=[], g=None, graphs=[])
+    node = SimpleNamespace(
+        name="MatMul_0",
+        op_type="MatMulInteger",
+        domain=domain,
+        attribute=[const_attr],
+    )
+    graph = SimpleNamespace(
+        name="main_graph",
+        initializer=[weight_init],
+        sparse_initializer=[],
+        node=[node],
+    )
+    return SimpleNamespace(
+        opset_import=[SimpleNamespace(domain=domain, version=17)],
+        graph=graph,
+        functions=[],
+    )
+
+
+def _load_script_module(monkeypatch: pytest.MonkeyPatch, module_name: str) -> _ExporterModule:
+    assert SCRIPT_PATH.is_file(), f"Missing exporter script: {SCRIPT_PATH}"
+    spec = importlib.util.spec_from_file_location(module_name, SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return cast(_ExporterModule, module)
+
+
+@pytest.fixture
+def exporter(monkeypatch: pytest.MonkeyPatch) -> _ExporterModule:
+    return _load_script_module(monkeypatch, "export_medium_onnx_under_test")
+
+
+def _install_fake_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    harness: _FakeExportHarness,
+) -> None:
+    class _FakeModuleBase:
+        def __init__(self) -> None:
+            self.training = True
+
+        def eval(self) -> _FakeModuleBase:
+            self.training = False
+            return self
+
+        def to(self, *args: object, **kwargs: object) -> _FakeModuleBase:
+            del args, kwargs
+            return self
+
+        def __call__(self, *args: object, **kwargs: object) -> object:
+            forward = getattr(self, "forward", None)
+            assert callable(forward)
+            return forward(*args, **kwargs)
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *exc: object) -> None:
+            del exc
+
+    def fake_linspace(
+        start: float,
+        end: float,
+        steps: int,
+        *,
+        dtype: object = None,
+    ) -> NDArray[np.float32]:
+        del dtype
+        return np.linspace(start, end, steps, dtype=np.float32)
+
+    def fake_onnx_export(
+        model: object,
+        args: tuple[object, ...],
+        f: str | Path,
+        **kwargs: object,
+    ) -> None:
+        assert callable(model)
+        (dummy_input,) = args
+        _ = model(dummy_input)
+        target = Path(f)
+        target.write_bytes(b"fake-fp32-onnx-bytes")
+        harness.export_calls.append({"path": target, **kwargs})
+
+    fake_torch = ModuleType("torch")
+    fake_torch.__version__ = "2.10.0-fake"  # type: ignore[attr-defined]
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.nn = SimpleNamespace(Module=_FakeModuleBase)  # type: ignore[attr-defined]
+    fake_torch.no_grad = _NoGrad  # type: ignore[attr-defined]
+    fake_torch.linspace = fake_linspace  # type: ignore[attr-defined]
+    fake_torch.onnx = SimpleNamespace(export=fake_onnx_export)  # type: ignore[attr-defined]
+
+    fake_transformers = ModuleType("transformers")
+    fake_transformers.__version__ = "4.57.6-fake"  # type: ignore[attr-defined]
+
+    fake_onnx = ModuleType("onnx")
+    fake_onnx.__version__ = "1.23.2-fake"  # type: ignore[attr-defined]
+    fake_onnx.TensorProto = SimpleNamespace(EXTERNAL=1, DEFAULT=0)  # type: ignore[attr-defined]
+    fake_onnx.load_model_from_string = (  # type: ignore[attr-defined]
+        lambda raw_bytes: harness.model_proto
+    )
+    fake_onnx.checker = SimpleNamespace(check_model=lambda proto: None)  # type: ignore[attr-defined]
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.enable_cpu_mem_arena = True
+            self.enable_mem_pattern = True
+
+    class _FakeInferenceSession:
+        def __init__(
+            self,
+            model_or_bytes: object,
+            sess_options: _FakeSessionOptions,
+            providers: Sequence[str],
+        ) -> None:
+            assert isinstance(model_or_bytes, bytes)
+            if harness.expected_out_dir is not None:
+                harness.out_existed_during_validation.append(harness.expected_out_dir.exists())
+            harness.session_bytes.append(model_or_bytes)
+            harness.session_options.append(
+                SimpleNamespace(
+                    intra_op_num_threads=sess_options.intra_op_num_threads,
+                    inter_op_num_threads=sess_options.inter_op_num_threads,
+                    enable_cpu_mem_arena=sess_options.enable_cpu_mem_arena,
+                    enable_mem_pattern=sess_options.enable_mem_pattern,
+                )
+            )
+            harness.session_providers.append(list(providers))
+
+        def get_inputs(self) -> list[SimpleNamespace]:
+            return [harness.input_meta]
+
+        def get_outputs(self) -> list[SimpleNamespace]:
+            return [harness.output_meta]
+
+        def run(
+            self,
+            output_names: Sequence[str] | None,
+            input_feed: Mapping[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            assert list(output_names or ()) == ["last_hidden_state"]
+            assert set(input_feed.keys()) == {"input_values"}
+            arr = input_feed["input_values"]
+            assert arr.dtype == np.float32
+            harness.inference_shapes.append(tuple(int(dim) for dim in arr.shape))
+            if harness.output_override is not None:
+                return [harness.output_override(arr)]
+            frames = max(1, int(arr.shape[1]) // 320)
+            return [np.full((1, frames, 1024), 0.25, dtype=np.float32)]
+
+    def fake_quantize_dynamic(
+        model_input: str | Path,
+        model_output: str | Path,
+        op_types_to_quantize: Sequence[str] | None = None,
+        per_channel: bool = False,
+        reduce_range: bool = False,
+        weight_type: object = None,
+        use_external_data_format: bool = False,
+        **extra: object,
+    ) -> None:
+        in_path = Path(model_input)
+        out_path = Path(model_output)
+        assert in_path.is_file()
+        harness.staged_paths_seen.append(out_path.parent)
+        out_path.write_bytes(harness.quantized_payload)
+        if harness.emit_sidecar_data_file:
+            Path(f"{out_path}.data").write_bytes(b"external-weights")
+        harness.quantize_calls.append(
+            {
+                "model_input": in_path,
+                "model_output": out_path,
+                "op_types_to_quantize": list(op_types_to_quantize or ()),
+                "per_channel": per_channel,
+                "reduce_range": reduce_range,
+                "weight_type": weight_type,
+                "use_external_data_format": use_external_data_format,
+                **extra,
+            }
+        )
+
+    fake_ort = ModuleType("onnxruntime")
+    fake_ort.__version__ = "1.24.2-fake"  # type: ignore[attr-defined]
+    fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = _FakeInferenceSession  # type: ignore[attr-defined]
+
+    fake_ort_quant = ModuleType("onnxruntime.quantization")
+    fake_ort_quant.QuantType = SimpleNamespace(QInt8="QInt8_ENUM")  # type: ignore[attr-defined]
+    fake_ort_quant.quantize_dynamic = fake_quantize_dynamic  # type: ignore[attr-defined]
+    fake_ort.quantization = fake_ort_quant  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "onnx", fake_onnx)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime.quantization", fake_ort_quant)
+
+    class _FakeEncoder:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(
+                hidden_size=1024,
+                conv_kernel=(10, 3, 3, 3, 3, 2, 2),
+                conv_stride=(5, 2, 2, 2, 2, 2, 2),
+            )
+            self.eval_called = False
+
+        def to(self, *args: object, **kwargs: object) -> _FakeEncoder:
+            del args, kwargs
+            return self
+
+        def eval(self) -> _FakeEncoder:
+            self.eval_called = True
+            return self
+
+        def __call__(self, *, input_values: object) -> SimpleNamespace:
+            return SimpleNamespace(last_hidden_state=input_values)
+
+    def fake_load_verified_encoder(
+        repo_id: str,
+        revision: str | None,
+        *,
+        cache_dir: Path | None = None,
+        local_files_only: bool = False,
+    ) -> VerifiedEncoder:
+        harness.loader_calls.append(
+            {
+                "repo_id": repo_id,
+                "revision": revision,
+                "cache_dir": cache_dir,
+                "local_files_only": local_files_only,
+            }
+        )
+        return VerifiedEncoder(
+            feature_extractor=cast(Any, lambda *args, **kwargs: {}),
+            model=cast(Any, _FakeEncoder()),
+            model_id=repo_id,
+            revision=revision or "",
+            file_digests=dict(harness.file_digests),
+        )
+
+    monkeypatch.setattr(exporter, "load_verified_encoder", fake_load_verified_encoder)
+
+
+def test_import_succeeds_without_heavy_exporter_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Importing the script must not eagerly import torch, transformers, onnx, or onnxruntime."""
+    modules_map = cast(dict[str, object], sys.modules)
+    for module_name in (
+        "torch",
+        "transformers",
+        "onnx",
+        "onnxruntime",
+        "onnxruntime.quantization",
+    ):
+        monkeypatch.setitem(modules_map, module_name, None)
+
+    loaded = _load_script_module(monkeypatch, "export_medium_onnx_no_deps")
+    assert loaded.ONNX_FILENAME == "medium-xlsr-int8.onnx"
+    assert loaded.RECORD_FILENAME == "export-record.json"
+
+
+def test_missing_onnx_dependency_fails_cleanly_without_touching_out(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+    modules_map = cast(dict[str, object], sys.modules)
+    for present in ("torch", "transformers", "onnxruntime", "onnxruntime.quantization"):
+        monkeypatch.setitem(modules_map, present, ModuleType(present))
+    monkeypatch.setitem(modules_map, "onnx", None)
+
+    code = exporter.main(["--cache-dir", str(cache_dir), "--out", str(out_dir)])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "onnx" in captured.err
+    assert not out_dir.exists()
+
+
+def test_export_publishes_verified_onnx_and_record_atomically(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "hf_cache_secret_marker"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "published_out_secret_marker"
+    harness = _FakeExportHarness(
+        quantized_payload=b"int8-graph-payload-v1",
+        expected_out_dir=out_dir,
+    )
+    _install_fake_stack(monkeypatch, exporter, harness)
+
+    code = exporter.main(["--cache-dir", str(cache_dir), "--out", str(out_dir)])
+
+    assert code == 0
+    assert harness.out_existed_during_validation == [False]
+    assert len(harness.loader_calls) == 1
+    assert harness.loader_calls[0] == {
+        "repo_id": DEFAULT_REPO,
+        "revision": DEFAULT_REVISION,
+        "cache_dir": cache_dir.resolve(),
+        "local_files_only": True,
+    }
+
+    # Export recipe contract
+    assert len(harness.export_calls) == 1
+    export_call = harness.export_calls[0]
+    assert export_call["input_names"] == ["input_values"]
+    assert export_call["output_names"] == ["last_hidden_state"]
+    assert export_call["dynamic_axes"] == {
+        "input_values": {1: "samples"},
+        "last_hidden_state": {1: "frames"},
+    }
+    assert export_call["opset_version"] == 17
+    assert export_call["do_constant_folding"] is True
+    assert export_call["dynamo"] is False
+
+    # Dynamic int8 quantisation contract
+    assert len(harness.quantize_calls) == 1
+    quant_call = harness.quantize_calls[0]
+    assert quant_call["op_types_to_quantize"] == ["MatMul", "Gemm"]
+    assert quant_call["weight_type"] == "QInt8_ENUM"
+    assert quant_call["per_channel"] is False
+    assert quant_call["reduce_range"] is False
+    assert quant_call["use_external_data_format"] is False
+
+    # Staged in a sibling directory of out_dir, with no leftover temp directories
+    assert len(harness.staged_paths_seen) == 1
+    staged_dir = harness.staged_paths_seen[0]
+    assert staged_dir != out_dir.resolve()
+    assert staged_dir.parent == out_dir.resolve().parent
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "hf_cache_secret_marker",
+        "published_out_secret_marker",
+    ]
+
+    # Published directory contains strictly the two expected artifacts
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "export-record.json",
+        "medium-xlsr-int8.onnx",
+    ]
+    onnx_bytes = (out_dir / "medium-xlsr-int8.onnx").read_bytes()
+    assert onnx_bytes == b"int8-graph-payload-v1"
+    assert harness.session_bytes == [onnx_bytes]
+    assert harness.session_providers == [["CPUExecutionProvider"]]
+    assert harness.session_options == [
+        SimpleNamespace(
+            intra_op_num_threads=2,
+            inter_op_num_threads=1,
+            enable_cpu_mem_arena=False,
+            enable_mem_pattern=False,
+        )
+    ]
+    # Validates both short (conv min = 400) and chunk-length (10s @ 16kHz = 160000) inputs
+    assert harness.inference_shapes == [(1, 400), (1, 160_000)]
+
+    # Validate export-record.json schema and exact fields
+    raw_record = (out_dir / "export-record.json").read_text(encoding="utf-8")
+    assert raw_record.endswith("\n")
+    assert "hf_cache_secret_marker" not in raw_record
+    assert "published_out_secret_marker" not in raw_record
+
+    record = json.loads(raw_record)
+    exporter.validate_export_record(record)
+    assert record["schema"] == "ser.medium.onnx-export-record/v1"
+    assert record["kind"] == "onnx-int8"
+    assert record["source_id"] == DEFAULT_SOURCE_ID
+    assert record["source_sha256"] == PINNED_DIGESTS
+    assert record["onnx_filename"] == "medium-xlsr-int8.onnx"
+    assert record["onnx_sha256"] == hashlib.sha256(onnx_bytes).hexdigest()
+    assert type(record["onnx_size_bytes"]) is int
+    assert record["onnx_size_bytes"] == len(onnx_bytes)
+    assert type(record["max_chunk_seconds"]) is int
+    assert record["max_chunk_seconds"] == 10
+    assert record["opset_version"] == 17
+    assert record["quantization_options"] == {
+        "op_types_to_quantize": ["MatMul", "Gemm"],
+        "per_channel": False,
+        "reduce_range": False,
+        "use_external_data_format": False,
+        "weight_type": "QInt8",
+    }
+    assert record["export_options"] == {
+        "do_constant_folding": True,
+        "dynamic_axes": {
+            "input_values": {"1": "samples"},
+            "last_hidden_state": {"1": "frames"},
+        },
+        "dynamo": False,
+        "input_names": ["input_values"],
+        "output_names": ["last_hidden_state"],
+    }
+    versions = record["exporter_versions"]
+    assert set(versions.keys()) == {
+        "numpy",
+        "onnx",
+        "onnxruntime",
+        "python",
+        "torch",
+        "transformers",
+    }
+    assert versions["torch"] == "2.10.0-fake"
+    assert versions["transformers"] == "4.57.6-fake"
+    assert versions["onnx"] == "1.23.2-fake"
+    assert versions["onnxruntime"] == "1.24.2-fake"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "builder"),
+    [
+        (
+            "top_level_initializer_location",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(
+                    name="main",
+                    initializer=[SimpleNamespace(name="ext_w", data_location=1, external_data=[])],
+                    sparse_initializer=[],
+                    node=[],
+                ),
+                functions=[],
+            ),
+        ),
+        (
+            "top_level_initializer_entries",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(
+                    name="main",
+                    initializer=[
+                        SimpleNamespace(
+                            name="ext_entries",
+                            data_location=0,
+                            external_data=[SimpleNamespace(key="location", value="weights.bin")],
+                        )
+                    ],
+                    sparse_initializer=[],
+                    node=[],
+                ),
+                functions=[],
+            ),
+        ),
+        (
+            "sparse_initializer_values",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(
+                    name="main",
+                    initializer=[],
+                    sparse_initializer=[
+                        SimpleNamespace(
+                            values=SimpleNamespace(
+                                name="sp_val", data_location=1, external_data=[]
+                            ),
+                            indices=SimpleNamespace(
+                                name="sp_idx", data_location=0, external_data=[]
+                            ),
+                        )
+                    ],
+                    node=[],
+                ),
+                functions=[],
+            ),
+        ),
+        (
+            "constant_node_tensor_attribute",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(
+                    name="main",
+                    initializer=[],
+                    sparse_initializer=[],
+                    node=[
+                        SimpleNamespace(
+                            name="Const_0",
+                            op_type="Constant",
+                            domain="",
+                            attribute=[
+                                SimpleNamespace(
+                                    name="value",
+                                    t=SimpleNamespace(
+                                        name="const_ext", data_location=1, external_data=[]
+                                    ),
+                                )
+                            ],
+                        )
+                    ],
+                ),
+                functions=[],
+            ),
+        ),
+        (
+            "subgraph_single_g",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(
+                    name="main",
+                    initializer=[],
+                    sparse_initializer=[],
+                    node=[
+                        SimpleNamespace(
+                            name="If_0",
+                            op_type="If",
+                            domain="",
+                            attribute=[
+                                SimpleNamespace(
+                                    name="then_branch",
+                                    g=SimpleNamespace(
+                                        name="then_graph",
+                                        initializer=[
+                                            SimpleNamespace(
+                                                name="sub_ext", data_location=1, external_data=[]
+                                            )
+                                        ],
+                                        sparse_initializer=[],
+                                        node=[],
+                                    ),
+                                )
+                            ],
+                        )
+                    ],
+                ),
+                functions=[],
+            ),
+        ),
+        (
+            "nested_subgraph_graphs_list",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(
+                    name="main",
+                    initializer=[],
+                    sparse_initializer=[],
+                    node=[
+                        SimpleNamespace(
+                            name="Loop_0",
+                            op_type="Loop",
+                            domain="",
+                            attribute=[
+                                SimpleNamespace(
+                                    name="body",
+                                    g=SimpleNamespace(
+                                        name="loop_body",
+                                        initializer=[],
+                                        sparse_initializer=[],
+                                        node=[
+                                            SimpleNamespace(
+                                                name="NestedSwitch",
+                                                op_type="If",
+                                                domain="",
+                                                attribute=[
+                                                    SimpleNamespace(
+                                                        name="branches",
+                                                        graphs=[
+                                                            SimpleNamespace(
+                                                                name="deep_branch",
+                                                                initializer=[],
+                                                                sparse_initializer=[],
+                                                                node=[
+                                                                    SimpleNamespace(
+                                                                        name="DeepConst",
+                                                                        op_type="Constant",
+                                                                        domain="",
+                                                                        attribute=[
+                                                                            SimpleNamespace(
+                                                                                name="values",
+                                                                                tensors=[
+                                                                                    SimpleNamespace(
+                                                                                        name="deep_t",
+                                                                                        data_location=1,
+                                                                                        external_data=[],
+                                                                                    )
+                                                                                ],
+                                                                            )
+                                                                        ],
+                                                                    )
+                                                                ],
+                                                            )
+                                                        ],
+                                                    )
+                                                ],
+                                            )
+                                        ],
+                                    ),
+                                )
+                            ],
+                        )
+                    ],
+                ),
+                functions=[],
+            ),
+        ),
+        (
+            "model_function_node_external_tensor",
+            lambda: SimpleNamespace(
+                opset_import=[SimpleNamespace(domain="", version=17)],
+                graph=SimpleNamespace(name="main", initializer=[], sparse_initializer=[], node=[]),
+                functions=[
+                    SimpleNamespace(
+                        name="fn_0",
+                        node=[
+                            SimpleNamespace(
+                                name="FnConst",
+                                op_type="Constant",
+                                domain="",
+                                attribute=[
+                                    SimpleNamespace(
+                                        name="value",
+                                        t=SimpleNamespace(
+                                            name="fn_ext", data_location=1, external_data=[]
+                                        ),
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            ),
+        ),
+    ],
+)
+def test_refuses_external_tensor_references_including_subgraphs(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case_name: str,
+    builder: Callable[[], object],
+) -> None:
+    del case_name
+    proto = builder()
+    with pytest.raises(exporter.ExportError, match="external"):
+        exporter.validate_no_external_data(proto)
+
+    harness = _FakeExportHarness(model_proto=proto)
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    code = exporter.main(["--cache-dir", str(cache_dir), "--out", str(out_dir)])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "external" in captured.err.lower()
+    assert not out_dir.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache"]
+
+
+def test_refuses_protobuf_hasfield_false_only_when_true(exporter: _ExporterModule) -> None:
+    """Attributes using protobuf HasField semantics must not trigger false positives on unset fields."""
+
+    class _ProtoStyleAttr:
+        name = "axis"
+
+        def HasField(self, field_name: str) -> bool:
+            assert field_name in {"t", "sparse_tensor", "g"}
+            return False
+
+        @property
+        def t(self) -> SimpleNamespace:
+            # Simulates protobuf default submessage; external_data=1 here proves HasField gated access
+            return SimpleNamespace(name="phantom", data_location=1, external_data=[])
+
+        @property
+        def g(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                name="phantom_g",
+                initializer=[SimpleNamespace(name="bad", data_location=1, external_data=[])],
+                sparse_initializer=[],
+                node=[],
+            )
+
+    proto = SimpleNamespace(
+        opset_import=[SimpleNamespace(domain="", version=17)],
+        graph=SimpleNamespace(
+            name="main",
+            initializer=[],
+            sparse_initializer=[],
+            node=[
+                SimpleNamespace(
+                    name="Concat_0", op_type="Concat", domain="", attribute=[_ProtoStyleAttr()]
+                )
+            ],
+        ),
+        functions=[],
+    )
+    exporter.validate_no_external_data(proto)
+
+
+def test_refuses_unexpected_sidecar_data_file_in_staging_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    harness = _FakeExportHarness(emit_sidecar_data_file=True)
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    with pytest.raises(exporter.ExportError, match="external|unexpected"):
+        exporter.export_medium_onnx(cache_dir, out_dir)
+
+    assert not out_dir.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache"]
+
+
+def test_non_empty_out_refused_without_force_before_loading_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    existing = out_dir / "keep.txt"
+    existing.write_text("original-bytes", encoding="utf-8")
+
+    code = exporter.main(["--cache-dir", str(cache_dir), "--out", str(out_dir)])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "--force" in captured.err
+    assert harness.loader_calls == []
+    assert existing.read_text(encoding="utf-8") == "original-bytes"
+    assert sorted(p.name for p in out_dir.iterdir()) == ["keep.txt"]
+
+
+def test_empty_out_directory_succeeds_without_force(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    record = exporter.export_medium_onnx(cache_dir, out_dir, force=False)
+
+    assert record["onnx_filename"] == "medium-xlsr-int8.onnx"
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "export-record.json",
+        "medium-xlsr-int8.onnx",
+    ]
+
+
+def test_force_replaces_non_empty_out_and_preserves_existing_out_on_validation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    stale_file = out_dir / "stale.bin"
+    stale_file.write_bytes(b"keep-on-failure")
+
+    # 1. Failed export with --force must leave existing out_dir completely untouched
+    failing_harness = _FakeExportHarness(
+        output_override=lambda arr: np.full((1, 2, 1024), np.nan, dtype=np.float32)
+    )
+    _install_fake_stack(monkeypatch, exporter, failing_harness)
+
+    with pytest.raises(exporter.ExportError, match="finite"):
+        exporter.export_medium_onnx(cache_dir, out_dir, force=True)
+
+    assert sorted(p.name for p in out_dir.iterdir()) == ["stale.bin"]
+    assert stale_file.read_bytes() == b"keep-on-failure"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache", "out"]
+
+    # 2. Valid export with --force replaces out_dir atomically and removes stale files
+    good_harness = _FakeExportHarness(quantized_payload=b"fresh-int8-onnx")
+    _install_fake_stack(monkeypatch, exporter, good_harness)
+
+    code = exporter.main(["--cache-dir", str(cache_dir), "--out", str(out_dir), "--force"])
+
+    assert code == 0
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "export-record.json",
+        "medium-xlsr-int8.onnx",
+    ]
+    assert (out_dir / "medium-xlsr-int8.onnx").read_bytes() == b"fresh-int8-onnx"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache", "out"]
+
+
+def test_regular_file_at_out_path_is_refused_even_with_force(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_file = tmp_path / "out_file"
+    out_file.write_text("do-not-clobber", encoding="utf-8")
+
+    with pytest.raises(exporter.ExportError, match="directory"):
+        exporter.export_medium_onnx(cache_dir, out_file, force=True)
+
+    assert out_file.read_text(encoding="utf-8") == "do-not-clobber"
+    assert harness.loader_calls == []
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_match"),
+    [
+        (lambda r: r.update(schema="wrong/v1"), "schema"),
+        (lambda r: r.update(kind="torch-fp32"), "kind"),
+        (lambda r: r.update(max_chunk_seconds=30), "max_chunk_seconds"),
+        (lambda r: r.update(max_chunk_seconds=True), "max_chunk_seconds"),
+        (lambda r: r.update(onnx_size_bytes=True), "onnx_size_bytes"),
+        (lambda r: r.update(onnx_size_bytes=0), "onnx_size_bytes"),
+        (lambda r: r.update(onnx_sha256="not-a-sha256"), "onnx_sha256"),
+        (lambda r: r.update(source_sha256={"config.json": "0" * 64}), "source_sha256"),
+        (lambda r: r.update(opset_version=16), "opset_version"),
+    ],
+)
+def test_validate_export_record_rejects_malformed_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    mutator: Callable[[dict[str, Any]], None],
+    expected_match: str,
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    valid_record = exporter.export_medium_onnx(cache_dir, out_dir)
+    broken = json.loads(json.dumps(valid_record))
+    mutator(broken)
+
+    with pytest.raises(exporter.ExportError, match=expected_match):
+        exporter.validate_export_record(broken)
+
+
+def test_cli_help_runs_via_subprocess_in_core_dev_env() -> None:
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "--cache-dir" in completed.stdout
+    assert "--out" in completed.stdout
+    assert "--force" in completed.stdout
+
+
+def test_refuses_custom_operator_domains_and_unpinned_source_digests(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    custom_domain_harness = _FakeExportHarness(
+        model_proto=_clean_model_proto(domain="com.custom.ops")
+    )
+    _install_fake_stack(monkeypatch, exporter, custom_domain_harness)
+    with pytest.raises(exporter.ExportError, match="domain"):
+        exporter.export_medium_onnx(cache_dir, out_dir)
+    assert not out_dir.exists()
+
+    tampered_digests = dict(PINNED_DIGESTS)
+    tampered_digests["model.safetensors"] = "f" * 64
+    bad_source_harness = _FakeExportHarness(file_digests=tampered_digests)
+    _install_fake_stack(monkeypatch, exporter, bad_source_harness)
+    with pytest.raises(exporter.ExportError, match="provenance|digest"):
+        exporter.export_medium_onnx(cache_dir, out_dir)
+    assert not out_dir.exists()
