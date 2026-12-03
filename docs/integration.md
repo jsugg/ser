@@ -38,6 +38,14 @@ For this integration, import SER's analysis functions and types from `ser.api`; 
 policy ([api-stability.md](api-stability.md)) for the full public surface. Anything under
 `ser._internal` can change without notice.
 
+For emotion-only `medium` analysis with an ONNX Int8 head, install `ser[medium-onnx]` instead of
+`ser[medium]`. It adds CPU ONNX Runtime and no PyTorch or Transformers
+([ADR 0009](adr/0009-medium-onnx-runtime.md)). Provision the pinned `medium-xlsr-int8.onnx` graph as a
+local file at the path in `SER_MEDIUM_ONNX_PATH`, or by default at
+`<SER_MODEL_CACHE_DIR>/onnx/medium-xlsr-int8.onnx`; SER never downloads it. Load verifies the graph's
+size and SHA-256 against the head's pin and refuses a missing or mismatched graph. `ser doctor --json`
+reports `medium-onnx runtime dependencies: available.` once ONNX Runtime is installed.
+
 ## Check deployment health
 
 Run `ser doctor --json` for startup or deployment checks. It writes one JSON object to stdout

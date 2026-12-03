@@ -12,6 +12,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- CI checks that a clean `ser[medium-onnx]` wheel install has ONNX Runtime and no Torch or
+  Transformers, and that `ser doctor --json` reports the medium-onnx runtime available.
 - `ser doctor` reports optional runtime dependency availability for `medium`,
   `accurate`, and `medium-onnx` as informational findings.
 - `ser analyze --profile fast|medium|accurate` selects the analysis profile (default `fast`).
