@@ -1140,6 +1140,34 @@ def test_symlink_out_paths_are_refused_without_touching_targets_while_parent_sym
     assert not missing_target.exists()
     assert harness.loader_calls == []
 
+    # 3b. POSIX literal trailing backslash in symlink name (`out\`) must not strip `\` onto sibling `out`
+    if os.altsep is None:
+        sibling_out = tmp_path / "out"
+        sibling_out.mkdir()
+        sibling_marker = sibling_out / "keep_sibling.txt"
+        sibling_marker.write_text("precious-sibling", encoding="utf-8")
+        backslash_link = tmp_path / "out\\"
+        backslash_link.symlink_to(sibling_out)
+
+        for raw_arg in (str(backslash_link), f"{backslash_link}/"):
+            for force_flag in (False, True):
+                with pytest.raises(exporter.ExportError, match="symlink"):
+                    exporter.export_medium_onnx(cache_dir, Path(raw_arg), force=force_flag)
+
+        assert backslash_link.is_symlink()
+        assert sorted(p.name for p in sibling_out.iterdir()) == ["keep_sibling.txt"]
+        assert sibling_marker.read_text(encoding="utf-8") == "precious-sibling"
+        assert harness.loader_calls == []
+
+        # Exporting to a real non-symlink directory ending with literal `\` preserves its exact name
+        real_backslash_dir = tmp_path / "real_bs\\"
+        exporter.export_medium_onnx(cache_dir, real_backslash_dir, force=False)
+        assert real_backslash_dir.is_dir() and not real_backslash_dir.is_symlink()
+        assert (real_backslash_dir / "medium-xlsr-int8.onnx").read_bytes() == (
+            b"parent-symlink-onnx"
+        )
+        assert not (tmp_path / "real_bs").exists()
+
     # 4. Symlink in parent path with non-symlink leaf directory succeeds
     real_parent = tmp_path / "real_parent"
     real_parent.mkdir()

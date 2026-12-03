@@ -580,20 +580,21 @@ def validate_export_record(record: Mapping[str, object]) -> None:
 
 
 def _resolve_out_path_preserve_leaf(out_dir: Path) -> Path:
-    """Resolves parent symlinks while preserving the final path component unfollowed."""
+    """Resolves parent symlinks while preserving the platform's exact final path component."""
     raw = os.fspath(out_dir)
     if not raw or not raw.strip():
         raise ExportError("Output directory path must be non-empty.")
     expanded_raw = os.path.expanduser(raw)
-    stripped = expanded_raw.rstrip("/\\")
-    if not stripped:
+    separators = os.sep + (os.altsep or "")
+    stripped = expanded_raw.rstrip(separators)
+    _, tail = os.path.splitdrive(stripped)
+    if not tail:
         raise ExportError(f"Output directory cannot be filesystem root: {out_dir}")
-    leaf_name = os.path.basename(stripped)
-    expanded_path = Path(stripped)
-    if leaf_name in {"", ".", ".."} or expanded_path.name in {"", ".", ".."}:
+    parent_raw, leaf_name = os.path.split(stripped)
+    if leaf_name in {"", ".", ".."}:
         raise ExportError(f"Output path must name a concrete directory entry: {out_dir}")
-    resolved_parent = expanded_path.parent.resolve(strict=False)
-    return resolved_parent / expanded_path.name
+    resolved_parent = Path(parent_raw or ".").resolve(strict=False)
+    return resolved_parent / leaf_name
 
 
 def _inspect_out_target(out_dir: Path, *, cache_dir: Path, force: bool) -> tuple[bool, bool]:
