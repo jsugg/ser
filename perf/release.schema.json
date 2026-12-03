@@ -67,7 +67,11 @@
           "pattern": "^[a-f0-9]{64}$"
         },
         "profile": {
-          "type": "string"
+          "enum": [
+            "fast",
+            "medium",
+            "accurate"
+          ]
         },
         "label_set_id": {
           "type": "string"

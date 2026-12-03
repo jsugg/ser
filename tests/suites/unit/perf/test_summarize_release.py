@@ -200,3 +200,49 @@ def test_invalid_verdict_still_reports_failures_from_both_files(
     assert "u8.json: clean_host must be true" in result.stderr
     assert "u8.json: passed must be true" in result.stderr
     assert json.loads(result.stdout)["verdict"] == "FAIL"
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_summarize_accepts_supported_profiles(tmp_path: Path, profile: str) -> None:
+    path, u7, u8 = _write_pair(tmp_path)
+    encoder: object = (
+        "none"
+        if profile == "fast"
+        else {
+            "name": f"org/{profile}-encoder",
+            "licence": "Apache-2.0",
+            "licence_class": "open",
+            "source": "https://example.org/encoder",
+        }
+    )
+    for item, name in ((u7, "u7.json"), (u8, "u8.json")):
+        item["model"]["profile"] = profile
+        item["model"]["provenance"]["encoder"] = encoder
+        (path / name).write_text(json.dumps(item))
+    result = _run(path, "--json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["verdict"] == "PASS"
+
+
+def test_summarize_rejects_unsupported_or_mismatched_profiles(tmp_path: Path) -> None:
+    unsupported_dir = tmp_path / "unsupported"
+    unsupported_dir.mkdir()
+    _, u7, u8 = _write_pair(unsupported_dir)
+    u7["model"]["profile"] = "accurate-research"
+    u8["model"]["profile"] = "accurate-research"
+    (unsupported_dir / "u7.json").write_text(json.dumps(u7))
+    (unsupported_dir / "u8.json").write_text(json.dumps(u8))
+    bad = _run(unsupported_dir, "--json")
+    assert bad.returncode == 1
+    assert "$.model.profile" in bad.stderr
+
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    _, u7_m, u8_m = _write_pair(mismatch_dir)
+    u7_m["model"]["profile"] = "medium"
+    u8_m["model"]["profile"] = "accurate"
+    (mismatch_dir / "u7.json").write_text(json.dumps(u7_m))
+    (mismatch_dir / "u8.json").write_text(json.dumps(u8_m))
+    diff = _run(mismatch_dir, "--json")
+    assert diff.returncode == 1
+    assert "model.profile: u7 and u8 values differ" in diff.stderr

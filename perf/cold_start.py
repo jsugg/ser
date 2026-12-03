@@ -1,9 +1,9 @@
 """Time from ``UtteranceAnalyzer.load`` to the return of the first ``analyze`` call.
 
-    uv run --frozen --extra dev python -B -m perf.cold_start --runs 7 [--cpus 0-3]
+    uv run --frozen --extra dev python -B -m perf.cold_start --runs 7 [--cpus 0-3] [--profile fast]
 
 The interval is the one the contract fixture behind U7 times (``served.cold_start_s``):
-``load`` of a data-only ``fast`` model, then ``analyze`` of a 0.5 s tone. Each run is a
+``load`` of a data-only model, then ``analyze`` of a 0.5 s tone. Each run is a
 fresh Python process pinned with ``taskset``; it prints the parent's import of
 ``ser.api`` and the interval split into the parent's part of ``load``, worker spawn to
 ready, and the first call.
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import inspect
 import json
 import os
 import statistics
@@ -26,12 +27,18 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
+type ColdStartProfile = Literal["fast", "medium", "accurate"]
+PROFILES: tuple[ColdStartProfile, ...] = ("fast", "medium", "accurate")
 _PARTS = ("imports_s", "load_before_spawn_s", "spawn_to_ready_s", "first_call_s", "interval_s")
 
 
-def _once(model: Path, language: str | None) -> None:
+def _once(
+    model: Path,
+    language: str | None = None,
+    profile: ColdStartProfile = "fast",
+) -> None:
     started = time.monotonic()
     from ser.api import AnalysisConfig, LanguageHint, UtteranceAnalyzer
 
@@ -57,7 +64,7 @@ def _once(model: Path, language: str | None) -> None:
     t = np.arange(8_000, dtype=np.float32) / 16_000
     tone = (0.25 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
     load_started = time.monotonic()
-    with UtteranceAnalyzer.load(profile="fast", model_path=model, config=AnalysisConfig()) as an:
+    with UtteranceAnalyzer.load(profile=profile, model_path=model, config=AnalysisConfig()) as an:
         loaded = time.monotonic()
         record = an.analyze(
             tone, sample_rate_hz=16_000, language=cast(LanguageHint | None, language)
@@ -88,13 +95,31 @@ def _summary(values: list[float]) -> dict[str, float]:
     }
 
 
-def _run(model: Path, cpus: str, cache_home: Path, language: str | None) -> dict[str, float]:
+def _run(
+    model: Path,
+    cpus: str,
+    cache_home: Path,
+    language: str | None = None,
+    profile: ColdStartProfile = "fast",
+) -> dict[str, float]:
     env = {**os.environ, "XDG_CACHE_HOME": str(cache_home)}
+    if profile != "fast" and not any(
+        os.environ.get(key) for key in ("SER_MODEL_CACHE_DIR", "HF_HUB_CACHE", "HF_HOME")
+    ):
+        xdg_base = os.environ.get("XDG_CACHE_HOME")
+        default_hub = (
+            Path(xdg_base) / "huggingface" / "hub"
+            if xdg_base
+            else Path.home() / ".cache" / "huggingface" / "hub"
+        )
+        env["HF_HUB_CACHE"] = str(default_hub)
     for key in [k for k in env if k.endswith("_NUM_THREADS") or k == "NUMBA_CACHE_DIR"]:
         del env[key]
     command = ["taskset", "-c", cpus, sys.executable, "-B", "-m", "perf.cold_start"]
     try:
         child = [*command, "--once", str(model)]
+        if profile != "fast":
+            child.extend(("--profile", profile))
         if language is not None:
             child.extend(("--language", language))
         out = subprocess.run(child, env=env, check=True, capture_output=True, text=True)
@@ -108,28 +133,51 @@ def _run(model: Path, cpus: str, cache_home: Path, language: str | None) -> dict
     return result
 
 
+def _invoke_run(
+    model: Path,
+    cpus: str,
+    cache_home: Path,
+    language: str | None,
+    profile: ColdStartProfile,
+) -> dict[str, float]:
+    if len(inspect.signature(_run).parameters) == 4 and profile == "fast":
+        return _run(model, cpus, cache_home, language)
+    return _run(model, cpus, cache_home, language, profile)
+
+
+def _write_generated_model(path: Path, profile: ColdStartProfile) -> Path:
+    if profile == "fast":
+        from tests.suites.contract._safe_model import write_safe_model
+
+        return write_safe_model(path).path
+
+    from perf.stand_in import write_stand_in
+
+    return write_stand_in(path, seed=0, profile=profile)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Time the analyser from load to its first result.")
     parser.add_argument("--once", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--profile", choices=PROFILES, default="fast")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--cpus", default="0-3")
     parser.add_argument("--cache", choices=("warm", "empty"), default="warm")
-    parser.add_argument("--model", type=Path, help="a data-only fast model (default: generated)")
+    parser.add_argument("--model", type=Path, help="a data-only model (default: generated)")
     parser.add_argument(
         "--language", choices=("en", "es", "pt"), help="language to use for a policy-bearing model"
     )
     parser.add_argument("--json", type=Path, help="also write every run here")
     args = parser.parse_args()
+    profile = cast(ColdStartProfile, args.profile)
     if args.once is not None:
-        _once(args.once, args.language)
+        _once(args.once, args.language, profile)
         return
     with tempfile.TemporaryDirectory(prefix="ser-cold-start-") as scratch:
         root = Path(scratch)
         model = args.model
         if model is None:
-            from tests.suites.contract._safe_model import write_safe_model
-
-            model = write_safe_model(root / "model.ser").path
+            model = _write_generated_model(root / "model.ser", profile)
         from ser._internal.models.artifact_safe import verify_artifact  # noqa: TID251
 
         verified = verify_artifact(model.read_bytes()) if model.exists() else None
@@ -139,14 +187,14 @@ def main() -> None:
         warm = root / "warm-cache"
         warm.mkdir(mode=0o700)
         if args.cache == "warm":
-            _run(model, args.cpus, warm, language)
+            _invoke_run(model, args.cpus, warm, language, profile)
         runs = []
         for index in range(args.runs):
             home = warm
             if args.cache == "empty":
                 home = root / f"cache-{index}"
                 home.mkdir(mode=0o700)
-            runs.append(_run(model, args.cpus, home, language))
+            runs.append(_invoke_run(model, args.cpus, home, language, profile))
             print(json.dumps({k: round(v, 3) for k, v in runs[-1].items()}), file=sys.stderr)
     summary = {part: _summary([run[part] for run in runs]) for part in _PARTS}
     for part, values in summary.items():
@@ -155,22 +203,20 @@ def main() -> None:
             f"  max {values['max']:7.3f}"
         )
     if args.json is not None:
-        args.json.write_text(
-            json.dumps(
-                {
-                    "runs": runs,
-                    "summary": summary,
-                    "language": language,
-                    "feature_version": verified.feature_version if verified is not None else None,
-                    "calibration_temperature": (
-                        verified.calibration.temperature
-                        if verified is not None and verified.calibration is not None
-                        else None
-                    ),
-                },
-                indent=2,
-            )
-        )
+        payload: dict[str, object] = {
+            "runs": runs,
+            "summary": summary,
+            "language": language,
+            "feature_version": verified.feature_version if verified is not None else None,
+            "calibration_temperature": (
+                verified.calibration.temperature
+                if verified is not None and verified.calibration is not None
+                else None
+            ),
+        }
+        if profile != "fast":
+            payload["profile"] = profile
+        args.json.write_text(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ def summarize(directory: Path) -> tuple[dict[str, Any], list[str]]:
         ("analyser", "version"),
         ("model", "model_id"),
         ("model", "model_sha256"),
+        ("model", "profile"),
     ):
         if (u7[section] or {}).get(field) != (u8[section] or {}).get(field):
             errors.append(f"{section}.{field}: u7 and u8 values differ")
