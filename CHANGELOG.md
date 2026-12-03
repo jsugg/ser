@@ -15,6 +15,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
   `ser --file --profile medium`, or the release quality gate.
   `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+- `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
+  checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
   complete batch JSONL output, including resumed rows.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
