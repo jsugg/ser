@@ -2160,6 +2160,12 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+accurate = [
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'darwin'" },
+    { name = "torch", version = "2.2.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'darwin'" },
+    { name = "torch", version = "2.10.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'" },
+    { name = "transformers", marker = "python_full_version < '3.13' or platform_machine != 'x86_64' or sys_platform != 'darwin'" },
+]
 all = [
     { name = "demucs", marker = "python_full_version < '3.13' or platform_machine != 'x86_64' or sys_platform != 'darwin'" },
     { name = "faster-whisper" },
@@ -2272,6 +2278,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.9.0,<1.10.0" },
     { name = "ser", extras = ["all"], marker = "extra == 'dev'" },
     { name = "ser", extras = ["full"], marker = "extra == 'all'" },
+    { name = "ser", extras = ["medium"], marker = "extra == 'accurate'" },
     { name = "ser", extras = ["transcript", "medium"], marker = "extra == 'full'" },
     { name = "skops", marker = "extra == 'dev'", specifier = ">=0.13.0,<1.0.0" },
     { name = "soundfile", specifier = ">=0.14.0,<1.0.0" },
@@ -2285,7 +2292,7 @@ requires-dist = [
     { name = "transformers", marker = "(python_full_version < '3.13' or platform_machine != 'x86_64' or sys_platform != 'darwin') and extra == 'medium'", specifier = ">=4.49.0,<5.0.0" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6.0.12,<7.0.0" },
 ]
-provides-extras = ["dev", "transcript", "medium", "full", "all"]
+provides-extras = ["dev", "transcript", "medium", "accurate", "full", "all"]
 
 [[package]]
 name = "setuptools"

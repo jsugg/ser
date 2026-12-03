@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ser._internal.analysis.backend import BackendLoadRequest
+from ser._internal.analysis.encoder_backend import EncoderHead as LoadedMediumHead
+from ser._internal.analysis.encoder_backend import load_safe_encoder_head
 from ser._internal.config.schema import default_profile_model_id
 from ser._internal.heads.torch_head import build_torch_mlp_head, forward_torch_head
-from ser._internal.models.artifact_safe import load_classifier_payload
 from ser._internal.utils.numerical import import_numerical
 
 if TYPE_CHECKING:
@@ -30,27 +30,6 @@ DEFAULT_MEDIUM_WINDOW_SIZE_S = 1.0
 DEFAULT_MEDIUM_WINDOW_STRIDE_S = 1.0
 DEFAULT_MEDIUM_MAX_CHUNK_S = 30.0
 TORCH_MLP_HEAD_FORMAT = "medium-torch-mlp/v1"
-
-
-class MediumHeadScorer(Protocol):
-    """Scores pooled embedding rows into class probabilities."""
-
-    def predict_proba(self, features: NDArray[np.float64]) -> NDArray[np.float32 | np.float64]:
-        """Returns a 2D probability matrix aligned with the head's labels."""
-        ...
-
-
-@dataclass(frozen=True)
-class LoadedMediumHead:
-    """Deserialized medium classifier head plus its runtime metadata."""
-
-    scorer: MediumHeadScorer
-    labels: tuple[str, ...]
-    expected_feature_size: int | None
-    encoder_model_id: str
-    window_size_seconds: float
-    window_stride_seconds: float
-    max_chunk_seconds: float
 
 
 class _TorchMlpScorer:
@@ -251,23 +230,7 @@ def load_medium_head(request: BackendLoadRequest) -> LoadedMediumHead:
             raise ValueError("Legacy medium pickle requires baseline opt-in.")
         loaded = _load_legacy_medium_head(request.payload)
     elif request.encoder_spec is not None:
-        spec = request.encoder_spec
-        labels = request.manifest.identity.labels
-        classifier = load_classifier_payload(
-            request.payload,
-            labels=labels,
-            dimension=spec.expected_feature_dim,
-            temperature=request.temperature,
-        )
-        loaded = LoadedMediumHead(
-            classifier,
-            labels,
-            spec.expected_feature_dim,
-            spec.model_id,
-            spec.frame_size_seconds,
-            spec.frame_stride_seconds,
-            DEFAULT_MEDIUM_MAX_CHUNK_S,
-        )
+        loaded = load_safe_encoder_head(request, max_chunk_seconds=DEFAULT_MEDIUM_MAX_CHUNK_S)
     else:
         loaded = _load_torch_mlp_payload(request.payload)
 
@@ -284,7 +247,6 @@ __all__ = [
     "DEFAULT_MEDIUM_WINDOW_STRIDE_S",
     "LoadedMediumHead",
     "MEDIUM_BACKEND_ID",
-    "MediumHeadScorer",
     "TORCH_MLP_HEAD_FORMAT",
     "load_medium_head",
     "serialize_torch_mlp_head",

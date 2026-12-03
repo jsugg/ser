@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
+  using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
+  for its runtime dependencies.
 - Add verified single-read ONNX Runtime Int8 XLS-R encoder loader (`ser._internal.repr.onnx_xlsr`)
   with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
   10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension
@@ -32,6 +35,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
   dataset licences, split digest and optional fitted-row inventory digest.
   `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
+- `SER_MODEL_CREATED_AT` overrides `provenance.created_at` with a fixed RFC 3339 / ISO-8601 UTC
+  timestamp (for example `2026-12-03T00:00:00Z`) during training, so repeated deterministic fast,
+  medium and accurate trainings produce byte-identical safe `.ser` model files. Blank or unset
+  values keep the current UTC timestamp; malformed values (including surrounding whitespace or
+  newlines) are refused with `ValueError`.
 - `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
   checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
@@ -58,6 +66,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `python -m perf.contention` accepts `--profile {fast,medium,accurate}` and records the
   selected profile in its JSON report. It defaults to `fast`. Accurate measurements
   require an `UtteranceAnalyzer` backend for that profile.
+- `scripts/own_recordings_eval.py` accepts `--profile {fast,medium,accurate}` and records the
+  selected profile in its JSON export. `--language CODE` supplies a hint for rows without a language.
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
   checkout credential persistence, and verify publish CI against the tagged commit.
 - Fast training defaults to a 256-unit MLP with stronger regularization, early stopping

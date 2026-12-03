@@ -253,6 +253,7 @@ def open_model(
     expected_sha256: str | None,
     allow_legacy_baseline: bool,
     legacy_notice: Callable[[str], None] | None = None,
+    safe_only: bool = False,
 ) -> tuple[ModelManifest, OpenedArtifact]:
     """Identifies and verifies model bytes, in this order.
 
@@ -286,6 +287,10 @@ def open_model(
     if artifact_format is None:
         raise _ModelRefused("Unrecognised model format.") from None
     legacy = artifact_format.name == "legacy-pickle"
+    if legacy and safe_only:
+        raise AnalysisModelNotConformingError(
+            f"{profile.capitalize()} analysis requires a safe model."
+        ) from None
     if legacy and not allow_legacy_baseline:
         raise AnalysisModelNotConformingError(
             "The legacy model requires baseline opt-in."

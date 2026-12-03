@@ -20,11 +20,10 @@ from numpy.typing import NDArray
 from ser import __version__
 from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
-    _MEDIUM_EXTRA_MESSAGE,
     AnalysisClosedError,
     AnalysisModelLoadError,
     AnalysisUsageError,
-    _MediumExtraRequired,
+    _BackendExtraRequired,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -108,6 +107,7 @@ def _open_model(
     allow_legacy_baseline: bool,
     settings: AppConfig | None,
     legacy_notice: Callable[[str], None] | None = None,
+    safe_only: bool = False,
 ) -> tuple[ModelManifest, artifact.OpenedArtifact]:
     if model_path is None:
         models = (settings if settings is not None else reload_settings()).models
@@ -116,7 +116,7 @@ def _open_model(
             if profile in ("medium", "accurate")
             else models.model_file
         )
-        if profile in ("accurate", "medium") and allow_legacy_baseline and not model_path.exists():
+        if profile == "medium" and allow_legacy_baseline and not model_path.exists():
             model_path = models.model_file
     return artifact.open_model(
         artifact.read_model_file(model_path),
@@ -124,6 +124,7 @@ def _open_model(
         expected_sha256=expected_sha256,
         allow_legacy_baseline=allow_legacy_baseline,
         legacy_notice=legacy_notice,
+        safe_only=safe_only,
     )
 
 
@@ -172,8 +173,8 @@ class _InlineSession:
     ) -> None:
         try:
             self._backend = loader(request)
-        except _MediumExtraRequired:
-            raise AnalysisModelLoadError(_MEDIUM_EXTRA_MESSAGE) from None
+        except _BackendExtraRequired as error:
+            raise AnalysisModelLoadError(error.public_message) from None
         except MemoryError:
             raise
         except Exception:
@@ -461,6 +462,7 @@ class UtteranceAnalyzer:
             expected_sha256=expected_sha256,
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
+            safe_only=profile == "accurate",
         )
         analyzer = _start(cls, manifest, opened, config, loader, settings)
         if opened.legacy_version_mismatch:
@@ -484,14 +486,14 @@ class UtteranceAnalyzer:
         another digest is refused before anything in it is deserialised.
         Raises like ``load``.
         """
-        if profile != "accurate":
-            _loader(profile)
+        _loader(profile)
         manifest, _ = _open_model(
             profile=profile,
             model_path=model_path,
             expected_sha256=expected_sha256,
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
+            safe_only=profile == "accurate",
         )
         return manifest
 
@@ -596,6 +598,7 @@ def load(
         allow_legacy_baseline=allow_legacy_baseline,
         settings=settings,
         legacy_notice=legacy_notice,
+        safe_only=profile == "accurate",
     )
     analyzer = _start(UtteranceAnalyzer, manifest, opened, config, loader, settings)
     if opened.legacy_version_mismatch:

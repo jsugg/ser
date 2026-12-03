@@ -336,7 +336,8 @@ def test_medium_refuses_head_labels_that_differ_from_manifest(
 
 
 def test_medium_checks_deadline_after_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
-    import ser._internal.analysis.medium as medium_module
+    from ser._internal.analysis import encoder_backend
+    from ser._internal.analysis.medium import MediumBackend
     from ser._internal.analysis.medium_head import LoadedMediumHead
     from ser._internal.repr.backend import EncodedSequence
     from ser._internal.utils.audio_utils import to_canonical_audio
@@ -366,10 +367,10 @@ def test_medium_checks_deadline_after_encoding(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(XLSRBackend, "encode_sequence", slow_encode)
     monkeypatch.setattr(
-        medium_module, "time", SimpleNamespace(monotonic=lambda: 2.0 if expired else 0.0)
+        encoder_backend, "time", SimpleNamespace(monotonic=lambda: 2.0 if expired else 0.0)
     )
-    monkeypatch.setattr(medium_module, "temporal_pooling_windows", unexpected_pooling)
-    backend = medium_module.MediumBackend(encoder=encoder, head=head)
+    monkeypatch.setattr(encoder_backend, "temporal_pooling_windows", unexpected_pooling)
+    backend = MediumBackend(encoder=encoder, head=head)
     audio = to_canonical_audio(tone(1.0), CANONICAL_RATE_HZ)
     with pytest.raises(TimeoutError):
         backend.extract(audio, deadline_monotonic_s=1.0)
