@@ -270,6 +270,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "contract-gates",
         "build",
         "core-install",
+        "medium-onnx-install",
         "required-ci",
     }.issubset(set(jobs))
 
@@ -283,6 +284,7 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "contract-gates",
         "build",
         "core-install",
+        "medium-onnx-install",
     }
     assert "always()" in str(required_ci["if"])
 
@@ -295,10 +297,25 @@ def test_ci_required_aggregate_covers_all_critical_gates(repo_root: Path) -> Non
         "CONTRACT_GATES_RESULT",
         "BUILD_RESULT",
         "CORE_INSTALL_RESULT",
+        "MEDIUM_ONNX_INSTALL_RESULT",
     ):
         assert result_name in gate_script
     assert "docs_only_pull_request" in gate_script
     assert "GITHUB_STEP_SUMMARY" in gate_script
+
+
+def test_medium_onnx_install_job_runs_the_check_on_python_312(repo_root: Path) -> None:
+    """The medium-onnx-install job must run the check script with its interpreter."""
+    job = _job(_workflow(repo_root, "ci.yml"), "medium-onnx-install")
+    setup_python = _step_by_name(job, "Set up Python")
+    assert setup_python["id"] == "onnx-python"
+    assert _as_mapping(setup_python["with"], context="Set up Python with") == {
+        "python-version": "3.12"
+    }
+    check = _step_by_name(job, "Check the medium-onnx install from the built wheel")
+    assert str(check["run"]).strip() == (
+        './scripts/workflows/check_medium_onnx_install.sh "${{ steps.onnx-python.outputs.python-path }}"'
+    )
 
 
 def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Path) -> None:
