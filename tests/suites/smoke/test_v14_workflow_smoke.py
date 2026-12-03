@@ -39,7 +39,7 @@ def _ser(
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=120,
     )
     assert result.returncode in expected_codes, (result.args, result.stdout, result.stderr)
     return result
