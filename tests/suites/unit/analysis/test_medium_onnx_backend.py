@@ -308,15 +308,47 @@ def test_worker_start_timeout_removes_the_staged_graph(
     assert list(staging.iterdir()) == []
 
 
-def test_cold_inline_start_leaves_the_tempdir_cache_unset(
+def _record_staging_dirs(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    staged_in: list[object] = []
+    temporary_directory = tempfile.TemporaryDirectory
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        staged_in.append(kwargs.get("dir"))
+        return temporary_directory(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", recording)
+    return staged_in
+
+
+def test_cold_inline_start_never_fills_the_tempdir_cache(
     onnx_head: Path, fake_ort: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     caller_tmp = tmp_path / "caller-tmp"
     caller_tmp.mkdir()
     monkeypatch.setenv("TMPDIR", str(caller_tmp))
     monkeypatch.setattr(tempfile, "tempdir", None)
+    # gettempdir() is the only tempfile call that writes the cache, even transiently.
+    monkeypatch.setattr(
+        tempfile, "gettempdir", lambda: pytest.fail("Staging must not call gettempdir().")
+    )
+    staged_in = _record_staging_dirs(monkeypatch)
     assert _analyze(onnx_head, INLINE, 2.0)["status"] == "ok"
     assert tempfile.tempdir is None
+    assert staged_in == [str(caller_tmp)]
+    assert list(caller_tmp.iterdir()) == []
+
+
+def test_inline_start_accepts_a_bytes_tempdir_cache(
+    onnx_head: Path, fake_ort: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caller_tmp = tmp_path / "caller-tmp"
+    caller_tmp.mkdir()
+    cached = os.fsencode(caller_tmp)
+    monkeypatch.setattr(tempfile, "tempdir", cached)
+    staged_in = _record_staging_dirs(monkeypatch)
+    assert _analyze(onnx_head, INLINE, 2.0)["status"] == "ok"
+    assert cast(object, tempfile.tempdir) == cached
+    assert staged_in == [str(caller_tmp)]
     assert list(caller_tmp.iterdir()) == []
 
 

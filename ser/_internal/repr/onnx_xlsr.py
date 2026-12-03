@@ -64,14 +64,20 @@ class _OnnxSession(Protocol):
 
 
 def staging_root() -> str:
-    """The temporary directory, found without initializing ``tempfile.tempdir``."""
-    cached = tempfile.tempdir
+    """The temporary directory, chosen as ``tempfile`` would but never written to its cache."""
+    cached: str | bytes | None = tempfile.tempdir
     if cached is not None:
-        return cached
-    root = tempfile.gettempdir()
-    if tempfile.tempdir == root:
-        tempfile.tempdir = None
-    return root
+        return os.path.abspath(os.fsdecode(cached))
+    candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name == "nt":
+        candidates += [os.path.expandvars(r"%SYSTEMROOT%\Temp"), r"c:\temp", r"c:\tmp", r"\temp"]
+    else:
+        candidates += ["/tmp", "/var/tmp", "/usr/tmp"]
+    candidates.append(os.getcwd())
+    for candidate in candidates:
+        if candidate and os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK):
+            return os.path.abspath(candidate)
+    raise FileNotFoundError("No usable temporary directory for ONNX graph staging.")
 
 
 @contextmanager
