@@ -269,6 +269,27 @@ def generate_msp_labels_csv_from_metadata_jsonl(
     return labels_written, dropped_rows
 
 
+def _is_hf_hub_offline() -> bool:
+    """Returns whether ``HF_HUB_OFFLINE`` requests offline execution."""
+
+    raw = os.getenv("HF_HUB_OFFLINE")
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_pyarrow_parquet() -> Any:
+    """Lazily imports optional pyarrow.parquet dependency."""
+
+    try:
+        return importlib.import_module("pyarrow.parquet")
+    except Exception as err:
+        raise RuntimeError(
+            "MSP mirror extraction requires dependency `pyarrow`. "
+            "Install `ser[full]` (`uv sync --extra full` in a checkout)."
+        ) from err
+
+
 def _load_hf_clients() -> tuple[type[Any], Any, Any]:
     """Lazily imports optional Hugging Face/pyarrow dependencies."""
 
@@ -281,14 +302,28 @@ def _load_hf_clients() -> tuple[type[Any], Any, Any]:
             "MSP mirror download requires dependency `huggingface_hub`. "
             "Install `ser[full]` (`uv sync --extra full` in a checkout)."
         ) from err
-    try:
-        pq = importlib.import_module("pyarrow.parquet")
-    except Exception as err:
-        raise RuntimeError(
-            "MSP mirror extraction requires dependency `pyarrow`. "
-            "Install `ser[full]` (`uv sync --extra full` in a checkout)."
-        ) from err
+    pq = _load_pyarrow_parquet()
     return HfApi, snapshot_download, pq
+
+
+def _discover_local_parquet_shards(repo_dir: Path) -> list[Path]:
+    """Returns sorted local parquet shards under ``repo_dir / 'data'``."""
+
+    data_dir = repo_dir / "data"
+    if not data_dir.is_dir():
+        raise RuntimeError(
+            f"MSP mirror data shard directory missing: {data_dir}. "
+            "Ensure local parquet shards exist under `repo/data/*.parquet` "
+            "before running an offline/local-only rebuild."
+        )
+    shards = sorted(data_dir.glob("*.parquet"))
+    if not shards:
+        raise RuntimeError(
+            f"MSP mirror data shard glob is empty: {data_dir}. "
+            "Ensure local parquet shards exist under `repo/data/*.parquet` "
+            "before running an offline/local-only rebuild."
+        )
+    return shards
 
 
 def _download_snapshot(
@@ -364,13 +399,8 @@ def _extract_metadata_and_audio(
 ) -> tuple[int, int, int]:
     """Extracts embedded WAV bytes and metadata rows from parquet shards."""
 
-    _HfApi, _snapshot_download, pq = _load_hf_clients()
-    data_dir = repo_dir / "data"
-    if not data_dir.is_dir():
-        raise RuntimeError(f"MSP mirror data shard directory missing: {data_dir}")
-    shards = sorted(data_dir.glob("*.parquet"))
-    if not shards:
-        raise RuntimeError(f"MSP mirror data shard glob is empty: {data_dir}")
+    shards = _discover_local_parquet_shards(repo_dir)
+    pq = _load_pyarrow_parquet()
 
     audio_dir.mkdir(parents=True, exist_ok=True)
     metadata_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -451,8 +481,14 @@ def prepare_msp_podcast_from_hf_mirror(
     max_workers: int = DEFAULT_MSP_MIRROR_MAX_WORKERS,
     batch_size: int = DEFAULT_MSP_MIRROR_BATCH_SIZE,
     token: str | None = None,
+    local_only: bool | None = None,
 ) -> MspPodcastMirrorArtifacts:
     """Downloads and prepares one MSP mirror dataset root.
+
+    When ``local_only=True`` (or ``local_only is None`` and ``HF_HUB_OFFLINE`` is
+    enabled), all Hugging Face API and ``snapshot_download`` calls are skipped and
+    ``audio/``, ``metadata.jsonl``, ``labels.csv``, and ``manifest.json`` are rebuilt
+    directly from existing local ``repo/data/*.parquet`` shards.
 
     Args:
         dataset_root: Destination dataset root.
@@ -461,11 +497,14 @@ def prepare_msp_podcast_from_hf_mirror(
         max_workers: Snapshot download workers.
         batch_size: Parquet extraction batch size.
         token: Optional Hugging Face token (defaults to ``HF_TOKEN`` env).
+        local_only: When ``True``, skip network/HF calls and rebuild from local
+            ``repo/data/*.parquet``. When ``None`` (default), honors ``HF_HUB_OFFLINE``.
 
     Returns:
         MspPodcastMirrorArtifacts with resolved paths and extraction stats.
     """
 
+    resolved_local_only = _is_hf_hub_offline() if local_only is None else local_only
     resolved_token = token if token is not None else (os.getenv("HF_TOKEN") or None)
     root = dataset_root.expanduser()
     root.mkdir(parents=True, exist_ok=True)
@@ -474,15 +513,25 @@ def prepare_msp_podcast_from_hf_mirror(
     metadata_jsonl_path = root / DEFAULT_MSP_MIRROR_METADATA_FILE
     labels_csv_path = root / DEFAULT_MSP_MIRROR_LABELS_FILE
     manifest_json_path = root / DEFAULT_MSP_MIRROR_MANIFEST_FILE
-    repo_dir.mkdir(parents=True, exist_ok=True)
 
-    remote_files, commit_sha = _download_snapshot(
-        repo_id=repo_id,
-        revision=revision,
-        repo_dir=repo_dir,
-        max_workers=max_workers,
-        token=resolved_token,
-    )
+    if resolved_local_only:
+        _discover_local_parquet_shards(repo_dir)
+        logger.info(
+            "MSP-Podcast mirror offline rebuild enabled; skipping Hugging Face snapshot "
+            "download and extracting from local shards in %s.",
+            repo_dir,
+        )
+        remote_files: list[_RemoteFile] = []
+        commit_sha: str | None = None
+    else:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        remote_files, commit_sha = _download_snapshot(
+            repo_id=repo_id,
+            revision=revision,
+            repo_dir=repo_dir,
+            max_workers=max_workers,
+            token=resolved_token,
+        )
     rows_seen, files_written, files_reused = _extract_metadata_and_audio(
         repo_dir=repo_dir,
         audio_dir=audio_dir,
@@ -503,6 +552,7 @@ def prepare_msp_podcast_from_hf_mirror(
             "revision": revision,
             "commit_sha": commit_sha,
             "remote_file_count": len(remote_files),
+            "local_only": resolved_local_only,
         },
         "artifacts": {
             "dataset_root": str(root),

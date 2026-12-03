@@ -66,6 +66,15 @@ has the project-assigned `split: test`, not a source `native_split`. The recipe 
 honors a complete explicit split assignment even without speaker IDs; without it, these
 rows land in `ssl_only`. MESD alone cannot satisfy strict training audit requirements.
 
+## MSP-Podcast offline rebuild
+
+When local mirror parquet shards already exist under `<dataset_root>/repo/data/*.parquet`,
+run `HF_HUB_OFFLINE=1 ser data download --dataset msp-podcast --dataset-root <dataset_root>`
+(or pass `local_only=True` to `prepare_msp_podcast_mirror` / `prepare_msp_podcast_from_hf_mirror`)
+to rebuild `audio/`, `metadata.jsonl`, `labels.csv`, and `manifest.json` with zero Hugging Face
+API or `snapshot_download` calls. Offline mode fails closed if `repo/data/*.parquet` is missing
+or `pyarrow` is unavailable.
+
 ## Reproducibility artifacts
 
 The audit emits canonical recipe, manifest, and split-ledger SHA-256 digests. Artifact envelope v3

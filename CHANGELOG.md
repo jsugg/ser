@@ -36,6 +36,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Medium training fits temperature scaling on eligible held-out dev utterances by default.
   Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
   the temperature and dev calibration metrics.
+- MSP-Podcast mirror preparation supports offline rebuilds from existing local
+  `repo/data/*.parquet` shards via `HF_HUB_OFFLINE=1` or `local_only=True`, skipping Hugging
+  Face API and `snapshot_download` calls and failing closed when shards or `pyarrow` are missing.
 
 ### Changed
 
