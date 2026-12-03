@@ -7,7 +7,7 @@ formats and the reasons behind each rule are in [ADR 0003](adr/0003-benchmark-ha
 ser bench audit  --bundle DIR
 ser bench run    --bundle DIR --model CARD [--comparator CARD] [--selection-plan COMMIT:PATH]
                  [--own-recordings FILE] [--native-archive FILE] [--attempt ID] --out DIR
-ser bench make-card --model PATH --out PATH [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]
+ser bench make-card --model PATH --out PATH [--profile {fast,medium,accurate}] [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]
 ser bench eval-policy --bundle DIR --model PATH --out DIR [--split {test,dev}] [--force]
 ser bench replay --bundle DIR --run DIR --out DIR
 ser bench compare --bundle DIR --run-a DIR --run-b DIR --basis {reference,common}
@@ -74,7 +74,11 @@ existing directory. On success stdout gives the SHA-256 of `policy-eval.json`.
 ## Creating a model card
 
 Run `ser bench make-card --model ./models/candidate.ser --out ./candidate.card.json` for a
-safe classifier artifact without a reading policy. The card pins the artifact's SHA-256.
+safe classifier artifact without a reading policy. The card pins the artifact's SHA-256 and records the
+profile the artifact declares (`fast`, `medium` or `accurate`); `--profile` is optional and, when given, must match it
+(`model_mismatch` otherwise). A `medium` artifact with an `onnx-int8` encoder runtime records it in
+`artifact.encoder_runtime`, and a calibrated artifact records its temperature scaling in `artifact.calibration`.
+No encoder or ONNX runtime is imported.
 Pass the card to `ser bench run --model`. For a model with a reading policy, pass the artifact
 directly to `ser bench eval-policy`.
 
@@ -116,6 +120,7 @@ A malformed command line prints the usage before that line, with the code `usage
 | `model_card_required` | `--model` or `--comparator` names a model file instead of a card. | Pass the card. |
 | `model_card_invalid` | A card breaks its schema or rules, for example an absolute `artifact.path` (it is relative to the card), or a label set id that the bundle gives other labels. | Fix the card; ADR 0003 decision 3 lists the rules. |
 | `model_reading_policy` | The model declares a confidence floor or a set of proven languages. | Use `eval-policy` to evaluate withholding. To benchmark the underlying classifier, run the copy of the same weights without a reading policy. |
+| `model_mismatch` | `make-card --profile` names a profile other than the artifact's, or a card's fields differ from the artifact it pins. | Omit `--profile`, or pass the artifact's own profile; regenerate the card for the artifact. |
 | `model_load_failed` | The analyser could not load the model. | Check the model path, artifact and profile dependencies. |
 | `analysis_failed` | The analyser raised an error while evaluating a policy. | Check the analyser installation and retry. |
 | `environment_mismatch` | The installed `soundfile`, `libsndfile`, `librosa` or `soxr` is not the version the bundle pins. | Install the pinned versions. |

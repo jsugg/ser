@@ -29,7 +29,8 @@ USAGE: Final = (
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
     "       ser bench select --bundle DIR --plan COMMIT:PATH --cost-evidence FILE"
     " --run-log COMMIT:PATH --run DIR [--run DIR ...] --out DIR\n"
-    "       ser bench make-card --model PATH --out PATH [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]\n"
+    "       ser bench make-card --model PATH --out PATH [--profile {fast,medium,accurate}]"
+    " [--inventory PATH] [--card-id ID] [--notes TEXT] [--force]\n"
 )
 """Printed to stderr before a usage error line, and first by ``--help``."""
 
@@ -41,6 +42,7 @@ HELP: Final = USAGE + (
     "SER_MODEL_FILE_NAME=ser_model.pkl, or pass --comparator CARD.\n"
     "A refusal is one line, ser-bench: error: <code>; docs/benchmark-harness.md lists the codes.\n"
     "make-card inspects a safe .ser artifact without loading it and writes a validated model card.\n"
+    "Its profile is read from the artifact; --profile, if given, must match it (model_mismatch).\n"
 )
 """Printed to stdout by ``--help`` (exit 0): the usage, then how to name the comparator."""
 
@@ -104,6 +106,12 @@ def _basis(text: str) -> str:
     return text
 
 
+def _profile(text: str) -> str:
+    if text not in ("fast", "medium", "accurate"):
+        raise BenchUsageError("--profile is fast, medium or accurate")
+    return text
+
+
 def _split(text: str) -> str:
     if text not in ("test", "dev"):
         raise BenchUsageError("--split is test or dev")
@@ -151,6 +159,7 @@ _COMMANDS: Final[dict[str, tuple[_Flag, ...]]] = {
     "make-card": (
         ("--model", True, Path),
         ("--out", True, Path),
+        ("--profile", False, _profile),
         ("--inventory", False, Path),
         ("--card-id", False, str),
         ("--notes", False, str),
@@ -208,6 +217,7 @@ def _execute(
             inventory_path=arguments.inventory,
             card_id=arguments.card_id,
             notes=arguments.notes,
+            profile=arguments.profile,
             force=arguments.force is True,
         )
         return 0
