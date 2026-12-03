@@ -36,7 +36,7 @@ from ser._internal.repr import HandcraftedBackend
 from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
 from ser._internal.utils.dsp import extract_feature_from_signal
 from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
-from ser.config import reload_settings
+from ser.config import FeatureFlags, reload_settings
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 _REFUSAL = (
@@ -174,7 +174,15 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
         "channels": 1,
         "canonical_conversion": True,
     }
-    assert set(manifest["features"]["enabled"]) == {"mfcc", "chroma", "mel", "contrast", "tonnetz"}
+    assert manifest["features"]["enabled"] == [
+        "mfcc",
+        "chroma",
+        "mel",
+        "contrast",
+        "tonnetz",
+        "mfcc_stats",
+    ]
+    assert manifest["features"]["dimension"] == 223
     assert manifest["features"]["version"] == report["data_controls"]["feature_version"] == 3
     assert manifest["required"] == []
     with UtteranceAnalyzer.load(
@@ -188,7 +196,10 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
     assert isinstance(decoded, DecodedAudio)
     canonical = canonicalize(decoded, feature_version=3)
     features = extract_feature_from_signal(
-        canonical.samples, canonical.sample_rate, feature_version=3
+        canonical.samples,
+        canonical.sample_rate,
+        feature_flags=FeatureFlags(mfcc_stats=True),
+        feature_version=3,
     )
     verified = verify_artifact(path.read_bytes())
     expected = verified.classifier.predict_proba(features[np.newaxis, :])[0]
@@ -259,7 +270,9 @@ def test_fast_training_calibrates_only_on_dev_and_delivers_calibrated_scores(
     assert isinstance(decoded, DecodedAudio)
     canonical = canonicalize(decoded, feature_version=3)
     windows = extract_fast_windows(
-        canonical, HandcraftedBackend(feature_version=3), deadline_monotonic_s=float("inf")
+        canonical,
+        HandcraftedBackend(feature_flags=FeatureFlags(mfcc_stats=True), feature_version=3),
+        deadline_monotonic_s=float("inf"),
     )
     assert windows.spans == ((0.0, 3.0), (1.0, 4.0), (2.0, 4.25))
     calibrated = verified.classifier.predict_proba(windows.vectors)
@@ -632,7 +645,7 @@ with UtteranceAnalyzer.load(profile="medium", model_path=sys.argv[1],
 
 from dataclasses import replace
 from pathlib import Path
-from ser.config import reload_settings
+from ser.config import FeatureFlags, reload_settings
 from ser._internal.runtime.profile_quality_gate import _build_medium_predictor
 
 path = Path(sys.argv[1])
@@ -1498,7 +1511,10 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
     verified = verify_artifact(path.read_bytes())
     report = json.loads(path.with_name("training_report.json").read_text())
     controls = report["data_controls"]
-    revision = fast_feature_contract(reload_settings().feature_flags, feature_version=version)
+    expected_width = 223 if version == 3 else 193
+    assert verified.classifier.n_features_in_ == expected_width
+    flags = FeatureFlags(mfcc_stats=version == 3)
+    revision = fast_feature_contract(flags, feature_version=version)
     assert verified.feature_version == controls["feature_version"] == version
     assert controls["feature_contract"] == revision
     assert report["artifact_metadata"]["model_id"] == revision
@@ -1508,7 +1524,7 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
         assert isinstance(decoded, DecodedAudio)
         audio = canonicalize(decoded, feature_version=version)
         return extract_feature_from_signal(
-            audio.samples, audio.sample_rate, feature_version=version
+            audio.samples, audio.sample_rate, feature_flags=flags, feature_version=version
         )
 
     train = sorted(tmp_path.glob("[01]-*.wav"))

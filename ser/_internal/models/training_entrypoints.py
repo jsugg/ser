@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+from dataclasses import replace
 from functools import partial
 
 import ser._internal.data.data_loader as _data_loader
@@ -23,8 +24,10 @@ import ser._internal.models.training_orchestration as _training_orchestration
 import ser._internal.models.training_readiness as _training_readiness
 import ser._internal.models.training_reporting as _training_reporting
 import ser._internal.models.training_support as _training_support
+from ser._internal.features.feature_extractor import fast_feature_contract
 from ser._internal.runtime.environment_plan import build_runtime_environment_plan
 from ser._internal.runtime.process_env import temporary_process_env
+from ser._internal.utils.feature_version import PORTABLE_FEATURE_VERSION
 from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig
 
@@ -41,6 +44,20 @@ def train_model(*, settings: AppConfig) -> None:
             train_model(settings=settings)
         return
 
+    operation = _training_orchestration.current_training_state().operation
+    version = operation.fast_feature_version
+    if (
+        version == PORTABLE_FEATURE_VERSION
+        and isinstance(settings, AppConfig)
+        and settings.feature_flags.mfcc
+    ):
+        flags = settings.feature_flags
+        plan = _training_orchestration.prepared_plan_for_operation(settings)
+        if plan is None or plan.windowing_policy.get("feature_contract") != fast_feature_contract(
+            flags, feature_version=version
+        ):
+            settings = replace(settings, feature_flags=replace(flags, mfcc_stats=True))
+
     _fast_training.training_inventory_destination(settings=settings)
     _artifact_safe.model_created_at()
     _training_orchestration.ensure_entrypoint_readiness(
@@ -51,7 +68,6 @@ def train_model(*, settings: AppConfig) -> None:
             allow_prepare=False,
         ),
     )
-    operation = _training_orchestration.current_training_state().operation
     if operation.mode is _training_readiness.TrainingMode.DRY_RUN:
         return
 

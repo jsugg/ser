@@ -56,7 +56,7 @@ def _enabled_features(dimension: int | None) -> tuple[str, ...] | None:
     from ser._internal.repr.handcrafted import HandcraftedBackend
     from ser.config import FeatureFlags
 
-    names = tuple(field.name for field in fields(FeatureFlags))
+    names = tuple(field.name for field in fields(FeatureFlags) if field.name != "mfcc_stats")
     for combination in product((False, True), repeat=len(names)):
         flags = dict(zip(names, combination, strict=True))
         if HandcraftedBackend(feature_flags=FeatureFlags(**flags)).feature_dim == dimension:
