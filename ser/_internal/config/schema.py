@@ -316,6 +316,7 @@ class ModelsConfig:
     secure_model_file_name: str = "ser_model.skops"
     training_report_file_name: str = "training_report.json"
     allow_legacy_baseline: bool = False
+    medium_onnx_path: Path | None = field(default=None, kw_only=True)
 
     @property
     def model_file(self) -> Path:

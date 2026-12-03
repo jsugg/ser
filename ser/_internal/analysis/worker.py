@@ -13,8 +13,10 @@ import logging
 import math
 import multiprocessing as mp
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import time
 from collections import deque
 from collections.abc import Callable
@@ -34,6 +36,7 @@ from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
     _BackendExtraRequired,
+    _MediumOnnxRefused,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -162,6 +165,9 @@ def _worker_main(
                 backend = loader(replace(request, compile_cache_root=compile_cache.root))
             except _BackendExtraRequired as error:
                 connection.send(WorkerEvent("refused", notices=(error.public_message,)))
+                return
+            except _MediumOnnxRefused as error:
+                connection.send(WorkerEvent("refused", notices=(str(error),)))
                 return
             try:
                 warm_up = getattr(backend, "warm_up", None)
@@ -344,6 +350,7 @@ class AnalysisWorker:
 
 
 _NOT_READY = "The analysis worker did not become ready."
+_FAILED_START_REAP_S = 5.0
 START_TIMEOUT_MESSAGE = (
     "The analysis worker did not become ready within worker_start_timeout_s. A first start"
     " compiles the feature code: prepare the compile cache once with one worker load at"
@@ -363,6 +370,26 @@ def start_worker(
     ``settings.start_timeout_s``.
     """
     deadline = time.monotonic() + settings.start_timeout_s
+    staging: str | None = None
+    if request.encoder_runtime is not None:
+        from ser._internal.repr.onnx_xlsr import staging_root
+
+        # Owned here: a child killed at its start deadline cannot remove its staged graph.
+        staging = tempfile.mkdtemp(prefix="ser-onnx-worker-", dir=staging_root())
+        request = replace(request, onnx_staging_dir=staging)
+    try:
+        return _start_worker(request, loader, settings, deadline)
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _start_worker(
+    request: BackendLoadRequest,
+    loader: BackendLoader,
+    settings: WorkerSettings,
+    deadline: float,
+) -> AnalysisWorker:
     with ExitStack() as cleanup:
         context = mp.get_context("spawn")
         parent, child = context.Pipe()
@@ -495,12 +522,15 @@ class WorkerSupervisor:
             ready = self._condition.wait_for(
                 lambda: self._state != "starting", timeout=settings.start_timeout_s
             )
-            if not ready or self.state != "ready":
-                message = self._start_error if ready else START_TIMEOUT_MESSAGE
-                self._closing = True
-                self._state = "closing"
-                self._condition.notify_all()
-                raise AnalysisModelLoadError(message) from None
+            if ready and self.state == "ready":
+                return
+            message = self._start_error if ready else START_TIMEOUT_MESSAGE
+            self._closing = True
+            self._state = "closing"
+            self._condition.notify_all()
+        # Lets the failed start reap its child and remove the child's staged files.
+        self._thread.join(timeout=_FAILED_START_REAP_S)
+        raise AnalysisModelLoadError(message) from None
 
     @property
     def state(self) -> WorkerState:

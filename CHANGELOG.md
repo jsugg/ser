@@ -18,6 +18,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.
+- `UtteranceAnalyzer(profile="medium")` scores ONNX Int8 heads, inline or in the worker,
+  without importing Torch or Transformers. Install `ser[medium-onnx]` and place the pinned
+  graph at `SER_MEDIUM_ONNX_PATH` (default `<SER_MODEL_CACHE_DIR>/onnx/medium-xlsr-int8.onnx`).
+  A missing, resized or tampered graph or missing `onnxruntime` refuses the load. The CLI
+  prediction loader refuses ONNX heads for now.
 - Add verified single-read ONNX Runtime Int8 XLS-R encoder loader (`ser._internal.repr.onnx_xlsr`)
   with non-blocking regular-file SHA-256/size verification, CPU session arena/pattern disabled,
   10 s chunking with short-tail padding, and medium-only `encoder_runtime` manifest extension

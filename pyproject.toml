@@ -74,6 +74,10 @@ medium = [
   "torch>=2.2,<3.0.0; python_version < '3.13' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
 ]
 accurate = ["ser[medium]"]
+medium-onnx = [
+  "onnxruntime>=1.14,<1.24; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+  "onnxruntime>=1.14,<2.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+]
 full = [
   "ser[transcript,medium]",
   "pyarrow>=25.0.0,<26.0.0",

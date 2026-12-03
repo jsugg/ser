@@ -36,6 +36,10 @@ _READ_CHUNK_BYTES: Final[int] = 4 * 1024 * 1024
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 
 
+class OnnxGraphDigestMismatch(RuntimeError):
+    """The graph bytes do not hash to the pinned SHA-256."""
+
+
 class _NodeArg(Protocol):
     @property
     def name(self) -> str: ...
@@ -59,12 +63,30 @@ class _OnnxSession(Protocol):
     ) -> Sequence[object]: ...
 
 
+def staging_root() -> str:
+    """The temporary directory, chosen as ``tempfile`` would but never written to its cache."""
+    cached: str | bytes | None = tempfile.tempdir
+    if cached is not None:
+        return os.path.abspath(os.fsdecode(cached))
+    candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name == "nt":
+        candidates += [os.path.expandvars(r"%SYSTEMROOT%\Temp"), r"c:\temp", r"c:\tmp", r"\temp"]
+    else:
+        candidates += ["/tmp", "/var/tmp", "/usr/tmp"]
+    candidates.append(os.getcwd())
+    for candidate in candidates:
+        if candidate and os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK):
+            return os.path.abspath(candidate)
+    raise FileNotFoundError("No usable temporary directory for ONNX graph staging.")
+
+
 @contextmanager
 def _staged_verified_onnx_path(
     path: Path,
     *,
     expected_sha256: str,
     expected_size_bytes: int,
+    staging_dir: str,
 ) -> Iterator[Path]:
     """Reads a regular ONNX file once into a private verified temp file and removes it on exit.
 
@@ -92,7 +114,9 @@ def _staged_verified_onnx_path(
     with ExitStack() as outer_stack:
         with ExitStack() as io_stack:
             src = io_stack.enter_context(open(descriptor, "rb", buffering=0))
-            tmpdir = outer_stack.enter_context(tempfile.TemporaryDirectory(prefix="ser-onnx-"))
+            tmpdir = outer_stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="ser-onnx-", dir=staging_dir)
+            )
             os.chmod(tmpdir, 0o700)
             staged_path = Path(tmpdir) / "model.onnx"
             staged_flags = (
@@ -134,7 +158,7 @@ def _staged_verified_onnx_path(
 
         actual_sha256 = hasher.hexdigest()
         if actual_sha256 != expected_sha256:
-            raise RuntimeError(
+            raise OnnxGraphDigestMismatch(
                 f"{path.name} has SHA-256 digest {actual_sha256}, not the pinned {expected_sha256}."
             )
         yield staged_path
@@ -420,6 +444,7 @@ def load_verified_onnx_encoder(
     expected_sha256: str,
     expected_size_bytes: int,
     max_threads: int,
+    staging_dir: Path | str | None = None,
 ) -> OnnxXLSRBackend:
     """Loads a local ONNX Int8 XLS-R graph after single-read size and SHA-256 verification."""
     if not isinstance(expected_sha256, str) or _DIGEST.fullmatch(expected_sha256) is None:
@@ -434,6 +459,7 @@ def load_verified_onnx_encoder(
         path,
         expected_sha256=expected_sha256,
         expected_size_bytes=expected_size_bytes,
+        staging_dir=os.fspath(staging_dir) if staging_dir is not None else staging_root(),
     ) as staged_path:
         session = _create_onnx_session(staged_path, max_threads=max_threads)
 
