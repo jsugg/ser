@@ -53,6 +53,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fast training defaults to a 256-unit MLP with stronger regularization, early stopping
   when the training split supports it, and sample weights that balance classes and
   normalize each utterance by its window count. The training report records the fit settings.
+- Medium training fits its unweighted 300-unit MLP in float32 with `alpha=0.01` and
+  uses early stopping with a patience of 10 iterations when the training windows support
+  stratified validation.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.

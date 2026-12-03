@@ -33,6 +33,9 @@ explicit legacy opt-in or safe conversion workflow.
 
 The `medium` profile uses the frozen XLS-R 300M encoder pinned to
 `facebook/wav2vec2-xls-r-300m@13c621bf60edceade45b15915ef17bfbe73e4979`.
+Its default MLP head fits pooled windows in float32 without sample weights. It uses 300 hidden
+units, `alpha=0.01`, and early stopping with a patience of 10 iterations when the training
+windows can support a stratified validation split.
 The `accurate` profile uses the frozen Whisper large-v3 encoder pinned to
 `openai/whisper-large-v3@06f233fe06e710322aca913c1bc4249a0d71fce1` and canonical
 16 kHz mono audio. Both training paths write safe `.ser` artifacts.
