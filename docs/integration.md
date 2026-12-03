@@ -51,7 +51,8 @@ reports `medium-onnx runtime dependencies: available.` once ONNX Runtime is inst
 From the repository root at the revision you deploy, use Python 3.12 with network access. The
 `medium` extra supplies the export dependencies and `medium-onnx` supplies ONNX Runtime for
 quantisation and validation. Allow several GB of disk space for the dependencies, source
-checkpoint and intermediate graph.
+checkpoint and intermediate graph. Use `--download` to fetch the pinned checkpoint into the
+cache. The exporter uses local files by default.
 
 Two exports produced byte-identical graphs matching the pin on Linux x86_64 on 2026-12-03.
 Other platforms are unverified. The example test skips this sequence because it downloads the
@@ -61,19 +62,7 @@ checkpoint and exports the graph.
 ```bash
 scratch="$(mktemp -d)"
 UV_PROJECT_ENVIRONMENT="$scratch/env" uv sync --python 3.12 --frozen --no-dev --extra medium --extra medium-onnx --no-install-project
-"$scratch/env/bin/python" -B - "$scratch/hf/hub" <<'PY'
-import sys
-from pathlib import Path
-
-from scripts.export_medium_onnx import DEFAULT_SOURCE_REPO, DEFAULT_SOURCE_REVISION
-from ser._internal.repr.hf_xlsr import _resolve_hub_file
-
-for filename in ("model.safetensors", "config.json", "preprocessor_config.json"):
-    _resolve_hub_file(DEFAULT_SOURCE_REPO, filename, revision=DEFAULT_SOURCE_REVISION,
-                      cache_dir=Path(sys.argv[1]), local_files_only=False)
-PY
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
-    "$scratch/env/bin/python" -B scripts/export_medium_onnx.py --cache-dir "$scratch/hf/hub" --out "$scratch/export"
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 "$scratch/env/bin/python" -B scripts/export_medium_onnx.py --download --cache-dir "$scratch/hf/hub" --out "$scratch/export"
 sha256sum "$scratch/export/medium-xlsr-int8.onnx"
 wc -c < "$scratch/export/medium-xlsr-int8.onnx"
 ```
