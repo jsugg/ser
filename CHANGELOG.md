@@ -12,9 +12,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `SER_MODEL_CREATED_AT` overrides `provenance.created_at` with a fixed RFC 3339 / ISO-8601 UTC
-  timestamp (for example `2026-12-03T00:00:00Z`) when writing safe `.ser` artifacts, so repeated
-  deterministic fast, medium and accurate trainings produce byte-identical model files. Blank or
-  unset values keep the current UTC timestamp; malformed values are refused with `ValueError`.
+  timestamp (for example `2026-12-03T00:00:00Z`) during training, so repeated deterministic fast,
+  medium and accurate trainings produce byte-identical safe `.ser` model files. Blank or unset
+  values keep the current UTC timestamp; malformed values (including surrounding whitespace or
+  newlines) are refused with `ValueError`.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.

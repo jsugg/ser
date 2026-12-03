@@ -30,7 +30,7 @@ _MAX_MANIFEST = 256 * 1024
 MODEL_CREATED_AT_ENV = "SER_MODEL_CREATED_AT"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _UTC_TIMESTAMP = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)\Z"
 )
 _ENCODER_BACKENDS = {"medium": "hf_xlsr", "accurate": "hf_whisper"}
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
@@ -81,7 +81,7 @@ def _positive(value: object, part: str) -> int:
 
 
 def _valid_utc_timestamp(value: str) -> bool:
-    if _UTC_TIMESTAMP.fullmatch(value) is None:
+    if "\n" in value or "\r" in value or _UTC_TIMESTAMP.fullmatch(value) is None:
         return False
     try:
         parsed = datetime.fromisoformat(value)
@@ -96,15 +96,15 @@ def model_created_at() -> str | None:
     Raises:
         ValueError: ``SER_MODEL_CREATED_AT`` is not an RFC 3339 / ISO-8601 UTC timestamp.
     """
-    value = os.environ.get(MODEL_CREATED_AT_ENV, "").strip()
-    if not value:
+    raw = os.environ.get(MODEL_CREATED_AT_ENV, "")
+    if not raw.strip():
         return None
-    if not _valid_utc_timestamp(value):
+    if raw != raw.strip() or not _valid_utc_timestamp(raw):
         raise ValueError(
             f"{MODEL_CREATED_AT_ENV} must be a valid RFC 3339 / ISO-8601 UTC timestamp "
             "(for example 2026-01-01T00:00:00Z)."
         )
-    return value
+    return raw
 
 
 def _encode_json(value: object) -> bytes:
@@ -636,8 +636,12 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     ser_version = provenance.get("ser_version")
     if ser_version is not None:
         _text(ser_version, "SER version")
-    if not _valid_utc_timestamp(_text(provenance.get("created_at"), "creation time")):
-        raise _invalid("creation time")
+    try:
+        created = datetime.fromisoformat(_text(provenance.get("created_at"), "creation time"))
+        if created.utcoffset() != UTC.utcoffset(None):
+            raise _invalid("creation time")
+    except ValueError:
+        raise _invalid("creation time") from None
     weights = _read_weights(payload, dimension=dimension, labels=labels)
     return VerifiedArtifact(
         manifest,
