@@ -14,7 +14,8 @@ from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
 
 import ser.config as config
-from ser._internal.models import emotion_model
+from ser._internal.config.schema import encoder_analysis_file
+from ser._internal.models import artifact_safe, emotion_model
 from ser._internal.repr import EncodedSequence
 from ser._internal.runtime import accurate_public_boundary as accurate_boundary
 from ser._internal.runtime.accurate_inference import (
@@ -29,6 +30,16 @@ from ser.runtime.contracts import InferenceRequest
 from ser.runtime.schema import OUTPUT_SCHEMA_VERSION
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("reset_ambient_settings")]
+
+
+@pytest.fixture(autouse=True)
+def _default_safe_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accurate reads only its default safe model; each test stubs what loads it."""
+    monkeypatch.setenv("SER_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
+    model = encoder_analysis_file(config.reload_settings().models, "accurate")
+    model.parent.mkdir()
+    model.write_bytes(artifact_safe.MAGIC)
 
 
 class _PredictModel(MLPClassifier):

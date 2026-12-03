@@ -9,17 +9,17 @@ analyser (`ser.api`); the stand-in model builder is the one use of SER internals
 uv sync --frozen --extra dev --compile-bytecode
 # tiny generated model: checks the harness, numbers mean nothing for any real model
 uv run --frozen --extra dev python -B -m perf.run --stand-in
-# a real model file
+# a real model file (--profile accepts fast, medium or accurate; default: fast)
 uv run --frozen --extra dev python -B -m perf.run --profile fast --model-path PATH [--allow-legacy]
 # CI budget check: load + one 2 s clip must finish in the limit; exit code 1 otherwise
 uv run --frozen --extra dev python -B -m perf.run --stand-in --budget 60
 # Model path and SHA-256 come from the release record
-uv run --frozen --extra dev python -B -m perf.run --release-check u7 --model-path MODEL --model-sha256 DIGEST
-uv run --frozen --extra dev python -B -m perf.run --release-check u8 --model-path MODEL --model-sha256 DIGEST
+uv run --frozen --extra dev python -B -m perf.run --release-check u7 --profile fast --model-path MODEL --model-sha256 DIGEST
+uv run --frozen --extra dev python -B -m perf.run --release-check u8 --profile fast --model-path MODEL --model-sha256 DIGEST
 # Contention: choose two allowed logical CPUs on distinct physical cores
 taskset -c 2,3 uv run --frozen --extra dev python -B -m perf.run --stand-in --contention
 # load to first result, 7 fresh processes on CPUs 0-3 (--cache empty: the worker compiles)
-uv run --frozen --extra dev python -B -m perf.cold_start --runs 7 [--cache empty]
+uv run --frozen --extra dev python -B -m perf.cold_start --runs 7 [--profile fast] [--cache empty]
 # print the Markdown table of an existing result
 uv run --frozen --extra dev python -B -m perf.run --render /path/to/RESULT.json
 ```
@@ -65,7 +65,8 @@ from any other machine is not release evidence.
 
 For release evidence require both `passed: true` and `clean_host: true`. The first field is the
 budget verdict. The second reports whether the host stayed within the fixed release noise
-thresholds. Other modes can override the thresholds. The harness measures the fast profile.
+thresholds. Other modes can override the thresholds. The harness measures the `fast`, `medium`
+and `accurate` profiles (`--profile` defaults to `fast`).
 `--stand-in` returns `passed: false` and `error: stand_in_model` without a measurement.
 
 ### Contention

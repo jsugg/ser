@@ -21,11 +21,11 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Never, cast, get_args
+from typing import BinaryIO, Literal, Never, cast, get_args
 
 from ser._internal.analysis.analyzer import load as load_reporting_legacy_notice
 from ser._internal.analysis.artifact import _ModelRefused
-from ser._internal.analysis.errors import AnalysisFeatureVersionError
+from ser._internal.analysis.errors import AnalysisFeatureVersionError, backend_extra_message
 from ser._internal.analysis.worker import START_TIMEOUT_MESSAGE
 from ser.api import (
     UTTERANCE_SCHEMA_VERSION,
@@ -51,6 +51,7 @@ _STAGING_NAME = re.compile(
 _LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
 _LANGUAGE_MISMATCH = "The existing output was written with another language hint."
+_PROFILE_MISMATCH = "The existing output was written with another profile."
 _TIMEOUT_REFUSAL = (
     f"--worker-start-timeout takes seconds above 0 and at most {MAX_WORKER_START_TIMEOUT_S:g}"
 )
@@ -73,6 +74,7 @@ class _BatchArgs(argparse.Namespace):
     directory: Path | None
     out: Path
     model: Path | None
+    profile: Literal["fast", "medium", "accurate"]
     language: LanguageHint | None
     allow_legacy_baseline: bool
     threads: int
@@ -132,7 +134,13 @@ def _parser() -> _BatchParser:
         choices=_LANGUAGES,
         help="Language hint for every recording without its own (en, es or pt)",
     )
-    parser.add_argument("--model", type=Path, help="Override the configured fast model")
+    parser.add_argument(
+        "--profile",
+        choices=("fast", "medium", "accurate"),
+        default="fast",
+        help="Analysis profile (default: %(default)s)",
+    )
+    parser.add_argument("--model", type=Path, help="Override the profile's configured model")
     parser.add_argument(
         "--allow-legacy-baseline", action="store_true", help="Allow a trusted legacy model"
     )
@@ -244,7 +252,7 @@ def _inputs(args: _BatchArgs) -> tuple[list[_InputRow], Path]:
     return rows, out
 
 
-def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
+def _read_checkpoint(out: Path, rows: list[_InputRow], profile: str) -> _Checkpoint | None:
     try:
         stream = out.open("rb")
     except FileNotFoundError:
@@ -253,17 +261,20 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
     digest: str | None = None
     counts: Counter[str] = Counter()
     ok_indices: list[int] = []
-    language_mismatch = False
+    language_mismatch = profile_mismatch = False
     with stream:
         for index, line in enumerate(stream):
             entry = _json_object(line) if line.endswith(b"\n") else None
             if (
                 entry is None
-                or entry.keys() != {"id", "record"}
+                or entry.keys() - {"profile"} != {"id", "record"}
+                or ("profile" in entry and entry["profile"] not in ("medium", "accurate"))
                 or index >= len(rows)
                 or entry["id"] != rows[index].id
             ):
                 raise _InvalidBatch("The existing output is not an ordered input prefix.")
+            if entry.get("profile", "fast") != profile:
+                profile_mismatch = True
             record = _object(entry["record"])
             if (
                 record is None
@@ -295,6 +306,8 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
                     language_mismatch = True
             digest = sha256
             counts[status] += 1
+    if profile_mismatch:
+        raise _InvalidBatch(_PROFILE_MISMATCH)
     if language_mismatch:
         raise _InvalidBatch(_LANGUAGE_MISMATCH)
     return _Checkpoint(counts, digest, ok_indices)
@@ -489,7 +502,7 @@ def _print_notice(notice: str) -> None:
 
 
 def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out: Path) -> None:
-    checkpoint = _read_checkpoint(out, rows)
+    checkpoint = _read_checkpoint(out, rows, args.profile)
     with _staging_file(out):
         pass
     counts = checkpoint.statuses if checkpoint is not None else Counter()
@@ -498,7 +511,7 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
     if skipped < len(rows):
         loaded = load_reporting_legacy_notice(
             legacy_notice=_print_notice,
-            profile="fast",
+            profile=args.profile,
             model_path=args.model,
             expected_sha256=checkpoint.model_sha256 if checkpoint is not None else None,
             allow_legacy_baseline=args.allow_legacy_baseline,
@@ -522,7 +535,8 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
                 row = rows[index]
                 record = analyzer.analyze(row.path, language=row.language)
                 counts[record["status"]] += 1
-                line = json.dumps({"id": row.id, "record": record}, allow_nan=False)
+                tag = {} if args.profile == "fast" else {"profile": args.profile}
+                line = json.dumps({"id": row.id, **tag, "record": record}, allow_nan=False)
                 chunk.append(line.encode("ascii") + b"\n")
                 if len(chunk) == _CHUNK_ROWS or index + 1 == len(rows):
                     _publish(out, chunk, has_checkpoint=has_checkpoint)
@@ -560,6 +574,9 @@ def run_analyze_command(argv: Sequence[str], *, settings: AppConfig) -> int:
         print(f"ser: error: {error}", file=sys.stderr)
         return 2
     except AnalysisError as error:
+        if args.profile != "fast" and str(error) == backend_extra_message(args.profile):
+            print(f"ser: error: {error}", file=sys.stderr)
+            return 2
         if isinstance(error, AnalysisModelLoadError) and str(error) == START_TIMEOUT_MESSAGE:
             print(
                 "ser analyze: the analysis worker did not start within"
