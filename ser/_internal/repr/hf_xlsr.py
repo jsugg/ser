@@ -11,9 +11,10 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from io import FileIO
 from pathlib import Path
 from types import ModuleType
 from typing import Final, Protocol, cast
@@ -155,8 +156,9 @@ def _check_digest(label: str, filename: str, digest: str, expected: str | None) 
         )
 
 
-def _read_once(path: Path) -> bytearray:
-    """Reads a regular file once, refusing anything else before a byte is read.
+@contextmanager
+def _open_regular_file(path: Path) -> Iterator[tuple[FileIO, int]]:
+    """Opens a regular file and returns its stream and size.
 
     A final symbolic link is followed, because the hub cache links each snapshot file to
     its blob. The open does not block, so a FIFO or device is refused instead of waited on.
@@ -171,7 +173,13 @@ def _read_once(path: Path) -> bytearray:
         os.close(descriptor)
         raise
     with open(descriptor, "rb", buffering=0) as stream:
-        data = bytearray(info.st_size)
+        yield stream, info.st_size
+
+
+def _read_once(path: Path) -> bytearray:
+    """Reads a regular file once, refusing changes to its size."""
+    with _open_regular_file(path) as (stream, size):
+        data = bytearray(size)
         view = memoryview(data)
         filled = 0
         while filled < len(data):
@@ -251,20 +259,31 @@ def _strict_int(token: str) -> int:
     return int(token)
 
 
-def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
-    """Tensors over one safetensors buffer, every offset and length checked.
+@dataclass(frozen=True)
+class _SafetensorEntry:
+    name: str
+    code: str
+    dtype_name: str
+    count: int
+    shape: list[int]
+    begin: int
+    end: int
 
-    Tensor data is read as little-endian, as the format stores it. On a little-endian host
-    each tensor is a view over the buffer; on a big-endian host each is converted to the
-    host's order, which copies it.
-    """
-    torch = importlib.import_module("torch")
-    header_size = int.from_bytes(buffer[:8], "little")
+
+def _safetensors_header_size(length: bytearray, file_size: int) -> int:
+    header_size = int.from_bytes(length, "little")
     if header_size > _MAX_HEADER_SIZE:
         raise ValueError("model.safetensors header is larger than the format allows.")
-    base = 8 + header_size
+    if len(length) != 8 or header_size > file_size - 8:
+        raise ValueError("model.safetensors header extends past the end of the file.")
+    return header_size
+
+
+def _safetensors_entries(raw_header: bytearray, data_size: int) -> list[_SafetensorEntry]:
+    """Validates the header and returns tensor ranges in on-disk order."""
+    base = 8 + len(raw_header)
     header = json.loads(
-        bytes(buffer[8:base]).decode("utf-8"),
+        raw_header.decode("utf-8"),
         object_pairs_hook=_object_without_duplicate_keys,
         parse_constant=_refuse_constant,
         parse_int=_strict_int,
@@ -277,10 +296,10 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
         isinstance(value, str) for value in metadata.values()
     ):
         raise ValueError("model.safetensors metadata is not an object of strings.")
-    entries: list[tuple[str, str, str, int, list[int], int, int]] = []
+    entries: list[_SafetensorEntry] = []
     for name, entry in header.items():
         dtype = entry.get("dtype") if isinstance(entry, dict) else None
-        if dtype not in _SAFETENSORS_DTYPES:
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPES:
             raise ValueError(f"model.safetensors tensor {name!r} has no supported dtype.")
         code, dtype_name = _SAFETENSORS_DTYPES[dtype]
         itemsize = np.dtype(code).itemsize
@@ -298,24 +317,43 @@ def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
         count = math.prod(shape)
         if offsets[1] - offsets[0] != count * itemsize or (base + offsets[0]) % itemsize:
             raise ValueError(f"model.safetensors tensor {name!r} does not match its offsets.")
-        entries.append((name, code, dtype_name, count, shape, offsets[0], offsets[1]))
+        entries.append(
+            _SafetensorEntry(name, code, dtype_name, count, shape, offsets[0], offsets[1])
+        )
+    entries.sort(key=lambda entry: (entry.begin, entry.end))
     position = 0
-    for *_, begin, end in sorted(entries, key=lambda item: (item[5], item[6])):
-        if begin != position:
+    for entry in entries:
+        if entry.begin != position:
             raise ValueError("model.safetensors tensors overlap or leave a gap.")
-        position = end
-    if position != len(buffer) - base:
+        position = entry.end
+    if position != data_size:
         raise ValueError("model.safetensors data section does not end with its last tensor.")
-    tensors: dict[str, object] = {}
-    for name, code, dtype_name, count, shape, begin, _ in entries:
-        if not count:
-            tensors[name] = torch.empty(shape, dtype=getattr(torch, dtype_name))
-            continue
-        array = np.frombuffer(buffer, dtype=np.dtype(code), count=count, offset=base + begin)
-        if not _HOST_IS_LITTLE_ENDIAN:
-            array = array.astype(array.dtype.newbyteorder("="))
-        tensors[name] = torch.from_numpy(array).view(getattr(torch, dtype_name)).reshape(shape)
-    return tensors
+    return entries
+
+
+def _tensor_from_safetensors(
+    torch: ModuleType, entry: _SafetensorEntry, buffer: bytearray, *, offset: int = 0
+) -> object:
+    """Builds a view over verified bytes, copying only for big-endian hosts."""
+    dtype = getattr(torch, entry.dtype_name)
+    if not entry.count:
+        tensor: object = torch.empty(entry.shape, dtype=dtype)
+        return tensor
+    array = np.frombuffer(buffer, dtype=np.dtype(entry.code), count=entry.count, offset=offset)
+    if not _HOST_IS_LITTLE_ENDIAN:
+        array = array.astype(array.dtype.newbyteorder("="))
+    tensor = torch.from_numpy(array).view(dtype).reshape(entry.shape)
+    return tensor
+
+
+def _tensors_from_safetensors(buffer: bytearray) -> dict[str, object]:
+    """Tensors over one safetensors buffer, every offset and length checked."""
+    torch = importlib.import_module("torch")
+    base = 8 + _safetensors_header_size(buffer[:8], len(buffer))
+    return {
+        entry.name: _tensor_from_safetensors(torch, entry, buffer, offset=base + entry.begin)
+        for entry in _safetensors_entries(buffer[8:base], len(buffer) - base)
+    }
 
 
 def _encoder_state_dict(tensors: Mapping[str, object]) -> dict[str, object]:

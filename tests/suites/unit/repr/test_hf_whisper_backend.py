@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import builtins
+import hashlib
 import importlib.util
+import io
+import json
+import os
+from collections.abc import Buffer
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -402,3 +409,186 @@ def test_whisper_loads_only_complete_encoder_from_pinned_custom_weights(
         result.embeddings, reference.last_hidden_state[0].detach().numpy(), atol=1e-5
     )
     assert backend.model_revision == revision
+
+
+@pytest.fixture
+def pinned_whisper_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[WhisperBackend, Path]:
+    hub = pytest.importorskip("huggingface_hub")
+    torch = pytest.importorskip("torch")
+    whisper = pytest.importorskip("transformers.models.whisper.modeling_whisper")
+    safetensors = pytest.importorskip("safetensors.torch")
+    config = whisper.WhisperConfig(
+        d_model=8,
+        encoder_layers=1,
+        encoder_attention_heads=2,
+        encoder_ffn_dim=16,
+        max_source_positions=50,
+    )
+    encoder = whisper.WhisperEncoder(config)
+    state = {"model.encoder." + name: tensor for name, tensor in encoder.state_dict().items()}
+    state["model.encoder.conv1.bias"].fill_(0.25)
+    state["model.decoder.weight"] = torch.zeros(2 * 1024 * 1024, dtype=torch.float32)
+    weights = tmp_path / "model.safetensors"
+    safetensors.save_file(state, weights)
+    (tmp_path / "config.json").write_text(config.to_json_string(use_diff=False))
+    (tmp_path / "preprocessor_config.json").write_text(
+        json.dumps({"feature_extractor_type": "WhisperFeatureExtractor", "chunk_length": 1})
+    )
+    repo = "unit/encoder"
+    revision = "b" * 40
+    model_id = f"{repo}@{revision}"
+    digests = {
+        file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in tmp_path.iterdir()
+    }
+
+    def download(repo_id: str, filename: str, **kwargs: object) -> str:
+        assert repo_id == repo
+        assert kwargs["revision"] == revision
+        assert kwargs["local_files_only"] is True
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(hub, "hf_hub_download", download)
+    monkeypatch.setattr(hf_whisper_module, "_DEFAULT_MODEL", model_id)
+    monkeypatch.setattr(hf_whisper_module, "_DEFAULT_DIGESTS", digests)
+    return WhisperBackend(model_id=model_id, local_files_only=True, device="cpu"), weights
+
+
+def test_whisper_reads_checkpoint_once_in_bounded_buffers(
+    pinned_whisper_weights: tuple[WhisperBackend, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend, weights = pinned_whisper_weights
+    info = weights.stat()
+    requested: list[int] = []
+    bytes_read = 0
+    opens = 0
+    real_open = builtins.open
+
+    class CountingFile(io.FileIO):
+        def readinto(self, buffer: Buffer, /) -> int | None:
+            nonlocal bytes_read
+            requested.append(memoryview(buffer).nbytes)
+            count = super().readinto(buffer)
+            bytes_read += count or 0
+            return count
+
+        def read(self, size: int | None = -1, /) -> bytes:
+            nonlocal bytes_read
+            data = super().read(size)
+            assert data is not None
+            bytes_read += len(data)
+            return data
+
+    def counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal opens
+        if isinstance(file, int) and os.path.samestat(os.fstat(file), info):
+            opens += 1
+            return CountingFile(file, "rb")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    backend.prepare_runtime()
+
+    assert opens == 1
+    assert bytes_read == info.st_size
+    assert max(requested) <= 4 * 1024 * 1024
+
+
+def test_whisper_uses_verified_tensor_bytes_after_source_overwrite(
+    pinned_whisper_weights: tuple[WhisperBackend, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend, weights = pinned_whisper_weights
+    whisper = pytest.importorskip("transformers.models.whisper.modeling_whisper")
+    load_state_dict = whisper.WhisperEncoder.load_state_dict
+    with weights.open("rb") as stream:
+        header_size = int.from_bytes(stream.read(8), "little")
+        header = json.loads(stream.read(header_size))
+    offset = 8 + header_size + header["model.encoder.conv1.bias"]["data_offsets"][0]
+    overwritten = np.full(8, 0.75, dtype="<f4").tobytes()
+
+    def overwrite_after_verification(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with weights.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(overwritten)
+        return load_state_dict(self, *args, **kwargs)
+
+    monkeypatch.setattr(whisper.WhisperEncoder, "load_state_dict", overwrite_after_verification)
+
+    _, model = backend._ensure_runtime_components()  # pyright: ignore[reportPrivateUsage]
+
+    with weights.open("rb") as stream:
+        stream.seek(offset)
+        assert stream.read(len(overwritten)) == overwritten
+    bias = cast(Any, model).conv1.bias.detach().numpy()
+    np.testing.assert_array_equal(bias, np.full(8, 0.25))
+
+
+@pytest.mark.parametrize(
+    ("size_change", "message"),
+    [(4, "became shorter"), (-4, "grew")],
+    ids=["shorter", "grew"],
+)
+def test_whisper_refuses_changed_checkpoint_size(
+    pinned_whisper_weights: tuple[WhisperBackend, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    size_change: int,
+    message: str,
+) -> None:
+    backend, weights = pinned_whisper_weights
+    info = weights.stat()
+    fstat = os.fstat
+
+    def fstat_with_another_size(fd: int) -> os.stat_result:
+        opened = fstat(fd)
+        if not os.path.samestat(opened, info):
+            return opened
+        values = list(opened)
+        values[6] = opened.st_size + size_change
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", fstat_with_another_size)
+
+    with pytest.raises(RuntimeError, match=r"unavailable \(OSError\)") as exc:
+        backend.prepare_runtime()
+
+    assert isinstance(exc.value.__cause__, OSError)
+    assert message in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("prefix_size", [3, 8], ids=["incomplete-length", "header-past-eof"])
+def test_whisper_refuses_header_beyond_file_before_allocation(
+    pinned_whisper_weights: tuple[WhisperBackend, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    prefix_size: int,
+) -> None:
+    backend, weights = pinned_whisper_weights
+    weights.write_bytes((100_000_000).to_bytes(8, "little")[:prefix_size])
+
+    def bounded_buffer(size: int) -> bytearray:
+        if size > prefix_size:
+            pytest.fail(f"requested {size} bytes for a {prefix_size}-byte file")
+        return bytearray(size)
+
+    monkeypatch.setattr(hf_whisper_module, "bytearray", bounded_buffer, raising=False)
+    if prefix_size < 8:
+        monkeypatch.setattr(
+            hf_whisper_module,
+            "_safetensors_header_size",
+            lambda *_: pytest.fail("attempted to decode an incomplete length prefix"),
+        )
+
+    with pytest.raises(RuntimeError, match="SHA-256 does not match"):
+        backend.prepare_runtime()
+
+
+def test_whisper_refuses_non_string_dtype_with_digest_error(
+    pinned_whisper_weights: tuple[WhisperBackend, Path],
+) -> None:
+    backend, weights = pinned_whisper_weights
+    header = b'{"model.encoder.conv1.bias":{"dtype":[],"shape":[0],"data_offsets":[0,0]}}'
+    weights.write_bytes(len(header).to_bytes(8, "little") + header)
+
+    with pytest.raises(RuntimeError, match="SHA-256 does not match"):
+        backend.prepare_runtime()
