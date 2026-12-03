@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pytest
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
 
 from ser._internal.models.training_execution import (
     execute_default_profile_training,
@@ -18,11 +22,13 @@ from ser._internal.models.training_preparation import (
     prepare_accurate_training_payload,
     prepare_medium_training_payload,
 )
+from ser._internal.models.training_support import create_classifier
 from ser._internal.models.training_types import (
     AccurateTrainingPreparation,
     MediumTrainingPreparation,
     TrainingEvaluation,
 )
+from ser.config import AppConfig, NeuralNetConfig
 
 
 class _ArtifactsStub:
@@ -413,6 +419,77 @@ def test_run_medium_profile_training_executes_and_persists_report(
     assert data_controls["medium_grouped_evaluation"] == {"split_strategy": "speaker_grouped"}
     assert captured["report"] == {"ok": True}
     assert captured["report_path"] == tmp_path / "training_report.json"
+
+
+@pytest.mark.parametrize(
+    ("label_counts", "early_stopping"), [((12, 8), True), ((3, 3), False), ((19, 1), False)]
+)
+def test_medium_mlp_fits_float32_without_weights(
+    label_counts: tuple[int, int],
+    early_stopping: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _SplitMeta:
+        split_strategy = "speaker_grouped"
+
+    settings = AppConfig(emotions={}, nn=NeuralNetConfig(batch_size="auto"))
+    settings = replace(settings, models=replace(settings.models, folder=tmp_path))
+    model = create_classifier(settings, early_stopping=True)
+    assert isinstance(model, Pipeline)
+    labels = ["happy"] * label_counts[0] + ["sad"] * label_counts[1]
+    features = np.where(np.asarray(labels) == "happy", 1.0, -1.0).reshape(-1, 1)
+    prepared = MediumTrainingPreparation[int, _SplitMeta, dict[str, str], dict[str, int]](
+        train_utterances=list(range(len(labels))),
+        test_utterances=[len(labels)],
+        split_metadata=_SplitMeta(),
+        model_id="unit-test/xlsr-medium",
+        runtime_device="cpu",
+        runtime_dtype="float32",
+        x_train=features,
+        y_train=labels,
+        train_meta=[{} for _ in labels],
+        x_test=np.asarray([[1.0]], dtype=np.float64),
+        y_test=["happy"],
+        test_meta=[{}],
+        train_noise_stats={},
+        test_noise_stats={},
+    )
+    fit = model.fit
+
+    def fit_unweighted(x: np.ndarray, y: Sequence[str], **params: object) -> Pipeline:
+        assert params == {}
+        return fit(x, y)
+
+    monkeypatch.setattr(model, "fit", fit_unweighted)
+    run_medium_profile_training(
+        prepared=prepared,
+        utterances=[*prepared.train_utterances, *prepared.test_utterances],
+        settings=settings,
+        logger=logging.getLogger(__name__),
+        profile_label="Medium",
+        backend_id="hf_xlsr",
+        profile_id="medium",
+        pooling_strategy="mean_std",
+        create_classifier=lambda: model,
+        min_support=1,
+        evaluate_predictions=lambda **_kwargs: TrainingEvaluation(1.0, 1.0, 1.0, {}),
+        attach_grouped_metrics=lambda **_kwargs: {},
+        build_model_artifact=lambda **_kwargs: {},
+        extract_artifact_metadata=lambda _artifact: {},
+        persist_model_artifacts=lambda _model, _artifact: tmp_path / "medium.ser",
+        build_provenance_metadata=lambda **_kwargs: {},
+        build_dataset_controls=lambda _utterances: {},
+        build_medium_noise_controls=lambda **_kwargs: {},
+        build_grouped_evaluation_controls=lambda _split: {},
+        build_training_report=lambda **_kwargs: {},
+        persist_training_report=lambda _report, _path: None,
+    )
+
+    classifier = model.named_steps["classifier"]
+    assert isinstance(classifier, MLPClassifier)
+    assert classifier.early_stopping is early_stopping
+    assert all(layer.dtype == np.float32 for layer in classifier.coefs_)
 
 
 def test_run_accurate_profile_training_executes_and_persists_report(

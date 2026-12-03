@@ -8,8 +8,11 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 
 import numpy as np
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
 
 from ser._internal.models.training_orchestration import build_training_robustness_provenance
+from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_types import (
     AccurateTrainingPreparation,
     MediumTrainingPreparation,
@@ -264,6 +267,21 @@ def run_medium_profile_training(
     persist_training_report: Callable[[dict[str, object], Path], None],
 ) -> dict[str, object]:
     """Runs medium-profile training execution and persists report artifacts."""
+
+    def create_validated_classifier() -> _ModelT:
+        model = create_classifier()
+        classifier = model.steps[-1][1] if isinstance(model, Pipeline) else model
+        if (
+            isinstance(classifier, MLPClassifier)
+            and classifier.early_stopping
+            and not can_early_stop(prepared.y_train, classifier.validation_fraction)
+        ):
+            classifier.set_params(early_stopping=False)
+            logger.info(
+                "Skipping medium MLP early stopping: too few training windows per class for validation."
+            )
+        return model
+
     logger.info(
         "Medium dataset loaded successfully (train_files=%s, test_files=%s, split=%s).",
         len(prepared.train_utterances),
@@ -280,8 +298,8 @@ def run_medium_profile_training(
         "training_robustness": build_training_robustness_provenance(),
     }
     execution = execute_default_profile_training(
-        create_classifier=create_classifier,
-        x_train=prepared.x_train,
+        create_classifier=create_validated_classifier,
+        x_train=prepared.x_train.astype(np.float32, copy=False),
         y_train=prepared.y_train,
         x_test=prepared.x_test,
         y_test=prepared.y_test,
