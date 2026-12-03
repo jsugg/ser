@@ -116,7 +116,7 @@ def _open_model(
             if profile in ("medium", "accurate")
             else models.model_file
         )
-        if profile in ("accurate", "medium") and allow_legacy_baseline and not model_path.exists():
+        if profile == "medium" and allow_legacy_baseline and not model_path.exists():
             model_path = models.model_file
     return artifact.open_model(
         artifact.read_model_file(model_path),
@@ -488,6 +488,7 @@ class UtteranceAnalyzer:
             expected_sha256=expected_sha256,
             allow_legacy_baseline=allow_legacy_baseline,
             settings=settings,
+            safe_only=profile == "accurate",
         )
         return manifest
 

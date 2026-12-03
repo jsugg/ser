@@ -20,6 +20,7 @@ from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis._contract import INLINE, UNHURRIED, IoGuard, assert_valid_record
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
+from tests.suites.unit.analysis._synthetic_artifacts import TRAP, write_booby_trapped_pickle
 
 from ser._internal.analysis import backend
 from ser._internal.models.artifact_safe import (
@@ -35,8 +36,10 @@ from ser.api import (
     AnalysisConfig,
     AnalysisModelLoadError,
     AnalysisModelNotConformingError,
+    AnalysisModelUnavailableError,
     UtteranceAnalyzer,
 )
+from ser.config import ModelsConfig, reload_settings
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 _MODEL_ID = "fixture/tiny-whisper@" + "a" * 40
@@ -301,11 +304,36 @@ assert not {"torch", "transformers", "scipy", "ser._internal.repr.hf_whisper",
     subprocess.run([sys.executable, "-c", script, str(path)], check=True)
 
 
-def test_accurate_refuses_pickle_before_opening_it(tmp_path: Path) -> None:
-    path = tmp_path / "legacy.pkl"
-    path.write_bytes(b"\x80invalid pickle")
+@pytest.mark.parametrize("operation", ["load", "inspect_model"])
+def test_accurate_refuses_pickle_before_opening_it(
+    operation: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_booby_trapped_pickle(tmp_path / "legacy.pkl")
+    monkeypatch.setitem(TRAP, "fired", False)
 
-    with pytest.raises(AnalysisModelNotConformingError, match="safe"):
-        UtteranceAnalyzer.load(
-            profile="accurate", model_path=path, config=INLINE, allow_legacy_baseline=True
-        )
+    try:
+        with pytest.raises(AnalysisModelNotConformingError, match="safe"):
+            getattr(UtteranceAnalyzer, operation)(
+                profile="accurate", model_path=path, allow_legacy_baseline=True
+            )
+    finally:
+        assert TRAP["fired"] is False
+
+
+@pytest.mark.parametrize("operation", ["load", "inspect_model"])
+def test_missing_default_accurate_artifact_does_not_fall_back_to_legacy(
+    operation: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
+    models = ModelsConfig(folder=tmp_path)
+    settings = replace(reload_settings(), models=models)
+    write_booby_trapped_pickle(models.model_file)
+    monkeypatch.setitem(TRAP, "fired", False)
+
+    try:
+        with pytest.raises(AnalysisModelUnavailableError):
+            getattr(UtteranceAnalyzer, operation)(
+                profile="accurate", allow_legacy_baseline=True, settings=settings
+            )
+    finally:
+        assert TRAP["fired"] is False
