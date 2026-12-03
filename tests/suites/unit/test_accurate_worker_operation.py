@@ -572,7 +572,7 @@ def test_prepare_accurate_operations_verify_loaded_encoder_provenance() -> None:
     pinned_rev = "a" * 40
     other_rev = "b" * 40
     classifier = SafeClassifier(
-        cast(object, object()),  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
         ("calm", "happy"),
         16,
         encoder_spec=EncoderSpec(f"openai/whisper-large-v3@{pinned_rev}", 16, 1.5, 0.5),
