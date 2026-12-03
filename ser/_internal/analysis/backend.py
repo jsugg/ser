@@ -80,7 +80,7 @@ type BackendLoader = Callable[[BackendLoadRequest], AnalysisBackend]
 
 def backend_loaders() -> Mapping[ProfileName, BackendLoader]:
     """Returns the loader for each profile that analysis supports."""
-    return {"fast": _load_fast, "medium": _load_medium}
+    return {"fast": _load_fast, "medium": _load_medium, "accurate": _load_accurate}
 
 
 def _load_fast(request: BackendLoadRequest) -> AnalysisBackend:
@@ -93,6 +93,12 @@ def _load_medium(request: BackendLoadRequest) -> AnalysisBackend:
     from ser._internal.analysis.medium import load_medium
 
     return load_medium(request)
+
+
+def _load_accurate(request: BackendLoadRequest) -> AnalysisBackend:
+    from ser._internal.analysis.accurate import load_accurate
+
+    return load_accurate(request)
 
 
 def frame_layout(

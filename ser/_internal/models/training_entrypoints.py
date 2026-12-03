@@ -167,7 +167,9 @@ def train_medium_model(*, settings: AppConfig) -> None:
             merge_noise_stats=_medium_noise_controls.merge_medium_noise_stats,
             window_meta_factory=_training_support.WindowMeta,
         ),
-        create_classifier=lambda: _training_support.create_classifier(settings),
+        create_classifier=partial(
+            _training_support.create_classifier, settings, early_stopping=True
+        ),
         min_support=_training_support.group_metrics_min_support(),
         evaluate_predictions=_training_support.evaluate_training_predictions,
         attach_grouped_metrics=_training_support.attach_grouped_training_metrics,

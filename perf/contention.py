@@ -251,7 +251,7 @@ def _condition(
     existing = {p.pid for p in mp.active_children()}
     with _affinity(ser_cpus):
         analyzer = UtteranceAnalyzer.load(
-            profile="fast",
+            profile=args.profile,
             model_path=args.model,
             expected_sha256=digest,
             config=AnalysisConfig(max_threads=SER_THREADS, worker_nice=SER_NICE),
@@ -349,7 +349,7 @@ def _run(args: argparse.Namespace) -> None:
     durations = tuple(sorted(set(args.durations)))
     clips = _clips(args.audio, durations)
     manifest = UtteranceAnalyzer.inspect_model(
-        profile="fast", model_path=args.model, expected_sha256=args.model_sha256
+        profile=args.profile, model_path=args.model, expected_sha256=args.model_sha256
     )
     commit, dirty = system.git_commit(
         Path(__file__).resolve().parent.parent, include_untracked=True
@@ -373,6 +373,7 @@ def _run(args: argparse.Namespace) -> None:
     }
     identity = {
         "schema": SCHEMA,
+        "profile": args.profile,
         "model_sha256": digest,
         "machine": {
             "cpu_model": system.cpu_model(),
@@ -389,6 +390,8 @@ def _run(args: argparse.Namespace) -> None:
     load_before = system.load_average()
     if args.output.exists():
         saved = json.loads(args.output.read_text())
+        if args.resume:
+            saved.setdefault("profile", "fast")
         if not args.resume or any(saved.get(key) != value for key, value in identity.items()):
             raise ValueError("output exists and cannot be resumed with this configuration")
         results = saved["results"]
@@ -428,8 +431,9 @@ def _run(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True, help="fast .ser artifact")
-    parser.add_argument("--model-sha256", help="expected SHA-256 of the fast artifact")
+    parser.add_argument("--profile", choices=("fast", "medium", "accurate"), default="fast")
+    parser.add_argument("--model", type=Path, required=True, help=".ser artifact for the profile")
+    parser.add_argument("--model-sha256", help="expected SHA-256 of the artifact")
     parser.add_argument("--output", type=Path, required=True, help="JSON report path")
     parser.add_argument(
         "--resume", action="store_true", help="skip cells saved in a matching report"

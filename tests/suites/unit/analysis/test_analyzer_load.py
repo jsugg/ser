@@ -38,7 +38,6 @@ from ser.api import (
     AnalysisUsageError,
     LicenceRecord,
     ModelProvenance,
-    ProfileName,
     TrainingAudioForm,
     UtteranceAnalyzer,
 )
@@ -326,13 +325,10 @@ def test_a_backend_that_cannot_start_is_a_load_error(tmp_path: Path) -> None:
     assert _scripted_backend.SECRET not in "".join(traceback.format_exception(raised.value))
 
 
-@pytest.mark.parametrize("profile", ["accurate", "accurate-research"])
-def test_profile_without_an_analysis_backend_is_a_usage_error(
-    fast_model_path: Path, profile: ProfileName
-) -> None:
+def test_profile_without_an_analysis_backend_is_a_usage_error(fast_model_path: Path) -> None:
     with pytest.raises(AnalysisUsageError):
         UtteranceAnalyzer.load(
-            profile=profile, model_path=fast_model_path, allow_legacy_baseline=True
+            profile="accurate-research", model_path=fast_model_path, allow_legacy_baseline=True
         )
 
 
