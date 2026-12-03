@@ -7,12 +7,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Added
+### Fixed
 
-- `ser bench make-card` reads the profile from the safe artifact, so `medium` (including
-  `onnx-int8`) and `accurate` models get cards; `--profile` is optional and refused with
-  `model_mismatch` when it differs. Medium cards record ONNX runtime details when present,
-  and medium and accurate cards record calibration when present.
+- A medium worker prepares the resampling path for 44.1 and 48 kHz audio before it reports
+  ready, so its first call on such audio no longer runs out of time (it took about 25 s).
 
 ## [1.4.0] - 2026-12-03
 
