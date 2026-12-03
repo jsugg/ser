@@ -779,6 +779,7 @@ def _load_and_export_fp32_onnx(
     cache_dir: Path,
     pinned_digests: Mapping[str, str],
     fp32_path: Path,
+    local_files_only: bool,
 ) -> tuple[dict[str, str], int]:
     """Loads the verified PyTorch encoder and exports FP32 ONNX inside an isolated frame."""
     try:
@@ -786,7 +787,7 @@ def _load_and_export_fp32_onnx(
             DEFAULT_SOURCE_REPO,
             DEFAULT_SOURCE_REVISION,
             cache_dir=cache_dir,
-            local_files_only=True,
+            local_files_only=local_files_only,
         )
     except Exception as err:
         raise ExportError(f"Verified XLS-R encoder load failed: {err}") from err
@@ -863,12 +864,13 @@ def export_medium_onnx(
     out_dir: Path,
     *,
     force: bool = False,
+    download: bool = False,
 ) -> dict[str, object]:
     """Exports, quantises, validates, and atomically publishes the medium Int8 ONNX encoder."""
     resolved_cache = cache_dir.expanduser().resolve(strict=False)
     normalized_out = _resolve_out_path_preserve_leaf(out_dir)
 
-    if not resolved_cache.exists() or not resolved_cache.is_dir():
+    if not resolved_cache.is_dir() and (not download or resolved_cache.exists()):
         raise ExportError(f"Cache directory does not exist or is not a directory: {resolved_cache}")
 
     _inspect_out_target(normalized_out, cache_dir=resolved_cache, force=force)
@@ -920,6 +922,7 @@ def export_medium_onnx(
             cache_dir=resolved_cache,
             pinned_digests=pinned_digests,
             fp32_path=fp32_path,
+            local_files_only=not download,
         )
         gc.collect()
 
@@ -1054,13 +1057,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace an existing non-empty --out directory atomically after validation.",
     )
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help="Fetch missing pinned XLS-R files into --cache-dir. The default is offline.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        record = export_medium_onnx(args.cache_dir, args.out, force=bool(args.force))
+        record = export_medium_onnx(
+            args.cache_dir, args.out, force=args.force, download=args.download
+        )
     except (ExportError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1

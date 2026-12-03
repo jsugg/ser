@@ -7,6 +7,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/export_medium_onnx.py --download` fetches the pinned encoder files itself, and
+  `docs/integration.md` shows how to export and verify the pinned medium ONNX Int8 graph. The
+  `medium` extra now installs the ONNX exporter dependency.
+
 ### Fixed
 
 - A medium worker prepares the resampling path for 44.1 and 48 kHz audio before it reports

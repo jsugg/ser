@@ -83,7 +83,10 @@ _ONLY = {
 _READERS = ("publisher", "convert")
 _PLACEHOLDER = "<publisher-digest>"
 _RECORD_VERSION = "ser.utterance/v2"
-_SKIPS = {"needs network access": "bash"}
+_SKIPS = {
+    "needs network access": "bash",
+    "downloads the checkpoint and exports the graph": "bash",
+}
 _LABELS = ["angry", "calm", "happy", "neutral", "sad"]
 
 
