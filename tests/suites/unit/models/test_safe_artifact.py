@@ -763,8 +763,12 @@ def test_encoder_conversion_policy_and_exact_scores(
         UtteranceAnalyzer.inspect_model(profile=profile, model_path=declared).identity.profile
         == profile
     )
-    with pytest.raises(artifact.ModelProfileMismatch):
-        UtteranceAnalyzer.inspect_model(profile="fast", model_path=declared)
+    other_encoder_profile: Literal["fast", "medium", "accurate"] = (
+        "medium" if profile == "accurate" else "accurate"
+    )
+    for mismatched_profile in ("fast", other_encoder_profile):
+        with pytest.raises(artifact.ModelProfileMismatch):
+            UtteranceAnalyzer.inspect_model(profile=mismatched_profile, model_path=declared)
     assert manifest["features"]["model_id"] == encoder
     assert manifest["features"]["expected_feature_dim"] == 16
     assert manifest["features"]["pooling_strategy"] == "mean_std"
@@ -797,14 +801,24 @@ def test_encoder_conversion_policy_and_exact_scores(
                 artifact_safe._frame(broken, verified.payload)
 
 
-def test_mean_std_medium_head_refuses_an_odd_feature_dimension() -> None:
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+def test_mean_std_encoder_head_refuses_an_odd_feature_dimension(
+    profile: Literal["medium", "accurate"],
+) -> None:
     from ser._internal.config.schema import default_profile_model_id
 
+    training_audio = (
+        TrainingAudioForm(sample_rate_hz=16000, channels=1, canonical_conversion=True)
+        if profile == "accurate"
+        else None
+    )
     with pytest.raises(ValueError, match="mean/std pooled dimension"):
         artifact_safe.encode_model(
             _fit(15),
-            encoder_model_id=default_profile_model_id("medium"),
-            model_id="medium-head",
+            profile=profile,
+            encoder_model_id=default_profile_model_id(profile),
+            training_audio=training_audio,
+            model_id=f"{profile}-head",
             feature_version=1,
             pooling_strategy="mean_std",
         )

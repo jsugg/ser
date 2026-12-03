@@ -207,6 +207,7 @@ def ensure_model_matches_loaded_encoder(
     backend: object,
     *,
     unavailable_error_factory: Callable[[str], Exception],
+    profile: str = "medium",
 ) -> None:
     """Refuses a model whose recorded encoder is not the encoder that was loaded."""
     loaded = getattr(backend, "encoder_provenance", None)
@@ -216,7 +217,7 @@ def ensure_model_matches_loaded_encoder(
     if isinstance(model, SafeClassifier) and model.encoder_spec is not None:
         if model.encoder_spec.model_id != f"{loaded.get('model_id')}@{loaded.get('revision')}":
             raise unavailable_error_factory(
-                "The loaded encoder does not match the safe medium model."
+                f"The loaded encoder does not match the safe {profile} model."
             )
         return
     metadata = getattr(loaded_model, "artifact_metadata", None)

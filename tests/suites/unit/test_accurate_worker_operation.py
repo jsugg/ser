@@ -563,3 +563,89 @@ def test_run_process_operation_delegates_to_compute_phase() -> None:
         16_000,
         runtime_config,
     )
+
+
+def test_prepare_accurate_operations_verify_loaded_encoder_provenance() -> None:
+    """In-process and isolated accurate setup should enforce SafeClassifier encoder provenance."""
+    from ser._internal.models.artifact_safe import EncoderSpec, SafeClassifier
+
+    pinned_rev = "a" * 40
+    other_rev = "b" * 40
+    classifier = SafeClassifier(
+        cast(object, object()),  # type: ignore[arg-type]
+        ("calm", "happy"),
+        16,
+        encoder_spec=EncoderSpec(f"openai/whisper-large-v3@{pinned_rev}", 16, 1.5, 0.5),
+    )
+    loaded_model = SimpleNamespace(model=classifier)
+    matching_backend = SimpleNamespace(
+        encoder_provenance={"model_id": "openai/whisper-large-v3", "revision": pinned_rev}
+    )
+    mismatched_backend = SimpleNamespace(
+        encoder_provenance={"model_id": "openai/whisper-large-v3", "revision": other_rev}
+    )
+    settings = config.reload_settings()
+    runtime_config = settings.accurate_runtime
+
+    prepared_inproc = prepare_in_process_operation(
+        request=_Request(file_path="sample.wav"),
+        settings=settings,
+        runtime_config=runtime_config,
+        loaded_model=loaded_model,
+        backend=matching_backend,
+        load_accurate_model=lambda _settings: loaded_model,
+        validate_loaded_model=lambda _model: None,
+        read_audio_file=lambda _path: (np.asarray([0.1, 0.2], dtype=np.float32), 16_000),
+        build_backend_for_profile=lambda _settings: matching_backend,
+        model_unavailable_error_factory=RuntimeError,
+        model_load_error_factory=ValueError,
+    )
+    assert prepared_inproc.backend is matching_backend
+
+    with pytest.raises(RuntimeError, match="does not match the safe accurate model"):
+        prepare_in_process_operation(
+            request=_Request(file_path="sample.wav"),
+            settings=settings,
+            runtime_config=runtime_config,
+            loaded_model=loaded_model,
+            backend=mismatched_backend,
+            load_accurate_model=lambda _settings: loaded_model,
+            validate_loaded_model=lambda _model: None,
+            read_audio_file=lambda _path: (np.asarray([0.1, 0.2], dtype=np.float32), 16_000),
+            build_backend_for_profile=lambda _settings: mismatched_backend,
+            model_unavailable_error_factory=RuntimeError,
+            model_load_error_factory=ValueError,
+        )
+
+    payload = _ProcessPayload(
+        request=_Request(file_path="sample.wav"),
+        settings=settings,
+        expected_backend_id="hf_whisper",
+        expected_profile="accurate",
+        expected_backend_model_id=f"openai/whisper-large-v3@{pinned_rev}",
+    )
+    prepared_proc = prepare_process_operation(
+        payload,
+        resolve_runtime_config=lambda _settings, _profile: runtime_config,
+        load_accurate_model=lambda _payload: loaded_model,
+        validate_loaded_model=lambda _model, _payload: None,
+        read_audio_file=lambda _path: (np.asarray([0.1, 0.2], dtype=np.float32), 16_000),
+        build_backend_for_payload=lambda _payload: matching_backend,
+        prepare_accurate_backend_runtime=lambda _backend: None,
+        model_unavailable_error_factory=RuntimeError,
+        model_load_error_factory=ValueError,
+    )
+    assert prepared_proc.backend is matching_backend
+
+    with pytest.raises(RuntimeError, match="does not match the safe accurate model"):
+        prepare_process_operation(
+            payload,
+            resolve_runtime_config=lambda _settings, _profile: runtime_config,
+            load_accurate_model=lambda _payload: loaded_model,
+            validate_loaded_model=lambda _model, _payload: None,
+            read_audio_file=lambda _path: (np.asarray([0.1, 0.2], dtype=np.float32), 16_000),
+            build_backend_for_payload=lambda _payload: mismatched_backend,
+            prepare_accurate_backend_runtime=lambda _backend: None,
+            model_unavailable_error_factory=RuntimeError,
+            model_load_error_factory=ValueError,
+        )
