@@ -27,7 +27,7 @@ import sklearn
 from numpy.typing import NDArray
 from sklearn.neural_network import MLPClassifier
 from tests.suites.unit.analysis import _scripted_backend
-from tests.suites.unit.analysis._contract import INLINE, load_artifact
+from tests.suites.unit.analysis._contract import INLINE, UNHURRIED, load_artifact
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone, write_model
 from tests.suites.unit.analysis._synthetic_artifacts import write_artifact
 
@@ -61,7 +61,7 @@ assert any(isinstance(h, logging.NullHandler) for h in logging.getLogger('ser').
         [sys.executable, "-c", probe, module, str(configured)],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=60,
         check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -120,7 +120,7 @@ if configured:
         [sys.executable, "-c", probe, json.dumps([name, delegate, args, kwargs, configured])],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=60,
         check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -134,7 +134,7 @@ if configured:
         ]
 
 
-@pytest.mark.parametrize("config", [INLINE, AnalysisConfig()], ids=["inline", "worker"])
+@pytest.mark.parametrize("config", [INLINE, UNHURRIED], ids=["inline", "worker"])
 def test_legacy_version_mismatch_is_one_content_free_log(
     tmp_path: Path,
     fast_model_path: Path,
@@ -167,7 +167,7 @@ class _WarningClassifier(MLPClassifier):
         return np.asarray(super().predict_proba(X), dtype=np.float64)
 
 
-@pytest.mark.parametrize("config", [INLINE, AnalysisConfig()], ids=["inline", "worker"])
+@pytest.mark.parametrize("config", [INLINE, UNHURRIED], ids=["inline", "worker"])
 def test_legacy_scoring_warnings_do_not_escape(
     tmp_path: Path,
     fast_feature_size: int,

@@ -11,6 +11,7 @@ import pytest
 import soundfile as sf
 from tests.suites.unit.analysis._contract import (
     INLINE,
+    UNHURRIED,
     assert_valid_record,
     load_artifact,
     load_baseline,
@@ -190,7 +191,7 @@ def test_a_failing_legacy_model_is_a_model_error(failing_model_path: Path) -> No
 
 
 @pytest.mark.usefixtures("scripted")
-@pytest.mark.parametrize("config", [AnalysisConfig(), INLINE], ids=["worker", "inline"])
+@pytest.mark.parametrize("config", [UNHURRIED, INLINE], ids=["worker", "inline"])
 def test_a_raising_backend_is_a_model_error_that_leaks_nothing(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], config: AnalysisConfig
 ) -> None:

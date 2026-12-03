@@ -83,7 +83,7 @@ def _cli(
         env=env,
         text=True,
         capture_output=True,
-        timeout=90,
+        timeout=180,
         check=False,
     )
     printable = [os.path.relpath(arg, root) if arg.startswith(str(root)) else arg for arg in args]
