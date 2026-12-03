@@ -50,6 +50,10 @@ warnings alone return 1. The checks include training readiness, so a deployment 
 data can report training findings. The existing `ser doctor --format json` report uses its own
 schema.
 
+Optional profile availability findings come from package discovery. When the selected profile's
+training inventory passes validation, doctor runs the training backend smoke check, which can load
+the selected backend and its dependencies.
+
 The [consumer adapter example](../examples/consumer_adapter.py) verifies the model digest
 and licence classes, then maps analyser statuses to application verdicts while retaining
 the full record.
