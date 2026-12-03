@@ -40,15 +40,29 @@ importlib.util.find_spec = lambda name, *args, **kwargs: (
     None if name in ("torch", "transformers") else _find_spec(name, *args, **kwargs)
 )
 """
+_PICKLE_OPENS = """
+import os
+import sys
+
+
+def _record_pickle_open(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)):
+        if os.fsdecode(args[0]).endswith(".pkl"):
+            with open({events!r}, "a") as stream:
+                print(os.path.basename(os.fsdecode(args[0])), file=stream)
+
+
+sys.addaudithook(_record_pickle_open)
+"""
 _EXTRA_REFUSAL = "Install `ser[accurate]` to use accurate analysis."
 _LEGACY_NAME = profile_artifact_file_names(profile="accurate")[0]
 _SAFE_NAME = str(Path(_LEGACY_NAME).with_suffix(".ser"))
 
 
-def _safe_accurate_bytes() -> bytes:
+def _safe_accurate_bytes(width: int = 16) -> bytes:
     encoder = default_profile_model_id("accurate")
     classifier = MLPClassifier(hidden_layer_sizes=(2,), solver="lbfgs", random_state=1)
-    classifier.fit(np.random.default_rng(1).normal(size=(4, 16)), ["happy", "sad"] * 2)
+    classifier.fit(np.random.default_rng(1).normal(size=(4, width)), ["happy", "sad"] * 2)
     classifier.coefs_[-1].fill(0)
     classifier.intercepts_[-1].fill(5)
     return encode_model(
@@ -161,6 +175,39 @@ def test_analyze_scores_a_safe_accurate_model(tmp_path: Path, named: bool) -> No
     assert reported["model_id"] == "tiny-accurate"
 
 
+def test_analyze_resumes_only_with_the_profile_that_wrote_the_output(tmp_path: Path) -> None:
+    audio = _setup(tmp_path, models={_SAFE_NAME: _safe_accurate_bytes()})
+    out = tmp_path / "results" / "readings.jsonl"
+    args = ("--dir", str(audio), "--out", str(out), "--language", "en", "--summary")
+    assert _analyze(tmp_path, *args).returncode == 0
+    written = out.read_bytes()
+    assert [json.loads(line)["profile"] for line in written.splitlines()] == ["accurate"] * 2
+
+    other = _cli(tmp_path, "analyze", "--profile", "fast", *args, use_worker=False, **_OFFLINE)
+    assert other.returncode == 2, other.stderr
+    assert (
+        other.stderr.strip() == "ser analyze: The existing output was written with another profile."
+    )
+    assert out.read_bytes() == written
+
+    same = _analyze(tmp_path, *args)
+    assert same.returncode == 0, same.stderr
+    assert json.loads(same.stderr.strip().splitlines()[-1])["skipped"] == 2
+    assert out.read_bytes() == written
+
+
+def test_analyze_refuses_a_head_that_does_not_fit_the_encoder(tmp_path: Path) -> None:
+    audio = _setup(tmp_path, models={_SAFE_NAME: _safe_accurate_bytes(width=18)})
+    out = tmp_path / "results" / "readings.jsonl"
+    refused = _analyze(tmp_path, "--dir", str(audio), "--out", str(out))
+    assert refused.returncode == 2, refused.stderr
+    assert refused.stdout == ""
+    assert refused.stderr.strip().splitlines()[-1] == (
+        "ser: error: Accurate head input width does not match encoder pooled dimension."
+    )
+    assert not out.exists()
+
+
 @pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
 def test_file_without_the_accurate_extra_exits_2(tmp_path: Path, worker: bool) -> None:
     audio = _setup(
@@ -189,8 +236,8 @@ def test_analyze_without_the_accurate_extra_exits_2(tmp_path: Path) -> None:
 def test_file_refuses_a_legacy_accurate_pickle_unopened(
     tmp_path: Path, named: bool, worker: bool
 ) -> None:
-    sentinel = tmp_path / "unpickled"
-    audio = _setup(tmp_path)
+    sentinel, opened = tmp_path / "unpickled", tmp_path / "opened"
+    audio = _setup(tmp_path, hook=_PICKLE_OPENS.format(events=str(opened)))
     for name in ("legacy.pkl", _LEGACY_NAME, "ser_model_backup.pkl", "ser_model.pkl"):
         _trap(tmp_path / "models" / name, sentinel)
     env = {"SER_MODEL_FILE_NAME": "legacy.pkl"} if named else {}
@@ -205,12 +252,13 @@ def test_file_refuses_a_legacy_accurate_pickle_unopened(
     assert expected in refused.stderr
     assert str(tmp_path) not in refused.stderr
     assert not sentinel.exists()
+    assert not opened.exists()
 
 
 @pytest.mark.parametrize("opt_in", [False, True], ids=["no-opt-in", "allow-legacy-baseline"])
 def test_analyze_refuses_a_legacy_accurate_pickle_unopened(tmp_path: Path, opt_in: bool) -> None:
-    sentinel = tmp_path / "unpickled"
-    audio = _setup(tmp_path)
+    sentinel, opened = tmp_path / "unpickled", tmp_path / "opened"
+    audio = _setup(tmp_path, hook=_PICKLE_OPENS.format(events=str(opened)))
     legacy = _trap(tmp_path / "models" / "legacy.pkl", sentinel)
     out = tmp_path / "results" / "readings.jsonl"
     flags = ("--allow-legacy-baseline",) if opt_in else ()
@@ -222,3 +270,4 @@ def test_analyze_refuses_a_legacy_accurate_pickle_unopened(tmp_path: Path, opt_i
     assert refused.stderr.strip() == "ser: error: Accurate analysis requires a safe model."
     assert not out.exists()
     assert not sentinel.exists()
+    assert not opened.exists()

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from ser._internal.analysis.artifact import SafeModelFormat, read_model_file
+from ser._internal.analysis.artifact import LEGACY_MODEL_SUFFIXES, SafeModelFormat, read_model_file
 from ser._internal.analysis.errors import AnalysisModelLoadError, AnalysisModelUnavailableError
 from ser._internal.config.schema import (
     ArtifactProfileName,
@@ -85,6 +85,7 @@ def choose_isolated_profile_model(
             named = safe
     if named is None:
         return FastModelChoice(named=False)
+    _refuse_legacy_name(named, profile)
     data = _read_named(named)
     _refuse_safe_format(named, data, profile)
     return FastModelChoice(named=True, file=named, sha256=_digest(data))
@@ -124,6 +125,7 @@ def load_named_profile_model[ModelT](
 ) -> ModelT:
     """Loads the configured model file alone, as a named model, or refuses it with its name."""
     file = settings.models.model_file
+    _refuse_legacy_name(file, profile)
     data = _read_named(file)
     _refuse_safe_format(file, data, profile)
     return _load_exactly(settings, profile, file, _digest(data), load)
@@ -172,6 +174,11 @@ def _load_exactly[ModelT](
         raise _refusal(file, _MISSING if not file.exists() else err) from None
     except ValueError as err:
         raise _refusal(file, _load_failure(err, file, profile)) from None
+
+
+def _refuse_legacy_name(file: Path, profile: str) -> None:
+    if profile == "accurate" and file.suffix.lower() in LEGACY_MODEL_SUFFIXES:
+        raise _refusal(file, _ACCURATE_SAFE_ONLY)
 
 
 def _refuse_safe_format(file: Path, data: bytes, profile: str) -> None:

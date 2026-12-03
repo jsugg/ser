@@ -51,6 +51,7 @@ _STAGING_NAME = re.compile(
 _LANGUAGES = get_args(LanguageHint.__value__)
 _STATUSES = get_args(UtteranceStatus.__value__)
 _LANGUAGE_MISMATCH = "The existing output was written with another language hint."
+_PROFILE_MISMATCH = "The existing output was written with another profile."
 _TIMEOUT_REFUSAL = (
     f"--worker-start-timeout takes seconds above 0 and at most {MAX_WORKER_START_TIMEOUT_S:g}"
 )
@@ -251,7 +252,7 @@ def _inputs(args: _BatchArgs) -> tuple[list[_InputRow], Path]:
     return rows, out
 
 
-def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
+def _read_checkpoint(out: Path, rows: list[_InputRow], profile: str) -> _Checkpoint | None:
     try:
         stream = out.open("rb")
     except FileNotFoundError:
@@ -260,17 +261,20 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
     digest: str | None = None
     counts: Counter[str] = Counter()
     ok_indices: list[int] = []
-    language_mismatch = False
+    language_mismatch = profile_mismatch = False
     with stream:
         for index, line in enumerate(stream):
             entry = _json_object(line) if line.endswith(b"\n") else None
             if (
                 entry is None
-                or entry.keys() != {"id", "record"}
+                or entry.keys() - {"profile"} != {"id", "record"}
+                or ("profile" in entry and entry["profile"] not in ("medium", "accurate"))
                 or index >= len(rows)
                 or entry["id"] != rows[index].id
             ):
                 raise _InvalidBatch("The existing output is not an ordered input prefix.")
+            if entry.get("profile", "fast") != profile:
+                profile_mismatch = True
             record = _object(entry["record"])
             if (
                 record is None
@@ -302,6 +306,8 @@ def _read_checkpoint(out: Path, rows: list[_InputRow]) -> _Checkpoint | None:
                     language_mismatch = True
             digest = sha256
             counts[status] += 1
+    if profile_mismatch:
+        raise _InvalidBatch(_PROFILE_MISMATCH)
     if language_mismatch:
         raise _InvalidBatch(_LANGUAGE_MISMATCH)
     return _Checkpoint(counts, digest, ok_indices)
@@ -496,7 +502,7 @@ def _print_notice(notice: str) -> None:
 
 
 def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out: Path) -> None:
-    checkpoint = _read_checkpoint(out, rows)
+    checkpoint = _read_checkpoint(out, rows, args.profile)
     with _staging_file(out):
         pass
     counts = checkpoint.statuses if checkpoint is not None else Counter()
@@ -529,7 +535,8 @@ def _run_batch(args: _BatchArgs, settings: AppConfig, rows: list[_InputRow], out
                 row = rows[index]
                 record = analyzer.analyze(row.path, language=row.language)
                 counts[record["status"]] += 1
-                line = json.dumps({"id": row.id, "record": record}, allow_nan=False)
+                tag = {} if args.profile == "fast" else {"profile": args.profile}
+                line = json.dumps({"id": row.id, **tag, "record": record}, allow_nan=False)
                 chunk.append(line.encode("ascii") + b"\n")
                 if len(chunk) == _CHUNK_ROWS or index + 1 == len(rows):
                     _publish(out, chunk, has_checkpoint=has_checkpoint)

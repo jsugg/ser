@@ -11,6 +11,7 @@ from ser._internal.analysis.encoder_backend import (
     load_safe_encoder_head,
     require_encoder_dependencies,
 )
+from ser._internal.analysis.errors import AnalysisModelNotConformingError
 from ser._internal.repr.hf_whisper import WhisperBackend
 
 
@@ -32,5 +33,7 @@ def load_accurate(request: BackendLoadRequest) -> EncoderBackend:
         encoder.prepare_runtime()
         pooled_dim = encoder.feature_dim * 2
     if head.expected_feature_size != pooled_dim:
-        raise ValueError("Accurate head input width does not match encoder pooled dimension.")
+        raise AnalysisModelNotConformingError(
+            "Accurate head input width does not match encoder pooled dimension."
+        )
     return EncoderBackend(encoder=encoder, head=head)

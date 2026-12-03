@@ -22,6 +22,7 @@ from ser._internal.analysis import artifact, backend, cache_policy, worker
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
+    AnalysisModelNotConformingError,
     AnalysisUsageError,
     _BackendExtraRequired,
 )
@@ -118,6 +119,8 @@ def _open_model(
         )
         if profile == "medium" and allow_legacy_baseline and not model_path.exists():
             model_path = models.model_file
+    if safe_only:
+        artifact.refuse_legacy_path(model_path, profile)
     return artifact.open_model(
         artifact.read_model_file(model_path),
         profile=profile,
@@ -175,7 +178,7 @@ class _InlineSession:
             self._backend = loader(request)
         except _BackendExtraRequired as error:
             raise AnalysisModelLoadError(error.public_message) from None
-        except MemoryError:
+        except (AnalysisModelNotConformingError, MemoryError):
             raise
         except Exception:
             raise AnalysisModelLoadError("The analysis backend could not start.") from None

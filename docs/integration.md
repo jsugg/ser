@@ -827,7 +827,9 @@ What you must know before you run it on your own backlog:
   ID exits 2 before output is written. `--dir DIRECTORY` takes the `.wav` files directly in that
   directory, matched case-insensitively, in filename order, with the filename as ID and the
   command-line hint if given.
-- **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v2 record>}`. The output's
+- **Output.** Each line is `{"id": ..., "record": <the ser.utterance/v2 record>}`; a `medium` or
+  `accurate` run also writes `"profile"` on each line, and a rerun with another `--profile` exits 2
+  with `ser analyze: The existing output was written with another profile.` The output's
   directory must exist and must not be the directory of any input file. On POSIX a new output file has
   mode `0600`.
 - **Reserved names.** On platforms with `fcntl`, next to `results/readings.jsonl` the command keeps a
@@ -854,9 +856,10 @@ What you must know before you run it on your own backlog:
   manifest to at most 5,000 rows; split larger jobs. This is a recommendation from ADR 0002, not an
   enforced limit.
 - **Profile.** `--profile fast|medium|accurate` selects the analysis profile, `fast` by default.
-  `--model` overrides that profile's configured model. `accurate` accepts only safe `.ser` models:
-  it refuses a legacy pickle unopened, even with `--allow-legacy-baseline`, and exits 2. Without
-  the profile's extra installed, the command prints
+  `--model` overrides that profile's configured model. `accurate` accepts only safe `.ser` models,
+  even with `--allow-legacy-baseline`: it refuses a `.pkl`, `.pickle` or `.skops` file without
+  opening it and any other legacy pickle without unpickling it, and exits 2. A model whose head
+  does not fit its encoder also exits 2. Without the profile's extra installed, the command prints
   ``ser: error: Install `ser[accurate]` to use accurate analysis.`` and exits 2.
 - **The worker.** The command analyses one file at a time in the same worker mode as the API, with
   a native thread cap of `--threads` (default 2), the worker's idle priority and its deadline of

@@ -33,6 +33,7 @@ from ser._internal.analysis.backend import AnalysisBackend, BackendLoader, Backe
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
+    AnalysisModelNotConformingError,
     _BackendExtraRequired,
 )
 from ser._internal.analysis.pipeline import (
@@ -74,7 +75,7 @@ class WorkerEvent:
     ``features``: decode, conversion and extraction finished. ``outcome``: the result.
     """
 
-    kind: Literal["ready", "refused", "started", "source", "features", "outcome"]
+    kind: Literal["ready", "refused", "nonconforming", "started", "source", "features", "outcome"]
     duration_s: float | None = None
     input_sample_rate_hz: int | None = None
     outcome: PipelineOutcome | None = None
@@ -162,6 +163,9 @@ def _worker_main(
                 backend = loader(replace(request, compile_cache_root=compile_cache.root))
             except _BackendExtraRequired as error:
                 connection.send(WorkerEvent("refused", notices=(error.public_message,)))
+                return
+            except AnalysisModelNotConformingError as error:
+                connection.send(WorkerEvent("nonconforming", notices=(str(error),)))
                 return
             try:
                 warm_up = getattr(backend, "warm_up", None)
@@ -391,6 +395,8 @@ def start_worker(
                 return worker
             if ready is not None and ready.kind == "refused" and ready.notices:
                 raise AnalysisModelLoadError(ready.notices[0]) from None
+            if ready is not None and ready.kind == "nonconforming" and ready.notices:
+                raise AnalysisModelNotConformingError(ready.notices[0]) from None
             late = ready is not None and ready.received_at is not None
             if late or time.monotonic() >= deadline:
                 raise AnalysisModelLoadError(START_TIMEOUT_MESSAGE) from None
@@ -487,6 +493,7 @@ class WorkerSupervisor:
         self._closing = False
         self._worker: AnalysisWorker | None = None
         self._start_error = _NOT_READY
+        self._start_refusal: type[AnalysisModelLoadError] = AnalysisModelLoadError
         self._active: _Pending | None = None
         self._queued: deque[_Pending] = deque()
         self._thread = Thread(target=self._supervise, daemon=True, name="ser-analysis-supervisor")
@@ -497,10 +504,11 @@ class WorkerSupervisor:
             )
             if not ready or self.state != "ready":
                 message = self._start_error if ready else START_TIMEOUT_MESSAGE
+                refusal = self._start_refusal if ready else AnalysisModelLoadError
                 self._closing = True
                 self._state = "closing"
                 self._condition.notify_all()
-                raise AnalysisModelLoadError(message) from None
+                raise refusal(message) from None
 
     @property
     def state(self) -> WorkerState:
@@ -598,6 +606,8 @@ class WorkerSupervisor:
         except Exception as error:
             if isinstance(error, AnalysisModelLoadError):
                 self._start_error = str(error)
+                if isinstance(error, AnalysisModelNotConformingError):
+                    self._start_refusal = AnalysisModelNotConformingError
             if worker is not None:
                 worker.stop(graceful=False)
             if not first:

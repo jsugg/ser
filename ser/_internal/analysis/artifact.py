@@ -38,6 +38,19 @@ from ser.runtime.contracts import (
 LEGACY_MODEL_NOTICE: Final = (
     "Loading a legacy pickle analysis model is deprecated; use a safe model artifact."
 )
+LEGACY_MODEL_SUFFIXES: Final = frozenset({".pkl", ".pickle", ".skops"})
+
+
+def refuse_legacy_path(path: str | os.PathLike[str], profile: ProfileName) -> None:
+    """Refuses a safe-only profile's legacy-named file before anything opens it."""
+    if os.path.splitext(os.fspath(path))[1].lower() in LEGACY_MODEL_SUFFIXES:
+        raise _safe_only_refusal(profile)
+
+
+def _safe_only_refusal(profile: ProfileName) -> AnalysisModelNotConformingError:
+    return AnalysisModelNotConformingError(
+        f"{profile.capitalize()} analysis requires a safe model."
+    )
 
 
 class _ModelRefused(AnalysisModelLoadError):
@@ -286,9 +299,7 @@ def open_model(
         raise _ModelRefused("Unrecognised model format.") from None
     legacy = artifact_format.name == "legacy-pickle"
     if legacy and safe_only:
-        raise AnalysisModelNotConformingError(
-            f"{profile.capitalize()} analysis requires a safe model."
-        ) from None
+        raise _safe_only_refusal(profile) from None
     if legacy and not allow_legacy_baseline:
         raise AnalysisModelNotConformingError(
             "The legacy model requires baseline opt-in."
@@ -365,6 +376,7 @@ def open_model(
 
 __all__ = [
     "LEGACY_MODEL_NOTICE",
+    "LEGACY_MODEL_SUFFIXES",
     "ArtifactFormat",
     "ArtifactMetadata",
     "LegacyPickleFormat",
@@ -373,4 +385,5 @@ __all__ = [
     "artifact_formats",
     "open_model",
     "read_model_file",
+    "refuse_legacy_path",
 ]

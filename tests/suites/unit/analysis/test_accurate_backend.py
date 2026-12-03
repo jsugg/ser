@@ -22,7 +22,7 @@ from tests.suites.unit.analysis._contract import INLINE, UNHURRIED, IoGuard, ass
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 from tests.suites.unit.analysis._synthetic_artifacts import TRAP, write_booby_trapped_pickle
 
-from ser._internal.analysis import backend
+from ser._internal.analysis import artifact, backend
 from ser._internal.models.artifact_safe import (
     Calibration,
     ReadingPolicy,
@@ -47,9 +47,11 @@ _REPO, _, _REVISION = _MODEL_ID.partition("@")
 _DIMENSION = 8
 
 
-def _artifact(path: Path, *, encoder_model_id: str = _MODEL_ID) -> Path:
+def _artifact(
+    path: Path, *, encoder_model_id: str = _MODEL_ID, width: int = 2 * _DIMENSION
+) -> Path:
     classifier = MLPClassifier(hidden_layer_sizes=(2,), solver="lbfgs", random_state=1)
-    classifier.fit(np.zeros((4, 2 * _DIMENSION)), ["happy", "sad"] * 2)
+    classifier.fit(np.zeros((4, width)), ["happy", "sad"] * 2)
     classifier.coefs_[-1].fill(0)
     classifier.intercepts_[-1].fill(2)
     data = encode_model(
@@ -241,6 +243,23 @@ def test_accurate_load_names_missing_extra(
         UtteranceAnalyzer.load(profile="accurate", model_path=path, config=config)
 
 
+@pytest.mark.parametrize("config", [INLINE, UNHURRIED], ids=["inline", "worker"])
+def test_accurate_refuses_a_head_wider_than_the_encoder(
+    config: AnalysisConfig,
+    tiny_whisper_cache: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SER_MODEL_CACHE_DIR", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tiny_whisper_cache))
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path / "private"))
+    _replace_loader(monkeypatch, _load_from_tiny_cache)
+    path = _artifact(tmp_path / "accurate.ser", width=2 * _DIMENSION + 2)
+
+    with pytest.raises(AnalysisModelNotConformingError, match="input width does not match"):
+        UtteranceAnalyzer.load(profile="accurate", model_path=path, config=config)
+
+
 @pytest.mark.parametrize("cache_case", ["missing", "corrupt", "unknown-digest"])
 def test_accurate_refuses_unverified_cache_without_network(
     cache_case: str,
@@ -310,6 +329,7 @@ def test_accurate_refuses_pickle_before_opening_it(
 ) -> None:
     path = write_booby_trapped_pickle(tmp_path / "legacy.pkl")
     monkeypatch.setitem(TRAP, "fired", False)
+    monkeypatch.setattr(artifact, "read_model_file", lambda _path: pytest.fail("opened"))
 
     try:
         with pytest.raises(AnalysisModelNotConformingError, match="safe"):

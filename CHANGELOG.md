@@ -12,7 +12,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `ser analyze --profile fast|medium|accurate` selects the analysis profile (default `fast`).
-  A missing `ser[medium]` or `ser[accurate]` extra exits 2 with the install hint.
+  A missing `ser[medium]` or `ser[accurate]` extra, or a head whose input width does not match
+  its encoder, exits 2. Medium and accurate output lines record `"profile"`, and resuming an
+  output with another profile exits 2.
 - `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
   using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
   for its runtime dependencies.
@@ -61,7 +63,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `ser --file --profile accurate` refuses legacy pickles unopened and exits 2; it loads only
+- `ser --file --profile accurate` refuses legacy pickles unopened and exits 2 (`.pkl`, `.pickle`
+  and `.skops` files are not even read); it loads only
   the safe `.ser` model and never falls back to discovered pickles. Convert a trusted pickle
   with `ser models convert --trust-pickle`. Its missing-dependency error names `ser[accurate]`.
 - `python -m perf.contention` accepts `--profile {fast,medium,accurate}` and records the

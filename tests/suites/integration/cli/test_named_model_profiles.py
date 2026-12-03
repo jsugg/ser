@@ -130,6 +130,9 @@ def _constraints(profile: str, content: bytes) -> str:
 
 def _failure(way: str, profile: str, content: bytes) -> tuple[str, bytes | None, str]:
     """The named file, its content and the reason it is refused."""
+    if profile == "accurate" and way != "safe-format":
+        name, named_content, _ = _failure(way, "medium", content)
+        return name, named_content, "The accurate profile requires a safe model."
     if way == "missing":
         return "mine.pkl", None, "The model file does not exist."
     if way == "unreadable":
@@ -144,9 +147,6 @@ def _failure(way: str, profile: str, content: bytes) -> tuple[str, bytes | None,
                 else f"The {profile} profile has no safe model format yet; name a pickle trained for it."
             ),
         )
-    if profile == "accurate" and way not in ("missing", "unreadable"):
-        named_content = _failure(way, "medium", content)[1]
-        return "mine.pkl", named_content, "The accurate profile requires a safe model."
     if way == "will-not-unpickle":
         return "mine.pkl", b"sentinel content", "The pickle could not be unpickled."
     if way == "truncated":
