@@ -45,6 +45,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Set `SER_ACCURATE_CALIBRATE=false` to disable it. The safe Whisper head and training
   report record the temperature and dev calibration metrics, and inference uses the saved
   temperature when scoring.
+- MSP-Podcast mirror preparation supports offline rebuilds from existing local
+  `repo/data/*.parquet` shards via `HF_HUB_OFFLINE=1` or `local_only=True`, skipping Hugging
+  Face API and `snapshot_download` calls and failing closed when shards or `pyarrow` are missing.
 
 ### Changed
 
