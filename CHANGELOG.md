@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
+  using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
+  for its runtime dependencies.
 - [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
   Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes

@@ -31,10 +31,9 @@ from threadpoolctl import threadpool_limits
 from ser._internal.analysis import cache_policy
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoader, BackendLoadRequest
 from ser._internal.analysis.errors import (
-    _MEDIUM_EXTRA_MESSAGE,
     AnalysisClosedError,
     AnalysisModelLoadError,
-    _MediumExtraRequired,
+    _BackendExtraRequired,
 )
 from ser._internal.analysis.pipeline import (
     AnalysisJob,
@@ -161,8 +160,8 @@ def _worker_main(
             cache_policy.disable_audio_cache(os.environ)
             try:
                 backend = loader(replace(request, compile_cache_root=compile_cache.root))
-            except _MediumExtraRequired:
-                connection.send(WorkerEvent("refused", notices=(_MEDIUM_EXTRA_MESSAGE,)))
+            except _BackendExtraRequired as error:
+                connection.send(WorkerEvent("refused", notices=(error.public_message,)))
                 return
             try:
                 warm_up = getattr(backend, "warm_up", None)
