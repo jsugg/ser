@@ -418,7 +418,7 @@ class EncoderRuntimeRef(TypedDict):
 
 
 class CalibrationRef(TypedDict):
-    """Temperature, ECE values: ``repr(float)`` strings copied from the artifact."""
+    """Temperature and ECE from the artifact as ``repr(float)`` strings, with zero as ``0.0``."""
 
     method: Literal["temperature_scaling"]
     fitted_on: Literal["dev"]

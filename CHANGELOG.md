@@ -14,8 +14,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ser bench make-card` reads the profile from the safe artifact, so `medium` (including
   `onnx-int8`) and `accurate` models get cards; `--profile` is optional and refused with
-  `model_mismatch` when it differs. Cards record `artifact.encoder_runtime` and
-  `artifact.calibration` when the artifact has them.
+  `model_mismatch` when it differs. Medium cards record ONNX runtime details when present,
+  and medium and accurate cards record calibration when present.
 - CI checks that a clean `ser[medium-onnx]` wheel install has ONNX Runtime and no Torch or
   Transformers, and that `ser doctor --json` reports the medium-onnx runtime available.
 - `ser doctor` reports optional runtime dependency availability for `medium`,

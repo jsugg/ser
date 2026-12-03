@@ -77,7 +77,8 @@ Run `ser bench make-card --model ./models/candidate.ser --out ./candidate.card.j
 safe classifier artifact without a reading policy. The card pins the artifact's SHA-256 and records the
 profile the artifact declares (`fast`, `medium` or `accurate`); `--profile` is optional and, when given, must match it
 (`model_mismatch` otherwise). A `medium` artifact with an `onnx-int8` encoder runtime records it in
-`artifact.encoder_runtime`, and a calibrated artifact records its temperature scaling in `artifact.calibration`.
+`artifact.encoder_runtime`. Calibrated `medium` and `accurate` artifacts record their temperature scaling in
+`artifact.calibration`.
 No encoder or ONNX runtime is imported.
 Pass the card to `ser bench run --model`. For a model with a reading policy, pass the artifact
 directly to `ser bench eval-policy`.

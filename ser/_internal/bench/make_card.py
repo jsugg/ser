@@ -125,15 +125,15 @@ def make_model_card(
             "onnx_sha256": verified.encoder_runtime.onnx_sha256,
             "onnx_size_bytes": verified.encoder_runtime.onnx_size_bytes,
         }
-    if manifest.calibration is not None:
+    if manifest.identity.profile != "fast" and manifest.calibration is not None:
         calibration = manifest.calibration
         artifact["calibration"] = {
             "method": calibration.method,
             "fitted_on": calibration.fitted_on,
             "n_samples": calibration.n_samples,
             "temperature": canonical_json.format_probability(calibration.temperature),
-            "pre_ece": canonical_json.format_probability(calibration.pre_ece),
-            "post_ece": canonical_json.format_probability(calibration.post_ece),
+            "pre_ece": canonical_json.format_probability(calibration.pre_ece or 0.0),
+            "post_ece": canonical_json.format_probability(calibration.post_ece or 0.0),
         }
     card = {
         "schema": "ser.bench.model-card/v1",
