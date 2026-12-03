@@ -62,6 +62,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `python -m perf.contention` accepts `--profile {fast,medium,accurate}` and records the
   selected profile in its JSON report. It defaults to `fast`. Accurate measurements
   require an `UtteranceAnalyzer` backend for that profile.
+- `scripts/own_recordings_eval.py` accepts `--profile {fast,medium,accurate}` and records the
+  selected profile in its JSON export. `--language CODE` supplies a hint for rows without a language.
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
   checkout credential persistence, and verify publish CI against the tagged commit.
 - Fast training defaults to a 256-unit MLP with stronger regularization, early stopping

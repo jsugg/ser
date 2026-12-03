@@ -177,6 +177,88 @@ def test_template_and_help_document_usage_and_coarse_mapping(eval_module: Module
 
 
 @pytest.mark.parametrize(
+    ("profile_args", "expected"),
+    [((), "fast"), (("--profile", "medium"), "medium"), (("--profile", "accurate"), "accurate")],
+)
+def test_profile_reaches_the_analyzer_and_status_export(
+    controlled_eval: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    profile_args: tuple[str, ...],
+    expected: str,
+) -> None:
+    csv_path = _write_labels(tmp_path, "happy.wav,en,happy\n")
+    status_path = tmp_path / "status.json"
+    load = controlled_eval.UtteranceAnalyzer.load
+    profiles: list[str] = []
+
+    def capture(*, profile: str, **kwargs: object) -> object:
+        profiles.append(profile)
+        return load(profile=profile, **kwargs)
+
+    monkeypatch.setattr(controlled_eval.UtteranceAnalyzer, "load", capture)
+    args = [
+        "--csv",
+        str(csv_path),
+        "--audio-dir",
+        str(tmp_path),
+        "--status-output",
+        str(status_path),
+    ]
+    assert controlled_eval.main([*args, *profile_args]) == 0
+    assert profiles == [expected]
+    assert json.loads(status_path.read_bytes())["profile"] == expected
+    assert _read_status(status_path)[0] == {"language": "en", "status": "recorded", "turns": 1}
+
+
+@pytest.mark.parametrize("profile", ["unknown", "accurate-research"])
+def test_invalid_profile_exits_two(profile: str) -> None:
+    result = _run_eval("--csv", "absent.csv", "--profile", profile)
+    assert result.returncode == 2
+    assert "argument --profile: invalid choice" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("manifest", "language_args", "expected"),
+    [
+        ("recording,language,label\nhappy.wav,es,happy\nsad.wav,,sad\n", (), [("happy", "es")]),
+        (
+            "recording,language,label\nhappy.wav,es,happy\nsad.wav, ,sad\ncalm.wav,fr,calm\n",
+            ("--language", "pt"),
+            [("happy", "es"), ("sad", "pt")],
+        ),
+        ("recording,label\nhappy.wav,happy\n", ("--language", "pt"), [("happy", "pt")]),
+    ],
+    ids=("row-only", "default-and-row-override", "default-without-column"),
+)
+def test_language_hint_reaches_the_analyzer(
+    controlled_eval: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    manifest: str,
+    language_args: tuple[str, ...],
+    expected: list[tuple[str, str]],
+) -> None:
+    csv_path = tmp_path / "labels.csv"
+    csv_path.write_text(manifest, encoding="utf-8")
+    analyzer = controlled_eval.UtteranceAnalyzer.load()
+    analyze = analyzer.analyze
+    hints: list[tuple[str, str]] = []
+
+    def capture(path: Path, *, language: str) -> object:
+        hints.append((path.stem, language))
+        return analyze(path, language=language)
+
+    monkeypatch.setattr(analyzer, "analyze", capture)
+    monkeypatch.setattr(controlled_eval.UtteranceAnalyzer, "load", lambda **kwargs: analyzer)
+    assert (
+        controlled_eval.main(["--csv", str(csv_path), "--audio-dir", str(tmp_path), *language_args])
+        == 0
+    )
+    assert hints == expected
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         (None, 60.0),
