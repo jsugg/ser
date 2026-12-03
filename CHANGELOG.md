@@ -63,10 +63,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `ser --train` now refuses dataset consent errors (`DatasetConsentError`), restricted-backend
-  policy errors (`BackendLicensePolicyError`), and invalid `SER_TRAINING_INVENTORY_FILE` paths on
-  `medium` and `accurate` profiles with exit code 2 instead of exit code 1, matching `fast`
-  training and the other CLI refusal contracts.
+- `ser --train` now exits 2 for dataset consent (`DatasetConsentError`) and restricted-backend
+  policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
+  `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
+  `fast`).
 
 ## [1.3.0] - 2026-12-01
 

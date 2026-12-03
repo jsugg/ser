@@ -1611,13 +1611,13 @@ def test_cli_dataset_subcommand_help_includes_registry_flags(
     assert "--strict" in help_text
 
 
-@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate", "accurate-research"])
 def test_cli_train_refuses_invalid_training_inventory_for_all_safe_profiles(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    profile: Literal["fast", "medium", "accurate"],
+    profile: Literal["fast", "medium", "accurate", "accurate-research"],
 ) -> None:
-    """Invalid SER_TRAINING_INVENTORY_FILE exits 2 before training on fast, medium, and accurate."""
+    """Invalid SER_TRAINING_INVENTORY_FILE exits 2 before training on every profile."""
     from ser._internal.config.schema import encoder_analysis_file
 
     _patch_common_cli_dependencies(monkeypatch)
@@ -1631,7 +1631,10 @@ def test_cli_train_refuses_invalid_training_inventory_for_all_safe_profiles(
     model_output = (
         active_settings.models.model_file
         if profile == "fast"
-        else encoder_analysis_file(active_settings.models, profile)
+        else encoder_analysis_file(
+            active_settings.models,
+            "medium" if profile == "medium" else "accurate",
+        )
     )
 
     for invalid_path in (tmp_path, model_output):

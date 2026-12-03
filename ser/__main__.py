@@ -373,21 +373,25 @@ def _run_preflight_gate(
     if not isinstance(active_settings, AppConfig):
         return None
     if args.train:
-        profile_name = resolve_profile_name(active_settings)
-        if profile_name in ("fast", "medium", "accurate"):
-            from ser._internal.config.schema import encoder_analysis_file
-            from ser._internal.models.fast_training import training_inventory_destination
+        from ser._internal.config.schema import encoder_analysis_file
+        from ser._internal.models.fast_training import training_inventory_destination
 
-            outputs: tuple[Path, ...] = (
-                ()
-                if profile_name == "fast"
-                else (encoder_analysis_file(active_settings.models, profile_name),)
+        profile_name = resolve_profile_name(active_settings)
+        outputs: tuple[Path, ...] = (
+            ()
+            if profile_name == "fast"
+            else (
+                encoder_analysis_file(
+                    active_settings.models,
+                    "medium" if profile_name == "medium" else "accurate",
+                ),
             )
-            try:
-                training_inventory_destination(*outputs, settings=active_settings)
-            except ValueError as error:
-                logger.error("%s", error)
-                return 2
+        )
+        try:
+            training_inventory_destination(*outputs, settings=active_settings)
+        except ValueError as error:
+            logger.error("%s", error)
+            return 2
     preflight_logs, preflight_exit_code = run_startup_preflight_cli_gate(
         settings=active_settings,
         mode=preflight_mode,
