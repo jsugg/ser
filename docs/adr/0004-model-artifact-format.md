@@ -36,10 +36,23 @@ pool limited to one thread. Matrix products in the fit sum in an order set by
 the thread count, so without the limit the weights differed in the last bits
 at 1, 2 and 4 threads, and on real data held-out predictions differed for up
 to 23% of clips. With it, the same inputs and seed give the same file bytes
-(apart from the creation time) whatever the caller's thread settings, on the
-same CPU and libraries. Another CPU or another build of the maths library can
+(apart from `provenance.created_at`, or including it when
+`SER_MODEL_CREATED_AT` pins the timestamp) whatever the caller's thread
+settings, on the same CPU and libraries. Another CPU or another build of the maths library can
 still differ in the last bits. The training report records the limit as
 `data_controls.fit_thread_limit`; the manifest has no field for it.
+
+When `SER_MODEL_CREATED_AT` is unset or blank, training stamps the current UTC
+time (`datetime.now(UTC).isoformat()`) as `provenance.created_at` (legacy
+conversion preserves an explicit `created_at_utc` from the envelope when
+present). When set, `SER_MODEL_CREATED_AT` must be a valid RFC 3339 / ISO-8601
+UTC timestamp without surrounding whitespace or newlines
+(`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+00:00` with optional fractional seconds, for example `2026-12-03T00:00:00Z`);
+malformed values are refused with `ValueError` (and `ser --train` exits with
+code 2 before startup preflight). Version 1 readers keep their existing
+`datetime.fromisoformat` UTC offset check so earlier version 1 files continue
+to load. Pinning `SER_MODEL_CREATED_AT` lets repeated deterministic fast,
+medium and accurate trainings produce byte-identical `.ser` artifacts.
 
 The limit applies to the whole process while the fit and the scoring run, not
 to the training thread alone: other threads of a host process that use the
@@ -66,10 +79,10 @@ in `required` exactly once. Required extensions must be present and valid; omit
 undeclared extensions rather than setting them to null. An older reader refuses
 files that declare capabilities it cannot apply.
 
-## Fast probability calibration
+## Probability calibration
 
-A calibrated fast model lists `"calibration"` in `required` once and includes
-a `calibration` object with exactly these keys:
+A calibrated model lists `"calibration"` in `required` once. Its `calibration`
+object has exactly these keys.
 
 | Key | Value |
 | --- | --- |
@@ -83,24 +96,31 @@ Version 1 readers reject a mismatch between the object and its required entry.
 Version 1 files without either continue to score with the original activation.
 `ser models show` prints the object, and `ser models set-policy` preserves it.
 
-Fast training calibrates by default. Set `SER_FAST_CALIBRATE=false` to disable
-it. An eligible dev split contains at least ten utterances and two classes, with
+Fast, medium, and accurate training calibrate by default. Set
+`SER_FAST_CALIBRATE=false`, `SER_MEDIUM_CALIBRATE=false`, or
+`SER_ACCURATE_CALIBRATE=false` to disable calibration for that profile.
+An eligible dev split contains at least ten utterances and two classes, with
 every dev label present in the fitted model. Training warns and skips calibration
 when the dev split is ineligible. It uses only train rows to fit the classifier
 and only dev utterances to fit temperature. Dataset licence records cover both
 stages when calibration runs. The optional training-row inventory continues to
 describe the classifier fit.
 
-Calibration reuses the dev feature rows and resolves each utterance's frame
-spans from its audio. Prepared-plan replay uses the verified dev payload.
+Fast calibration reuses dev feature rows and resolves frame spans from the
+audio. Medium and accurate calibration pool the encoder's dev windows and
+save their spans in prepared plans. Prepared training reuses the verified dev
+payload. Medium and accurate skip calibration when replaying an older plan
+without dev window spans.
 
 Training searches temperatures in `[0.05, 50.0]` for minimum mean dev utterance
 negative log-likelihood. For each temperature it divides the frame logits by
 that temperature, applies logistic or softmax activation, then pools frame
-probabilities by coverage as in ADR 0001. Inference follows the same sequence.
-The artifact and the report's `artifact_metadata` contain top-label expected
-calibration error before and after scaling, using the benchmark's ten equal-width
-confidence bins. ECE is descriptive. The fit minimizes negative log-likelihood.
+probabilities by coverage as in ADR 0001. Fast and medium analysis use the
+same sequence. The accurate runtime uses the scaled frame probabilities and
+their confidences in its frame and segment predictions.
+The artifact and training report record top-label expected calibration error
+before and after scaling, using the benchmark's ten equal-width confidence bins.
+The fit minimizes negative log-likelihood.
 
 ## Model identity
 

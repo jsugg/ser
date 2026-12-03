@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 NOT_IMPLEMENTED: Final = "pending implementation (docs/adr/0003-benchmark-harness.md)"
 
 type BenchErrorCode = Literal[
+    "analysis_failed",
     "audio_identity_mismatch",
     "audit_failed",
     "bundle_audio_changed",

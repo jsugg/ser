@@ -25,6 +25,7 @@ from ser._internal.models.artifact_safe import (
     VerifiedArtifact,
     declare_calibration,
     encode_model,
+    model_created_at,
     scaled_probabilities,
     training_inventory_bytes,
     verify_artifact,
@@ -68,13 +69,14 @@ from ser._internal.models.training_preparation import (
 from ser._internal.models.training_readiness import TrainingMode
 from ser._internal.models.training_support import WindowMeta
 from ser._internal.models.training_types import (
+    EncoderCalibrationExample,
     MediumTrainingPreparation,
     PersistedArtifactsLike,
     TrainingEvaluation,
 )
 from ser._internal.pool import mean_std_pool, temporal_pooling_windows
-from ser._internal.repr import XLSRBackend
-from ser.config import AppConfig
+from ser._internal.repr import EncodedSequence, XLSRBackend
+from ser.config import AppConfig, ProfileRuntimeConfig
 from ser.runtime.contracts import TrainingAudioForm
 
 _MetaT = TypeVar("_MetaT")
@@ -89,25 +91,31 @@ class ResolveRuntimeSelectorsForBackend(Protocol):
 
 
 type TrainMediumProfileModelCallable = Callable[..., None]
-type _Span = tuple[float, float]
-type _CalibrationExample = tuple[Utterance, tuple[_Span, ...], NDArray[np.float64]]
+type _CalibrationExample = EncoderCalibrationExample[Utterance]
 
 
-def _medium_calibration_enabled() -> bool:
-    return os.getenv("SER_MEDIUM_CALIBRATE", "").strip().lower() not in {"0", "false", "no", "off"}
+def encoder_calibration_enabled(profile: Literal["medium", "accurate"]) -> bool:
+    value = os.getenv(f"SER_{profile.upper()}_CALIBRATE", "")
+    return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _calibration_dev(
-    samples: Sequence[Utterance], train_labels: Sequence[str], logger: logging.Logger
+def eligible_calibration_dev(
+    samples: Sequence[Utterance],
+    train_labels: Sequence[str],
+    logger: logging.Logger,
+    *,
+    profile: Literal["medium", "accurate"],
 ) -> bool:
     labels = {sample.require_label() for sample in samples}
     if len(samples) < 10 or len(labels) < 2:
         logger.warning(
-            "Skipping medium calibration. Need at least 10 dev utterances and two classes."
+            "Skipping %s calibration. Need at least 10 dev utterances and two classes.", profile
         )
         return False
     if not labels.issubset(train_labels):
-        logger.warning("Skipping medium calibration. Dev contains labels absent from training.")
+        logger.warning(
+            "Skipping %s calibration. Dev contains labels absent from training.", profile
+        )
         return False
     return True
 
@@ -131,10 +139,16 @@ def _pool_dev_example(
         backend_id=backend.backend_id,
         logger=logger,
     )
+    return pool_calibration_example(sample, encoded, settings.medium_runtime)
+
+
+def pool_calibration_example(
+    sample: Utterance, encoded: EncodedSequence, runtime: ProfileRuntimeConfig
+) -> _CalibrationExample:
     windows = temporal_pooling_windows(
         encoded,
-        window_size_seconds=settings.medium_runtime.pool_window_size_seconds,
-        window_stride_seconds=settings.medium_runtime.pool_window_stride_seconds,
+        window_size_seconds=runtime.pool_window_size_seconds,
+        window_stride_seconds=runtime.pool_window_stride_seconds,
     )
     spans = _clamp_window_spans(
         [(window.start_seconds, window.end_seconds) for window in windows],
@@ -143,20 +157,22 @@ def _pool_dev_example(
     return sample, spans, mean_std_pool(encoded, windows)[: len(spans)]
 
 
-def _prepared_dev_examples(
+def prepared_dev_examples(
     payload: PreparedFeaturePayload,
     samples: Sequence[Utterance],
     row_ids: Sequence[str],
     logger: logging.Logger,
+    *,
+    profile: Literal["medium", "accurate"],
 ) -> list[_CalibrationExample]:
     metadata = cast(list[dict[str, object]], payload.metadata["dev_meta"])
     if all("calibration_span" not in row for row in metadata):
         logger.warning(
-            "Skipping medium calibration. Prepare the plan again to capture dev windows."
+            "Skipping %s calibration. Prepare the plan again to capture dev windows.", profile
         )
         return []
     indices: dict[str, list[int]] = {sample.sample_id: [] for sample in samples}
-    spans: list[_Span] = []
+    spans: list[tuple[float, float]] = []
     for index, (sample_id, row) in enumerate(zip(row_ids, metadata, strict=True)):
         span = row.get("calibration_span")
         if (
@@ -166,11 +182,11 @@ def _prepared_dev_examples(
             or len(span) != 2
             or any(type(value) not in (int, float) for value in span)
         ):
-            raise ValueError("Invalid medium calibration window metadata.")
+            raise ValueError(f"Invalid {profile} calibration window metadata.")
         spans.append((float(span[0]), float(span[1])))
         indices[sample_id].append(index)
     if not all(indices.values()):
-        raise ValueError("Medium calibration is missing dev windows.")
+        raise ValueError(f"{profile.capitalize()} calibration is missing dev windows.")
     examples = []
     for sample in samples:
         rows = indices[sample.sample_id]
@@ -201,7 +217,7 @@ def _fit_dev_calibration(
             pooled = BackendScores(coverage_weighted_mean(frames, duration), frames)
             normalized = validated_scores(pooled, labels, duration)
             if normalized is None:
-                raise ValueError("Invalid medium dev scores for calibration.")
+                raise ValueError(f"Invalid {verified.profile} dev scores for calibration.")
             probabilities.append([normalized.labels[label] for label in labels])
         return np.asarray(probabilities, dtype=np.float64)
 
@@ -281,6 +297,7 @@ def persist_encoder_model(
     profile: Literal["medium", "accurate"],
     calibration_examples: Sequence[_CalibrationExample] = (),
 ) -> tuple[Path, Calibration | None]:
+    created_at = model_created_at()
     path = encoder_analysis_file(settings.models, profile)
     runtime = settings.medium_runtime if profile == "medium" else settings.accurate_runtime
     inventory_path = training_inventory_destination(path, settings=settings)
@@ -301,6 +318,7 @@ def persist_encoder_model(
         datasets=_training_licences([*fitted, *(sample for sample, _, _ in calibration_examples)]),
         split_ledger_digest=split_digest,
         ser_version=__version__,
+        created_at=created_at,
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
@@ -363,9 +381,12 @@ def run_medium_profile_training_from_prepared(
         examples: Sequence[_CalibrationExample] = ()
         if (
             calibration_examples
-            and _medium_calibration_enabled()
-            and _calibration_dev(
-                [sample for sample, _, _ in calibration_examples], prepared.y_train, logger
+            and encoder_calibration_enabled("medium")
+            and eligible_calibration_dev(
+                [sample for sample, _, _ in calibration_examples],
+                prepared.y_train,
+                logger,
+                profile="medium",
             )
         ):
             fitted_or_test = set(
@@ -468,6 +489,8 @@ def train_medium_profile_model(
     embedding_cache_name: str = "medium_embeddings",
 ) -> None:
     """Runs medium-profile training from settings using delegated hooks."""
+    if persist_model_artifacts is None:
+        model_created_at()
     resolved_model_id = resolve_model_id_for_settings(settings)
     resolved_device, resolved_dtype = resolve_runtime_selectors_for_settings(settings)
     prepare_only = current_training_state().operation.mode is TrainingMode.PREPARE_ONLY
@@ -528,9 +551,15 @@ def train_medium_profile_model(
             for row in plan.sample_ledger
             if row.get("partition") == "dev" and row.get("disposition") == "included"
         ]
-        if _medium_calibration_enabled() and _calibration_dev(dev, prepared.y_train, logger):
-            calibration_examples = _prepared_dev_examples(
-                payload, dev, prepared_window_ids(plan.window_ledger, "dev"), logger
+        if encoder_calibration_enabled("medium") and eligible_calibration_dev(
+            dev, prepared.y_train, logger, profile="medium"
+        ):
+            calibration_examples = prepared_dev_examples(
+                payload,
+                dev,
+                prepared_window_ids(plan.window_ledger, "dev"),
+                logger,
+                profile="medium",
             )
     else:
 
@@ -590,8 +619,8 @@ def train_medium_profile_model(
         dev_noise_stats = _partition_noise_stats({item.sample_id for item in dev})
         if (
             persist_model_artifacts is None
-            and (prepare_only or _medium_calibration_enabled())
-            and _calibration_dev(dev, filtered_y, logger)
+            and (prepare_only or encoder_calibration_enabled("medium"))
+            and eligible_calibration_dev(dev, filtered_y, logger, profile="medium")
         ):
             cache = EmbeddingCache(settings.tmp_folder / embedding_cache_name)
             backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)

@@ -11,6 +11,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `UtteranceAnalyzer` scores safe `accurate` artifacts in inline and worker modes
+  using the pinned Whisper encoder from the local cache. Install `ser[accurate]`
+  for its runtime dependencies.
 - `scripts/export_medium_onnx.py --cache-dir DIR --out DIR [--force]` exports the
   pinned XLS-R 300M encoder offline to a self-contained Dynamic Int8 ONNX graph
   (`medium-xlsr-int8.onnx`) and companion `export-record.json` after refusing external
@@ -20,6 +23,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
+- `ser bench eval-policy` reports coverage, withholding reasons, selective accuracy,
+  UAR, macro-F1 and calibration error for a safe model on a bundle's test or dev split.
 - `python -m perf.summarize_release DIR` validates paired U7/U8 release verdicts and prints a readiness summary.
 - `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
@@ -30,10 +35,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
   dataset licences, split digest and optional fitted-row inventory digest.
   `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
+- `SER_MODEL_CREATED_AT` overrides `provenance.created_at` with a fixed RFC 3339 / ISO-8601 UTC
+  timestamp (for example `2026-12-03T00:00:00Z`) during training, so repeated deterministic fast,
+  medium and accurate trainings produce byte-identical safe `.ser` model files. Blank or unset
+  values keep the current UTC timestamp; malformed values (including surrounding whitespace or
+  newlines) are refused with `ValueError`.
 - `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
   checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
   complete batch JSONL output, including resumed rows.
+- `ser doctor --json` prints a machine-readable health report for startup and deployment checks.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.
@@ -42,14 +53,29 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Medium training fits temperature scaling on eligible held-out dev utterances by default.
   Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
   the temperature and dev calibration metrics.
+- Accurate training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_ACCURATE_CALIBRATE=false` to disable it. The safe Whisper head and training
+  report record the temperature and dev calibration metrics, and inference uses the saved
+  temperature when scoring.
+- MSP-Podcast mirror preparation supports offline rebuilds from existing local
+  `repo/data/*.parquet` shards via `HF_HUB_OFFLINE=1` or `local_only=True`, skipping Hugging
+  Face API and `snapshot_download` calls and failing closed when shards or `pyarrow` are missing.
 
 ### Changed
 
+- `python -m perf.contention` accepts `--profile {fast,medium,accurate}` and records the
+  selected profile in its JSON report. It defaults to `fast`. Accurate measurements
+  require an `UtteranceAnalyzer` backend for that profile.
+- `scripts/own_recordings_eval.py` accepts `--profile {fast,medium,accurate}` and records the
+  selected profile in its JSON export. `--language CODE` supplies a hint for rows without a language.
 - GitHub Actions workflows pin external actions to reviewed commit SHAs, disable
   checkout credential persistence, and verify publish CI against the tagged commit.
 - Fast training defaults to a 256-unit MLP with stronger regularization, early stopping
   when the training split supports it, and sample weights that balance classes and
   normalize each utterance by its window count. The training report records the fit settings.
+- Medium training fits its unweighted 300-unit MLP in float32 with `alpha=0.01` and
+  uses early stopping with a patience of 10 iterations when the training windows support
+  stratified validation.
 - Accurate training and inference use 16 kHz mono audio and a commit-pinned Whisper
   encoder. Custom encoders require a repository and full commit hash. The loader
   verifies the safetensors digest before loading encoder weights.
