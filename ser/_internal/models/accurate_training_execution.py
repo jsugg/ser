@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import logging
 from collections.abc import Callable
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -18,6 +19,7 @@ from ser._internal.models.artifact_persistence import (
     persist_secure_artifact,
     persist_training_report,
 )
+from ser._internal.models.artifact_safe import Calibration, model_created_at
 from ser._internal.models.dataset_splitting import MediumSplitMetadata
 from ser._internal.models.medium_training_preparation import persist_encoder_model
 from ser._internal.models.training_execution import run_accurate_profile_training
@@ -149,18 +151,40 @@ def build_prepared_accurate_training_runner(
         frame_size_seconds: float,
         frame_stride_seconds: float,
     ) -> None:
+        if profile_id == "accurate":
+            model_created_at()
+        calibration: Calibration | None = None
+
         def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
-            path, _ = persist_encoder_model(
+            nonlocal calibration
+            train_windows = training_meta_sample_ids(prepared.train_meta)
+            if prepared.calibration_examples:
+                fitted_or_test = set(train_windows + training_meta_sample_ids(prepared.test_meta))
+                if any(
+                    sample.sample_id in fitted_or_test
+                    for sample, _, _ in prepared.calibration_examples
+                ):
+                    raise ValueError(
+                        "Accurate calibration dev utterances overlap fitted or test rows."
+                    )
+            path, calibration = persist_encoder_model(
                 model,
                 profile="accurate",
                 settings=settings,
                 encoder_model_id=prepared.model_id,
-                train_windows=training_meta_sample_ids(prepared.train_meta),
+                train_windows=train_windows,
                 fitted_count=len(prepared.x_train),
                 train_utterances=prepared.train_utterances,
                 split_digest=current_split_digest(settings),
+                calibration_examples=prepared.calibration_examples,
             )
             return path
+
+        def report_with_calibration(**kwargs: object) -> dict[str, object]:
+            report = build_training_report(**kwargs)
+            if calibration is not None:
+                report["calibration"] = asdict(calibration)
+            return report
 
         _ = run_accurate_profile_training_from_prepared(
             prepared=prepared,
@@ -185,7 +209,7 @@ def build_prepared_accurate_training_runner(
             build_provenance_metadata=build_provenance_metadata,
             build_dataset_controls=build_dataset_controls,
             build_grouped_evaluation_controls=build_grouped_evaluation_controls,
-            build_training_report=build_training_report,
+            build_training_report=report_with_calibration,
             persist_training_report=persist_training_report,
             report_destination=settings.models.training_report_file,
         )

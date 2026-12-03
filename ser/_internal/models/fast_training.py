@@ -36,6 +36,7 @@ from ser._internal.models.artifact_safe import (
     VerifiedArtifact,
     declare_calibration,
     encode_model,
+    model_created_at,
     scaled_probabilities,
     training_inventory_bytes,
     verify_artifact,
@@ -55,6 +56,7 @@ from ser._internal.models.training_orchestration import (
     training_meta_sample_ids,
     validate_operation_plan,
 )
+from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_readiness import TrainingMode
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser._internal.utils.feature_version import CURRENT_FEATURE_VERSION
@@ -403,6 +405,7 @@ def persist_fast_model(
     published with its SHA-256 as ``provenance.training_rows_sha256``, and then the
     inventory replaces its destination.
     """
+    created_at = model_created_at()
     inventory_path = training_inventory_destination(path)
     inventory = (
         training_inventory_bytes(item.sample_id for item in fit_utterances)
@@ -420,6 +423,7 @@ def persist_fast_model(
         ),
         split_ledger_digest=split_ledger_digest,
         ser_version=__version__,
+        created_at=created_at,
         training_rows_sha256=(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
@@ -452,15 +456,6 @@ def _utterance_balanced_weights(
     return weights
 
 
-def _can_early_stop(labels: Sequence[str], validation_fraction: float) -> bool:
-    counts = Counter(labels)
-    validation_rows = math.ceil(len(labels) * validation_fraction)
-    return (
-        2 <= len(counts) <= min(validation_rows, len(labels) - validation_rows)
-        and min(counts.values()) >= 2
-    )
-
-
 def _fit_fast_classifier(
     model: EmotionClassifier,
     x_train: NDArray[np.float64],
@@ -482,7 +477,7 @@ def _fit_fast_classifier(
             classifier.set_params(hidden_layer_sizes=(256,))
         if classifier.alpha == defaults.alpha:
             classifier.set_params(alpha=1.0)
-    if classifier.early_stopping and not _can_early_stop(labels, classifier.validation_fraction):
+    if classifier.early_stopping and not can_early_stop(labels, classifier.validation_fraction):
         classifier.set_params(early_stopping=False)
         logger.info(
             "Skipping fast MLP early stopping: too few training windows per class for validation."
@@ -508,6 +503,7 @@ def _fit_fast_classifier(
 def train_fast_model(*, hooks: FastTrainingHooks) -> None:
     """Runs the fast-profile training workflow via injected dependencies."""
     settings = hooks.settings
+    model_created_at()
     inventory_requested = training_inventory_destination(settings=settings) is not None
     utterances_for_consent = hooks.load_utterances()
     if not utterances_for_consent:

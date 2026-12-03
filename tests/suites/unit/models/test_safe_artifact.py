@@ -12,6 +12,7 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from dataclasses import fields
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Literal
@@ -1070,3 +1071,254 @@ def test_medium_cli_preserves_and_displays_calibration(
     )
     assert run_models_command(["show", str(source)]) == 2
     assert "calibration" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw_env", [None, "", "   "])
+def test_created_at_env_unset_or_blank_stamps_current_utc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_env: str | None
+) -> None:
+    from ser._internal.data import Utterance
+    from ser._internal.models import fast_training
+    from ser.config import FeatureFlags
+
+    if raw_env is None:
+        monkeypatch.delenv("SER_MODEL_CREATED_AT", raising=False)
+    else:
+        monkeypatch.setenv("SER_MODEL_CREATED_AT", raw_env)
+
+    assert artifact_safe.model_created_at() is None
+    path = tmp_path / "ser_model.ser"
+    sample = Utterance(1, "ravdess:1.wav", "ravdess", tmp_path / "1.wav", "calm")
+    before = datetime.now(UTC)
+    manifest = fast_training.persist_fast_model(
+        _fit(193),
+        path=path,
+        model_revision="handcrafted-v3-16000hz-mfcc+chroma+mel+contrast+tonnetz",
+        feature_version=3,
+        feature_flags=FeatureFlags(),
+        fit_utterances=[sample],
+        split_ledger_digest="a" * 64,
+    )
+    after = datetime.now(UTC)
+
+    provenance = manifest["provenance"]
+    assert isinstance(provenance, dict)
+    created = datetime.fromisoformat(str(provenance["created_at"]))
+    assert created.utcoffset() == timedelta(0)
+    assert before <= created <= after
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        "2026-12-03T00:00:00Z",
+        "2026-12-03T00:00:00+00:00",
+        "2026-12-03T05:15:30.123456Z",
+    ],
+)
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_created_at_env_produces_byte_identical_artifacts_across_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timestamp: str,
+    profile: Literal["fast", "medium", "accurate"],
+) -> None:
+    import time
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.data import Utterance
+    from ser._internal.models import fast_training
+    from ser._internal.models.medium_training_preparation import persist_encoder_model
+    from ser.config import FeatureFlags, reload_settings
+
+    monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
+    monkeypatch.delenv("SER_TRAINING_INVENTORY_FILE", raising=False)
+    monkeypatch.setenv("SER_MODEL_CREATED_AT", timestamp)
+
+    run_bytes: list[bytes] = []
+    for index in range(2):
+        if index == 1:
+            time.sleep(0.002)
+        run_dir = tmp_path / f"run-{index}"
+        run_dir.mkdir()
+        sample = Utterance(1, "crema-d:1.wav", "crema-d", run_dir / "1.wav", "happy")
+        if profile == "fast":
+            out = run_dir / "ser_model.ser"
+            fast_training.persist_fast_model(
+                _fit(193),
+                path=out,
+                model_revision="handcrafted-v3-16000hz-mfcc+chroma+mel+contrast+tonnetz",
+                feature_version=3,
+                feature_flags=FeatureFlags(),
+                fit_utterances=[sample],
+                split_ledger_digest="b" * 64,
+            )
+        else:
+            base = reload_settings()
+            settings = replace(base, models=replace(base.models, folder=run_dir))
+            out, _ = persist_encoder_model(
+                _fit(16),
+                profile=profile,
+                settings=settings,
+                encoder_model_id=default_profile_model_id(profile),
+                train_windows=["crema-d:1.wav", "crema-d:1.wav"],
+                fitted_count=2,
+                train_utterances=[sample],
+                split_digest="b" * 64,
+            )
+        run_bytes.append(out.read_bytes())
+
+    assert run_bytes[0] == run_bytes[1]
+    verified = artifact_safe.verify_artifact(run_bytes[0])
+    provenance = verified.manifest["provenance"]
+    assert isinstance(provenance, dict)
+    assert provenance["created_at"] == timestamp
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "not-a-timestamp",
+        "2026-12-03",
+        "2026-12-03T00:00:00",
+        "2026-12-03T01:00:00+01:00",
+        "2026-12-03T00:00:00-00:00",
+        "2026-12-03 00:00:00Z",
+        "20261203T000000Z",
+        "2026-12-03T00:00Z",
+        "2026-02-29T00:00:00Z",
+        "2026-12-03T25:00:00Z",
+        "2026-12-03T00:00:00Z\n",
+        "2026-12-03T00:00:00Z\r\n",
+        " 2026-12-03T00:00:00Z",
+        "2026-12-03T00:00:00Z ",
+        " 2026-12-03T00:00:00Z ",
+    ],
+)
+def test_malformed_created_at_env_is_refused_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed: str
+) -> None:
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id, encoder_analysis_file
+    from ser._internal.data import Utterance
+    from ser._internal.models import fast_training
+    from ser._internal.models.medium_training_preparation import persist_encoder_model
+    from ser.config import FeatureFlags, reload_settings
+
+    monkeypatch.delenv("SER_MODEL_FILE_NAME", raising=False)
+    monkeypatch.setenv("SER_MODEL_CREATED_AT", malformed)
+
+    with pytest.raises(ValueError, match="SER_MODEL_CREATED_AT"):
+        artifact_safe.encode_model(_fit(5), feature_version=1, model_id="fixture")
+
+    existing = tmp_path / "ser_model.ser"
+    existing.write_bytes(b"unchanged")
+    sample = Utterance(1, "ravdess:1.wav", "ravdess", tmp_path / "1.wav", "calm")
+    with pytest.raises(ValueError, match="SER_MODEL_CREATED_AT"):
+        fast_training.persist_fast_model(
+            _fit(193),
+            path=existing,
+            model_revision="handcrafted-v3-16000hz-mfcc+chroma+mel+contrast+tonnetz",
+            feature_version=3,
+            feature_flags=FeatureFlags(),
+            fit_utterances=[sample],
+            split_ledger_digest="c" * 64,
+        )
+    assert existing.read_bytes() == b"unchanged"
+
+    base = reload_settings()
+    settings = replace(base, models=replace(base.models, folder=tmp_path))
+    for profile in ("medium", "accurate"):
+        encoder_existing = encoder_analysis_file(settings.models, profile)
+        encoder_existing.write_bytes(b"unchanged-encoder")
+        with pytest.raises(ValueError, match="SER_MODEL_CREATED_AT"):
+            persist_encoder_model(
+                _fit(16),
+                profile=profile,
+                settings=settings,
+                encoder_model_id=default_profile_model_id(profile),
+                train_windows=["ravdess:1.wav"],
+                fitted_count=1,
+                train_utterances=[sample],
+                split_digest="c" * 64,
+            )
+        assert encoder_existing.read_bytes() == b"unchanged-encoder"
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "not-utc",
+        "2026-12-03T00:00:00Z\n",
+        "2026-12-03T00:00:00Z\r\n",
+        " 2026-12-03T00:00:00Z ",
+    ],
+)
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_cli_train_refuses_malformed_created_at_before_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    profile: str,
+    malformed: str,
+) -> None:
+    import ser.__main__ as cli
+    from ser.config import AppConfig, ModelsConfig
+
+    settings = AppConfig(
+        emotions={"01": "calm"},
+        models=ModelsConfig(folder=tmp_path / "models", model_cache_dir=tmp_path / "cache"),
+    )
+    monkeypatch.setenv("SER_MODEL_CREATED_AT", malformed)
+    monkeypatch.setattr(cli, "load_dotenv", lambda: None)
+    monkeypatch.setattr(cli, "reload_settings", lambda: settings)
+    monkeypatch.setattr(
+        cli.sys, "argv", ["ser", "--train", "--profile", profile, "--preflight", "strict"]
+    )
+    monkeypatch.setattr(cli, "run_restricted_backend_cli_gate", lambda **_kwargs: ((), None))
+
+    def unexpected_preflight(**_kwargs: object) -> None:
+        pytest.fail("Startup preflight ran with a malformed SER_MODEL_CREATED_AT")
+
+    monkeypatch.setattr(cli, "run_startup_preflight_cli_gate", unexpected_preflight)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 2
+    assert "SER_MODEL_CREATED_AT" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "legacy_created_at",
+    [
+        "2026-12-03 00:00:00+00:00",
+        "2026-12-03T00:00:00-00:00",
+        "20260101T000000Z",
+    ],
+)
+def test_v1_reader_preserves_backward_compatibility_for_utc_created_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_created_at: str
+) -> None:
+    monkeypatch.delenv("SER_MODEL_CREATED_AT", raising=False)
+    data = artifact_safe.encode_model(
+        _fit(19),
+        feature_version=1,
+        model_id="legacy-v1-compat",
+        enabled_features=("chroma", "contrast"),
+        training_audio=TrainingAudioForm(16000, 1, True),
+        datasets=(LicenceRecord("fixture", "MIT", "open", "https://example.org"),),
+        split_ledger_digest="a" * 64,
+        ser_version="1.0.0",
+        created_at=legacy_created_at,
+    )
+    verified = artifact_safe.verify_artifact(data)
+    provenance = verified.manifest["provenance"]
+    assert isinstance(provenance, dict)
+    assert provenance["created_at"] == legacy_created_at
+
+    path = tmp_path / "compat.ser"
+    path.write_bytes(data)
+    manifest = UtteranceAnalyzer.inspect_model(profile="fast", model_path=path)
+    assert manifest.identity.model_id == "legacy-v1-compat"

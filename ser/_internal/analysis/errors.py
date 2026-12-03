@@ -9,6 +9,8 @@ inline isolation; inside the worker process they end the call as ``model_error``
 
 from __future__ import annotations
 
+from typing import Literal
+
 
 class AnalysisError(Exception):
     """Base class of every exception raised by utterance analysis."""
@@ -34,11 +36,15 @@ class AnalysisModelLoadError(AnalysisError):
     """
 
 
-_MEDIUM_EXTRA_MESSAGE = "Install `ser[medium]` to use medium analysis."
+class _BackendExtraRequired(AnalysisModelLoadError):
+    """An encoder backend's optional dependencies are absent."""
 
-
-class _MediumExtraRequired(AnalysisModelLoadError):
-    """The medium backend's optional dependencies are absent."""
+    def __init__(self, profile: Literal["medium", "accurate"], missing: list[str]) -> None:
+        self.public_message = f"Install `ser[{profile}]` to use {profile} analysis."
+        super().__init__(
+            f"{profile.capitalize()} analysis requires {', '.join(missing)}. "
+            f"{self.public_message}"
+        )
 
 
 class AnalysisFeatureVersionError(AnalysisModelLoadError):

@@ -34,6 +34,7 @@ USAGE_TEXT = (
     "       ser bench run --bundle DIR --model CARD [--comparator CARD]"
     " [--selection-plan COMMIT:PATH] [--own-recordings FILE] [--native-archive FILE]"
     " [--attempt ID] --out DIR\n"
+    "       ser bench eval-policy --bundle DIR --model PATH --out DIR [--split {test,dev}] [--force]\n"
     "       ser bench replay --bundle DIR --run DIR --out DIR\n"
     "       ser bench compare --bundle DIR --run-a DIR --run-b DIR"
     " --basis {reference,common} --run-log COMMIT:PATH --out DIR\n"
