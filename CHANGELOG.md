@@ -9,15 +9,18 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
-  dataset licences, split digest and optional fitted-row inventory digest.
-  `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
+- `python -m perf.summarize_release DIR` validates paired U7/U8 release verdicts and prints a readiness summary.
 - `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
   training provenance. Inspect it with `ser models show`, declare its reading
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
   `ser --file --profile medium`, or the release quality gate.
   `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+- Accurate training writes a data-only `.ser` head with the pinned Whisper encoder,
+  dataset licences, split digest and optional fitted-row inventory digest.
+  `ser models` can inspect it, set its reading policy and convert a trusted pinned head.
+- `examples/consumer_adapter.py` shows a product-agnostic consumer pattern for PCM input,
+  checked analyser loading, no-reading statuses and re-analysis with another model.
 - `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
   complete batch JSONL output, including resumed rows.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
