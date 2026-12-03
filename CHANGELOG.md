@@ -7,6 +7,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/export_medium_onnx.py --download` fetches the pinned encoder files itself, and
+  `docs/integration.md` shows how to export and verify the pinned medium ONNX Int8 graph. The
+  `medium` extra now installs the ONNX exporter dependency.
+
 ## [1.4.0] - 2026-12-03
 
 ### Added
@@ -93,8 +99,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Document how to export and verify the pinned medium ONNX Int8 graph. The `medium` extra
-  now installs the ONNX exporter dependency.
 - `ser --file --profile accurate` refuses legacy pickles unopened and exits 2 (`.pkl`, `.pickle`
   and `.skops` files are not even read); it loads only
   the safe `.ser` model and never falls back to discovered pickles. Convert a trusted pickle
