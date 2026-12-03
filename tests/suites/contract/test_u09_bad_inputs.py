@@ -179,6 +179,11 @@ def test_misuse_and_a_missing_model_raise_the_documented_family(
     with pytest.raises(AnalysisModelUnavailableError) as missing:
         UtteranceAnalyzer.load(profile=contract_model.profile, model_path=tmp_path / "absent.ser")
     assert isinstance(missing.value, AnalysisError)
+    if contract_model.profile == "fast":
+        with pytest.raises(AnalysisModelUnavailableError):
+            UtteranceAnalyzer.load(
+                profile="fast", model_path=tmp_path / "absent.pkl", allow_legacy_baseline=True
+            )
 
 
 def _blocking_read(folder: Path) -> tuple[Path, float | None]:

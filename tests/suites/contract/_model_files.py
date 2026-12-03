@@ -66,8 +66,20 @@ def write_medium_model(
 
     encoder = default_profile_model_id("medium")
     repo, _, revision = encoder.partition("@")
+    classifier = fit_classifier(2048, seed=0, hidden=8, known=known)
+    if not known:
+        # The first pooled column is the mean absolute change between adjacent samples.
+        classifier.coefs_[0].fill(0)
+        classifier.intercepts_[0].fill(0)
+        classifier.coefs_[1].fill(0)
+        classifier.intercepts_[1].fill(-4)
+        classifier.coefs_[0][0, 0] = 1
+        for label, slope, bias in (("calm", -22, 6), ("happy", 0, 3), ("surprised", 12, -4)):
+            index = classifier.classes_.tolist().index(label)
+            classifier.coefs_[1][0, index] = slope
+            classifier.intercepts_[1][index] = bias
     data = encode_model(
-        fit_classifier(2048, seed=0, hidden=8, known=known),
+        classifier,
         model_id="contract-medium-stand-in",
         encoder_model_id=encoder,
         feature_version=1,

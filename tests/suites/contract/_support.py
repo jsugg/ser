@@ -95,6 +95,11 @@ def without_timing(record: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in record.items() if key != "timing_ms"}
 
 
+def assert_different_scores(first: UtteranceRecord, second: UtteranceRecord) -> None:
+    assert first["status"] == second["status"] == "ok"
+    assert first["labels"] != second["labels"]
+
+
 def expected_frames(duration_s: float) -> list[tuple[float, float]]:
     """The ``fast`` windows (ADR 0001, ADR 0004): 3 s long, 1 s apart, the last one
     ending at the source duration, which they cover without a gap."""

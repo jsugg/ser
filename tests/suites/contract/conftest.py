@@ -181,8 +181,10 @@ def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
     graph = helper.make_graph(
         [
             helper.make_node("Unsqueeze", ["input_values", "axis"], ["channels"]),
+            helper.make_node("Conv", ["channels", "difference"], ["steps"]),
+            helper.make_node("Abs", ["steps"], ["magnitude"]),
             helper.make_node(
-                "AveragePool", ["channels"], ["pooled"], kernel_shape=[320], strides=[320]
+                "AveragePool", ["magnitude"], ["pooled"], kernel_shape=[319], strides=[320]
             ),
             helper.make_node("Transpose", ["pooled"], ["frames"], perm=[0, 2, 1]),
             helper.make_node("Tile", ["frames", "width"], ["last_hidden_state"]),
@@ -197,6 +199,7 @@ def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
         [
             helper.make_tensor("axis", TensorProto.INT64, [1], [1]),
             helper.make_tensor("width", TensorProto.INT64, [3], [1, 1, 1024]),
+            helper.make_tensor("difference", TensorProto.FLOAT, [1, 1, 2], [-1.0, 1.0]),
         ],
     )
     model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
@@ -213,13 +216,6 @@ def release_model() -> ContractModel:
     record = release_record()
     manifest, payload = read_safe_model(record.model_path.read_bytes())
     graph = record.onnx_graph
-    if graph is not None:
-        pin = manifest.get("encoder_runtime")
-        assert isinstance(pin, dict) and pin["kind"] == "onnx-int8", "expected an ONNX Int8 head"
-        assert (pin["onnx_sha256"], pin["onnx_size_bytes"]) == (
-            graph.sha256,
-            graph.size_bytes,
-        ), "the record's graph does not match the head's pin"
     assert manifest["profile"] == record.profile
     return ContractModel(
         SafeModel(
@@ -333,8 +329,7 @@ def medium_served(
         caller = CallerDeserialisations(artifact.payload_sha256)
         stack.callback(caller.close)
         started = time.monotonic()
-        # Rate parity can trigger a cold resampler. The timed checks set their own deadlines.
-        pending = start(AnalysisConfig(timeout_floor_s=60.0))
+        pending = start(AnalysisConfig())
         analyzer = finish_load(pending)
         analyzers.append(analyzer)
         worker_payloads_at_ready = len(

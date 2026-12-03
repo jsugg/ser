@@ -3,6 +3,8 @@
 ``_model_files.py`` writes legacy pickles and safe medium heads using private code.
 Only model fixtures import it. The reused unit-suite assertion helpers follow the
 public import rule.
+The release record verifier reads the project's graph registry and verifies the
+head before starting the release checks. Its schema test supplies fixture pins.
 
 Every import is resolved before it is checked: ``from ser import _internal`` names
 ``ser._internal``, and a relative import is resolved against its package.
@@ -70,6 +72,20 @@ def _allowed(path: Path, name: str, function: str | None) -> bool:
         return False
     if name == "ser" or name.startswith("ser."):
         module, attributes = _ser_module(name)
+        if path.name == "_release_checks.py" and function == "_check_release_graph":
+            return name in {
+                "ser._internal.models.artifact_safe",
+                "ser._internal.models.artifact_safe.verify_artifact",
+                "ser._internal.repr.onnx_xlsr",
+                "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+            }
+        if path.name == "test_release_gate.py" and function == (
+            "test_the_release_record_checks_the_graph_against_both_pins"
+        ):
+            return name in {
+                "ser._internal.repr.onnx_xlsr",
+                "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+            }
         dunder = [a for a in attributes if a.startswith("__") and a.endswith("__")]
         private = [a for a in attributes if a.startswith("_") and a not in dunder]
         return module in _PUBLIC and not private

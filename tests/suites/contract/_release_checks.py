@@ -68,6 +68,25 @@ def _skip_outside_the_release_target(config: pytest.Config, needs: str) -> None:
         pytest.skip(f"a release check; runs only in make test-release-gate ({needs})")
 
 
+def _check_release_graph(model: bytes, graph: OnnxGraph) -> None:
+    from ser._internal.models.artifact_safe import verify_artifact
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+
+    try:
+        head = verify_artifact(model)
+    except ValueError as error:
+        _fail(f"the release record's medium head cannot be verified: {error}")
+    spec, runtime = head.encoder_spec, head.encoder_runtime
+    if spec is None or runtime is None or head.profile != "medium":
+        _fail("the release record's model must be a medium ONNX head")
+    if (graph.sha256, graph.size_bytes) != (runtime.onnx_sha256, runtime.onnx_size_bytes):
+        _fail("the record's graph does not match the head's pin")
+    repo, _, revision = spec.model_id.partition("@")
+    pin = PINNED_ONNX_GRAPHS.get((repo, revision))
+    if pin is None or (graph.sha256, graph.size_bytes) != (pin.sha256, pin.size_bytes):
+        _fail("the record's graph does not match the project's pin for the head's encoder")
+
+
 def release_record() -> ReleaseRecord:
     """The named release record, with its artifact digests checked."""
     given = os.environ.get(RECORD_ENV, "")
@@ -83,7 +102,8 @@ def release_record() -> ReleaseRecord:
         _fail(f"the release record {given} fails {RECORD_SCHEMA.name}: {'; '.join(errors)}")
     model = Path(record["model_path"])
     try:
-        digest = hashlib.sha256(model.read_bytes()).hexdigest()
+        model_bytes = model.read_bytes()
+        digest = hashlib.sha256(model_bytes).hexdigest()
     except OSError as error:
         _fail(f"the release record's model file cannot be read: {error}")
     if digest != record["model_sha256"]:
@@ -101,6 +121,7 @@ def release_record() -> ReleaseRecord:
             _fail(f"the release record's graph file cannot be read: {error}")
         if graph_digest != graph.sha256:
             _fail(f"the graph file's SHA-256 is {graph_digest}, the record says {graph.sha256}")
+        _check_release_graph(model_bytes, graph)
     return ReleaseRecord(model, digest, graph)
 
 

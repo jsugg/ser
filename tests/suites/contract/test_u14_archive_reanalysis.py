@@ -1,9 +1,8 @@
 """U14: reanalysing an archive of turns gives one row per manifest row; a file that
 cannot be analysed gets an explicit per-file failure, its record's status.
 
-Every turn that can be analysed has its own length, so each row's record must
-carry the duration of the turn its id names; and its scores, top label and frames must
-be those a direct in-process analysis of that turn's file gives.
+Each row carries the duration, scores, top label and frames of a direct analysis of
+the named turn. Two equal-length turns contain distinct signals and give different scores.
 
 A manifest language hint can give a turn a reading under a model with a proven-language
 set. Without a hint, scored turns are ``language_unproven`` and their withheld output
@@ -20,6 +19,7 @@ import pytest
 from tests.suites.contract._audio import noise, silence, write_wav
 from tests.suites.contract._safe_model import FixturePolicy
 from tests.suites.contract._support import (
+    assert_different_scores,
     batch_rows,
     clean_environment,
     samples_of,
@@ -55,7 +55,7 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
         "turn-3": truncated_header_wav(audio / "3.wav"),
         "turn-4": write_wav(audio / "4.wav", samples_of(0.7)),
         "turn-5": audio / "deleted.wav",
-        "turn-6": write_wav(audio / "6.wav", noise(0.9, seed=6)),
+        "turn-6": write_wav(audio / "6.wav", noise(1.0, seed=6)),
     }
     manifest = write_manifest(
         tmp_path / "in.jsonl", [{"id": key, "path": str(path)} for key, path in paths.items()]
@@ -79,8 +79,12 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
         "turn-3": ("unreadable", None),
         "turn-4": ("ok", 0.7),
         "turn-5": ("unreadable", None),
-        "turn-6": ("ok", 0.9),
+        "turn-6": ("ok", 1.0),
     }
+    by_id = dict(rows)
+    assert_different_scores(
+        cast(UtteranceRecord, by_id["turn-1"]), cast(UtteranceRecord, by_id["turn-6"])
+    )
     for key, row in rows:
         record = cast(UtteranceRecord, row)
         assert record["model_sha256"] == contract_model.artifact.sha256

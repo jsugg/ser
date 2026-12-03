@@ -80,7 +80,8 @@ file outside the repository. Give its path in the make variable `RELEASE_RECORD`
 
 For a medium ONNX release, add an `onnx_graph` object with the graph's absolute `path`,
 lowercase `sha256` from `sha256sum`, and integer `size_bytes` from `stat -c %s`. The gate checks
-both files and requires the graph digest and size to match the head's pin. The medium
+both files and requires the graph digest and size to match both the head's pin and the
+project pin for its encoder. The medium
 contract cases and U7/U8 use this head and graph. A record with no graph selects fast.
 
 ```sh
@@ -122,7 +123,9 @@ width of each handcrafted feature group, so the writer holds them. It also write
 extensions of ADR 0004, `confidence_floor` and `proven_language_set`, each named in `required`.
 
 `_model_files.py` writes legacy pickles and safe medium heads. The medium head pins the
-digest and size of the graph built with the ONNX helper API. Assertions use the public API
+digest and size of the graph built with the ONNX helper API. The graph measures absolute
+sample-to-sample changes, and the fixture checks that tone and noise yield distinct scores.
+Assertions use the public API
 and CLI to exercise the same verification and inference paths used by a real head.
 
 ## Observing the worker

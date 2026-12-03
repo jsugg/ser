@@ -19,8 +19,8 @@ from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
-from tests.suites.contract._audio import mix, noise, voiced, write_wav
-from tests.suites.contract._support import without_timing
+from tests.suites.contract._audio import mix, noise, tone, voiced, write_wav
+from tests.suites.contract._support import assert_different_scores, without_timing
 from tests.suites.contract.conftest import Served
 
 from ser.api import UtteranceRecord
@@ -108,6 +108,8 @@ def test_the_same_file_twice_gives_the_same_record(contract_served: Served, tmp_
 
     assert first["status"] == "ok"
     assert without_timing(first) == without_timing(second) == without_timing(third)
+    different = served.analyzer.analyze(write_wav(wav, tone(2.0)))
+    assert_different_scores(first, different)
 
 
 def test_another_worker_with_the_same_configuration_gives_the_same_record(
@@ -117,10 +119,15 @@ def test_another_worker_with_the_same_configuration_gives_the_same_record(
     wav = write_wav(tmp_path / "noise.wav", noise(2.0, seed=5))
 
     first = served.analyzer.analyze(wav)
-    second = served.background("two-threads")[0].analyze(wav)
+    other = served.background("two-threads")[0]
+    second = other.analyze(wav)
 
     assert first["status"] == "ok"
     assert without_timing(first) == without_timing(second)
+    wav = write_wav(tmp_path / "tone.wav", tone(2.0))
+    different = served.analyzer.analyze(wav)
+    assert without_timing(different) == without_timing(other.analyze(wav))
+    assert_different_scores(first, different)
 
 
 def test_a_clear_winner_is_the_same_at_one_two_and_four_threads(
@@ -135,6 +142,11 @@ def test_a_clear_winner_is_the_same_at_one_two_and_four_threads(
     assert _lead(reference_labels) > WINNER_MARGIN, "this input must have a clear winner"
     _assert_agree_across_thread_counts(records)
     assert {record["top_label"] for record in records.values()} == {records[1]["top_label"]}
+    different = _records_by_thread_count(
+        contract_served, write_wav(tmp_path / "tone.wav", tone(2.0))
+    )
+    _assert_agree_across_thread_counts(different)
+    assert_different_scores(records[1], different[1])
 
 
 def test_inside_the_tie_band_each_record_names_its_own_highest_score(
