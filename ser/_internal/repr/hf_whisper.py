@@ -22,10 +22,13 @@ from ser._internal.repr.backend import (
     overlap_frame_mask,
 )
 from ser._internal.repr.hf_xlsr import (
+    _open_regular_file,
     _read_json_file,
-    _read_once,
     _resolve_hub_file,
-    _tensors_from_safetensors,
+    _SafetensorEntry,
+    _safetensors_entries,
+    _safetensors_header_size,
+    _tensor_from_safetensors,
 )
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 from ser._internal.utils.logger import get_logger
@@ -106,6 +109,7 @@ _DEFAULT_DIGESTS = {
     "config.json": "ad0e8d1e46f4d01f7861a21509e5d0f977d6cc1f367a370603c92541d819807b",
     "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
 }
+_WEIGHT_READ_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 def _read_whisper_weights(
@@ -115,7 +119,8 @@ def _read_whisper_weights(
     pinned: Mapping[str, str],
     *,
     local_files_only: bool,
-) -> bytearray:
+) -> list[tuple[str, _SafetensorEntry, bytearray]]:
+    """Hashes the checkpoint once, keeping only private encoder tensor buffers."""
     label = f"{repo}@{revision}"
     filename = "model.safetensors"
     try:
@@ -137,13 +142,60 @@ def _read_whisper_weights(
             cache_dir=cache_dir,
             local_files_only=local_files_only,
         )
-        weights = _read_once(path)
+        digest = hashlib.sha256()
+        weights: list[tuple[str, _SafetensorEntry, bytearray]] = []
+        header_error: ValueError | RecursionError | None = None
+        with _open_regular_file(path) as (stream, file_size):
+
+            def read(target: memoryview) -> None:
+                while target:
+                    count = stream.readinto(target[:_WEIGHT_READ_CHUNK_BYTES])
+                    if not count:
+                        raise OSError(f"{filename} became shorter while it was read.")
+                    digest.update(target[:count])
+                    target = target[count:]
+
+            scratch = memoryview(bytearray(min(_WEIGHT_READ_CHUNK_BYTES, file_size)))
+
+            def discard(size: int) -> None:
+                while size:
+                    chunk = scratch[:size]
+                    read(chunk)
+                    size -= len(chunk)
+
+            length = bytearray(min(8, file_size))
+            read(memoryview(length))
+            try:
+                header_size = _safetensors_header_size(length, file_size)
+                header = bytearray(header_size)
+                read(memoryview(header))
+                entries = _safetensors_entries(header, file_size - 8 - header_size)
+            except (ValueError, RecursionError) as err:
+                # Preserve the digest refusal for a malformed, unverified file.
+                header_error = err
+                discard(file_size - stream.tell())
+                entries = []
+            for entry in entries:
+                prefix, separator, key = entry.name.removeprefix("model.").partition(".")
+                size = entry.end - entry.begin
+                if separator and prefix == "encoder":
+                    data = bytearray(size)
+                    read(memoryview(data))
+                    weights.append((key, entry, data))
+                else:
+                    discard(size)
+            if stream.read(1):
+                raise OSError(f"{filename} grew while it was read.")
     except Exception as err:
         raise RuntimeError(
             f"{label}: verified {filename} is unavailable ({type(err).__name__})."
         ) from err
-    if hashlib.sha256(weights).hexdigest() != expected:
+    if digest.hexdigest() != expected:
         raise RuntimeError(f"{label}: {filename} SHA-256 does not match the pinned digest.")
+    if header_error is not None:
+        raise RuntimeError(
+            f"{label}: could not load the verified Whisper encoder: {header_error}"
+        ) from header_error
     return weights
 
 
@@ -220,20 +272,16 @@ def _load_verified_encoder(
         with torch.device("meta"):
             model = whisper.WhisperEncoder(config)
         state: dict[str, object] = {}
-        for name, tensor in _tensors_from_safetensors(weights).items():
-            prefix, separator, key = name.removeprefix("model.").partition(".")
-            if separator and prefix == "encoder":
-                if key in state:
-                    raise ValueError(f"duplicate encoder tensor {key!r}")
-                state[key] = tensor
+        for key, entry, data in weights:
+            if key in state:
+                raise ValueError(f"duplicate encoder tensor {key!r}")
+            state[key] = _tensor_from_safetensors(torch, entry, data)
         model.load_state_dict(state, strict=True, assign=True)
         if any(tensor.is_meta for tensor in (*model.parameters(), *model.buffers())):
             raise ValueError("verified Whisper encoder still has uninitialized meta tensors")
         model.eval()
     except Exception as err:
         raise RuntimeError(f"{label}: could not load the verified Whisper encoder: {err}") from err
-    finally:
-        del weights
     return feature_extractor, model
 
 
