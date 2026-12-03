@@ -738,3 +738,129 @@ def test_performance_loader_uses_v3_from_the_artifact(tmp_path: Path) -> None:
     assert cell["warmup_status_counts"] == {"ok": 1}
     expected = direct_contrast_scores(path, make_clip(0.35), SAMPLE_RATE_HZ, 3)[0]
     assert probabilities == [pytest.approx(expected, abs=1e-12, rel=0)] * 3
+
+
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+@pytest.mark.parametrize("use_stand_in", [False, True])
+def test_full_run_supports_medium_and_accurate_profiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: Any,
+    use_stand_in: bool,
+) -> None:
+    from ser.api import UtteranceAnalyzer
+
+    out_dir = tmp_path / "out"
+    inspected: list[str] = []
+    seen_profiles: list[str] = []
+    orig_inspect = UtteranceAnalyzer.inspect_model
+
+    def spy_inspect(**kwargs: Any) -> Any:
+        inspected.append(kwargs["profile"])
+        return orig_inspect(**kwargs)
+
+    def fake_cell(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        seen_profiles.append(cfg["profile"])
+        return {
+            **_release_run(cfg),
+            "load_s": 0.5,
+            "idle_rss_mib": 128.0,
+            "peak_rss_mib": 256.0,
+            "starts": {"cold": {"status": "ready", "seconds": 1.0}},
+            "cells": [
+                {
+                    "duration_s": duration,
+                    "times_s": [0.1] * cfg["repeats"],
+                    "statuses": {"ok": cfg["repeats"]},
+                    "warmup_status_counts": {"ok": cfg["warmup"]},
+                    "p50_s": 0.1,
+                    "p95_s": 0.12,
+                    "p99_s": 0.15,
+                    "rtf_p50": 0.1 / duration,
+                    "rtf_p95": 0.12 / duration,
+                    "peak_rss_mib": 200.0,
+                }
+                for duration in cfg["durations_s"]
+            ],
+        }
+
+    source_args = (
+        ["--stand-in"]
+        if use_stand_in
+        else ["--model-path", str(safe_model(tmp_path / f"{profile}.ser", profile=profile))]
+    )
+    monkeypatch.setattr(UtteranceAnalyzer, "inspect_model", spy_inspect)
+    monkeypatch.setattr(run, "run_cell", fake_cell)
+    rc = run.main(
+        [
+            "--profile",
+            profile,
+            *source_args,
+            "--threads",
+            "2",
+            "--durations",
+            "2",
+            "--repeats",
+            "2",
+            "--runs",
+            "1",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert inspected == [profile]
+    assert seen_profiles == [profile]
+    written = list(out_dir.glob("*.json"))
+    assert len(written) == 1
+    doc = json.loads(written[0].read_text())
+    assert doc["model"]["profile"] == profile
+    assert doc["model"]["stand_in"] is use_stand_in
+    md = (out_dir / f"{written[0].stem}.md").read_text()
+    assert f"({profile})" in md
+
+
+@pytest.mark.parametrize("profile", ["medium", "accurate"])
+def test_budget_and_cell_loader_forward_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+) -> None:
+    from ser.api import UtteranceAnalyzer
+
+    loaded_calls: list[dict[str, Any]] = []
+
+    class _ContextAnalyzer(FakeAnalyzer):
+        def __enter__(self) -> _ContextAnalyzer:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def fake_load(**kwargs: Any) -> _ContextAnalyzer:
+        loaded_calls.append(kwargs)
+        return _ContextAnalyzer()
+
+    monkeypatch.setattr(UtteranceAnalyzer, "load", fake_load)
+    assert run.main(["--stand-in", "--profile", profile, "--budget", "30"]) == 0
+    assert "PASS:" in capsys.readouterr().out
+    assert loaded_calls[-1]["profile"] == profile
+    assert loaded_calls[-1]["allow_legacy_baseline"] is True
+
+    model_file = tmp_path / f"{profile}.ser"
+    cfg = {
+        "profile": profile,
+        "model_path": str(model_file),
+        "model_sha256": "b" * 64,
+        "allow_legacy": False,
+        "worker_nice": 5,
+        "worker_start_timeout_s": 60.0,
+    }
+    with run._load(cfg, 2):
+        pass
+    assert loaded_calls[-1]["profile"] == profile
+    assert loaded_calls[-1]["model_path"] == str(model_file)
+    assert loaded_calls[-1]["expected_sha256"] == "b" * 64

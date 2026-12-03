@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 
 RELEASE_SCHEMA = "ser.perf.release/v1"
+PROFILES = ("fast", "medium", "accurate")
 # A withheld verdict still ran the whole computation and produced scores.
 RELEASE_COMPLETED = frozenset({"ok", "low_confidence"})
 RELEASE_LIBRARIES = ("numpy", "numba", "llvmlite", "scipy", "scikit-learn", "librosa")
@@ -318,7 +319,7 @@ def _csv_ints(text: str) -> tuple[int, ...]:
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="perf.run", description=__doc__)
-    p.add_argument("--profile", default="fast")
+    p.add_argument("--profile", choices=PROFILES, default="fast")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--model-path", type=Path, help="model file to measure")
     source.add_argument("--stand-in", action="store_true", help="measure a tiny generated model")
@@ -435,10 +436,8 @@ def main(argv: list[str] | None = None) -> int:
         NOISY_OTHER_BUSY_CORES,
     ):
         parser.error("release noise thresholds are fixed")
-    if args.release_check and (args.stand_in or args.profile != "fast"):
+    if args.release_check and args.stand_in:
         return _release_mode(args, None)
-    if args.profile != "fast":
-        parser.error("the harness supports only the fast profile")
     if args.worker_nice is not None and args.worker_nice < os.nice(0):
         parser.error("worker nice cannot be lower than the caller's nice")
     temp_root = Path(tempfile.gettempdir()).resolve()
@@ -461,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.stand_in:
             from perf.stand_in import write_stand_in
 
-            model_path = write_stand_in(Path(scratch) / "stand-in.pkl")
+            model_path = write_stand_in(Path(scratch) / "stand-in.pkl", profile=args.profile)
             args.allow_legacy = True
         if args.release_check:
             return _release_mode(args, model_path)
@@ -633,9 +632,6 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         worker_start_timeout_s=cfg["worker_start_timeout_s"],
         clip_encoding="float32",
     )
-    if args.profile != "fast":
-        result.update(error="unsupported_profile")
-        return _print_release(result)
     if args.stand_in:
         result.update(error="stand_in_model")
         return _print_release(result)

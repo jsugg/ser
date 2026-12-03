@@ -94,6 +94,107 @@ def test_summary_uses_explicit_or_first_proven_language(
     cold_start.main()
     payload = json.loads(output.read_text())
     assert observed == [expected]
+    assert payload["profile"] == "fast"
     assert payload["language"] == expected
     assert payload["feature_version"] == 1
     assert payload["calibration_temperature"] is None
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_cold_start_forwards_profile_to_child_and_records_it_in_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    profile: cold_start.ColdStartProfile,
+) -> None:
+    output = tmp_path / f"{profile}.json"
+    spawned: list[list[str]] = []
+
+    def fake_subprocess_run(
+        cmd: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        spawned.append(list(cmd))
+        metrics = {key: 0.5 for key in cold_start._PARTS} | {
+            "load_after_ready_s": 0.1,
+            "spawn_begun_monotonic_s": 10.0,
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(metrics) + "\n", stderr="")
+
+    monkeypatch.setattr(cold_start.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "cold_start",
+            "--profile",
+            profile,
+            "--runs",
+            "1",
+            "--cache",
+            "warm",
+            "--json",
+            str(output),
+        ],
+    )
+    cold_start.main()
+    assert len(spawned) == 2  # warm-cache prime + 1 timed run
+    for cmd in spawned:
+        idx = cmd.index("--profile")
+        assert cmd[idx + 1] == profile
+    payload = json.loads(output.read_text())
+    assert payload["profile"] == profile
+    assert payload["feature_version"] == 1
+    assert len(payload["runs"]) == 1
+    assert set(payload["summary"]) == set(cold_start._PARTS)
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_cold_start_once_passes_requested_profile_to_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    profile: cold_start.ColdStartProfile,
+) -> None:
+    from ser._internal.analysis import worker
+    from ser.api import UtteranceAnalyzer
+
+    loaded_profiles: list[str] = []
+
+    class _MockAnalyzer:
+        def __enter__(self) -> _MockAnalyzer:
+            worker.start_worker(None, None, None)  # type: ignore[arg-type]
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def analyze(self, *args: object, **kwargs: object) -> dict[str, str]:
+            return {"status": "ok"}
+
+    def fake_start_worker(*args: object, **kwargs: object) -> object:
+        return object()
+
+    def fake_load(**kwargs: object) -> _MockAnalyzer:
+        loaded_profiles.append(str(kwargs["profile"]))
+        return _MockAnalyzer()
+
+    monkeypatch.setattr(worker, "start_worker", fake_start_worker)
+    monkeypatch.setattr(UtteranceAnalyzer, "load", fake_load)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["cold_start", "--once", str(tmp_path / "model.ser"), "--profile", profile],
+    )
+    cold_start.main()
+    assert loaded_profiles == [profile]
+    emitted = json.loads(capsys.readouterr().out.strip())
+    assert set(cold_start._PARTS).issubset(emitted)
+
+
+def test_cold_start_rejects_unsupported_profile(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["cold_start", "--profile", "accurate-research"])
+    with pytest.raises(SystemExit) as raised:
+        cold_start.main()
+    assert raised.value.code == 2
+    assert "accurate-research" in capsys.readouterr().err

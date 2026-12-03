@@ -48,3 +48,12 @@ def test_the_release_schema_accepts_every_licence_class_a_model_file_can_carry()
     assert len(enums) == 2
     for enum in enums:
         assert sorted(enum) == sorted(get_args(LicenceClass.__value__))
+
+
+def test_the_release_schema_accepts_only_supported_harness_profiles() -> None:
+    schema = json.loads(
+        Path(run.__file__).with_name("release.schema.json").read_text(encoding="utf-8")
+    )
+    profile_schema = schema["properties"]["model"]["properties"]["profile"]
+    assert profile_schema == {"enum": list(run.PROFILES)}
+    assert "accurate-research" not in profile_schema["enum"]

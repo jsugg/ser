@@ -11,6 +11,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `python -B -m perf.run` and `python -B -m perf.cold_start` accept
+  `--profile {fast,medium,accurate}` (default `fast`), forwarding the requested profile
+  through benchmark, budget, cold-start, and release-check paths and recording `"profile"`
+  in `perf.cold_start --json` output.
 - [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
   Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
