@@ -58,7 +58,7 @@ def test_missing_transcript_extra_precedes_model_loading(
 
 @pytest.mark.parametrize(
     ("profile", "extra"),
-    [("medium", "medium"), ("accurate", "medium"), ("accurate-research", "full")],
+    [("medium", "medium"), ("accurate", "accurate"), ("accurate-research", "full")],
 )
 def test_missing_profile_extra_names_the_install_requirement(
     profile: ProfileName, extra: str, monkeypatch: pytest.MonkeyPatch
