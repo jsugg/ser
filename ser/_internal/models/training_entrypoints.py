@@ -12,6 +12,7 @@ import ser._internal.models.accurate_training_execution as _accurate_training_ex
 import ser._internal.models.accurate_training_preparation as _accurate_training_preparation
 import ser._internal.models.artifact_envelope as _artifact_envelope
 import ser._internal.models.artifact_persistence as _artifact_persistence
+import ser._internal.models.artifact_safe as _artifact_safe
 import ser._internal.models.fast_training as _fast_training
 import ser._internal.models.fast_training_entrypoints as _fast_training_entrypoints
 import ser._internal.models.medium_feature_dataset as _medium_feature_dataset
@@ -41,6 +42,7 @@ def train_model(*, settings: AppConfig) -> None:
         return
 
     _fast_training.training_inventory_destination(settings=settings)
+    _artifact_safe.model_created_at()
     _training_orchestration.ensure_entrypoint_readiness(
         settings=settings,
         load_utterances=partial(
@@ -110,6 +112,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
             train_medium_model(settings=settings)
         return
 
+    _artifact_safe.model_created_at()
     _training_orchestration.ensure_entrypoint_readiness(
         settings=settings,
         load_utterances=partial(
@@ -204,6 +207,7 @@ def train_accurate_model(*, settings: AppConfig) -> None:
             train_accurate_model(settings=settings)
         return
 
+    _artifact_safe.model_created_at()
     _training_orchestration.ensure_entrypoint_readiness(
         settings=settings,
         load_utterances=partial(
