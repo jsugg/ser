@@ -12,11 +12,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
+- `ModelManifest.calibration` exposes the verified calibration metadata of safe model artifacts.
 - Medium training writes a data-only `.ser` head with its pinned XLS-R encoder and
   training provenance. Inspect it with `ser models show`, declare its reading
   policy with `ser models set-policy`, and score it with `UtteranceAnalyzer`,
   `ser --file --profile medium`, or the release quality gate.
   `ser models convert --trust-pickle` also accepts pinned legacy medium heads.
+- `ser analyze --summary-out PATH` writes an atomic, privacy-clean summary over the
+  complete batch JSONL output, including resumed rows.
 - `python -m perf.contention` measures the fast analyser at nice 19 beside an offline
   Whisper decode or a CPU burner. The JSON report records latency, worker RSS and decode overlap.
 - Fast training fits temperature scaling by default on eligible held-out dev utterances.

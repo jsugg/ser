@@ -44,7 +44,7 @@ Each decision gives the rule, then the reason, then the tests that pin it.
 - the record `TypedDict`s and `UTTERANCE_SCHEMA_VERSION`;
 - `AnalysisConfig`, `AnalysisTargets` and `AnalysisIsolation`;
 - `LanguageHint`;
-- `ModelIdentity`, `ModelManifest`, `ModelFormat`, `TrainingAudioForm`, `ModelProvenance`, `LicenceRecord` and `LicenceClass`.
+- `ModelIdentity`, `ModelManifest`, `ModelCalibration`, `ModelFormat`, `TrainingAudioForm`, `ModelProvenance`, `LicenceRecord` and `LicenceClass`.
 
 Data types live in the contract leaves `ser.runtime.contracts` and `ser.runtime.schema`. Behaviour lives
 in `ser._internal.analysis`.
