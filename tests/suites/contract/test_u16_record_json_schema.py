@@ -8,8 +8,10 @@ import json
 import struct
 import subprocess
 import sys
+import time
 import typing
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, cast
@@ -103,6 +105,35 @@ def _clone(record: UtteranceRecord) -> dict[str, object]:
     return copy.deepcopy(dict(record))
 
 
+@contextmanager
+def _advancing_monotonic_clock(*, step_s: float) -> Iterator[None]:
+    """Scopes a deterministic monotonic clock that advances by ``step_s`` on each read."""
+    saved_monotonic = time.monotonic
+    saved_monotonic_ns = time.monotonic_ns
+    current_ns = saved_monotonic_ns()
+    step_ns = max(1, round(step_s * 1_000_000_000))
+
+    def fake_monotonic() -> float:
+        nonlocal current_ns
+        value_s = current_ns / 1_000_000_000
+        current_ns += step_ns
+        return value_s
+
+    def fake_monotonic_ns() -> int:
+        nonlocal current_ns
+        value_ns = current_ns
+        current_ns += step_ns
+        return value_ns
+
+    time.monotonic = fake_monotonic
+    time.monotonic_ns = fake_monotonic_ns
+    try:
+        yield
+    finally:
+        time.monotonic = saved_monotonic
+        time.monotonic_ns = saved_monotonic_ns
+
+
 def _assert_valid_v2_record(record: UtteranceRecord) -> None:
     public_schema = utterance_record_json_schema(SCHEMA_V2)
     packaged = _packaged_schema()
@@ -155,15 +186,16 @@ def live_records_by_status(
 
     timeout_config = AnalysisConfig(
         isolation="inline",
-        timeout_floor_s=1e-9,
-        timeout_per_audio_second=1e-9,
+        timeout_floor_s=0.05,
+        timeout_per_audio_second=0.05,
     )
     with UtteranceAnalyzer.load(
         profile="fast",
         model_path=policy_model.path,
         config=timeout_config,
     ) as timeout_analyzer:
-        by_status["timeout"] = timeout_analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)
+        with _advancing_monotonic_clock(step_s=0.1):
+            by_status["timeout"] = timeout_analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)
 
     portable_path = _portable_feature_model(work_dir / "portable-v3.ser")
     with UtteranceAnalyzer.load(
@@ -301,14 +333,23 @@ def test_public_schema_validates_policy_and_config_variants_across_statuses(
         model_path=accepted_policy_model.path,
         config=AnalysisConfig(
             isolation="inline",
-            timeout_floor_s=1e-9,
-            timeout_per_audio_second=1e-9,
+            timeout_floor_s=0.05,
+            timeout_per_audio_second=0.05,
         ),
     ) as timeout_analyzer:
-        file_timeout = timeout_analyzer.analyze(wav_path)
-    assert file_timeout["status"] == "timeout"
-    assert "unaccepted_model_output" not in file_timeout
-    _assert_valid_v2_record(file_timeout)
+        with _advancing_monotonic_clock(step_s=0.03):
+            pre_decode_timeout = timeout_analyzer.analyze(wav_path)
+        with _advancing_monotonic_clock(step_s=0.015):
+            post_decode_timeout = timeout_analyzer.analyze(wav_path)
+    assert pre_decode_timeout["status"] == "timeout"
+    assert pre_decode_timeout["audio"] == {"duration_s": None, "input_sample_rate_hz": None}
+    assert "unaccepted_model_output" not in pre_decode_timeout
+    _assert_valid_v2_record(pre_decode_timeout)
+
+    assert post_decode_timeout["status"] == "timeout"
+    assert post_decode_timeout["audio"] == {"duration_s": 1.0, "input_sample_rate_hz": 16_000}
+    assert "unaccepted_model_output" not in post_decode_timeout
+    _assert_valid_v2_record(post_decode_timeout)
 
     policy_portable = _portable_feature_model(
         tmp_path / "portable-policy.ser",
