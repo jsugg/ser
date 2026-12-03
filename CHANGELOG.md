@@ -7,6 +7,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A medium worker prepares the resampling path for 44.1 and 48 kHz audio before it reports
+  ready, so its first call on such audio no longer runs out of time (it took about 25 s).
+
 ## [1.4.0] - 2026-12-03
 
 ### Added
