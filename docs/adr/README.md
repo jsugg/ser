@@ -19,6 +19,7 @@ The repository currently keeps its architecture guidance in these maintained doc
 - [ADR 0004: Data-only fast model artifacts](0004-model-artifact-format.md)
 - [ADR 0006: Core install and extras](0006-core-install-and-extras.md)
 - [ADR 0008: Encoder weights and medium training audio](0008-encoder-weights.md)
+- [ADR 0009: Offline ONNX Runtime encoder for medium](0009-medium-onnx-runtime.md)
 
 ## How this directory should be used
 

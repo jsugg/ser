@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- [ADR 0009](docs/adr/0009-medium-onnx-runtime.md) proposes an offline ONNX Runtime
+  Int8 encoder for medium.
 - `ser bench make-card --model PATH --out PATH` inspects a safe `.ser` artifact and writes
   a validated model card; `--inventory PATH` verifies the training-row digest and `--force`
   replaces an existing card.
@@ -36,6 +38,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Medium training fits temperature scaling on eligible held-out dev utterances by default.
   Set `SER_MEDIUM_CALIBRATE=false` to disable it. The safe model and training report record
   the temperature and dev calibration metrics.
+- Accurate training fits temperature scaling on eligible held-out dev utterances by default.
+  Set `SER_ACCURATE_CALIBRATE=false` to disable it. The safe Whisper head and training
+  report record the temperature and dev calibration metrics, and inference uses the saved
+  temperature when scoring.
 - MSP-Podcast mirror preparation supports offline rebuilds from existing local
   `repo/data/*.parquet` shards via `HF_HUB_OFFLINE=1` or `local_only=True`, skipping Hugging
   Face API and `snapshot_download` calls and failing closed when shards or `pyarrow` are missing.

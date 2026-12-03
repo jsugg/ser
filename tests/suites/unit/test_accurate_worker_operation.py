@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -649,3 +650,85 @@ def test_prepare_accurate_operations_verify_loaded_encoder_provenance() -> None:
             model_unavailable_error_factory=RuntimeError,
             model_load_error_factory=ValueError,
         )
+
+
+def test_accurate_runtime_applies_saved_temperature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.unit.models.test_safe_artifact import _fit
+
+    from ser._internal.config.schema import encoder_analysis_file
+    from ser._internal.models.artifact_safe import (
+        Calibration,
+        declare_calibration,
+        encode_model,
+        verify_artifact,
+    )
+    from ser._internal.models.emotion_model import load_model
+    from ser._internal.models.profile_model import choose_profile_model
+    from ser._internal.pool import mean_std_pool
+    from ser._internal.repr import EncodedSequence, PoolingWindow
+    from ser._internal.runtime.accurate_execution import run_accurate_inference_once
+    from ser._internal.runtime.accurate_prediction import (
+        confidence_and_probabilities,
+        predict_labels,
+    )
+    from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
+
+    settings = config.reload_settings()
+    settings = replace(settings, models=replace(settings.models, folder=tmp_path))
+    path = encoder_analysis_file(settings.models, "accurate")
+    raw = verify_artifact(
+        encode_model(
+            _fit(4),
+            feature_version=1,
+            model_id=settings.models.accurate_model_id,
+            encoder_model_id=settings.models.accurate_model_id,
+            profile="accurate",
+            pooling_strategy="mean_std",
+            frame_size_seconds=1.0,
+            frame_stride_seconds=0.5,
+            training_audio=TrainingAudioForm(16000, 1, True),
+            datasets=(LicenceRecord("fixture", "test", "open", "fixture"),),
+        )
+    )
+    path.write_bytes(declare_calibration(raw, Calibration(2.0, 10, 0.3, 0.1)))
+    monkeypatch.setenv("SER_ACCURATE_CALIBRATE", "false")
+    _, loaded = choose_profile_model(
+        settings,
+        "accurate",
+        lambda active, named, digest: load_model(
+            active,
+            expected_profile="accurate",
+            expected_backend_id="hf_whisper",
+            named_model_file=named,
+            expected_sha256=digest,
+        ),
+    )
+
+    sequence = EncodedSequence(
+        np.asarray([[0.1, 0.2], [0.2, 0.3]], dtype=np.float32),
+        np.asarray([0.0, 0.5]),
+        np.asarray([0.5, 1.0]),
+        "hf_whisper",
+    )
+    result = run_accurate_inference_once(
+        loaded_model=loaded,
+        encoded=sequence,
+        runtime_config=settings.accurate_runtime,
+        predict_labels=predict_labels,
+        confidence_and_probabilities=lambda model, features, rows: confidence_and_probabilities(
+            model, features, expected_rows=rows, logger=logging.getLogger(__name__)
+        ),
+    )
+
+    (frame,) = result.frames
+    features = mean_std_pool(sequence, [PoolingWindow(0.0, 1.0)])
+    unscaled = dict(zip(raw.labels, raw.classifier.predict_proba(features)[0], strict=True))
+    roots = {label: float(probability**0.5) for label, probability in unscaled.items()}
+    total = sum(roots.values())
+    expected = {label: value / total for label, value in roots.items()}
+    assert expected != pytest.approx(unscaled)
+    assert frame.probabilities == pytest.approx(expected)
+    assert frame.confidence == pytest.approx(max(expected.values()))
+    assert frame.emotion == max(expected, key=expected.__getitem__)
