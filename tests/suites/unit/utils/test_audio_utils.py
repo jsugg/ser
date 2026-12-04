@@ -19,6 +19,88 @@ from ser.config import AudioReadConfig
 pytestmark = pytest.mark.filterwarnings("ignore:path is deprecated.*:DeprecationWarning")
 
 
+def _previous_canonical_mono(
+    samples: NDArray[np.generic], rate: int, feature_version: int
+) -> NDArray[np.generic]:
+    if samples.dtype == np.int16:
+        scaled = samples.astype(np.float64) / 32768.0
+    else:
+        scaled = np.clip(samples, -1.0, 1.0)
+    portable = feature_version == 3
+    dtype = np.float64 if portable else np.float32
+    mono = np.asarray(scaled, dtype=dtype)
+    if rate != 16_000:
+        length = (len(samples) * 16_000 + rate - 1) // rate
+        resampled = au.librosa.resample(
+            mono,
+            orig_sr=rate,
+            target_sr=16_000,
+            res_type="soxr_vhq" if portable else "soxr_hq",
+            fix=False,
+        )
+        mono = np.asarray(au.librosa.util.fix_length(resampled, size=length), dtype=dtype)
+        np.clip(mono, -1.0, 1.0, out=mono)
+    return mono
+
+
+def _resampling_signal(name: str, length: int, rate: int) -> NDArray[np.float64]:
+    t = np.arange(length, dtype=np.float64) / rate
+    match name:
+        case "tone":
+            samples = 0.8 * np.sin(2 * np.pi * 440 * t)
+        case "noise":
+            samples = np.random.default_rng(141).uniform(-0.8, 0.8, length)
+        case "chirp":
+            samples = 0.7 * np.sin(2 * np.pi * (40 * t + 1200 * t**2 / (length / rate)))
+        case "silence":
+            samples = np.zeros(length, dtype=np.float64)
+        case "clipped":
+            samples = 1.6 * np.cos(2 * np.pi * 513 * t)
+        case "dc_offset":
+            samples = 0.36 + 0.2 * np.sin(2 * np.pi * 233 * t)
+        case _:
+            raise AssertionError(name)
+    return np.asarray(samples, dtype=np.float64)
+
+
+@pytest.mark.parametrize("feature_version", [1, 2, 3])
+@pytest.mark.parametrize("signal", ["tone", "noise", "chirp", "silence", "clipped", "dc_offset"])
+@pytest.mark.parametrize("dtype", [np.int16, np.float32, np.float64])
+@pytest.mark.parametrize("rate", [8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000])
+@pytest.mark.parametrize(
+    "length", [1, 100, 0.5, 3.0, 30.3], ids=["1", "100", "0.5s", "3s", "30.3s"]
+)
+def test_canonical_audio_matches_previous_resampler_bytes(
+    signal: str,
+    dtype: type[np.int16] | type[np.float32] | type[np.float64],
+    rate: int,
+    length: int | float,
+    feature_version: int,
+) -> None:
+    frames = length if isinstance(length, int) else round(length * rate)
+    waveform = _resampling_signal(signal, frames, rate)
+    if dtype is np.int16:
+        waveform = np.clip(np.rint(waveform * 32768), -32768, 32767)
+    samples = waveform.astype(dtype)
+
+    expected = _previous_canonical_mono(samples, rate, feature_version)
+    actual = au.to_canonical_audio(samples, rate, feature_version=feature_version).samples
+
+    assert actual.dtype == expected.dtype
+    assert len(actual) == len(expected)
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_canonical_audio_resamples_without_librosa(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Canonical audio must not call the librosa resampling wrapper")
+
+    monkeypatch.setattr(au.librosa, "resample", fail)
+    monkeypatch.setattr(au.librosa.util, "fix_length", fail)
+    canonical = au.to_canonical_audio(np.zeros(100, dtype=np.float32), 44_100)
+    assert canonical.samples.size == 37
+
+
 @pytest.mark.parametrize("rate", [8_000, 16_000, 44_100, 48_000])
 def test_canonical_audio_preserves_band_limited_signal(rate: int) -> None:
     def signal(sample_rate: int) -> NDArray[np.float64]:
@@ -340,15 +422,15 @@ def test_v3_canonical_audio_uses_float64_and_vhq(
     calls = []
 
     def resample(
-        mono: NDArray[np.float64], *, orig_sr: int, target_sr: int, res_type: str, fix: bool
+        mono: NDArray[np.float64], in_rate: int, out_rate: int, *, quality: str
     ) -> NDArray[np.float64]:
-        calls.append(orig_sr)
+        calls.append(in_rate)
         assert mono.dtype == np.float64
         np.testing.assert_array_equal(mono, mixed)
-        assert (orig_sr, target_sr, res_type, fix) == (rate, 16_000, "soxr_vhq", False)
+        assert (in_rate, out_rate, quality) == (rate, 16_000, "VHQ")
         return np.asarray([1.1, -1.1, 0.75, 0.25, 0.5])
 
-    monkeypatch.setattr(au.librosa, "resample", resample)
+    monkeypatch.setattr(au.soxr, "resample", resample)
     audio = au.to_canonical_audio(samples, rate, feature_version=3)
 
     assert audio.samples.dtype == np.float64

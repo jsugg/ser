@@ -14,6 +14,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
   The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
 
+### Changed
+
+- `soxr` is now a direct dependency (`soxr>=1.0.0,<2.0.0`); it was already installed through the
+  audio library, and resampling now calls it directly.
+- Reduced peak memory for medium ONNX analysis by disabling weight prepacking, calling SoXR
+  directly for canonical audio resampling, and releasing unused heap pages before worker extraction.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added
