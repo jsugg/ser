@@ -36,7 +36,7 @@ from ser._internal.repr import HandcraftedBackend
 from ser._internal.runtime.profile_quality_gate import _build_fast_predictor
 from ser._internal.utils.dsp import extract_feature_from_signal
 from ser.api import AnalysisConfig, UtteranceAnalyzer, infer
-from ser.config import reload_settings
+from ser.config import FeatureFlags, reload_settings
 from ser.runtime.contracts import LicenceRecord, TrainingAudioForm
 
 _REFUSAL = (
@@ -174,7 +174,14 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
         "channels": 1,
         "canonical_conversion": True,
     }
-    assert set(manifest["features"]["enabled"]) == {"mfcc", "chroma", "mel", "contrast", "tonnetz"}
+    assert manifest["features"]["enabled"] == [
+        "mfcc",
+        "chroma",
+        "mel",
+        "contrast",
+        "tonnetz",
+    ]
+    assert manifest["features"]["dimension"] == 193
     assert manifest["features"]["version"] == report["data_controls"]["feature_version"] == 3
     assert manifest["required"] == []
     with UtteranceAnalyzer.load(
@@ -188,7 +195,9 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
     assert isinstance(decoded, DecodedAudio)
     canonical = canonicalize(decoded, feature_version=3)
     features = extract_feature_from_signal(
-        canonical.samples, canonical.sample_rate, feature_version=3
+        canonical.samples,
+        canonical.sample_rate,
+        feature_version=3,
     )
     verified = verify_artifact(path.read_bytes())
     expected = verified.classifier.predict_proba(features[np.newaxis, :])[0]
@@ -259,7 +268,9 @@ def test_fast_training_calibrates_only_on_dev_and_delivers_calibrated_scores(
     assert isinstance(decoded, DecodedAudio)
     canonical = canonicalize(decoded, feature_version=3)
     windows = extract_fast_windows(
-        canonical, HandcraftedBackend(feature_version=3), deadline_monotonic_s=float("inf")
+        canonical,
+        HandcraftedBackend(feature_version=3),
+        deadline_monotonic_s=float("inf"),
     )
     assert windows.spans == ((0.0, 3.0), (1.0, 4.0), (2.0, 4.25))
     calibrated = verified.classifier.predict_proba(windows.vectors)
@@ -632,7 +643,7 @@ with UtteranceAnalyzer.load(profile="medium", model_path=sys.argv[1],
 
 from dataclasses import replace
 from pathlib import Path
-from ser.config import reload_settings
+from ser.config import FeatureFlags, reload_settings
 from ser._internal.runtime.profile_quality_gate import _build_medium_predictor
 
 path = Path(sys.argv[1])
@@ -1465,19 +1476,37 @@ def test_v3_single_file_and_quality_gate_use_the_analyzers_scores(
 
 
 @pytest.mark.parametrize(
-    ("opts", "version"),
-    [((), 3), (("--fast-feature-version", "2"), 2), (("--fast-feature-version", "3"), 3)],
-    ids=["default", "explicit-2", "explicit-3"],
+    ("opts", "version", "mfcc_stats"),
+    [
+        ((), 3, None),
+        (("--fast-feature-version", "2"), 2, None),
+        (("--fast-feature-version", "3"), 3, None),
+        ((), 3, False),
+        ((), 3, True),
+    ],
+    ids=["default", "explicit-2", "explicit-3", "stats-off", "stats-on"],
 )
 def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
     tmp_path: Path,
     opts: tuple[str, ...],
     version: int,
+    mfcc_stats: bool | None,
 ) -> None:
     from ser._internal.models.training_orchestration import training_operation_scope
     from ser._internal.models.training_readiness import TrainingOperation
 
     sample = _generated_corpus(tmp_path)
+    override = ""
+    if mfcc_stats is not None:
+        override = (
+            "from dataclasses import replace\n"
+            "from ser._internal.models import training_entrypoints\n"
+            "train = training_entrypoints.train_model\n"
+            "def train_with_stats(*, settings):\n"
+            f"    flags = replace(settings.feature_flags, mfcc_stats={mfcc_stats!r})\n"
+            "    train(settings=replace(settings, feature_flags=flags))\n"
+            "training_entrypoints.train_model = train_with_stats\n"
+        )
     (tmp_path / "sitecustomize.py").write_text(
         "import numpy as np\n"
         "from sklearn.pipeline import Pipeline\n"
@@ -1490,7 +1519,7 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
         "    np.save('test-rows.npy', rows, allow_pickle=False)\n"
         "    return predict(self, rows, **kwargs)\n"
         "Pipeline.fit = observe_fit\n"
-        "Pipeline.predict = observe_predict\n"
+        "Pipeline.predict = observe_predict\n" + override
     )
     trained = _cli(tmp_path, "--train", "--preflight", "off", *opts)
     assert trained.returncode == 0, trained.stderr
@@ -1498,7 +1527,11 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
     verified = verify_artifact(path.read_bytes())
     report = json.loads(path.with_name("training_report.json").read_text())
     controls = report["data_controls"]
-    revision = fast_feature_contract(reload_settings().feature_flags, feature_version=version)
+    use_stats = mfcc_stats is True
+    expected_width = 223 if use_stats else 193
+    assert verified.classifier.n_features_in_ == expected_width
+    flags = FeatureFlags(mfcc_stats=use_stats)
+    revision = fast_feature_contract(flags, feature_version=version)
     assert verified.feature_version == controls["feature_version"] == version
     assert controls["feature_contract"] == revision
     assert report["artifact_metadata"]["model_id"] == revision
@@ -1508,7 +1541,7 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
         assert isinstance(decoded, DecodedAudio)
         audio = canonicalize(decoded, feature_version=version)
         return extract_feature_from_signal(
-            audio.samples, audio.sample_rate, feature_version=version
+            audio.samples, audio.sample_rate, feature_flags=flags, feature_version=version
         )
 
     train = sorted(tmp_path.glob("[01]-*.wav"))

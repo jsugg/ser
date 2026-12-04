@@ -18,7 +18,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ser._internal.utils.feature_version import require_feature_version
+from ser._internal.utils.feature_version import PORTABLE_FEATURE_VERSION, require_feature_version
 from ser.runtime.contracts import LanguageHint, LicenceClass, LicenceRecord, TrainingAudioForm
 
 MAGIC = b"SER-MODEL\0"
@@ -35,7 +35,7 @@ _UTC_TIMESTAMP = re.compile(
 _ENCODER_BACKENDS = {"medium": "hf_xlsr", "accurate": "hf_whisper"}
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
-_FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6}
+_FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6, "mfcc_stats": 30}
 _READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
 _REQUIRED_EXTENSIONS = (*_READING_EXTENSIONS, "calibration", "encoder_runtime")
 _ENCODER_RUNTIME_SOURCE_FILES = (
@@ -569,6 +569,10 @@ def _fast_features(features: dict[str, object]) -> tuple[int, object, int]:
     if flags is not None:
         enabled = _items(flags, "enabled features")
         if not enabled or enabled != [flag for flag in _FEATURES if flag in enabled]:
+            raise _invalid("enabled features")
+        if "mfcc_stats" in enabled and (
+            feature_version != PORTABLE_FEATURE_VERSION or "mfcc" not in enabled
+        ):
             raise _invalid("enabled features")
         if dimension != sum(width for name, width in _FEATURES.items() if name in enabled):
             raise _invalid("feature dimension")

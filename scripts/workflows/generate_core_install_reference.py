@@ -175,7 +175,9 @@ def build(out: Path, *, feature_version: int = CURRENT_FEATURE_VERSION) -> None:
                 classifier,
                 model_id=fast_feature_contract(flags, feature_version=feature_version),
                 feature_version=feature_version,
-                enabled_features=tuple(field.name for field in fields(FeatureFlags)),
+                enabled_features=tuple(
+                    field.name for field in fields(flags) if getattr(flags, field.name)
+                ),
                 training_audio=TrainingAudioForm(16_000, 1, True),
                 datasets=(LicenceRecord("generated", "MIT", "open", "generated"),),
                 created_at="2026-11-28T00:00:00+00:00",

@@ -860,6 +860,11 @@
                 "kind": "attribute",
                 "value": "True"
               },
+              "mfcc_stats": {
+                "annotation": "bool | None",
+                "kind": "attribute",
+                "value": "None"
+              },
               "tonnetz": {
                 "annotation": "bool",
                 "kind": "attribute",
@@ -3096,6 +3101,11 @@
                 "annotation": "bool",
                 "kind": "attribute",
                 "value": "True"
+              },
+              "mfcc_stats": {
+                "annotation": "bool | None",
+                "kind": "attribute",
+                "value": "None"
               },
               "tonnetz": {
                 "annotation": "bool",

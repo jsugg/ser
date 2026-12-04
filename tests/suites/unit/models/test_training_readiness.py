@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
@@ -1038,6 +1038,22 @@ def test_any_relevant_input_change_invalidates_prepared_plan(
             cache_keys=("changed",) if field == "cache_keys" else ("key",),
             package_version="changed" if field == "package_version" else "1.0.0",
         )
+
+
+@pytest.mark.parametrize(
+    ("use_stats", "original_layout"), [(None, True), (False, True), (True, False)]
+)
+def test_settings_digest_preserves_original_fast_feature_layout(
+    tmp_path: Path, use_stats: bool | None, original_layout: bool
+) -> None:
+    base = _settings(tmp_path)
+    settings = replace(base, feature_flags=replace(base.feature_flags, mfcc_stats=use_stats))
+    original = {member.name: getattr(base, member.name) for member in fields(base)}
+    flags = asdict(base.feature_flags)
+    del flags["mfcc_stats"]
+    original["feature_flags"] = flags
+
+    assert (settings_digest(settings) == digest_payload(original)) is original_layout
 
 
 def test_settings_digest_serializes_read_only_mapping_config_fields() -> None:

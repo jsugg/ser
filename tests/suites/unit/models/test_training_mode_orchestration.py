@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -146,6 +147,33 @@ def test_real_training_invokes_shared_checker_before_profile_entrypoint(
     with training_operation_scope(TrainingOperation()):
         training_entrypoints.train_model(settings=_settings())
     assert calls == ["checked", "trained"]
+
+
+@pytest.mark.parametrize("use_stats", [False, True], ids=["original", "mfcc-stats"])
+def test_fast_training_uses_v3_layout_from_prepared_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_stats: bool
+) -> None:
+    settings = _settings()
+    plan_flags = replace(settings.feature_flags, mfcc_stats=use_stats)
+    contract = fast_feature_contract(plan_flags, feature_version=3)
+    plan = SimpleNamespace(windowing_policy={"feature_contract": contract})
+    monkeypatch.setattr(orchestration, "prepared_plan_for_operation", lambda _settings: plan)
+    checked: list[AppConfig] = []
+    monkeypatch.setattr(
+        orchestration,
+        "ensure_entrypoint_readiness",
+        lambda *, settings, **_kwargs: checked.append(settings),
+    )
+    monkeypatch.setattr(
+        training_entrypoints._fast_training_entrypoints, "train_model", lambda **_kwargs: None
+    )
+
+    with training_operation_scope(TrainingOperation(prepared_plan=tmp_path / "plan.json")):
+        training_entrypoints.train_model(settings=settings)
+
+    [resolved] = checked
+    assert bool(resolved.feature_flags.mfcc_stats) is use_stats
+    assert fast_feature_contract(resolved.feature_flags, feature_version=3) == contract
 
 
 def test_readiness_loader_never_rebuilds_missing_manifest_without_repair(

@@ -684,6 +684,31 @@ def test_v3_artifact_round_trips_recorded_feature_version() -> None:
     assert opened.metadata.feature_version == 3
 
 
+def test_v3_artifact_records_mfcc_statistics() -> None:
+    data = artifact_safe.encode_model(
+        _fit(70),
+        feature_version=3,
+        model_id="portable-mfcc-stats",
+        enabled_features=("mfcc", "mfcc_stats"),
+    )
+    verified = artifact_safe.verify_artifact(data)
+    assert verified.enabled_features == ("mfcc", "mfcc_stats")
+    assert verified.classifier.n_features_in_ == 70
+
+
+@pytest.mark.parametrize(
+    ("version", "enabled"), [(2, ("mfcc", "mfcc_stats")), (3, ("mfcc_stats",))]
+)
+def test_mfcc_statistics_require_v3_and_mfcc(version: int, enabled: tuple[str, ...]) -> None:
+    with pytest.raises(artifact_safe.InvalidModelDataError, match="enabled features"):
+        artifact_safe.encode_model(
+            _fit(70 if version == 2 else 30),
+            feature_version=version,
+            model_id="invalid-mfcc-stats",
+            enabled_features=enabled,
+        )
+
+
 @pytest.mark.parametrize("version", [2, 3])
 def test_conversion_preserves_trained_feature_version(tmp_path: Path, version: int) -> None:
     from ser._internal.models.artifact_cli import run_models_command

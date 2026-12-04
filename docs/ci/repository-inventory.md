@@ -179,8 +179,9 @@ All files live under `<SER_DATA_DIR>/models/`.
 
 ### Model metadata and reported metrics (`training_report.json`)
 
-- **Profile / backend:** `fast` / `handcrafted` (193-dim feature vector, 3.0 s frame size, 1.0 s
-  stride, `mean` pooling; artifact schema `v2`; backend licence `ISC`).
+- **Profile / backend:** `fast` / `handcrafted` (193 base columns, 3.0 s frame size,
+  1.0 s stride, `mean` pooling; artifact schema `v2`; backend licence `ISC`).
+  Version 3 models with all base groups and `mfcc_stats` enabled use 223 columns.
 - **Training data:** RAVDESS (`datasets/ravdess/Actor_*/*.wav`), 1,440 corpus samples (1,440
   effective, 0 skipped): **1,080** train samples, **360** test samples.
 - **Label distribution (1,440 total):** 192 each for `angry`, `calm`, `disgust`, `fearful`,
