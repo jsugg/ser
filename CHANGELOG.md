@@ -16,6 +16,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `soxr` is now a direct dependency (`soxr>=1.0.0,<2.0.0`); it was already installed through the
+  audio library, and resampling now calls it directly.
 - Reduced peak memory for medium ONNX analysis by disabling weight prepacking, calling SoXR
   directly for canonical audio resampling, and releasing unused heap pages before worker extraction.
 
