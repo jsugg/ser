@@ -7,6 +7,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
+  The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added
