@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -20,6 +22,7 @@ from ser._internal.repr.onnx_xlsr import (
     OnnxXLSRBackend,
     load_verified_onnx_encoder,
 )
+from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
 
 if TYPE_CHECKING:
@@ -120,6 +123,14 @@ class _OnnxMediumBackend(MediumBackend):
     ) -> None:
         super().__init__(encoder=encoder, head=head, worker=worker)
         self._onnx_encoder = encoder
+
+    def extract(
+        self, audio: CanonicalAudio, *, deadline_monotonic_s: float
+    ) -> encoder_backend._EncoderFeatures:
+        if self._worker:
+            with suppress(Exception):
+                ctypes.CDLL(None).malloc_trim(0)
+        return super().extract(audio, deadline_monotonic_s=deadline_monotonic_s)
 
     def close(self) -> None:
         self._onnx_encoder.close()
