@@ -9,13 +9,16 @@ import re
 import tempfile
 from pathlib import Path
 
+from ser._internal.analysis.artifact import read_model_file
 from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.contracts import REFERENCE_LABEL_SET_ID, REFERENCE_LABELS
 from ser._internal.bench.errors import BenchError, ModelCardError, OutputExistsError
 from ser._internal.bench.observe import refuse_reading_policy
 from ser._internal.bench.provenance import load_model_card
+from ser._internal.models.artifact_safe import verify_artifact
 from ser.api import AnalysisError, UtteranceAnalyzer
 from ser.config import reload_settings
+from ser.profiles import ProfileName
 
 
 def make_model_card(
@@ -25,6 +28,7 @@ def make_model_card(
     inventory_path: Path | None = None,
     card_id: str | None = None,
     notes: str | None = None,
+    profile: ProfileName | None = None,
     force: bool = False,
 ) -> None:
     model_path = model_path.resolve()
@@ -36,8 +40,18 @@ def make_model_card(
             "model_card_invalid", "the model must be within the output card directory"
         ) from None
     try:
+        data = read_model_file(model_path)
+        verified = verify_artifact(data)
+    except (AnalysisError, ValueError):
+        raise ModelCardError("comparator_invalid") from None
+    if profile is not None and profile != verified.profile:
+        raise ModelCardError("model_mismatch", "artifact.profile")
+    try:
         manifest = UtteranceAnalyzer.inspect_model(
-            profile="fast", model_path=model_path, settings=reload_settings()
+            profile=verified.profile,
+            model_path=model_path,
+            settings=reload_settings(),
+            expected_sha256=hashlib.sha256(data).hexdigest(),
         )
     except AnalysisError:
         raise ModelCardError("comparator_invalid") from None
@@ -99,17 +113,34 @@ def make_model_card(
     identifier = (
         card_id if card_id is not None else f"{model_slug}-{manifest.identity.model_sha256[:8]}"
     )
+    artifact: dict[str, object] = {
+        "path": artifact_rel,
+        "sha256": manifest.identity.model_sha256,
+        "profile": manifest.identity.profile,
+        "allow_legacy_baseline": False,
+    }
+    if verified.encoder_runtime is not None:
+        artifact["encoder_runtime"] = {
+            "kind": verified.encoder_runtime.kind,
+            "onnx_sha256": verified.encoder_runtime.onnx_sha256,
+            "onnx_size_bytes": verified.encoder_runtime.onnx_size_bytes,
+        }
+    if manifest.identity.profile != "fast" and manifest.calibration is not None:
+        calibration = manifest.calibration
+        artifact["calibration"] = {
+            "method": calibration.method,
+            "fitted_on": calibration.fitted_on,
+            "n_samples": calibration.n_samples,
+            "temperature": canonical_json.format_probability(calibration.temperature),
+            "pre_ece": canonical_json.format_probability(calibration.pre_ece or 0.0),
+            "post_ece": canonical_json.format_probability(calibration.post_ece or 0.0),
+        }
     card = {
         "schema": "ser.bench.model-card/v1",
         "model_id": manifest.identity.model_id,
         "card_id": identifier,
         **({"notes": notes} if notes is not None else {}),
-        "artifact": {
-            "path": artifact_rel,
-            "sha256": manifest.identity.model_sha256,
-            "profile": manifest.identity.profile,
-            "allow_legacy_baseline": False,
-        },
+        "artifact": artifact,
         "label_set": {"id": label_id, "public_id": public_id, "labels": labels},
         "distribution": "private",
         "provenance": provenance,

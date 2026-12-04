@@ -19,6 +19,7 @@ from tests.suites.unit.models.test_safe_artifact import _ENCODER_RUNTIME_SOURCES
 
 import ser._internal.analysis.backend as backend_module
 import ser._internal.analysis.medium as medium_module
+from ser._internal.analysis.audio_input import DecodedAudio, canonicalize
 from ser._internal.analysis.backend import BackendLoadRequest
 from ser._internal.analysis.errors import _MediumOnnxRefused
 from ser._internal.config.schema import default_profile_model_id
@@ -128,6 +129,61 @@ def test_onnx_head_scores_identically_in_worker(
     worker = _analyze(onnx_head, WORKER)
     assert worker["status"] == "ok"
     assert without_timing(cast(Any, worker)) == without_timing(cast(Any, inline))
+
+
+@pytest.mark.process_isolation
+def test_first_native_rate_call_is_warm_in_a_fresh_worker(
+    onnx_head: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "empty-compile-cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(cache))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setattr(
+        backend_module,
+        "backend_loaders",
+        lambda: {"medium": stand_in.load_with_fake_onnxruntime},
+    )
+    rate = 48_000
+    samples = tone(5.0, sample_rate_hz=rate)
+    with UtteranceAnalyzer.load(profile="medium", model_path=onnx_head) as analyzer:
+        first = analyzer.analyze(samples, sample_rate_hz=rate)
+        assert first["status"] == "ok", first
+        warm = [analyzer.analyze(samples, sample_rate_hz=rate) for _ in range(3)]
+    assert all(record["status"] == "ok" for record in warm)
+    first_ms = first["timing_ms"]["features"]
+    warm_ms = [record["timing_ms"]["features"] for record in warm]
+    # Five times the slowest warm call allows for scheduling and millisecond rounding.
+    assert first_ms <= 5 * max(warm_ms), (first_ms, warm_ms)
+
+
+def test_native_rate_warm_up_preserves_feature_bits(onnx_head: Path, fake_ort: None) -> None:
+    rate = 48_000
+    source = DecodedAudio(tone(1.5, sample_rate_hz=rate), rate)
+    request = _request(onnx_head, _runtime())
+    deadline = float("inf")
+    baseline = medium_module.load_medium(request)
+    try:
+        audio = canonicalize(source)
+        expected = baseline.extract(audio, deadline_monotonic_s=deadline)
+    finally:
+        baseline.close()
+
+    warmed = medium_module.load_medium(replace(request, max_threads=request.onnx_threads))
+    try:
+        warmed.warm_up(deadline_monotonic_s=deadline)
+        after = canonicalize(source)
+        actual = warmed.extract(after, deadline_monotonic_s=deadline)
+    finally:
+        warmed.close()
+
+    # The fake encoder depends on sample count. Check the waveform bits as well.
+    assert after.samples.tobytes() == audio.samples.tobytes()
+    assert actual.spans == expected.spans
+    assert actual.duration_s == expected.duration_s
+    assert actual.vectors.shape == expected.vectors.shape
+    assert actual.vectors.dtype == expected.vectors.dtype
+    assert actual.vectors.tobytes() == expected.vectors.tobytes()
 
 
 def test_onnx_graph_defaults_to_the_model_cache(

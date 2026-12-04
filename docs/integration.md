@@ -6,8 +6,8 @@ priority, and stores every reading. Each section starts with what to do. The rea
 in [Get a model](#get-a-model), from an empty directory with a stand-in model, with exported shell
 variables preserved between examples. It runs
 every block marked `example` for that reader, in the order the guide gives them, and fails if any of
-them exits with an error or is not run. It also fails on any block that is neither run nor the one
-block it skips, which says why in the text. Behaviour is specified in the decision records under
+them exits with an error or is not run. It also checks that each skipped block gives an expected
+reason. Behaviour is specified in the decision records under
 [`docs/adr/`](adr/README.md).
 
 ## Before you upgrade: records are version 2
@@ -45,6 +45,32 @@ local file at the path in `SER_MEDIUM_ONNX_PATH`, or by default at
 `<SER_MODEL_CACHE_DIR>/onnx/medium-xlsr-int8.onnx`; SER never downloads it. Load verifies the graph's
 size and SHA-256 against the head's pin and refuses a missing or mismatched graph. `ser doctor --json`
 reports `medium-onnx runtime dependencies: available.` once ONNX Runtime is installed.
+
+## Getting the medium ONNX graph
+
+From the repository root at the revision you deploy, use Python 3.12 with network access. The
+`medium` extra supplies the export dependencies and `medium-onnx` supplies ONNX Runtime for
+quantisation and validation. Allow several GB of disk space for the dependencies, source
+checkpoint and intermediate graph. Use `--download` to fetch the pinned checkpoint into the
+cache. The exporter uses local files by default.
+
+Two exports produced byte-identical graphs matching the pin on Linux x86_64 on 2026-12-03.
+Other platforms are unverified. The example test skips this sequence because it downloads the
+checkpoint and exports the graph.
+
+<!-- not-run: downloads the checkpoint and exports the graph -->
+```bash
+scratch="$(mktemp -d)"
+UV_PROJECT_ENVIRONMENT="$scratch/env" uv sync --python 3.12 --frozen --no-dev --extra medium --extra medium-onnx --no-install-project
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 "$scratch/env/bin/python" -B scripts/export_medium_onnx.py --download --cache-dir "$scratch/hf/hub" --out "$scratch/export"
+sha256sum "$scratch/export/medium-xlsr-int8.onnx"
+wc -c < "$scratch/export/medium-xlsr-int8.onnx"
+```
+
+Check for SHA-256 `fe9137fac2d62dc0bf17ba54e932b162fd621f9133ab3795821472c07326ba35`
+and `354,940,738` bytes. Copy `medium-xlsr-int8.onnx` to `SER_MEDIUM_ONNX_PATH` or its default
+location above, with `export-record.json` beside it. The production host needs only
+`ser[medium-onnx]` for inference.
 
 ## Check deployment health
 
@@ -697,8 +723,9 @@ Why:
   60 s start limit (D13). With no writable cache location, `load` failed after 3.0 s with
   `worker_start_timeout_s=60`.
 - **Worker mode (the default).** `load` returns only after the worker has warmed up: it extracts and
-  scores a canonical 3 s, 440 Hz tone at 16 kHz. Decoding, resampling and other input shapes can still
-  cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
+  scores a canonical 3 s, 440 Hz tone at 16 kHz. Medium workers prepare the resampling path for
+  44.1 and 48 kHz audio before reporting ready. Decoding, resampling and other input shapes can
+  still cost more on first use. Only worker mode has a hard deadline (D3, D13, D15).
 - **In-process mode (`AnalysisConfig(isolation="inline")`).** It has no extra process. It loads the model
   synchronously without worker warm-up. Inline `load` does not warm the feature path. The first
   `analyze` can compile and write cache files when the cache is cold (see

@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+from ser._internal.repr import hf_xlsr
 from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256, VerifiedEncoder
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -384,6 +385,60 @@ def test_missing_onnx_dependency_fails_cleanly_without_touching_out(
     assert code == 1
     assert "onnx" in captured.err
     assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_cli_resolves_only_the_pinned_source_files(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    download: bool,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    if not download:
+        cache_dir.mkdir()
+    payloads = {
+        "model.safetensors": b"test weights",
+        "config.json": b"{}",
+        "preprocessor_config.json": b"{}",
+    }
+    monkeypatch.setitem(
+        PINNED_FILE_SHA256,
+        (DEFAULT_REPO, DEFAULT_REVISION),
+        {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()},
+    )
+    files = tmp_path / DEFAULT_REVISION
+    files.mkdir()
+    for name, data in payloads.items():
+        (files / name).write_bytes(data)
+
+    resolutions: list[tuple[str, str, str | None, Path | None, bool]] = []
+
+    def resolve(
+        repo_id: str,
+        filename: str,
+        *,
+        revision: str | None,
+        cache_dir: Path | None,
+        local_files_only: bool,
+    ) -> Path:
+        resolutions.append((repo_id, filename, revision, cache_dir, local_files_only))
+        return files / filename
+
+    _install_fake_stack(monkeypatch, exporter, _FakeExportHarness())
+    monkeypatch.setattr(exporter, "load_verified_encoder", hf_xlsr.load_verified_encoder)
+    monkeypatch.setattr(hf_xlsr, "_resolve_hub_file", resolve)
+    args = ["--cache-dir", str(cache_dir), "--out", str(tmp_path / "out")]
+    if download:
+        args.append("--download")
+
+    assert exporter.main(args) == 1
+    assert resolutions == [
+        (DEFAULT_REPO, name, DEFAULT_REVISION, cache_dir.resolve(), not download)
+        for name in payloads
+    ]
+    assert "config.json model_type is None" in capsys.readouterr().err
 
 
 def test_export_publishes_verified_onnx_and_record_atomically(

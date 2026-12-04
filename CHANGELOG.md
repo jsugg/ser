@@ -7,7 +7,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-12-03
+## [1.4.0] - 2026-12-04
 
 ### Added
 
@@ -90,6 +90,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - MSP-Podcast mirror preparation supports offline rebuilds from existing local
   `repo/data/*.parquet` shards via `HF_HUB_OFFLINE=1` or `local_only=True`, skipping Hugging
   Face API and `snapshot_download` calls and failing closed when shards or `pyarrow` are missing.
+- `scripts/export_medium_onnx.py --download` fetches the pinned encoder files itself, and
+  `docs/integration.md` shows how to export and verify the pinned medium ONNX Int8 graph. The
+  `medium` extra now installs the ONNX exporter dependency.
+- `ser bench make-card` reads the profile from the safe artifact, so `medium` (including
+  `onnx-int8`) and `accurate` models get cards; `--profile` is optional and refused with
+  `model_mismatch` when it differs. Medium cards record ONNX runtime details when present,
+  and medium and accurate cards record calibration when present.
 
 ### Changed
 
@@ -128,6 +135,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   policy (`BackendLicensePolicyError`) refusals on every profile, and for an invalid
   `SER_TRAINING_INVENTORY_FILE` on `medium`, `accurate` and `accurate-research` (previously only
   `fast`).
+- A medium worker prepares the resampling path for 44.1 and 48 kHz audio before it reports
+  ready, so its first call on such audio no longer runs out of time (it took about 25 s).
+- Loading the accurate profile's encoder verifies the checkpoint while streaming it and keeps
+  only the encoder's tensors, so peak memory falls by about 45% (6.5 GB to 3.5 GB measured in one
+  process). A file that is shorter than its header says is refused before a large allocation.
 
 ## [1.3.0] - 2026-12-01
 
