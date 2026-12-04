@@ -7,10 +7,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from ser._internal.data.test_only_datasets import (
-    TEST_ONLY_CORPUS_IDS,
-    train_on_test_only_datasets,
-)
+from ser._internal.data.test_only_datasets import test_only_marker
 
 
 class UtteranceLike(Protocol):
@@ -73,18 +70,14 @@ def build_dataset_controls(
             mode = "registry"
             resolved_manifest_paths = [str(path) for path in sorted(set(registry_manifest_paths))]
 
-    controls: dict[str, object] = {
+    return {
         "mode": mode,
         "manifest_paths": resolved_manifest_paths,
         "utterance_count": len(utterances),
         "corpus_counts": corpus_counts,
         "language_counts": language_counts,
+        **test_only_marker(corpus_counts),
     }
-    if train_on_test_only_datasets():
-        controls["test_only_datasets_in_training"] = sorted(
-            TEST_ONLY_CORPUS_IDS.intersection(corpus_counts)
-        )
-    return controls
 
 
 def build_dataset_controls_for_settings(

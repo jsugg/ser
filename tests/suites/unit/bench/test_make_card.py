@@ -207,3 +207,52 @@ def test_matching_inventory_is_marked_verified(
     bundle = load_bundle(written.root)
     assert effective_level(loaded, bundle) == "verified"
     assert assess_provenance(loaded, bundle).level == "verified"
+
+
+@pytest.mark.parametrize("with_inventory", [False, True])
+def test_a_card_names_the_training_datasets_so_a_fitted_test_only_dataset_overlaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_inventory: bool
+) -> None:
+    from ser._internal.bench import make_card
+    from ser.runtime.contracts import LicenceRecord
+
+    written = synth.write_bundle(synth.no_speaker_spec(), tmp_path / "bundle")
+    fitted = sorted(
+        row.sample_id
+        for row in written.rows
+        if row.dataset == "synth-gamma" or (row.dataset == "synth-alpha" and row.split == "train")
+    )
+    inventory = training_inventory_bytes(fitted)
+    inventory_path = tmp_path / "rows.jsonl"
+    inventory_path.write_bytes(inventory)
+    model = write_safe_model(tmp_path / "model.ser")
+    inspected = make_card.UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+    assert inspected.provenance is not None
+    datasets = (
+        LicenceRecord("synth-alpha", "test", "open", "fixture"),
+        LicenceRecord("synth-gamma", "test", "open", "fixture"),
+    )
+    patched = replace(
+        inspected,
+        provenance=replace(
+            inspected.provenance,
+            datasets=datasets,
+            training_rows_sha256=hashlib.sha256(inventory).hexdigest(),
+        ),
+    )
+    monkeypatch.setattr(
+        make_card.UtteranceAnalyzer, "inspect_model", staticmethod(lambda **_kwargs: patched)
+    )
+    out = tmp_path / "card.json"
+    extra = ("--inventory", inventory_path) if with_inventory else ()
+    assert _call("make-card", "--model", model.path, "--out", out, *extra)[0] == 0
+
+    loaded = load_model_card(out)
+    if with_inventory:
+        loaded = replace(
+            loaded, artifact_training_rows_sha256=hashlib.sha256(inventory).hexdigest()
+        )
+    assert loaded.card["provenance"]["named"] == ["synth-alpha", "synth-gamma"]
+    assessed = assess_provenance(loaded, load_bundle(written.root))
+    assert "synth-gamma" in assessed.test_overlap
+    assert ("synth-alpha" in assessed.test_overlap) is not with_inventory

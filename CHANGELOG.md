@@ -13,6 +13,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release gate runs it against the head and graph a release record names.
 - Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
   The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
+- `SER_TRAIN_ON_TEST_ONLY_DATASETS=true` lets training fit MESD, which it otherwise leaves out.
+  Its rows join the training partition whole on every profile (rows marked `dev` stay a
+  calibration holdout), and the training report and the model's dataset licences name it.
 
 ### Changed
 
@@ -20,6 +23,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   audio library, and resampling now calls it directly.
 - Reduced peak memory for medium ONNX analysis by disabling weight prepacking, calling SoXR
   directly for canonical audio resampling, and releasing unused heap pages before worker extraction.
+- `ser bench make-card` lists the model's recorded training datasets in `provenance.named`, so the
+  card of a model trained on a test-only dataset is assessed as `test_overlap` on it.
 
 ## [1.4.0] - 2026-12-04
 

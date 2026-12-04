@@ -682,6 +682,61 @@ assert predict(sys.argv[2])
         assert "FutureWarning" not in predicted.stderr
 
 
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_opted_in_test_only_rows_are_fitted_on_every_profile(
+    tmp_path: Path, profile: Literal["fast", "medium", "accurate"]
+) -> None:
+    _generated_corpus(tmp_path)
+    rows = [json.loads(line) for line in (tmp_path / "samples.jsonl").read_text().splitlines()]
+    for index, label in enumerate(("happy", "sad", "happy", "sad")):
+        path = tmp_path / f"mesd-{index}.wav"
+        _tone(path, 520 + 40 * index)
+        row = Utterance(
+            1,
+            f"mesd:{index}",
+            "mesd",
+            path,
+            label,
+            split="test",
+            language="es",
+            dataset_policy_id="open",
+            dataset_license_id="cc-by-4.0",
+            source_url="https://data.mendeley.com/datasets/cy34mh68j9/5",
+        )
+        rows.append(row.to_record(base_dir=tmp_path))
+    (tmp_path / "samples.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (tmp_path / "sitecustomize.py").write_text(_ENCODER_STAND_INS)
+    offline = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+
+    trained = _cli(
+        tmp_path,
+        "--train",
+        "--profile",
+        profile,
+        "--preflight",
+        "off",
+        use_worker=False,
+        SER_TRAINING_INVENTORY_FILE=str(tmp_path / "inventory"),
+        SER_TRAIN_ON_TEST_ONLY_DATASETS="true",
+        **offline,
+    )
+
+    assert trained.returncode == 0, trained.stderr
+    inventory = [json.loads(line) for line in (tmp_path / "inventory").read_text().splitlines()]
+    fitted = {entry["sample_id"] for entry in inventory if entry["stage"] == "fit"}
+    assert {f"mesd:{index}" for index in range(4)} <= fitted
+    (model_path,) = (tmp_path / "models").glob("ser_model*.ser")
+    manifest = UtteranceAnalyzer.inspect_model(profile=profile, model_path=model_path)
+    assert manifest.provenance is not None
+    corpus_of = {row["sample_id"]: row["corpus"] for row in rows}
+    fitted_corpora = {corpus_of[sample_id] for sample_id in fitted}
+    assert {record.name for record in manifest.provenance.datasets} == fitted_corpora
+    (report_path,) = (tmp_path / "models").glob("training_report*.json")
+    controls = json.loads(report_path.read_text())["data_controls"]
+    controls = controls.get("dataset", controls)
+    assert controls["test_only_datasets_in_training"] == ["mesd"]
+
+
 def _one_hot_bytes(winner: int, audio: TrainingAudioForm) -> bytes:
     model = MLPClassifier(hidden_layer_sizes=(4,), max_iter=5, random_state=0)
     with warnings.catch_warnings():

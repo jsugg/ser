@@ -63,9 +63,11 @@ a pinned SHA-256 before writing these artifacts. The disposition ledger is autho
 the download-time `labels.csv` lists filename labels before deduplication, and
 `source_manifest.json` reports acquisition counts, not test-set membership.
 
-The training loader excludes MESD unless `SER_TRAIN_ON_TEST_ONLY_DATASETS=true`; a model
-trained that way lists MESD in its dataset licences and in the training report's
-`data_controls.dataset.test_only_datasets_in_training`; its MESD scores are not zero-shot.
+The training loader excludes MESD unless `SER_TRAIN_ON_TEST_ONLY_DATASETS=true`. With it, every
+MESD row joins the training partition whole on every profile, except rows a manifest marks `dev`,
+which stay a calibration holdout. A model trained that way lists MESD in its dataset licences and
+in the training report (`test_only_datasets_in_training`), its `ser bench make-card` card names
+MESD so the benchmark reports `test_overlap`, and its MESD scores are not zero-shot.
 Load its JSONL with the MESD dataset root as
 `base_dir` to resolve the relative audio paths. Every row
 has the project-assigned `split: test`, not a source `native_split`. The recipe audit

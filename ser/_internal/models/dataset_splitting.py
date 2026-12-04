@@ -14,13 +14,14 @@ from sklearn.model_selection import train_test_split
 
 from ser._internal.data import LabeledAudioSample, Utterance
 from ser._internal.data.data_loader import extract_ravdess_speaker_id_from_path
+from ser._internal.data.test_only_datasets import opted_in_group, split_off_opted_in_rows
 from ser._internal.train.eval import grouped_train_test_split
 from ser.config import AppConfig
 from ser.profiles import resolve_profile_name
 
 
 def _fast_speaker(sample: Utterance) -> str:
-    speaker = sample.speaker_id
+    speaker = sample.speaker_id or opted_in_group(sample)
     if not speaker or not speaker.strip():
         raise ValueError(f"Fast training requires speaker identity for {sample.sample_id!r}.")
     return speaker
@@ -319,13 +320,36 @@ def _partition_speakers(
     }
 
 
+def _with_opted_in(
+    train: list[Utterance], forced: list[Utterance], settings: AppConfig
+) -> list[Utterance]:
+    merged = [*train, *forced]
+    if forced and resolve_profile_name(settings) == "fast":
+        merged.sort(key=lambda s: s.sample_id)
+    return merged
+
+
 def split_utterances(
     *,
     samples: list[Utterance],
     settings: AppConfig,
     logger: logging.Logger,
 ) -> tuple[list[Utterance], list[Utterance], MediumSplitMetadata]:
-    """Splits utterances deterministically with manifest/speaker/hash policy."""
+    """Splits utterances deterministically with manifest/speaker/hash policy.
+
+    Opted-in test-only rows join train after the split (``split_off_opted_in_rows``).
+    """
+    forced, samples = split_off_opted_in_rows(samples)
+    train, test, metadata = _split_utterances(samples=samples, settings=settings, logger=logger)
+    return _with_opted_in(train, forced, settings), test, metadata
+
+
+def _split_utterances(
+    *,
+    samples: list[Utterance],
+    settings: AppConfig,
+    logger: logging.Logger,
+) -> tuple[list[Utterance], list[Utterance], MediumSplitMetadata]:
     if len(samples) < 2:
         raise RuntimeError("Training requires at least two labeled audio files.")
 
@@ -447,7 +471,23 @@ def split_utterances_three_way(
     settings: AppConfig,
     logger: logging.Logger,
 ) -> tuple[list[Utterance], list[Utterance], list[Utterance], MediumSplitMetadata]:
-    """Returns canonical train/dev/test partitions, preserving complete native assignments."""
+    """Returns canonical train/dev/test partitions, preserving complete native assignments.
+
+    Opted-in test-only rows join train after the split (``split_off_opted_in_rows``).
+    """
+    forced, samples = split_off_opted_in_rows(samples)
+    train, dev, test, metadata = _split_utterances_three_way(
+        samples=samples, settings=settings, logger=logger
+    )
+    return _with_opted_in(train, forced, settings), dev, test, metadata
+
+
+def _split_utterances_three_way(
+    *,
+    samples: list[Utterance],
+    settings: AppConfig,
+    logger: logging.Logger,
+) -> tuple[list[Utterance], list[Utterance], list[Utterance], MediumSplitMetadata]:
     if samples and all(item.split is not None for item in samples):
         train = [item for item in samples if item.split == "train"]
         dev = [item for item in samples if item.split == "dev"]
