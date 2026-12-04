@@ -239,6 +239,17 @@ def test_a_canonical_audio_revision_bump_misses_the_cache(
         ("window_end_seconds", np.array([1.0, np.nan, 3.0])),
         ("window_end_seconds", np.array([1.0, np.inf, 3.0])),
         ("window_end_seconds", np.array([1.0, 0.5, 3.0])),
+        ("window_start_seconds", np.array([0.0, 1.0, 2.0], dtype=np.float32)),
+        ("window_end_seconds", np.array([1.0, 2.0, 3.0], dtype=np.float32)),
+        ("sequence_end_seconds", np.float32(3.0)),
+        pytest.param(
+            "sequence_end_seconds",
+            np.longdouble(3.0),
+            marks=pytest.mark.skipif(
+                np.dtype(np.longdouble) == np.dtype(np.float64),
+                reason="long double is float64 on this platform",
+            ),
+        ),
     ],
     ids=[
         "rows-0",
@@ -251,6 +262,10 @@ def test_a_canonical_audio_revision_bump_misses_the_cache(
         "stop-nan",
         "stop-inf",
         "stop-before-start",
+        "start-not-float64",
+        "stop-not-float64",
+        "end-not-float64",
+        "end-wider-than-float64",
     ],
 )
 def test_an_invalid_stored_field_is_recomputed_and_overwritten(

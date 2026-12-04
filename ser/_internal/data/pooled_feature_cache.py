@@ -130,7 +130,7 @@ def _read(path: Path) -> PooledFeatures:
         sequence_end = np.asarray(payload["sequence_end_seconds"])
         backend = np.asarray(payload["backend_id"])
     if (
-        features.dtype != np.float64
+        any(a.dtype != np.float64 for a in (features, starts, ends, sequence_end))
         or features.ndim != 2
         or starts.shape != (features.shape[0],)
         or ends.shape != starts.shape
@@ -151,8 +151,8 @@ def _read(path: Path) -> PooledFeatures:
         raise ValueError("Pooled feature cache entry has no, non-finite or inverted values.")
     return PooledFeatures(
         features=features,
-        window_start_seconds=starts.astype(np.float64, copy=False),
-        window_end_seconds=ends.astype(np.float64, copy=False),
+        window_start_seconds=starts,
+        window_end_seconds=ends,
         sequence_end_seconds=float(sequence_end),
         backend_id=str(backend.item()),
     )
