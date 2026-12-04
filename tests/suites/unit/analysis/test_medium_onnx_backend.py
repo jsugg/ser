@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import sys
@@ -9,9 +10,12 @@ import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
+import numpy as np
 import pytest
+from numpy.typing import NDArray
 from tests.suites.unit.analysis import _onnx_stand_in as stand_in
 from tests.suites.unit.analysis._contract import INLINE, UNHURRIED, without_timing
 from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
@@ -305,6 +309,68 @@ def test_onnx_backend_honours_deadlines_and_releases_the_session(
     backend.close()
     with pytest.raises(RuntimeError, match="closed"):
         encoder.encode_sequence(tone(1.0), 16_000)
+
+
+@pytest.mark.parametrize("worker", [True, False], ids=["worker", "inline"])
+def test_onnx_heap_trim_precedes_worker_extraction(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
+    request = replace(_request(onnx_head, _runtime()), max_threads=2 if worker else None)
+    backend = medium_module.load_medium(request)
+    (session,) = stand_in.FakeInferenceSession.created
+    run = session.run
+    events: list[str] = []
+
+    def trim(pad: int) -> int:
+        assert pad == 0
+        events.append("trim")
+        return 0
+
+    def extract(
+        names: list[str] | None, inputs: dict[str, NDArray[np.float32]]
+    ) -> list[NDArray[np.float32]]:
+        events.append("extract")
+        return run(names, inputs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace(malloc_trim=trim))
+            patch.setattr(session, "run", extract)
+            audio = canonicalize(DecodedAudio(tone(1.5), 16_000))
+            backend.extract(audio, deadline_monotonic_s=float("inf"))
+        assert events == (["trim", "extract"] if worker else ["extract"])
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("failure", ["missing_library", "missing_symbol", "failed_call"])
+def test_onnx_worker_extraction_survives_unavailable_heap_trim(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    request = replace(_request(onnx_head, _runtime()), max_threads=2)
+    backend = medium_module.load_medium(request)
+    attempts: list[str | None] = []
+
+    def trim(_pad: int) -> int:
+        raise RuntimeError("trim failed")
+
+    def load_library(name: str | None) -> SimpleNamespace:
+        attempts.append(name)
+        if failure == "missing_library":
+            raise OSError("process library unavailable")
+        if failure == "missing_symbol":
+            return SimpleNamespace()
+        return SimpleNamespace(malloc_trim=trim)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ctypes, "CDLL", load_library)
+            audio = canonicalize(DecodedAudio(tone(1.5), 16_000))
+            features = backend.extract(audio, deadline_monotonic_s=float("inf"))
+        assert attempts == [None]
+        assert features.vectors.shape[0] > 0
+    finally:
+        backend.close()
 
 
 def test_inspect_model_reads_an_onnx_head_without_runtime_or_graph(

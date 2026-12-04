@@ -24,6 +24,10 @@ class FakeSessionOptions:
         self.inter_op_num_threads = 0
         self.enable_cpu_mem_arena = True
         self.enable_mem_pattern = True
+        self.config_entries: dict[str, str] = {}
+
+    def add_session_config_entry(self, key: str, value: str) -> None:
+        self.config_entries[key] = value
 
 
 class FakeInferenceSession:
@@ -102,6 +106,7 @@ def load_with_fake_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     assert options.inter_op_num_threads == 1
     assert options.enable_cpu_mem_arena is False
     assert options.enable_mem_pattern is False
+    assert options.config_entries == {"session.disable_prepacking": "1"}
     return backend
 
 

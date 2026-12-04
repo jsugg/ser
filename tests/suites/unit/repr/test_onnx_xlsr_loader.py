@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import hashlib
 import os
@@ -42,6 +43,10 @@ def _make_fake_ort(
             self.inter_op_num_threads: int = 0
             self.enable_cpu_mem_arena: bool = True
             self.enable_mem_pattern: bool = True
+            self.config_entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            self.config_entries[key] = value
 
     class FakeInferenceSession:
         def __init__(
@@ -136,8 +141,29 @@ def test_load_verified_onnx_encoder_passes_verified_bytes_and_session_options(
     assert session.sess_options.inter_op_num_threads == 1
     assert session.sess_options.enable_cpu_mem_arena is False
     assert session.sess_options.enable_mem_pattern is False
+    assert session.sess_options.config_entries == {"session.disable_prepacking": "1"}
     assert encoder.backend_id == "hf_xlsr"
     assert encoder.feature_dim == 1024
+
+
+def test_only_the_medium_onnx_loader_configures_runtime_sessions() -> None:
+    package = Path(onnx_xlsr.__file__).parents[2]
+    sites = set()
+    for path in package.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in ast.walk(function):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr
+                    in {"SessionOptions", "InferenceSession", "add_session_config_entry"}
+                ):
+                    sites.add((path.relative_to(package).as_posix(), function.name))
+
+    assert sites == {("_internal/repr/onnx_xlsr.py", "_create_onnx_session")}
 
 
 def test_load_verified_onnx_encoder_refuses_wrong_sha256_before_session_creation(
