@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
+import ser._internal.data.pooled_feature_cache as pooled_module
 from ser._internal.data.pooled_feature_cache import (
     PooledFeatureCache,
     PooledFeatures,
@@ -36,6 +39,8 @@ def _lookup(
     stride: float | None = None,
     pooling: str = "mean_std_pool/v1",
     audio_form: str = "canonical",
+    start: float | None = None,
+    duration: float | None = None,
 ) -> tuple[PooledFeatures, bool]:
     return cache.get_or_compute_pooled(
         audio_path=str(audio),
@@ -43,6 +48,8 @@ def _lookup(
         model_id=MODEL_ID,
         frame_size_seconds=size,
         frame_stride_seconds=size if stride is None else stride,
+        start_seconds=start,
+        duration_seconds=duration,
         audio_form=audio_form,
         pooling=pooling,
         compute=compute,  # type: ignore[arg-type]
@@ -178,3 +185,129 @@ def test_an_entry_with_empty_or_non_finite_features_is_recomputed(
 
     assert hit is False
     assert pooled.features.tobytes() == _pooled().features.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({"start": 0.0000312499}, {"start": 0.0000312501}),
+        ({"start": 0.0, "duration": 0.5000312499}, {"start": 0.0, "duration": 0.5000312501}),
+        ({"start": None}, {"start": 0.0}),
+        ({"duration": None}, {"start": 0.0, "duration": 0.5}),
+    ],
+    ids=["start", "duration", "start-none", "duration-none"],
+)
+def test_the_exact_segment_is_part_of_the_key(
+    tmp_path: Path, first: dict[str, float | None], second: dict[str, float | None]
+) -> None:
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"audio")
+    cache = PooledFeatureCache(tmp_path / "cache")
+    _lookup(cache, audio, _pooled, **first)  # type: ignore[arg-type]
+
+    _, hit = _lookup(cache, audio, _pooled, **second)  # type: ignore[arg-type]
+
+    assert hit is False
+
+
+def test_a_canonical_audio_revision_bump_misses_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"audio")
+    cache = PooledFeatureCache(tmp_path / "cache")
+    _lookup(cache, audio, _pooled)
+    monkeypatch.setattr(
+        pooled_module, "CANONICAL_AUDIO_REVISION", pooled_module.CANONICAL_AUDIO_REVISION + 1
+    )
+
+    _, hit = _lookup(cache, audio, _pooled)
+
+    assert hit is False
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("features", np.empty((0, 8))),
+        ("features", np.empty((3, 0))),
+        ("sequence_end_seconds", np.float64(np.nan)),
+        ("sequence_end_seconds", np.float64(np.inf)),
+        ("sequence_end_seconds", np.float64(-1.0)),
+        ("window_start_seconds", np.array([0.0, np.nan, 2.0])),
+        ("window_start_seconds", np.array([0.0, np.inf, 2.0])),
+        ("window_end_seconds", np.array([1.0, np.nan, 3.0])),
+        ("window_end_seconds", np.array([1.0, np.inf, 3.0])),
+        ("window_end_seconds", np.array([1.0, 0.5, 3.0])),
+    ],
+    ids=[
+        "rows-0",
+        "width-0",
+        "end-nan",
+        "end-inf",
+        "end-negative",
+        "start-nan",
+        "start-inf",
+        "stop-nan",
+        "stop-inf",
+        "stop-before-start",
+    ],
+)
+def test_an_invalid_stored_field_is_recomputed_and_overwritten(
+    tmp_path: Path, field: str, value: np.ndarray
+) -> None:
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"audio")
+    cache = PooledFeatureCache(tmp_path / "cache")
+    _lookup(cache, audio, _pooled)
+    (entry,) = (tmp_path / "cache").rglob("*.npz")
+    with np.load(entry) as payload:
+        stored = {name: payload[name] for name in payload.files}
+    stored[field] = value
+    if field == "features":
+        rows = value.shape[0]
+        stored["window_start_seconds"] = np.arange(rows, dtype=np.float64)
+        stored["window_end_seconds"] = np.arange(rows, dtype=np.float64) + 1.0
+    with entry.open("wb") as handle:
+        np.savez_compressed(handle, **stored)
+
+    pooled, hit = _lookup(cache, audio, _pooled)
+    reread, rehit = _lookup(cache, audio, _pooled)
+
+    assert (hit, rehit) == (False, True)
+    assert pooled.features.tobytes() == reread.features.tobytes() == _pooled().features.tobytes()
+
+
+def test_two_cold_writers_of_one_key_both_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"audio")
+    both_writing = threading.Barrier(2, timeout=10)
+    savez = np.savez_compressed
+
+    def write_together(*args: Any, **kwargs: Any) -> None:
+        savez(*args, **kwargs)
+        both_writing.wait()
+
+    monkeypatch.setattr(np, "savez_compressed", write_together)
+    outcomes: list[object] = []
+
+    def writer() -> None:
+        try:
+            outcomes.append(_lookup(PooledFeatureCache(tmp_path / "cache"), audio, _pooled)[1])
+        except Exception as error:  # noqa: BLE001
+            outcomes.append(error)
+
+    threads = [threading.Thread(target=writer) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    monkeypatch.setattr(np, "savez_compressed", savez)
+
+    assert outcomes == [False, False]
+    pooled, hit = _lookup(PooledFeatureCache(tmp_path / "cache"), audio, _pooled)
+    assert hit is True
+    assert pooled.features.tobytes() == _pooled().features.tobytes()
+    assert sorted(path.suffix for path in (tmp_path / "cache").rglob("*.*")) == [".npz"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,9 @@ from ser._internal.data.embedding_cache import EmbeddingCache
 
 POOLED_CACHE_ENV: Final = "SER_MEDIUM_POOLED_CACHE"
 POOLING_ID: Final = "mean_std_pool/v1"
+# Bump by hand when decoding, channel mixing, sample slicing or resampling changes; see
+# docs/training-readiness.md for what this does not cover.
+CANONICAL_AUDIO_REVISION: Final = 1
 
 
 def pooled_cache_enabled() -> bool:
@@ -83,6 +87,8 @@ class PooledFeatureCache(EmbeddingCache):
             "frame_key": frame_key,
             "pooling": pooling,
             "window": [float(frame_size_seconds).hex(), float(frame_stride_seconds).hex()],
+            "segment": [_exact(start_seconds), _exact(duration_seconds)],
+            "canonical_audio_revision": CANONICAL_AUDIO_REVISION,
             "encoder": self.encoder_identity,
         }
         key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
@@ -112,6 +118,10 @@ class PooledFeatureCache(EmbeddingCache):
         return pooled, False
 
 
+def _exact(value: float | None) -> str | None:
+    return None if value is None else float(value).hex()
+
+
 def _read(path: Path) -> PooledFeatures:
     with np.load(path, allow_pickle=False) as payload:
         features = np.asarray(payload["features"])
@@ -130,11 +140,15 @@ def _read(path: Path) -> PooledFeatures:
         raise ValueError("Pooled feature cache entry is invalid.")
     if (
         features.shape[0] == 0
+        or features.shape[1] == 0
         or not np.isfinite(features).all()
         or not np.isfinite(starts).all()
         or not np.isfinite(ends).all()
+        or not np.isfinite(sequence_end)
+        or float(sequence_end) < 0.0
+        or bool((ends < starts).any())
     ):
-        raise ValueError("Pooled feature cache entry has no or non-finite features.")
+        raise ValueError("Pooled feature cache entry has no, non-finite or inverted values.")
     return PooledFeatures(
         features=features,
         window_start_seconds=starts.astype(np.float64, copy=False),
@@ -146,7 +160,10 @@ def _read(path: Path) -> PooledFeatures:
 
 def _write(path: Path, pooled: PooledFeatures) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".tmp")
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp", delete=False
+    ) as reserved:
+        tmp_path = Path(reserved.name)
     try:
         with tmp_path.open("wb") as handle:
             np.savez_compressed(
