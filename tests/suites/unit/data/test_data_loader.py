@@ -280,6 +280,62 @@ def test_training_loader_excludes_mesd_even_from_an_explicit_manifest(tmp_path: 
     assert [row.sample_id for row in utterances] == ["ravdess:b", "ravdess:c"]
 
 
+def _mesd_and_ravdess_manifest(tmp_path: Path) -> Path:
+    manifest_path = tmp_path / "combined.jsonl"
+    manifest_path.write_text(
+        '{"sample_id":"mesd:a","corpus":"mesd","audio_path":"a.wav","label":"happy"}\n'
+        '{"sample_id":"ravdess:b","corpus":"ravdess","audio_path":"b.wav","label":"happy"}\n'
+        '{"sample_id":"ravdess:c","corpus":"ravdess","audio_path":"c.wav","label":"sad"}\n',
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
+@pytest.mark.parametrize("value", ["", "false", "0", "maybe"])
+def test_training_loader_keeps_mesd_out_unless_the_opt_in_is_true(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    monkeypatch.setenv("SER_TRAIN_ON_TEST_ONLY_DATASETS", value)
+    settings = _build_settings()
+    settings.dataset.manifest_paths = (_mesd_and_ravdess_manifest(tmp_path),)
+
+    utterances = dl.load_utterances(settings=cast(AppConfig, settings))
+
+    assert utterances is not None
+    assert [row.sample_id for row in utterances] == ["ravdess:b", "ravdess:c"]
+
+
+@pytest.mark.parametrize("value", ["true", "1", "yes", "on", " TRUE "])
+def test_training_loader_includes_mesd_when_explicitly_opted_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    monkeypatch.setenv("SER_TRAIN_ON_TEST_ONLY_DATASETS", value)
+    settings = _build_settings()
+    settings.dataset.manifest_paths = (_mesd_and_ravdess_manifest(tmp_path),)
+
+    utterances = dl.load_utterances(settings=cast(AppConfig, settings))
+
+    assert utterances is not None
+    assert [row.sample_id for row in utterances] == ["mesd:a", "ravdess:b", "ravdess:c"]
+
+
+def test_opted_in_mesd_rows_enter_the_training_licence_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ser._internal.models.fast_training import _training_licences
+
+    monkeypatch.setenv("SER_TRAIN_ON_TEST_ONLY_DATASETS", "true")
+    settings = _build_settings()
+    settings.dataset.manifest_paths = (_mesd_and_ravdess_manifest(tmp_path),)
+    utterances = dl.load_utterances(settings=cast(AppConfig, settings))
+    assert utterances is not None
+
+    records = {record.name: record for record in _training_licences(utterances)}
+
+    assert set(records) == {"mesd", "ravdess"}
+    assert (records["mesd"].licence, records["mesd"].licence_class) == ("cc-by-4.0", "open")
+
+
 def test_strict_dataset_audit_requires_explicit_recipe() -> None:
     """The strict safety flag cannot silently become a no-op."""
     settings = _build_settings(max_failed_file_ratio=1.0)

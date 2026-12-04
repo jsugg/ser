@@ -7,6 +7,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+from ser._internal.data.test_only_datasets import (
+    TEST_ONLY_CORPUS_IDS,
+    train_on_test_only_datasets,
+)
+
 
 class UtteranceLike(Protocol):
     """Minimal utterance contract used by dataset-controls projection."""
@@ -68,13 +73,18 @@ def build_dataset_controls(
             mode = "registry"
             resolved_manifest_paths = [str(path) for path in sorted(set(registry_manifest_paths))]
 
-    return {
+    controls: dict[str, object] = {
         "mode": mode,
         "manifest_paths": resolved_manifest_paths,
         "utterance_count": len(utterances),
         "corpus_counts": corpus_counts,
         "language_counts": language_counts,
     }
+    if train_on_test_only_datasets():
+        controls["test_only_datasets_in_training"] = sorted(
+            TEST_ONLY_CORPUS_IDS.intersection(corpus_counts)
+        )
+    return controls
 
 
 def build_dataset_controls_for_settings(
