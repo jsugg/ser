@@ -176,6 +176,31 @@ def resolve_effective_model_id(
     return default_model_id if resolved_model_id is None else resolved_model_id
 
 
+def compute_encoded_sequence(
+    *,
+    audio_path: str,
+    start_seconds: float | None,
+    duration_seconds: float | None,
+    backend: FeatureBackend,
+    read_audio: ReadAudioFile = read_audio_file,
+) -> EncodedSequence:
+    """Reads one audio span and encodes it without any cache."""
+    from ser._internal.models.training_orchestration import (  # noqa: TID251
+        bounded_retry_local_io,
+    )
+
+    audio, sample_rate = bounded_retry_local_io(
+        lambda: read_audio(
+            file_path=audio_path,
+            start_seconds=start_seconds,
+            duration_seconds=duration_seconds,
+        ),
+        identity=audio_path,
+    )
+    audio_array = np.asarray(audio, dtype=np.float32)
+    return backend.encode_sequence(audio_array, sample_rate)
+
+
 def encode_sequence_with_cache(
     *,
     audio_path: str,
@@ -194,21 +219,17 @@ def encode_sequence_with_cache(
 ) -> EncodedSequence:
     """Encodes one audio sequence and caches embeddings with runtime selectors."""
     from ser._internal.models.training_orchestration import (  # noqa: TID251
-        bounded_retry_local_io,
         record_cache_activity,
     )
 
     def _compute_sequence() -> EncodedSequence:
-        audio, sample_rate = bounded_retry_local_io(
-            lambda: read_audio(
-                file_path=audio_path,
-                start_seconds=start_seconds,
-                duration_seconds=duration_seconds,
-            ),
-            identity=audio_path,
+        return compute_encoded_sequence(
+            audio_path=audio_path,
+            start_seconds=start_seconds,
+            duration_seconds=duration_seconds,
+            backend=backend,
+            read_audio=read_audio,
         )
-        audio_array = np.asarray(audio, dtype=np.float32)
-        return backend.encode_sequence(audio_array, sample_rate)
 
     cache_entry: EmbeddingCacheEntry = cache.get_or_compute(
         audio_path=audio_path,
@@ -236,6 +257,7 @@ def encode_sequence_with_cache(
 
 
 __all__ = [
+    "compute_encoded_sequence",
     "encode_sequence_with_cache",
     "resolve_accurate_runtime_config",
     "resolve_effective_model_id",

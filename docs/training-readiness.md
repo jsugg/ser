@@ -84,3 +84,10 @@ support; unsupported worker/platform execution is rejected rather than running u
 quarantine ledgers, feature payloads, and plans use atomic publication; no partial document is
 treated as ready. Quarantine ledger reuse identity excludes wall-clock fields while JSONL/report
 timestamps remain available for audit.
+
+Medium training caches each clip's encoder frames. With `SER_MEDIUM_POOLED_CACHE=true` it caches
+the pooled windows the head is fitted on instead, under `pooled/` in the same graph-bound cache
+directory; the key adds the pooling function to the frame key (audio digest, model, window size and
+stride, segment, audio form). Entries are float64 and lossless, so the trained head is byte-identical
+to one trained from frames, at a fraction of the disk. A pooled cache cannot serve a different window
+policy; frames can.
