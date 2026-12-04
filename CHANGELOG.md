@@ -9,12 +9,17 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `SER_MEDIUM_POOLED_CACHE=true` makes medium training cache the pooled windows the head is fitted
+  on instead of encoder frames, about a twelfth of the disk, with a byte-identical model.
+
+## [1.5.0] - 2026-12-05
+
+### Added
+
 - The consumer contract suite also runs against a generated medium ONNX model in CI, and the
   release gate runs it against the head and graph a release record names.
 - Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
   The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
-- `SER_MEDIUM_POOLED_CACHE=true` makes medium training cache the pooled windows the head is fitted
-  on instead of encoder frames, about a twelfth of the disk, with a byte-identical model.
 
 ### Changed
 
@@ -476,7 +481,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/jsugg/ser/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jsugg/ser/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jsugg/ser/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
