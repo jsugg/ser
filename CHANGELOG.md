@@ -7,6 +7,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-05
+
 ### Added
 
 - The consumer contract suite also runs against a generated medium ONNX model in CI, and the
@@ -474,7 +476,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/jsugg/ser/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jsugg/ser/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jsugg/ser/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jsugg/ser/compare/v1.1.0...v1.2.0
