@@ -73,7 +73,8 @@ def _report_loaded():
 
 
 class _Options:
-    pass
+    def add_session_config_entry(self, key, value):
+        assert (key, value) == ("session.disable_prepacking", "1")
 
 
 class _Session:

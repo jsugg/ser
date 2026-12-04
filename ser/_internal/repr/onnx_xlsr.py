@@ -208,6 +208,7 @@ def _create_onnx_session(model_path: Path, *, max_threads: int) -> _OnnxSession:
     sess_options.inter_op_num_threads = 1
     sess_options.enable_cpu_mem_arena = False
     sess_options.enable_mem_pattern = False
+    sess_options.add_session_config_entry("session.disable_prepacking", "1")
     session = ort.InferenceSession(
         str(model_path),
         sess_options,
