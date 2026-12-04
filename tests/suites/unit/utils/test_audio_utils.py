@@ -9,6 +9,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+import soxr
 from hypothesis import given
 from hypothesis import strategies as st
 from numpy.typing import NDArray
@@ -340,15 +341,15 @@ def test_v3_canonical_audio_uses_float64_and_vhq(
     calls = []
 
     def resample(
-        mono: NDArray[np.float64], *, orig_sr: int, target_sr: int, res_type: str, fix: bool
+        mono: NDArray[np.float64], in_rate: int, out_rate: int, *, quality: str
     ) -> NDArray[np.float64]:
-        calls.append(orig_sr)
+        calls.append(in_rate)
         assert mono.dtype == np.float64
         np.testing.assert_array_equal(mono, mixed)
-        assert (orig_sr, target_sr, res_type, fix) == (rate, 16_000, "soxr_vhq", False)
+        assert (in_rate, out_rate, quality) == (rate, 16_000, "soxr_vhq")
         return np.asarray([1.1, -1.1, 0.75, 0.25, 0.5])
 
-    monkeypatch.setattr(au.librosa, "resample", resample)
+    monkeypatch.setattr(soxr, "resample", resample)
     audio = au.to_canonical_audio(samples, rate, feature_version=3)
 
     assert audio.samples.dtype == np.float64
@@ -368,6 +369,29 @@ def test_v3_canonical_audio_uses_float64_and_vhq(
 
     with pytest.raises(ValueError, match="finite"):
         au.to_canonical_audio(np.asarray([[np.inf, 0.0]]), rate, feature_version=3)
+
+
+@pytest.mark.parametrize("rate", [8_000, 22_050, 44_100, 48_000])
+@pytest.mark.parametrize("feature_version", [1, 3])
+def test_resampling_matches_librosa_bits_without_its_audio_kernels(
+    rate: int, feature_version: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dtype = np.float64 if feature_version == 3 else np.float32
+    samples = np.linspace(-0.95, 0.95, num=1001, dtype=dtype)
+    quality = "soxr_vhq" if feature_version == 3 else "soxr_hq"
+    expected = au.librosa.resample(
+        samples, orig_sr=rate, target_sr=16_000, res_type=quality, fix=False
+    )
+    length = (samples.size * 16_000 + rate - 1) // rate
+    expected = np.clip(au.librosa.util.fix_length(expected, size=length), -1.0, 1.0)
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("Canonical resampling loaded the librosa audio path")
+
+    monkeypatch.setattr(au.librosa, "resample", unexpected)
+    audio = au.to_canonical_audio(samples, rate, feature_version=feature_version)
+    assert audio.samples.dtype == dtype
+    assert audio.samples.tobytes() == expected.tobytes()
 
 
 @pytest.mark.parametrize("rate", [8_000, 16_000, 22_050, 44_100, 48_000])

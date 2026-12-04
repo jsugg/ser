@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
+import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -25,6 +27,8 @@ from ser._internal.utils.numerical import import_numerical
 if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
+
+    from ser._internal.utils.audio_utils import CanonicalAudio
 else:
     np = import_numerical("numpy")
 
@@ -120,6 +124,16 @@ class _OnnxMediumBackend(MediumBackend):
     ) -> None:
         super().__init__(encoder=encoder, head=head, worker=worker)
         self._onnx_encoder = encoder
+        self._trim_heap: Callable[[int], int] | None = None
+        if worker and sys.platform == "linux":
+            self._trim_heap = getattr(ctypes.CDLL(None), "malloc_trim", None)
+
+    def extract(
+        self, audio: CanonicalAudio, *, deadline_monotonic_s: float
+    ) -> encoder_backend._EncoderFeatures:
+        if self._trim_heap is not None:
+            self._trim_heap(0)
+        return super().extract(audio, deadline_monotonic_s=deadline_monotonic_s)
 
     def close(self) -> None:
         self._onnx_encoder.close()
@@ -146,6 +160,7 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
             expected_size_bytes=runtime.onnx_size_bytes,
             max_threads=request.onnx_threads,
             staging_dir=request.onnx_staging_dir,
+            enable_prepacking=False,
         )
     except OnnxGraphDigestMismatch:
         raise _MediumOnnxRefused(

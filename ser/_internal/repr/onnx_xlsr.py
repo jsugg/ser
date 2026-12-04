@@ -193,7 +193,9 @@ def _staged_verified_onnx_path(
         yield staged_path
 
 
-def _create_onnx_session(model_path: Path, *, max_threads: int) -> _OnnxSession:
+def _create_onnx_session(
+    model_path: Path, *, max_threads: int, enable_prepacking: bool
+) -> _OnnxSession:
     """Creates a CPU-only ORT session from a verified file path with arena/pattern disabled."""
     try:
         ort = importlib.import_module("onnxruntime")
@@ -208,6 +210,8 @@ def _create_onnx_session(model_path: Path, *, max_threads: int) -> _OnnxSession:
     sess_options.inter_op_num_threads = 1
     sess_options.enable_cpu_mem_arena = False
     sess_options.enable_mem_pattern = False
+    if not enable_prepacking:
+        sess_options.add_session_config_entry("session.disable_prepacking", "1")
     session = ort.InferenceSession(
         str(model_path),
         sess_options,
@@ -474,6 +478,7 @@ def load_verified_onnx_encoder(
     expected_size_bytes: int,
     max_threads: int,
     staging_dir: Path | str | None = None,
+    enable_prepacking: bool = True,
 ) -> OnnxXLSRBackend:
     """Loads a local ONNX Int8 XLS-R graph after single-read size and SHA-256 verification."""
     if not isinstance(expected_sha256, str) or _DIGEST.fullmatch(expected_sha256) is None:
@@ -490,7 +495,9 @@ def load_verified_onnx_encoder(
         expected_size_bytes=expected_size_bytes,
         staging_dir=os.fspath(staging_dir) if staging_dir is not None else staging_root(),
     ) as staged_path:
-        session = _create_onnx_session(staged_path, max_threads=max_threads)
+        session = _create_onnx_session(
+            staged_path, max_threads=max_threads, enable_prepacking=enable_prepacking
+        )
 
     hidden_size = _validate_session_io(session)
     return OnnxXLSRBackend(

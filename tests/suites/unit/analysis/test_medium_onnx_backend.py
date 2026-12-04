@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -112,6 +114,7 @@ def test_onnx_head_scores_inline_without_torch_or_caller_env_changes(
     assert session.sess_options.inter_op_num_threads == 1
     assert session.sess_options.enable_cpu_mem_arena is False
     assert session.sess_options.enable_mem_pattern is False
+    assert session.sess_options.config_entries.get("session.disable_prepacking") == "1"
     assert session.run_lengths == [160_000, 40_000]
     assert dict(os.environ) == environ
     assert tempfile.tempdir == temp_dir
@@ -129,6 +132,33 @@ def test_onnx_head_scores_identically_in_worker(
     worker = _analyze(onnx_head, WORKER)
     assert worker["status"] == "ok"
     assert without_timing(cast(Any, worker)) == without_timing(cast(Any, inline))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="glibc heap trimming is Linux-specific")
+@pytest.mark.parametrize("worker", [False, True], ids=["inline", "worker"])
+def test_onnx_analysis_trims_only_the_worker_heap_before_encoding(
+    onnx_head: Path, fake_ort: None, worker: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trims: list[int] = []
+
+    def trim(padding: int) -> int:
+        (session,) = stand_in.FakeInferenceSession.created
+        assert session.run_lengths == []
+        trims.append(padding)
+        return 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: SimpleNamespace(malloc_trim=trim))
+    request = _request(onnx_head, _runtime())
+    if worker:
+        request = replace(request, max_threads=request.onnx_threads)
+    backend = medium_module.load_medium(request)
+    try:
+        audio = canonicalize(DecodedAudio(tone(2.0), CANONICAL_RATE_HZ))
+        backend.extract(audio, deadline_monotonic_s=float("inf"))
+    finally:
+        backend.close()
+
+    assert trims == ([0] if worker else [])
 
 
 @pytest.mark.process_isolation

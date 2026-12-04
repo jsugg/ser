@@ -24,6 +24,10 @@ class FakeSessionOptions:
         self.inter_op_num_threads = 0
         self.enable_cpu_mem_arena = True
         self.enable_mem_pattern = True
+        self.config_entries: dict[str, str] = {}
+
+    def add_session_config_entry(self, key: str, value: str) -> None:
+        self.config_entries[key] = value
 
 
 class FakeInferenceSession:

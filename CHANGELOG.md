@@ -7,6 +7,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Medium Int8 analysis uses less worker memory during startup and inference.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added

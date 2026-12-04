@@ -110,18 +110,18 @@ def to_canonical_audio(
     )
     frame_count = samples.shape[0]
     if source_rate != CANONICAL_SAMPLE_RATE:
+        from soxr import resample
+
         length = (frame_count * CANONICAL_SAMPLE_RATE + source_rate - 1) // source_rate
-        resampled = librosa.resample(
+        resampled = resample(
             mono,
-            orig_sr=source_rate,
-            target_sr=CANONICAL_SAMPLE_RATE,
-            res_type="soxr_vhq" if portable else "soxr_hq",
-            fix=False,
+            source_rate,
+            CANONICAL_SAMPLE_RATE,
+            quality="soxr_vhq" if portable else "soxr_hq",
         )
-        mono = cast(
-            CanonicalSamples,
-            np.asarray(librosa.util.fix_length(resampled, size=length), dtype=dtype),
-        )
+        if resampled.size < length:
+            resampled = np.pad(resampled, (0, length - resampled.size))
+        mono = cast(CanonicalSamples, np.asarray(resampled[:length], dtype=dtype))
         np.clip(mono, -1.0, 1.0, out=mono)
 
     return CanonicalAudio(mono, CANONICAL_SAMPLE_RATE, source_rate, frame_count / source_rate)
