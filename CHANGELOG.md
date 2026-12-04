@@ -24,7 +24,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reduced peak memory for medium ONNX analysis by disabling weight prepacking, calling SoXR
   directly for canonical audio resampling, and releasing unused heap pages before worker extraction.
 - `ser bench make-card` lists the model's recorded training datasets in `provenance.named`, so the
-  card of a model trained on a test-only dataset is assessed as `test_overlap` on it.
+  card of a model trained on a test-only dataset is assessed as `test_overlap` on it; a card made
+  without an inventory is now flagged on every dataset it names.
 
 ## [1.4.0] - 2026-12-04
 

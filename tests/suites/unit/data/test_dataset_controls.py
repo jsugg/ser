@@ -135,35 +135,3 @@ def test_build_dataset_controls_for_settings_uses_current_settings() -> None:
 
     assert controls["mode"] == "manifest"
     assert controls["manifest_paths"] == ["manifests/ravdess.jsonl"]
-
-
-def _controls(utterances: list[_Utterance]) -> dict[str, object]:
-    return dataset_controls.build_dataset_controls(
-        utterances=utterances,
-        manifest_paths=(Path("manifests/combined.jsonl"),),
-        resolve_registry_manifest_paths=lambda: (),
-    )
-
-
-def test_dataset_controls_omit_test_only_datasets_without_the_opt_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("SER_TRAIN_ON_TEST_ONLY_DATASETS", raising=False)
-
-    controls = _controls([_Utterance(corpus="ravdess", language="en")])
-
-    assert "test_only_datasets_in_training" not in controls
-
-
-def test_dataset_controls_record_test_only_datasets_used_under_the_opt_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("SER_TRAIN_ON_TEST_ONLY_DATASETS", "true")
-
-    with_mesd = _controls(
-        [_Utterance(corpus="mesd", language="es"), _Utterance(corpus="ravdess", language="en")]
-    )
-    without_mesd = _controls([_Utterance(corpus="ravdess", language="en")])
-
-    assert with_mesd["test_only_datasets_in_training"] == ["mesd"]
-    assert without_mesd["test_only_datasets_in_training"] == []

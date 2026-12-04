@@ -680,7 +680,8 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "fit_thread_limit": FIT_THREAD_LIMIT,
             **classifier_controls,
             **test_only_marker(
-                item.corpus for name in ("train", "dev") for item in partitions.get(name, ())
+                item.corpus
+                for item in (*fit_utterances, *(sample for sample, _ in calibration_examples))
             ),
         },
     )

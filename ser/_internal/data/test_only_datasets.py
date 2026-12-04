@@ -28,18 +28,19 @@ def test_only_marker(corpora: Iterable[str]) -> dict[str, list[str]]:
 
 def split_off_opted_in_rows(
     samples: Sequence[Utterance],
-) -> tuple[list[Utterance], list[Utterance]]:
-    """Separates the opted-in test-only rows that always train from the rows to split.
+) -> tuple[list[Utterance], list[Utterance], list[Utterance]]:
+    """Separates opted-in test-only rows from the rows a split assigns.
 
-    A test-only dataset has no speaker identity, so with the opt-in its rows go to train
-    whole instead of being spread over partitions. Rows a caller marked ``dev`` stay with
-    the rows to split, as an explicit calibration holdout.
+    Returns ``(train, dev, rest)``. A test-only dataset has no speaker identity, so with
+    the opt-in its rows train whole instead of being spread over partitions, except rows
+    a caller marked ``dev``: those are an explicit calibration holdout and always dev.
+    Neither kind ever enters a fallback split; without the opt-in all rows are ``rest``.
     """
     if not train_on_test_only_datasets():
-        return [], list(samples)
-    forced = [s for s in samples if s.corpus in TEST_ONLY_CORPUS_IDS and s.split != "dev"]
-    kept = [s for s in samples if not (s.corpus in TEST_ONLY_CORPUS_IDS and s.split != "dev")]
-    return forced, kept
+        return [], [], list(samples)
+    opted = [s for s in samples if s.corpus in TEST_ONLY_CORPUS_IDS]
+    rest = [s for s in samples if s.corpus not in TEST_ONLY_CORPUS_IDS]
+    return [s for s in opted if s.split != "dev"], [s for s in opted if s.split == "dev"], rest
 
 
 def opted_in_group(sample: Utterance) -> str | None:

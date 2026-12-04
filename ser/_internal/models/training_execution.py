@@ -11,6 +11,10 @@ import numpy as np
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 
+from ser._internal.data.test_only_datasets import (
+    test_only_marker,
+    train_on_test_only_datasets,
+)
 from ser._internal.models.training_orchestration import build_training_robustness_provenance
 from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_types import (
@@ -169,6 +173,22 @@ def execute_default_profile_training(
         extract_artifact_metadata=extract_artifact_metadata,
         persist_model_artifacts=persist_model_artifacts,
     )
+
+
+def _fitted_test_only_marker(persisted: PersistedArtifactsLike | Path) -> dict[str, list[str]]:
+    """The test-only datasets the published model records as fitted or calibrated on."""
+    from ser._internal.models.artifact_safe import verify_artifact
+
+    if not train_on_test_only_datasets():
+        return {}
+    path = (
+        persisted
+        if isinstance(persisted, Path)
+        else (persisted.secure_path or persisted.pickle_path)
+    )
+    if path is None or path.suffix != ".ser":
+        return {}
+    return test_only_marker(record.name for record in verify_artifact(path.read_bytes()).datasets)
 
 
 def finalize_profile_training_report(
@@ -353,7 +373,10 @@ def run_medium_profile_training(
         y_test=prepared.y_test,
         provenance=provenance,
         data_controls={
-            "dataset": build_dataset_controls(utterances),
+            "dataset": {
+                **build_dataset_controls(utterances),
+                **_fitted_test_only_marker(execution.persisted_artifacts),
+            },
             **({"classifier": dict(classifier_controls)} if classifier_controls else {}),
             "medium_noise_controls": build_medium_noise_controls(
                 min_window_std=settings.medium_training.min_window_std,
@@ -467,7 +490,10 @@ def run_accurate_profile_training(
         y_test=prepared.y_test,
         provenance=provenance,
         data_controls={
-            "dataset": build_dataset_controls(utterances),
+            "dataset": {
+                **build_dataset_controls(utterances),
+                **_fitted_test_only_marker(execution.persisted_artifacts),
+            },
             "accurate_grouped_evaluation": build_grouped_evaluation_controls(
                 prepared.split_metadata
             ),

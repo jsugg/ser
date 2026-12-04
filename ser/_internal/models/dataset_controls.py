@@ -7,8 +7,6 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from ser._internal.data.test_only_datasets import test_only_marker
-
 
 class UtteranceLike(Protocol):
     """Minimal utterance contract used by dataset-controls projection."""
@@ -76,7 +74,6 @@ def build_dataset_controls(
         "utterance_count": len(utterances),
         "corpus_counts": corpus_counts,
         "language_counts": language_counts,
-        **test_only_marker(corpus_counts),
     }
 
 
