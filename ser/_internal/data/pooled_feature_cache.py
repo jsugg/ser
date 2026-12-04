@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -40,9 +40,16 @@ class PooledFeatureCache(EmbeddingCache):
     """Stores the pooled windows the medium head consumes instead of encoder frames.
 
     Entries use the frame cache's key (audio digest, backend, model, window size and
-    stride, segment, audio form) extended by the pooling function, under ``pooled/``
-    in the same graph-bound namespace.
+    stride, segment, audio form) extended by the pooling code, the exact window size and
+    stride, and ``encoder_identity`` (such as the graph-bound namespace and the runtime
+    dtype), under ``pooled/`` in the same namespace.
     """
+
+    def __init__(
+        self, cache_dir: Path, *, encoder_identity: Mapping[str, str] | None = None
+    ) -> None:
+        super().__init__(cache_dir)
+        self.encoder_identity = dict(sorted((encoder_identity or {}).items()))
 
     def get_or_compute_pooled(
         self,
@@ -55,6 +62,7 @@ class PooledFeatureCache(EmbeddingCache):
         start_seconds: float | None = None,
         duration_seconds: float | None = None,
         audio_form: str | None = None,
+        pooling: str,
         compute: Callable[[], PooledFeatures],
     ) -> tuple[PooledFeatures, bool]:
         """Returns cached pooled features and whether they were a cache hit."""
@@ -71,9 +79,13 @@ class PooledFeatureCache(EmbeddingCache):
             duration_seconds=duration_seconds,
             audio_form=audio_form,
         )
-        key = hashlib.sha256(
-            json.dumps({"frame_key": frame_key, "pooling": POOLING_ID}, sort_keys=True).encode()
-        ).hexdigest()
+        binding = {
+            "frame_key": frame_key,
+            "pooling": pooling,
+            "window": [float(frame_size_seconds).hex(), float(frame_stride_seconds).hex()],
+            "encoder": self.encoder_identity,
+        }
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         path = (
             self._cache_dir
             / "pooled"
@@ -116,6 +128,13 @@ def _read(path: Path) -> PooledFeatures:
         or backend.ndim != 0
     ):
         raise ValueError("Pooled feature cache entry is invalid.")
+    if (
+        features.shape[0] == 0
+        or not np.isfinite(features).all()
+        or not np.isfinite(starts).all()
+        or not np.isfinite(ends).all()
+    ):
+        raise ValueError("Pooled feature cache entry has no or non-finite features.")
     return PooledFeatures(
         features=features,
         window_start_seconds=starts.astype(np.float64, copy=False),

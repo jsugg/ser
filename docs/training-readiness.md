@@ -87,7 +87,9 @@ timestamps remain available for audit.
 
 Medium training caches each clip's encoder frames. With `SER_MEDIUM_POOLED_CACHE=true` it caches
 the pooled windows the head is fitted on instead, under `pooled/` in the same graph-bound cache
-directory; the key adds the pooling function to the frame key (audio digest, model, window size and
-stride, segment, audio form). Entries are float64 and lossless, so the trained head is byte-identical
+directory; the key adds to the frame key (audio digest, model, segment, audio form) the pooling
+code, the exact window size and stride, the namespace (which carries the graph digest) and the
+runtime dtype. Entries with no windows or non-finite values are recomputed, and a prepared plan
+hashes only the entries of its own cache mode. Entries are float64 and lossless, so the trained head is byte-identical
 to one trained from frames, at a fraction of the disk. A pooled cache cannot serve a different window
 policy; frames can.

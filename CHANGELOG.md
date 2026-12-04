@@ -13,6 +13,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release gate runs it against the head and graph a release record names.
 - Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
   The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
+- `SER_MEDIUM_POOLED_CACHE=true` makes medium training cache the pooled windows the head is fitted
+  on instead of encoder frames, about a twelfth of the disk, with a byte-identical model.
 
 ### Changed
 

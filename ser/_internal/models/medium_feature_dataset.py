@@ -9,7 +9,7 @@ from typing import TypeVar, cast
 import numpy as np
 
 from ser._internal.data import EmbeddingCache, Utterance
-from ser._internal.data.pooled_feature_cache import PooledFeatureCache, PooledFeatures
+from ser._internal.data.pooled_feature_cache import POOLING_ID, PooledFeatureCache, PooledFeatures
 from ser._internal.models.feature_runtime_encoding import (
     MEDIUM_AUDIO_FORM,
     compute_encoded_sequence,
@@ -81,6 +81,10 @@ def encode_medium_sequence(
     )
 
 
+def _code_id(function: object) -> str:
+    return f"{getattr(function, '__module__', '?')}.{getattr(function, '__qualname__', '?')}"
+
+
 def pool_medium_sequence(
     *,
     audio_path: str,
@@ -139,6 +143,14 @@ def pool_medium_sequence(
         start_seconds=start_seconds,
         duration_seconds=duration_seconds,
         audio_form=MEDIUM_AUDIO_FORM,
+        pooling="|".join(
+            (
+                POOLING_ID,
+                _code_id(build_pooling_windows),
+                _code_id(pool_features),
+                _code_id(read_canonical_audio),
+            )
+        ),
         compute=_compute,
     )
     record_cache_activity(cache_hit=cache_hit, recomputed=False)

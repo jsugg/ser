@@ -130,9 +130,14 @@ def eligible_calibration_dev(
     return True
 
 
-def medium_embedding_cache(path: Path) -> EmbeddingCache:
-    """The frame cache, or the pooled cache when ``SER_MEDIUM_POOLED_CACHE`` opts in."""
-    return PooledFeatureCache(path) if pooled_cache_enabled() else EmbeddingCache(path)
+def medium_embedding_cache(path: Path, *, dtype: str) -> EmbeddingCache:
+    """The frame cache, or the pooled cache when ``SER_MEDIUM_POOLED_CACHE`` opts in.
+
+    Pooled entries are bound to the namespace (which carries the graph digest) and dtype.
+    """
+    if not pooled_cache_enabled():
+        return EmbeddingCache(path)
+    return PooledFeatureCache(path, encoder_identity={"namespace": path.name, "dtype": dtype})
 
 
 def _pool_dev_example(
@@ -315,7 +320,9 @@ def prepare_medium_xlsr_training(
             resolve_model_id=resolve_model_id,
             resolve_runtime_selectors=resolve_runtime_selectors,
             build_backend=build_backend,
-            build_cache=lambda: medium_embedding_cache(embedding_cache_path),
+            build_cache=lambda: medium_embedding_cache(
+                embedding_cache_path, dtype=resolve_runtime_selectors()[1]
+            ),
             build_feature_dataset=build_feature_dataset,
         ),
     )
@@ -664,7 +671,9 @@ def train_medium_profile_model(
             and (prepare_only or encoder_calibration_enabled("medium"))
             and eligible_calibration_dev(dev, filtered_y, logger, profile="medium")
         ):
-            cache = medium_embedding_cache(settings.tmp_folder / embedding_cache_name)
+            cache = medium_embedding_cache(
+                settings.tmp_folder / embedding_cache_name, dtype=resolved_dtype
+            )
             backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)
             calibration_examples = [
                 _pool_dev_example(sample, backend, cache, resolved_model_id, settings, logger)

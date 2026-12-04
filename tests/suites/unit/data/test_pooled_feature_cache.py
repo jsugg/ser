@@ -28,15 +28,23 @@ def _pooled(backend_id: str = "hf_xlsr") -> PooledFeatures:
 
 
 def _lookup(
-    cache: PooledFeatureCache, audio: Path, compute: object, size: float = 1.0
+    cache: PooledFeatureCache,
+    audio: Path,
+    compute: object,
+    size: float = 1.0,
+    *,
+    stride: float | None = None,
+    pooling: str = "mean_std_pool/v1",
+    audio_form: str = "canonical",
 ) -> tuple[PooledFeatures, bool]:
     return cache.get_or_compute_pooled(
         audio_path=str(audio),
         backend_id="hf_xlsr",
         model_id=MODEL_ID,
         frame_size_seconds=size,
-        frame_stride_seconds=size,
-        audio_form="canonical",
+        frame_stride_seconds=size if stride is None else stride,
+        audio_form=audio_form,
+        pooling=pooling,
         compute=compute,  # type: ignore[arg-type]
     )
 
@@ -105,3 +113,68 @@ def test_the_pooled_cache_is_opt_in(
     monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", value)
 
     assert pooled_cache_enabled() is enabled
+
+
+_BASE_IDENTITY = {"namespace": "medium_embeddings_onnx_int8_" + "a" * 64, "dtype": "float32"}
+
+
+@pytest.mark.parametrize(
+    ("factor", "identity", "options"),
+    [
+        ("pooling", _BASE_IDENTITY, {"pooling": "mean_variance/v2"}),
+        ("window size below rounding", _BASE_IDENTITY, {"size": 1.0000004, "stride": 1.0}),
+        ("window stride below rounding", _BASE_IDENTITY, {"size": 1.0, "stride": 1.0000004}),
+        ("canonical audio version", _BASE_IDENTITY, {"audio_form": "canonical-8k-mono"}),
+        ("encoder dtype", {**_BASE_IDENTITY, "dtype": "float16"}, {}),
+        (
+            "graph digest",
+            {**_BASE_IDENTITY, "namespace": "medium_embeddings_onnx_int8_" + "b" * 64},
+            {},
+        ),
+    ],
+)
+def test_every_factor_of_the_pooled_features_is_part_of_the_key(
+    tmp_path: Path, factor: str, identity: dict[str, str], options: dict[str, object]
+) -> None:
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"audio")
+    _lookup(PooledFeatureCache(tmp_path / "cache", encoder_identity=_BASE_IDENTITY), audio, _pooled)
+
+    _, hit = _lookup(
+        PooledFeatureCache(tmp_path / "cache", encoder_identity=identity),
+        audio,
+        _pooled,
+        **options,  # type: ignore[arg-type]
+    )
+
+    assert hit is False, factor
+
+
+@pytest.mark.parametrize(
+    "features",
+    [np.empty((0, 8)), np.array([[np.nan] * 8, [0.0] * 8]), np.full((2, 8), np.inf)],
+    ids=["empty", "nan", "inf"],
+)
+def test_an_entry_with_empty_or_non_finite_features_is_recomputed(
+    tmp_path: Path, features: np.ndarray
+) -> None:
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"audio")
+    cache = PooledFeatureCache(tmp_path / "cache")
+    _lookup(cache, audio, _pooled)
+    (entry,) = (tmp_path / "cache").rglob("*.npz")
+    with np.load(entry) as payload:
+        stored = {name: payload[name] for name in payload.files}
+    rows = len(features)
+    stored.update(
+        features=features.astype(np.float64),
+        window_start_seconds=np.arange(rows, dtype=np.float64),
+        window_end_seconds=np.arange(rows, dtype=np.float64) + 1.0,
+    )
+    with entry.open("wb") as handle:
+        np.savez_compressed(handle, **stored)
+
+    pooled, hit = _lookup(cache, audio, _pooled)
+
+    assert hit is False
+    assert pooled.features.tobytes() == _pooled().features.tobytes()
