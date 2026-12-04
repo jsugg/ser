@@ -21,7 +21,7 @@ upgrade SER. Records you stored earlier stay version 1; validate them with
 ## Install the core
 
 Create and activate a Python 3.12 or 3.13 virtual environment. Replace `<commit>` with the full Git
-commit you deploy, or use a release tag such as `v1.4.0` in its place.
+commit you deploy, or use a release tag such as `v1.5.0` in its place.
 
 The example test does not run this command, because it needs network access.
 
