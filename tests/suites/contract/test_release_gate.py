@@ -17,11 +17,15 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
+from tests.suites.contract._release_checks import RECORD_ENV, release_record
 from tests.suites.contract._release_gate import RELEASE_CHECKS
 from tests.suites.contract._support import clean_environment
+from tests.suites.contract.conftest import ContractModel
 
 _CONTRACT_DIR = Path(__file__).parent
 _ROOT = _CONTRACT_DIR.parents[2]
@@ -435,6 +439,10 @@ commit = subprocess.run(
 verdict = json.loads({template!r})
 verdict.update(check=check, requested_model_sha256=sha)
 verdict["model"]["model_sha256"] = sha
+if "--profile" in args:
+    verdict["model"]["profile"] = args[args.index("--profile") + 1]
+if expected := os.environ.get("STAND_IN_GRAPH"):
+    assert os.environ.get("SER_MEDIUM_ONNX_PATH") == expected
 verdict["ser"]["commit"] = commit
 for path, value in json.loads(os.environ.get("STAND_IN_PATCH", "[]")):
     target = verdict
@@ -603,10 +611,13 @@ def _release_project(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @_needs_make
+@pytest.mark.parametrize("explicit_profile", [False, True], ids=["implicit-fast", "explicit-fast"])
 def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
-    tmp_path: Path,
+    tmp_path: Path, explicit_profile: bool
 ) -> None:
     project, record = _release_project(tmp_path)
+    if explicit_profile:
+        record.write_text(json.dumps({**json.loads(record.read_text()), "profile": "fast"}))
     artefacts = project / "reports" / "release-gate"
     artefacts.mkdir(parents=True)
     (artefacts / "u7.json").write_text("a verdict of an earlier run")
@@ -616,6 +627,7 @@ def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
     for check in ("u7", "u8"):
         verdict = json.loads((artefacts / f"{check}.json").read_text())
         assert verdict["check"] == check and verdict["passed"] is True
+        assert verdict["model"]["profile"] == "fast"
     assert sorted(path.name for path in artefacts.iterdir()) == [
         "u1-core-install-check.log",
         "u1-core-install-reference.log",
@@ -624,6 +636,163 @@ def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
         "u8.json",
         "u8.log",
     ]
+
+
+def _graph_record(record: Path) -> dict[str, object]:
+    path = record.with_name("encoder.onnx")
+    graph = b"release graph"
+    path.write_bytes(graph)
+    return {
+        "path": str(path),
+        "sha256": hashlib.sha256(graph).hexdigest(),
+        "size_bytes": len(graph),
+    }
+
+
+def _recorded_medium(model: ContractModel) -> dict[str, object]:
+    graph = model.graph
+    assert graph is not None
+    return {
+        "schema": "ser.release.record/v1",
+        "model_path": str(model.artifact.path),
+        "model_sha256": model.artifact.sha256,
+        "onnx_graph": {
+            "path": str(graph.path),
+            "sha256": graph.sha256,
+            "size_bytes": graph.size_bytes,
+        },
+    }
+
+
+def _encoder_key(model: ContractModel) -> tuple[str, str]:
+    features = cast(dict[str, str], model.artifact.manifest["features"])
+    repo, _, revision = features["model_id"].partition("@")
+    return repo, revision
+
+
+@pytest.mark.parametrize("mismatch", ["digest", "size", "head"])
+def test_the_release_record_checks_the_graph_against_both_pins(
+    generated_medium: ContractModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str
+) -> None:
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+
+    record = _recorded_medium(generated_medium)
+    graph = generated_medium.graph
+    assert graph is not None
+    if mismatch == "head":
+        record["onnx_graph"] = _graph_record(tmp_path / "record.json")
+    details = cast(dict[str, object], record["onnx_graph"])
+    encoder = _encoder_key(generated_medium)
+    project_pin = replace(
+        PINNED_ONNX_GRAPHS[encoder],
+        sha256="0" * 64 if mismatch == "digest" else str(details["sha256"]),
+        size_bytes=graph.size_bytes + 1 if mismatch == "size" else cast(int, details["size_bytes"]),
+    )
+    monkeypatch.setitem(PINNED_ONNX_GRAPHS, encoder, project_pin)
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(record))
+    monkeypatch.setenv(RECORD_ENV, str(path))
+    pin = "head's pin" if mismatch == "head" else "project's pin"
+    with pytest.raises(pytest.fail.Exception, match=pin):
+        release_record()
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "explicit_profile", [False, True], ids=["implicit-medium", "explicit-medium"]
+)
+def test_the_release_target_runs_u7_and_u8_with_the_recorded_medium_graph(
+    tmp_path: Path, generated_medium: ContractModel, explicit_profile: bool
+) -> None:
+    project, record = _release_project(tmp_path)
+    graph = generated_medium.graph
+    assert graph is not None
+    fields = _recorded_medium(generated_medium)
+    if explicit_profile:
+        fields["profile"] = "medium"
+    record.write_text(json.dumps(fields))
+    suite = project / "tests" / "suites" / "contract"
+    (suite / "conftest.py").write_text(f"""from dataclasses import replace
+from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+
+key = {_encoder_key(generated_medium)!r}
+PINNED_ONNX_GRAPHS[key] = replace(
+    PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
+)
+""")
+    _git(project, "add", "tests/suites/contract/conftest.py")
+    _git(project, "commit", "-qm", "test: approve the fixture graph")
+    result = _make(
+        project,
+        "test-release-gate",
+        f"RELEASE_RECORD={record}",
+        env={"STAND_IN_GRAPH": str(graph.path), "SER_MEDIUM_ONNX_PATH": "wrong.onnx"},
+    )
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    for check in ("u7", "u8"):
+        verdict = json.loads((project / "reports" / "release-gate" / f"{check}.json").read_text())
+        assert verdict["model"]["profile"] == "medium"
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"path": "relative.onnx"}, "fails release_record.schema.json"),
+        ({"sha256": "bad"}, "fails release_record.schema.json"),
+        ({"size_bytes": 0}, "fails release_record.schema.json"),
+        ({"size_bytes": True}, "fails release_record.schema.json"),
+        ({"extra": "bad"}, "fails release_record.schema.json"),
+        ({"sha256": "0" * 64}, "graph file's SHA-256"),
+        ({"size_bytes": 1}, "graph file's size"),
+    ],
+)
+def test_the_release_record_rejects_an_invalid_graph_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object], message: str
+) -> None:
+    path = tmp_path / "record.json"
+    model_path = tmp_path / "head.ser"
+    model_path.write_bytes(b"head")
+    graph = _graph_record(path)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "ser.release.record/v1",
+                "model_path": str(model_path),
+                "model_sha256": hashlib.sha256(b"head").hexdigest(),
+                "onnx_graph": {**graph, **change},
+            }
+        )
+    )
+    monkeypatch.setenv(RECORD_ENV, str(path))
+    with pytest.raises(pytest.fail.Exception, match=re.escape(message)):
+        release_record()
+
+
+@pytest.mark.parametrize(
+    ("profile", "has_graph", "message"),
+    [
+        ("medium", False, "medium profile requires onnx_graph"),
+        ("fast", True, "fast profile cannot name onnx_graph"),
+        ("accurate", False, "fails release_record.schema.json"),
+    ],
+)
+def test_the_release_record_checks_the_explicit_profile(
+    generated_medium: ContractModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+    has_graph: bool,
+    message: str,
+) -> None:
+    fields = _recorded_medium(generated_medium)
+    fields["profile"] = profile
+    if not has_graph:
+        fields.pop("onnx_graph")
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(fields))
+    monkeypatch.setenv(RECORD_ENV, str(path))
+    with pytest.raises(pytest.fail.Exception, match=message):
+        release_record()
 
 
 @_needs_make
@@ -707,6 +876,7 @@ def test_the_release_target_rejects_a_verdict_for_the_other_check(
             ["host was not clean: run=2: load average 2.0"] * 2,
         ),
         ("", _patch((["model", "model_sha256"], "1" * 64)), ["verdict measured model 111"] * 2),
+        ("", _patch((["model", "profile"], "medium")), ["verdict measured profile medium"] * 2),
         ("", _patch((["ser", "commit"], "2" * 40)), ["verdict is for commit 222"] * 2),
         ("", _patch((["ser", "dirty"], True)), ["uncommitted changes"] * 2),
         ("untracked", {}, ["uncommitted changes"] * 2),
@@ -725,6 +895,7 @@ def test_the_release_target_rejects_a_verdict_for_the_other_check(
         "verdict-fails-schema",
         "verdict-host-not-clean",
         "verdict-for-another-digest",
+        "verdict-for-another-profile",
         "verdict-for-another-commit",
         "verdict-from-dirty-tree",
         "checkout-dirty",

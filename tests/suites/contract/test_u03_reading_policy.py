@@ -28,12 +28,12 @@ import numpy as np
 import pytest
 from tests.suites.contract._safe_model import (
     LABELS,
+    FixturePolicy,
     known_scores,
-    read_safe_model,
     write_safe_model,
 )
 from tests.suites.contract._support import SCHEMA_V2, samples_of, schema_errors
-from tests.suites.contract.conftest import Models
+from tests.suites.contract.conftest import Models, ModelWriter
 
 from ser.api import (
     AnalysisConfig,
@@ -50,7 +50,7 @@ HIGH_FLOOR = 0.5
 LOW_FLOOR = 0.2
 SET_ID = "contract-set/v1"
 HINTS: tuple[LanguageHint | None, ...] = ("en", "es", "pt", None)
-POLICIES: Mapping[str, tuple[float | None, tuple[str, ...] | None]] = {
+POLICIES: Mapping[str, tuple[float | None, tuple[LanguageHint, ...] | None]] = {
     "floor": (HIGH_FLOOR, None),
     "proven": (None, ("en", "es")),
     "both": (HIGH_FLOOR, ("en",)),
@@ -62,21 +62,16 @@ POLICIES: Mapping[str, tuple[float | None, tuple[str, ...] | None]] = {
 def policy_analyzers(
     warm_inline_features: None,
     tmp_path_factory: pytest.TempPathFactory,
+    variant_model_writer: ModelWriter,
 ) -> Iterator[dict[str, UtteranceAnalyzer]]:
     directory = tmp_path_factory.mktemp("policy-models")
     analyzers: dict[str, UtteranceAnalyzer] = {}
     try:
         for name, (floor, languages) in POLICIES.items():
-            model = write_safe_model(
-                directory / f"{name}.ser",
-                known=True,
-                confidence_floor=floor,
-                proven_languages=languages,
-                proven_language_set_id=SET_ID,
+            model = variant_model_writer(
+                directory / f"{name}.ser", True, FixturePolicy(floor, languages, SET_ID)
             )
-            analyzers[name] = UtteranceAnalyzer.load(
-                profile="fast", model_path=model.path, config=AnalysisConfig(isolation="inline")
-            )
+            analyzers[name] = model.load(AnalysisConfig(isolation="inline"))
         yield analyzers
     finally:
         for analyzer in analyzers.values():
@@ -233,30 +228,31 @@ INLINE = AnalysisConfig(isolation="inline")
 
 @pytest.fixture(scope="module")
 def boundary(
-    warm_inline_features: None, models: Models, tmp_path_factory: pytest.TempPathFactory
+    warm_inline_features: None,
+    variant_model_writer: ModelWriter,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[tuple[float, dict[str, UtteranceAnalyzer]]]:
     """The confidence the ``known`` stand-in emits on the test clip, and analysers of the
     same weights whose floor is that confidence (``at``) and the next float above it
     (``above``)."""
-    with UtteranceAnalyzer.load(
-        profile="fast", model_path=models.known.path, config=INLINE
-    ) as plain:
+    directory = tmp_path_factory.mktemp("boundary-models")
+    plain_model = variant_model_writer(directory / "plain.ser", True, FixturePolicy())
+    with plain_model.load(INLINE) as plain:
         emitted = _analyse(plain, "en")["confidence"]
     assert isinstance(emitted, float)
-    directory = tmp_path_factory.mktemp("boundary-models")
     analyzers: dict[str, UtteranceAnalyzer] = {}
     try:
         for name, floor in (("at", emitted), ("above", math.nextafter(emitted, math.inf))):
-            model = write_safe_model(directory / f"{name}.ser", known=True, confidence_floor=floor)
-            manifest, _ = read_safe_model(model.path.read_bytes())
+            model = variant_model_writer(directory / f"{name}.ser", True, FixturePolicy(floor))
+            manifest = model.artifact.manifest
             stored = manifest["confidence_floor"]
             assert isinstance(stored, float) and stored.hex() == floor.hex()
-            inspected = UtteranceAnalyzer.inspect_model(profile="fast", model_path=model.path)
+            inspected = UtteranceAnalyzer.inspect_model(
+                profile=model.profile, model_path=model.artifact.path
+            )
             assert inspected.confidence_floor is not None
             assert inspected.confidence_floor.hex() == floor.hex()
-            analyzers[name] = UtteranceAnalyzer.load(
-                profile="fast", model_path=model.path, config=INLINE
-            )
+            analyzers[name] = model.load(INLINE)
         yield emitted, analyzers
     finally:
         for analyzer in analyzers.values():

@@ -20,7 +20,9 @@ import pytest
 from tests.suites.contract._audio import noise
 from tests.suites.contract._release_checks import check_release_verdict
 from tests.suites.contract._release_gate import in_release_gate
-from tests.suites.contract.conftest import Served
+from tests.suites.contract.conftest import ContractModel, Served
+
+from ser.api import AnalysisConfig
 
 FIRST_CALL_LIMIT_S = 20.0
 REAL_TIME_FACTOR_LIMIT = 0.5
@@ -38,7 +40,8 @@ CLIP_LENGTHS_S = (
 )
 
 
-def test_the_first_call_after_start_returns_a_record(served: Served) -> None:
+def test_the_first_call_after_start_returns_a_record(contract_served: Served) -> None:
+    served = contract_served
     print(f"U7 load and first call {served.cold_start_s:.2f} s")
     assert served.first_record["status"] == "ok"
     assert served.first_record["model_id"] == served.analyzer.model_manifest.identity.model_id
@@ -50,13 +53,21 @@ def test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_co
 ) -> None:
     if not in_release_gate(request.config):
         pytest.skip("an absolute start-up limit; runs only in make test-release-gate")
-    served: Served = request.getfixturevalue("served")
-    print(f"U7 load and first call {served.cold_start_s:.2f} s (limit {FIRST_CALL_LIMIT_S} s)")
-    assert served.first_record["status"] == "ok"
-    assert served.cold_start_s <= FIRST_CALL_LIMIT_S
+    model: ContractModel = request.getfixturevalue("release_model")
+    samples = noise(2.0)
+    started = time.monotonic()
+    with model.load(AnalysisConfig(max_threads=2)) as analyzer:
+        record = analyzer.analyze(samples, sample_rate_hz=16_000)
+        elapsed = time.monotonic() - started
+    print(f"U7 load and first call {elapsed:.2f} s (limit {FIRST_CALL_LIMIT_S} s)")
+    assert (record["status"], record["model_sha256"]) == ("ok", model.artifact.sha256)
+    assert elapsed <= FIRST_CALL_LIMIT_S
 
 
-def test_clips_of_two_to_thirty_seconds_take_at_most_half_their_length(served: Served) -> None:
+def test_clips_of_two_to_thirty_seconds_take_at_most_half_their_length(
+    contract_served: Served,
+) -> None:
+    served = contract_served
     served.settle()
     factors: dict[float, float] = {}
     for seconds in CLIP_LENGTHS_S:

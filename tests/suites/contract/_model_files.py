@@ -1,24 +1,37 @@
-"""Legacy ``fast`` pickles: the one module of the suite that uses private SER code.
+"""Fixture writers for legacy fast pickles and safe medium heads.
 
 The legacy envelope is SER's private pickle format and has no public writer, so the
 unit suite's writer builds it. The suite needs legacy files for what only they show:
 the refusal without the baseline opt-in, a baseline's identity, conversion by
 ``ser models convert``, a classifier whose scoring blocks (executable code cannot be
-data-only), and the legacy branch of loading, scoring and memory. Every other model
-the suite uses is written by ``_safe_model.py`` without SER.
+data-only), and the legacy branch of loading, scoring and memory.
 
-Only the ``models`` fixture imports this module, inside the fixture; the private
-import happens inside the function, so nothing that unpickles a model imports it.
+The model fixtures call these writers. Contract assertions load the artifacts through
+the public API and CLI.
 """
 
 from __future__ import annotations
 
+import hashlib
 import pickle
 from collections.abc import Sequence
 from pathlib import Path
 
 from sklearn.neural_network import MLPClassifier
-from tests.suites.contract._safe_model import LIGHT_FEATURES, dimension, fix_output
+from tests.suites.contract._release_checks import OnnxGraph
+from tests.suites.contract._safe_model import (
+    LIGHT_FEATURES,
+    FixturePolicy,
+    SafeModel,
+    dimension,
+    fit_classifier,
+    fix_output,
+    read_safe_model,
+)
+
+from ser.api import LicenceRecord, TrainingAudioForm
+
+_DEFAULT_POLICY = FixturePolicy()
 
 
 def write_legacy_model(
@@ -41,3 +54,54 @@ def write_legacy_model(
         fix_output(envelope["model"])
         written.write_bytes(pickle.dumps(envelope, protocol=pickle.HIGHEST_PROTOCOL))
     return written
+
+
+def write_medium_model(
+    path: Path, graph: OnnxGraph, *, known: bool = False, policy: FixturePolicy = _DEFAULT_POLICY
+) -> SafeModel:
+    """Pin the generated graph in the head, as the ONNX backend unit tests do."""
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.models.artifact_safe import EncoderRuntime, ReadingPolicy, encode_model
+    from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+
+    encoder = default_profile_model_id("medium")
+    repo, _, revision = encoder.partition("@")
+    classifier = fit_classifier(2048, seed=0, hidden=8, known=known)
+    if not known:
+        # The first pooled column is the mean absolute change between adjacent samples.
+        classifier.coefs_[0].fill(0)
+        classifier.intercepts_[0].fill(0)
+        classifier.coefs_[1].fill(0)
+        classifier.intercepts_[1].fill(-4)
+        classifier.coefs_[0][0, 0] = 1
+        for label, slope, bias in (("calm", -22, 6), ("happy", 0, 3), ("surprised", 12, -4)):
+            index = classifier.classes_.tolist().index(label)
+            classifier.coefs_[1][0, index] = slope
+            classifier.intercepts_[1][index] = bias
+    data = encode_model(
+        classifier,
+        model_id="contract-medium-stand-in",
+        encoder_model_id=encoder,
+        feature_version=1,
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        pooling_strategy="mean_std",
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("generated", "test", "non-commercial", "generated"),),
+        training_rows_sha256=hashlib.sha256(b"generated training rows").hexdigest(),
+        reading_policy=ReadingPolicy(
+            policy.confidence_floor,
+            None if policy.proven_languages is None else policy.proven_language_set_id,
+            policy.proven_languages,
+        ),
+        encoder_runtime=EncoderRuntime(
+            onnx_sha256=graph.sha256,
+            onnx_size_bytes=graph.size_bytes,
+            source_sha256=dict(PINNED_FILE_SHA256[(repo, revision)]),
+        ),
+    )
+    manifest, payload = read_safe_model(data)
+    path.write_bytes(data)
+    return SafeModel(
+        path, hashlib.sha256(data).hexdigest(), hashlib.sha256(payload).hexdigest(), manifest
+    )

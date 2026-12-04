@@ -24,7 +24,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import pytest
 from tests.suites.contract._release_gate import in_release_gate
@@ -38,12 +38,22 @@ ROOT = Path(__file__).resolve().parents[3]
 CORE_INSTALL_PYTHON = "3.12"
 CORE_INSTALL_TIMEOUT_S = 1800
 HARNESS_TIMEOUT_S = 3600
+ONNX_PATH_ENV = "SER_MEDIUM_ONNX_PATH"
+
+
+@dataclass(frozen=True)
+class OnnxGraph:
+    path: Path
+    sha256: str
+    size_bytes: int
 
 
 @dataclass(frozen=True)
 class ReleaseRecord:
     model_path: Path
     model_sha256: str
+    profile: Literal["fast", "medium"]
+    onnx_graph: OnnxGraph | None = None
 
 
 def _fail(message: str) -> NoReturn:
@@ -55,8 +65,27 @@ def _skip_outside_the_release_target(config: pytest.Config, needs: str) -> None:
         pytest.skip(f"a release check; runs only in make test-release-gate ({needs})")
 
 
+def _check_release_graph(model: bytes, graph: OnnxGraph) -> None:
+    from ser._internal.models.artifact_safe import verify_artifact
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+
+    try:
+        head = verify_artifact(model)
+    except ValueError as error:
+        _fail(f"the release record's medium head cannot be verified: {error}")
+    spec, runtime = head.encoder_spec, head.encoder_runtime
+    if spec is None or runtime is None or head.profile != "medium":
+        _fail("the release record's model must be a medium ONNX head")
+    if (graph.sha256, graph.size_bytes) != (runtime.onnx_sha256, runtime.onnx_size_bytes):
+        _fail("the record's graph does not match the head's pin")
+    repo, _, revision = spec.model_id.partition("@")
+    pin = PINNED_ONNX_GRAPHS.get((repo, revision))
+    if pin is None or (graph.sha256, graph.size_bytes) != (pin.sha256, pin.size_bytes):
+        _fail("the record's graph does not match the project's pin for the head's encoder")
+
+
 def release_record() -> ReleaseRecord:
-    """The record the release target names, with its model file's digest checked."""
+    """The named release record, with its artifact digests checked."""
     given = os.environ.get(RECORD_ENV, "")
     if not given:
         _fail("no release record: run make test-release-gate RELEASE_RECORD=<record.json>")
@@ -68,14 +97,35 @@ def release_record() -> ReleaseRecord:
     errors = validate(record, json.loads(RECORD_SCHEMA.read_text(encoding="utf-8")))
     if errors:
         _fail(f"the release record {given} fails {RECORD_SCHEMA.name}: {'; '.join(errors)}")
+    details = record.get("onnx_graph")
+    profile = record.get("profile", "medium" if details is not None else "fast")
+    if profile == "medium" and details is None:
+        _fail("the medium profile requires onnx_graph")
+    if profile == "fast" and details is not None:
+        _fail("the fast profile cannot name onnx_graph")
     model = Path(record["model_path"])
     try:
-        digest = hashlib.sha256(model.read_bytes()).hexdigest()
+        model_bytes = model.read_bytes()
+        digest = hashlib.sha256(model_bytes).hexdigest()
     except OSError as error:
         _fail(f"the release record's model file cannot be read: {error}")
     if digest != record["model_sha256"]:
         _fail(f"the model file's SHA-256 is {digest}, the record says {record['model_sha256']}")
-    return ReleaseRecord(model, digest)
+    graph = None
+    if details is not None:
+        graph = OnnxGraph(Path(details["path"]), details["sha256"], details["size_bytes"])
+        try:
+            with graph.path.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                if size != graph.size_bytes:
+                    _fail(f"the graph file's size is {size}, the record says {graph.size_bytes}")
+                graph_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError as error:
+            _fail(f"the release record's graph file cannot be read: {error}")
+        if graph_digest != graph.sha256:
+            _fail(f"the graph file's SHA-256 is {graph_digest}, the record says {graph.sha256}")
+        _check_release_graph(model_bytes, graph)
+    return ReleaseRecord(model, digest, profile, graph)
 
 
 def _artefacts() -> Path:
@@ -144,6 +194,10 @@ def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
     record = release_record()
     artefacts = _artefacts()
     started = time.monotonic()
+    env = _environment()
+    env.pop(ONNX_PATH_ENV, None)
+    if record.onnx_graph is not None:
+        env[ONNX_PATH_ENV] = str(record.onnx_graph.path)
     result = subprocess.run(
         [
             sys.executable,
@@ -152,13 +206,15 @@ def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
             "perf.run",
             "--release-check",
             check,
+            "--profile",
+            record.profile,
             "--model-path",
             str(record.model_path),
             "--model-sha256",
             record.model_sha256,
         ],
         cwd=ROOT,
-        env=_environment(),
+        env=env,
         capture_output=True,
         text=True,
         timeout=HARNESS_TIMEOUT_S,
@@ -199,6 +255,9 @@ def check_release_verdict(config: pytest.Config, check: str) -> dict[str, Any]:
     measured = verdict["model"]["model_sha256"]
     if measured != record.model_sha256:
         _fail(f"the {check} verdict measured model {measured}, the record names another")
+    profile = verdict["model"]["profile"]
+    if profile != record.profile:
+        _fail(f"the {check} verdict measured profile {profile}, the record names {record.profile}")
     head = _git("rev-parse", "HEAD")
     if verdict["ser"]["commit"] != head:
         _fail(f"the {check} verdict is for commit {verdict['ser']['commit']}, not HEAD {head}")

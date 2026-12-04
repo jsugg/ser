@@ -1,8 +1,8 @@
 """Shared helpers for the contract suite.
 
 The tests exercise SER only through ``ser.api`` and the ``ser`` command. Data-only
-model files come from ``_safe_model.py``, which uses no SER code; legacy pickles
-come from ``_model_files.py``, the one module that uses private code.
+fast model files come from ``_safe_model.py``. Only ``_model_files.py`` uses private code,
+to write legacy pickles and safe medium heads.
 
 The shared stand-ins use the handcrafted features without tonnetz: tonnetz alone
 costs about half a second per call here, which the 100-call U6 check cannot afford.
@@ -69,6 +69,13 @@ def sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def probe_onnx_sessions(watch: WorkerWatch, pid: int) -> int:
+    return sum(
+        line.endswith(" ser.contract.onnx_session")
+        for line in probe_lines(watch.probe.read_text(), "AUDIT", pid)
+    )
+
+
 def path_digest(path: str | os.PathLike[str]) -> str:
     """How the worker probe names a file it opened for reading: by its resolved path, so
     a relative name, a symlink or ``/proc/self/root`` cannot hide the read."""
@@ -86,6 +93,11 @@ def schema_errors(
 
 def without_timing(record: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in record.items() if key != "timing_ms"}
+
+
+def assert_different_scores(first: UtteranceRecord, second: UtteranceRecord) -> None:
+    assert first["status"] == second["status"] == "ok"
+    assert first["labels"] != second["labels"]
 
 
 def expected_frames(duration_s: float) -> list[tuple[float, float]]:
@@ -402,7 +414,12 @@ class PendingLoad:
 
 @contextmanager
 def observed_spawns(
-    watch: WorkerWatch, quiet_dir: Path, *, payload_sha256: str = "", deny_writes: bool = False
+    watch: WorkerWatch,
+    quiet_dir: Path,
+    *,
+    payload_sha256: str = "",
+    deny_writes: bool = False,
+    onnx_observation: str = "",
 ) -> Iterator[None]:
     """Points fds 1 and 2, the environment and the working directory at the observers.
 
@@ -417,6 +434,7 @@ def observed_spawns(
         "SER_CONTRACT_PROBE_LOG": str(watch.probe),
         "SER_CONTRACT_COUNT_CLASS": COUNTED_CLASS,
         "SER_CONTRACT_COUNT_PAYLOAD": payload_sha256,
+        "SER_CONTRACT_ONNX": onnx_observation,
         "SER_CONTRACT_DENY_WRITES": "1" if deny_writes else "",
         "TMPDIR": str(quiet_dir),
         "XDG_CACHE_HOME": str(watch.cache_home),
@@ -452,6 +470,8 @@ def start_load(
     settings: AppConfig | None = None,
     *,
     legacy: bool = False,
+    profile: Literal["fast", "medium"] = "fast",
+    expected_sha256: str | None = None,
 ) -> PendingLoad:
     """Starts ``UtteranceAnalyzer.load`` in a thread; returns once its worker exists, or
     once ``load`` ended without one (``finish_load`` then raises its error).
@@ -464,7 +484,8 @@ def start_load(
     def run() -> None:
         try:
             analyzer = UtteranceAnalyzer.load(
-                profile="fast",
+                profile=profile,
+                expected_sha256=expected_sha256,
                 model_path=model_path,
                 allow_legacy_baseline=legacy,
                 config=config,
@@ -608,16 +629,17 @@ def write_manifest(path: Path, rows: Sequence[Mapping[str, str]]) -> Path:
     return path
 
 
-def batch_rows(path: Path) -> list[tuple[str, Mapping[str, object]]]:
+def batch_rows(path: Path, *, profile: str = "fast") -> list[tuple[str, Mapping[str, object]]]:
     """``(id, record)`` for each output row of ``ser analyze``.
 
-    The row is exactly ``{"id": ..., "record": <ser.utterance/v2 record>}`` (ADR 0002);
-    every record must validate against the published v2 schema.
+    Medium rows also include the profile. Every record must validate against the published schema.
     """
+    keys = {"id", "record"} if profile == "fast" else {"id", "record", "profile"}
     rows: list[tuple[str, Mapping[str, object]]] = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         row = json.loads(line)
-        assert isinstance(row, dict) and set(row) == {"id", "record"}, f"row {number}: {row}"
+        assert isinstance(row, dict) and set(row) == keys, f"row {number}: {row}"
+        assert row.get("profile", "fast") == profile, f"row {number}: {row}"
         record = row["record"]
         assert isinstance(record, dict) and schema_errors(record) == [], f"row {number}: {row}"
         rows.append((str(row["id"]), record))

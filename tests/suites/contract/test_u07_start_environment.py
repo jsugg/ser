@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from tests.suites.contract._release_gate import in_release_gate
-from tests.suites.contract._safe_model import write_safe_model
+from tests.suites.contract.conftest import ContractModel
 
 _RECORDER = """
 import os
@@ -50,29 +50,41 @@ _START = """
 import sys
 from ser.api import UtteranceAnalyzer
 
-with UtteranceAnalyzer.load(profile="fast", model_path=sys.argv[1]):
+with UtteranceAnalyzer.load(
+    profile=sys.argv[2], model_path=sys.argv[1], expected_sha256=sys.argv[3]
+):
     pass
 """
 
 
-def _check_worker_start_compilation(tmp_path: Path) -> None:
+def _check_worker_start_compilation(tmp_path: Path, model: ContractModel) -> None:
     recorder = tmp_path / "recorder"
     recorder.mkdir()
     (recorder / "sitecustomize.py").write_text(_RECORDER, encoding="utf-8")
     files = tmp_path / "worker-files.txt"
-    model = write_safe_model(tmp_path / "model.ser").path
     root = Path(__file__).resolve().parents[3]
     completed = subprocess.run(
-        [sys.executable, "-B", "-c", _START, str(model)],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _START,
+            str(model.artifact.path),
+            model.profile,
+            model.artifact.sha256,
+        ],
         cwd=root,
-        env={
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join([str(recorder), str(root)]),
-            "SER_TEST_WORKER_FILES": str(files),
-            "SER_TEST_WORKER_CHECKOUT": str(root / "ser"),
-        },
+        env=model.environment(
+            {
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join([str(recorder), str(root)]),
+                "SER_TEST_WORKER_FILES": str(files),
+                "SER_TEST_WORKER_CHECKOUT": str(root / "ser"),
+            }
+        ),
         capture_output=True,
         text=True,
+        timeout=120,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
 
@@ -94,4 +106,5 @@ def test_the_installed_modules_the_worker_starts_with_have_current_bytecode(
 ) -> None:
     if not in_release_gate(request.config):
         pytest.skip("a property of the release environment; runs only in make test-release-gate")
-    _check_worker_start_compilation(tmp_path)
+    model: ContractModel = request.getfixturevalue("release_model")
+    _check_worker_start_compilation(tmp_path, model)

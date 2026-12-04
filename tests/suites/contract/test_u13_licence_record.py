@@ -34,7 +34,7 @@ from tests.suites.contract._support import (
     ser_command,
     sha256_of,
 )
-from tests.suites.contract.conftest import Models
+from tests.suites.contract.conftest import ContractModel, Models
 
 from ser.api import (
     AnalysisConfig,
@@ -207,6 +207,7 @@ def _file_provenance(model: Path) -> ModelProvenance:
         payload_sha256=hashlib.sha256(payload).hexdigest(),
         encoder="none" if encoder == "none" else LicenceRecord(**cast(dict[str, Any], encoder)),
         datasets=tuple(LicenceRecord(**record) for record in datasets),
+        training_rows_sha256=cast(str | None, provenance.get("training_rows_sha256")),
     )
 
 
@@ -271,6 +272,32 @@ def test_show_prints_the_licence_record_and_a_caller_refuses_a_class_before_load
     assert converted.shown["tampered"].returncode != 0
     with pytest.raises(AnalysisModelLoadError):
         UtteranceAnalyzer.inspect_model(profile="fast", model_path=files["tampered"])
+
+
+def test_medium_licence_is_available_before_loading_its_graph(
+    medium_model: ContractModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact = medium_model.artifact
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", str(tmp_path / "absent.onnx"))
+    shown = subprocess.run(
+        ser_command("models", "show", str(artifact.path)),
+        env=clean_environment(),
+        capture_output=True,
+        text=True,
+        timeout=CLI_WAIT_S,
+    )
+    printed = _check_shown(artifact.path, shown)
+    manifest = UtteranceAnalyzer.inspect_model(
+        profile="medium", model_path=artifact.path, expected_sha256=artifact.sha256
+    )
+    assert printed["model_sha256"] == manifest.identity.model_sha256
+    assert manifest.provenance == _file_provenance(artifact.path)
+    assert manifest.provenance is not None
+    classes = {licence.licence_class for licence in manifest.provenance.datasets}
+    assert classes
+    # An allow-list containing no dataset classes refuses the head using inspection alone.
+    allowed: set[LicenceClass] = set()
+    assert not classes <= allowed
 
 
 def test_a_converted_pickle_without_a_licence_record_is_refused_at_inspection(

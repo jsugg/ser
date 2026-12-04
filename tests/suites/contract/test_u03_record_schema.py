@@ -25,7 +25,7 @@ from tests.suites.contract._support import (
     samples_of,
     schema_errors,
 )
-from tests.suites.contract.conftest import Models, Served
+from tests.suites.contract.conftest import ContractModel, Served
 
 import ser
 from ser.api import UtteranceAnalyzer, UtteranceRecord, utterance_record_json_schema
@@ -49,12 +49,12 @@ V1_FIELDS = (
 V1_STATUSES = ["ok", "too_short", "too_long", "silent", "unreadable", "timeout", "model_error"]
 
 
-def _records(served: Served, tmp_path: Path) -> list[UtteranceRecord]:
+def _records(contract_served: Served, tmp_path: Path) -> list[UtteranceRecord]:
     empty = tmp_path / "empty.wav"
     empty.touch()
-    analyzer = served.analyzer
+    analyzer = contract_served.analyzer
     return [
-        served.first_record,
+        contract_served.first_record,
         analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000),
         analyzer.analyze(np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000),
         analyzer.analyze(samples_of(0.1), sample_rate_hz=16_000),
@@ -92,9 +92,9 @@ def test_the_published_v2_schema_is_available_by_its_id() -> None:
 
 
 def test_the_v1_schema_refuses_every_v2_record_and_accepts_its_v1_form(
-    served: Served, tmp_path: Path
+    contract_served: Served, tmp_path: Path
 ) -> None:
-    for record in _records(served, tmp_path):
+    for record in _records(contract_served, tmp_path):
         errors = schema_errors(record, SCHEMA_V1)
         assert "$.schema_version: expected 'ser.utterance/v1'" in errors, errors
         for field in POLICY_FIELDS:
@@ -104,11 +104,13 @@ def test_the_v1_schema_refuses_every_v2_record_and_accepts_its_v1_form(
 
 
 def test_every_record_validates_and_names_its_versions_and_model(
-    served: Served, models: Models, tmp_path: Path
+    contract_served: Served, contract_model: ContractModel, tmp_path: Path
 ) -> None:
-    records = _records(served, tmp_path)
-    identity = served.analyzer.model_manifest.identity
-    inspected = UtteranceAnalyzer.inspect_model(profile="fast", model_path=models.primary.path)
+    records = _records(contract_served, tmp_path)
+    identity = contract_served.analyzer.model_manifest.identity
+    inspected = UtteranceAnalyzer.inspect_model(
+        profile=contract_model.profile, model_path=contract_model.artifact.path
+    )
 
     assert [r["status"] for r in records] == ["ok", "ok", "silent", "too_short", "unreadable"]
     assert inspected.identity == identity
@@ -118,7 +120,7 @@ def test_every_record_validates_and_names_its_versions_and_model(
         assert record["schema_version"] == SCHEMA_V2
         assert record["dimensions"] is None
         assert record["ser_version"] == ser.__version__
-        assert record["model_sha256"] == models.primary.sha256
+        assert record["model_sha256"] == contract_model.artifact.sha256
         assert record["model_id"] == identity.model_id != ""
         assert record["label_set_id"] == identity.label_set_id != ""
         assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, None)
@@ -128,10 +130,10 @@ def test_every_record_validates_and_names_its_versions_and_model(
 
 
 def test_ok_probabilities_sum_to_one_and_failures_carry_none(
-    served: Served, tmp_path: Path
+    contract_served: Served, tmp_path: Path
 ) -> None:
-    labels_of_model = set(served.analyzer.model_manifest.identity.labels)
-    records = _records(served, tmp_path)
+    labels_of_model = set(contract_served.analyzer.model_manifest.identity.labels)
+    records = _records(contract_served, tmp_path)
     assert [r["audio"]["duration_s"] for r in records[:2]] == [0.5, 1.0]
     for record in records:
         if record["status"] != "ok":

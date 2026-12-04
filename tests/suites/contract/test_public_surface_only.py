@@ -1,10 +1,10 @@
 """The suite reaches SER only through ``ser.api``, ``ser`` itself and the ``ser`` command.
 
-``_model_files.py`` is the one exception: it writes the legacy pickles and imports
-private code inside its function (see the README). Only the ``models`` fixture of
-``conftest.py`` imports it, inside the fixture, so importing any other module of the
-suite imports no private code. The two unit-suite helpers the suite reuses are held
-to the same rule.
+``_model_files.py`` writes legacy pickles and safe medium heads using private code.
+Only model fixtures import it. The reused unit-suite assertion helpers follow the
+public import rule.
+The release record verifier reads the project's graph registry and verifies the
+head before starting the release checks. Its schema test supplies fixture pins.
 
 Every import is resolved before it is checked: ``from ser import _internal`` names
 ``ser._internal``, and a relative import is resolved against its package.
@@ -72,11 +72,29 @@ def _allowed(path: Path, name: str, function: str | None) -> bool:
         return False
     if name == "ser" or name.startswith("ser."):
         module, attributes = _ser_module(name)
+        if path.name == "_release_checks.py" and function == "_check_release_graph":
+            return name in {
+                "ser._internal.models.artifact_safe",
+                "ser._internal.models.artifact_safe.verify_artifact",
+                "ser._internal.repr.onnx_xlsr",
+                "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+            }
+        if path.name == "test_release_gate.py" and function == (
+            "test_the_release_record_checks_the_graph_against_both_pins"
+        ):
+            return name in {
+                "ser._internal.repr.onnx_xlsr",
+                "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+            }
         dunder = [a for a in attributes if a.startswith("__") and a.endswith("__")]
         private = [a for a in attributes if a.startswith("_") and a not in dunder]
         return module in _PUBLIC and not private
     if name == _MODEL_FILES or name.startswith(_MODEL_FILES + "."):
-        return path.name == "conftest.py" and function == "models"
+        return path.name == "conftest.py" and function in {
+            "models",
+            "generated_medium",
+            "variant_model_writer",
+        }
     if name.startswith("tests."):
         return (
             name.startswith("tests.suites.contract.")

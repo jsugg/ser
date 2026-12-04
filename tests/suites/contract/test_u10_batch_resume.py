@@ -37,21 +37,29 @@ from tests.suites.contract._support import (
     without_timing,
     write_manifest,
 )
-from tests.suites.contract.conftest import Models
+from tests.suites.contract.conftest import ContractModel
 
 FILES = 1_000
 SCORED_EVERY = 100
 BATCH_WAIT_S = 120.0
 
 
-def batch_command(manifest: Path, out: Path, model: Path) -> list[str]:
+def batch_command(manifest: Path, out: Path, model: Path, *, profile: str = "fast") -> list[str]:
     return ser_command(
-        "analyze", "--manifest", str(manifest), "--out", str(out), "--model", str(model)
+        "analyze",
+        "--profile",
+        profile,
+        "--manifest",
+        str(manifest),
+        "--out",
+        str(out),
+        "--model",
+        str(model),
     )
 
 
 def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
-    models: Models, tmp_path: Path
+    contract_model: ContractModel, tmp_path: Path
 ) -> None:
     audio = tmp_path / "audio"
     audio.mkdir()
@@ -69,10 +77,15 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     manifest = write_manifest(tmp_path / "in.jsonl", rows)
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
-    command = batch_command(manifest, out, models.primary.path)
+    command = batch_command(
+        manifest, out, contract_model.artifact.path, profile=contract_model.profile
+    )
 
     process = subprocess.Popen(
-        command, env=clean_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        command,
+        env=contract_model.environment(clean_environment()),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     try:
         deadline = time.monotonic() + BATCH_WAIT_S
@@ -87,20 +100,24 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     assert process.returncode == -signal.SIGKILL, "the batch was not killed while running"
     prefix = out.read_bytes()
     assert prefix.endswith(b"\n"), "a torn line was published"
-    committed = len(batch_rows(out))
+    committed = len(batch_rows(out, profile=contract_model.profile))
     assert 0 < committed < FILES
 
     probe = tmp_path / "resume-probe.txt"
     probe.touch()
     resumed = subprocess.run(
-        command, env=probe_environment(probe), capture_output=True, timeout=BATCH_WAIT_S
+        command,
+        env=contract_model.environment(probe_environment(probe)),
+        capture_output=True,
+        timeout=BATCH_WAIT_S,
     )
 
     assert resumed.returncode == 0, resumed.stderr[-500:]
     assert out.read_bytes().startswith(prefix)
-    result = batch_rows(out)
+    result = batch_rows(out, profile=contract_model.profile)
     assert [row_id for row_id, _ in result] == [row["id"] for row in rows]
     assert [record["status"] for _, record in result] == expected
+    assert {record["model_sha256"] for _, record in result} == {contract_model.artifact.sha256}
     read = {line.split()[-1] for line in probe_lines(probe.read_text(), "READ")}
     digests = [path_digest(row["path"]) for row in rows]
     print(f"U10 {committed} rows committed before the kill; {len(read)} inputs read on resume")
@@ -111,7 +128,10 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     again_probe = tmp_path / "again-probe.txt"
     again_probe.touch()
     again = subprocess.run(
-        command, env=probe_environment(again_probe), capture_output=True, timeout=BATCH_WAIT_S
+        command,
+        env=contract_model.environment(probe_environment(again_probe)),
+        capture_output=True,
+        timeout=BATCH_WAIT_S,
     )
 
     assert again.returncode == 0, again.stderr[-500:]
@@ -128,11 +148,11 @@ def _as_v1(line: bytes) -> bytes:
     record = {key: value for key, value in row["record"].items() if key not in POLICY_FIELDS}
     record["schema_version"] = SCHEMA_V1
     assert schema_errors(record, SCHEMA_V1) == [], record
-    return (json.dumps({"id": row["id"], "record": record}) + "\n").encode()
+    return (json.dumps({**row, "record": record}) + "\n").encode()
 
 
 def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
-    models: Models, tmp_path: Path
+    contract_model: ContractModel, tmp_path: Path
 ) -> None:
     rows = [
         {"id": "scored", "path": str(write_wav(tmp_path / "a" / "scored.wav", samples_of(0.5)))},
@@ -141,13 +161,18 @@ def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
     manifest = write_manifest(tmp_path / "in.jsonl", rows)
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
-    command = batch_command(manifest, out, models.primary.path)
+    command = batch_command(
+        manifest, out, contract_model.artifact.path, profile=contract_model.profile
+    )
     first = subprocess.run(
-        command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+        command,
+        env=contract_model.environment(clean_environment()),
+        capture_output=True,
+        timeout=BATCH_WAIT_S,
     )
     assert first.returncode == 0, first.stderr[-500:]
     current = out.read_bytes().splitlines(keepends=True)
-    completed = batch_rows(out)
+    completed = batch_rows(out, profile=contract_model.profile)
     assert [record["status"] for _, record in completed] == ["ok", "silent"]
 
     for kept in (len(current), 1):
@@ -155,7 +180,10 @@ def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
         out.write_bytes(written)
         listing = sorted(path.name for path in out.parent.iterdir())
         refused = subprocess.run(
-            command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+            command,
+            env=contract_model.environment(clean_environment()),
+            capture_output=True,
+            timeout=BATCH_WAIT_S,
         )
         assert refused.returncode == 2, (kept, refused.stderr[-500:])
         assert refused.stdout == b""
@@ -164,10 +192,14 @@ def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
 
     out.write_bytes(current[0])
     resumed = subprocess.run(
-        command, env=clean_environment(), capture_output=True, timeout=BATCH_WAIT_S
+        command,
+        env=contract_model.environment(clean_environment()),
+        capture_output=True,
+        timeout=BATCH_WAIT_S,
     )
     assert resumed.returncode == 0, resumed.stderr[-500:]
     assert out.read_bytes().startswith(current[0])
-    assert [(row_id, without_timing(record)) for row_id, record in batch_rows(out)] == [
-        (row_id, without_timing(record)) for row_id, record in completed
-    ]
+    assert [
+        (row_id, without_timing(record))
+        for row_id, record in batch_rows(out, profile=contract_model.profile)
+    ] == [(row_id, without_timing(record)) for row_id, record in completed]

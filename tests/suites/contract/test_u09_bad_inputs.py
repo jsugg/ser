@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -37,7 +38,7 @@ from tests.suites.contract._support import (
     truncated_header_wav,
     wait_until,
 )
-from tests.suites.contract.conftest import DEADLINE_CONFIG, SCORING_CONFIG, Served
+from tests.suites.contract.conftest import DEADLINE_CONFIG, SCORING_CONFIG, ContractModel, Served
 from tests.suites.contract.test_u05_privacy import leaks
 
 from ser.api import (
@@ -60,10 +61,10 @@ type Audio = tuple[float | None, int | None]
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _deadline_workers(served: Served) -> None:
+def _deadline_workers(contract_served: Served) -> None:
     """The deadline cases' workers load while this module's other tests run, so that a
     freshly started worker's first call does not decide a two-second deadline."""
-    served.prepare("blocking-read", "blocked-scoring")
+    contract_served.prepare("blocking-read", "blocked-scoring")
 
 
 def _array(samples: np.ndarray) -> Analyze:
@@ -147,11 +148,13 @@ CASES: dict[str, tuple[Analyze, str, Audio]] = {
 
 
 @pytest.mark.parametrize("case", list(CASES))
-def test_bad_input_gives_its_documented_status(served: Served, tmp_path: Path, case: str) -> None:
+def test_bad_input_gives_its_documented_status(
+    contract_served: Served, tmp_path: Path, case: str
+) -> None:
     analyze, expected, (duration_s, rate_hz) = CASES[case]
     if case == "no read permission" and can_read(_no_permission(tmp_path / "check")):
         pytest.skip("this process reads files without read permission")
-    record = analyze(served.analyzer, tmp_path)
+    record = analyze(contract_served.analyzer, tmp_path)
     assert record["status"] == expected
     assert (record["audio"]["duration_s"], record["audio"]["input_sample_rate_hz"]) == (
         duration_s,
@@ -162,22 +165,25 @@ def test_bad_input_gives_its_documented_status(served: Served, tmp_path: Path, c
     ) * 4
 
 
-def test_audio_at_the_shortest_accepted_length_is_scored(served: Served) -> None:
-    record = served.analyzer.analyze(samples_of(0.3), sample_rate_hz=16_000)
+def test_audio_at_the_shortest_accepted_length_is_scored(contract_served: Served) -> None:
+    record = contract_served.analyzer.analyze(samples_of(0.3), sample_rate_hz=16_000)
     assert (record["status"], record["audio"]["duration_s"]) == ("ok", 0.3)
 
 
 def test_misuse_and_a_missing_model_raise_the_documented_family(
-    served: Served, tmp_path: Path
+    contract_served: Served, contract_model: ContractModel, tmp_path: Path
 ) -> None:
     float64_samples: Any = samples_of(1.0).astype(np.float64)
     with pytest.raises(AnalysisUsageError):
-        served.analyzer.analyze(float64_samples, sample_rate_hz=16_000)
+        contract_served.analyzer.analyze(float64_samples, sample_rate_hz=16_000)
     with pytest.raises(AnalysisModelUnavailableError) as missing:
-        UtteranceAnalyzer.load(
-            profile="fast", model_path=tmp_path / "absent.pkl", allow_legacy_baseline=True
-        )
+        UtteranceAnalyzer.load(profile=contract_model.profile, model_path=tmp_path / "absent.ser")
     assert isinstance(missing.value, AnalysisError)
+    if contract_model.profile == "fast":
+        with pytest.raises(AnalysisModelUnavailableError):
+            UtteranceAnalyzer.load(
+                profile="fast", model_path=tmp_path / "absent.pkl", allow_legacy_baseline=True
+            )
 
 
 def _blocking_read(folder: Path) -> tuple[Path, float | None]:
@@ -210,14 +216,21 @@ SCENARIOS = {
 
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
 def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
-    served: Served,
+    contract_served: Served,
+    contract_model: ContractModel,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
     make, witness_kind, config = SCENARIOS[scenario]
-    analyzer, worker_pid = served.background(scenario.replace(" ", "-"))
+    analyzer, worker_pid = contract_served.background(scenario.replace(" ", "-"))
+    contract_served.settle()
+    staging = tmp_path / "restart-staging"
+    if contract_model.graph is not None:
+        staging.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(staging))
     folder = tmp_path / f"{MARKER}-turns"
     folder.mkdir()
     path, duration_s = make(folder)
@@ -226,7 +239,7 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
     caller = CallerWrites.get()
     caplog.set_level(logging.DEBUG)
     capfd.readouterr()
-    mark = served.watch.mark()
+    mark = contract_served.watch.mark()
 
     try:
         with caller.watching() as found, warnings.catch_warnings(record=True) as caught:
@@ -238,14 +251,28 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
             )
     finally:
         kill_workers({worker_pid})
+        analyzer.close()
 
-    worker_output, probe = served.watch.since(mark)
+    worker_output, probe = contract_served.watch.since(mark)
     caller_output = capfd.readouterr()
     print(f"U9 {scenario}: {record['status']} after {elapsed:.3f} s (deadline {deadline_s} s)")
     assert [line.split()[-1] for line in probe_lines(probe, witness_kind, worker_pid)] == [witness]
     assert record["status"] == "timeout"
     assert deadline_s - EARLY_TOLERANCE_S <= elapsed <= deadline_s + SCHEDULING_SLACK_S
     assert record["audio"]["duration_s"] == duration_s
+    # Eviction can start a replacement, which stages its own graph before it is ready.
+    if contract_model.graph is not None:
+        found = [
+            write
+            for write in found
+            if not (
+                write.event in {"os.mkdir", "os.rmdir"}
+                and len(write.paths) == 1
+                and Path(write.paths[0]).parent == staging
+                and Path(write.paths[0]).name.startswith("ser-onnx-worker-")
+            )
+        ]
+        assert list(staging.iterdir()) == []
     assert found == []
     assert probe_lines(probe, "VIOLATION", worker_pid) == []
     assert sorted(p.name for p in folder.iterdir()) == [path.name]

@@ -24,7 +24,7 @@ from pathlib import Path
 _SYSCALLS = (
     "open,openat,openat2,creat,write,pwrite64,writev,pwritev,pwritev2,ftruncate,fallocate,"
     "truncate,rename,renameat,renameat2,link,linkat,symlink,symlinkat,unlink,unlinkat,"
-    "mkdir,mkdirat,rmdir,mknod,mknodat,chdir,fchdir,%process"
+    "mkdir,mkdirat,rmdir,mknod,mknodat,chdir,fchdir,socket,connect,bind,sendto,%process"
 )
 _WRITE_OPEN = re.compile(r"O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|O_TMPFILE")
 _LINE = re.compile(
@@ -52,6 +52,8 @@ class Trace:
     workers: set[int] = field(default_factory=set)
     ready: dict[int, float] = field(default_factory=dict)
     processes: set[int] = field(default_factory=set)
+    network_calls: list[str] = field(default_factory=list)
+    load_returned: float | None = None
 
     def before_ready(self) -> list[Change]:
         first = min(self.ready.values(), default=float("inf"))
@@ -79,7 +81,13 @@ def available() -> str:
 
 
 def trace(
-    command: Sequence[str], *, env: Mapping[str, str], cwd: Path, log_dir: Path, timeout_s: float
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    log_dir: Path,
+    timeout_s: float,
+    load_marker: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Trace]:
     log_dir.mkdir()
     result = subprocess.run(
@@ -91,7 +99,7 @@ def trace(
             "-ttt",
             "-yy",
             "-s",
-            "4096",
+            "0" if load_marker is not None else "4096",
             "-e",
             f"trace={_SYSCALLS}",
             "-e",
@@ -107,7 +115,7 @@ def trace(
         timeout=timeout_s,
         check=False,
     )
-    return result, _parse(log_dir, str(cwd))
+    return result, _parse(log_dir, str(cwd), load_marker)
 
 
 def _decode(text: str) -> str:
@@ -118,7 +126,7 @@ def _absolute(path: str, base: str) -> str:
     return os.path.normpath(os.path.join(base, path))
 
 
-def _parse(log_dir: Path, cwd: str) -> Trace:
+def _parse(log_dir: Path, cwd: str, load_marker: Path | None) -> Trace:
     lines: list[tuple[float, int, re.Match[str]]] = []
     for log in log_dir.iterdir():
         tid = int(log.name.rsplit(".", 1)[1])
@@ -140,7 +148,20 @@ def _parse(log_dir: Path, cwd: str) -> Trace:
             continue
         if call == "execve" and "spawn_main" in args:
             found.workers.add(pid)
+        if call in ("connect", "bind", "sendto") or (
+            call == "socket" and args.startswith(("AF_INET,", "AF_INET6,"))
+        ):
+            found.network_calls.append(f"{call}({args})")
         if ret < 0:
+            continue
+        if (
+            load_marker is not None
+            and call in {"open", "openat", "openat2"}
+            and (target := re.search(_STRING, args))
+            and _decode(target[1]) == str(load_marker)
+        ):
+            assert found.load_returned is None
+            found.load_returned = ts
             continue
         if call == "chdir":
             if target := re.match(_STRING, args):
