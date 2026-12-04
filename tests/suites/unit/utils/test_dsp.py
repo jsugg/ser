@@ -334,6 +334,30 @@ def test_v3_all_groups_use_the_double_waveform(monkeypatch: pytest.MonkeyPatch) 
     assert used_input == [np.dtype(np.float64)] * 8
 
 
+def test_v3_mfcc_statistics_append_to_the_base_vector(monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = np.arange(200, dtype=np.float64).reshape(40, 5) ** 1.2
+    monkeypatch.setattr(dsp.librosa.feature, "mfcc", lambda **kwargs: frames)
+    audio = _versioned_test_signal(1).astype(np.float64)
+    flags = FeatureFlags(
+        chroma=False,
+        mel=False,
+        contrast=False,
+        tonnetz=False,
+        mfcc_stats=True,
+    )
+    actual = dsp.extract_feature_from_signal(audio, 16_000, feature_flags=flags, feature_version=3)
+    low = frames[:10]
+    expected = np.concatenate(
+        (
+            frames.mean(axis=1),
+            low.std(axis=1),
+            np.percentile(low, 10, axis=1),
+            np.percentile(low, 90, axis=1),
+        )
+    )
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_v3_contrast_matches_band_edges_and_frame_floor(monkeypatch: pytest.MonkeyPatch) -> None:
     # Include clear peaks around both ends of slot seven and nonuniform tails.
     rng = np.random.default_rng(3)

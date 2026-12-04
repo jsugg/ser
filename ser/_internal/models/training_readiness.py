@@ -30,7 +30,7 @@ import numpy as np
 import psutil
 import soundfile as sf
 
-from ser.config import AppConfig
+from ser.config import AppConfig, FeatureFlags
 from ser.profiles import ProfileName, resolve_profile_name
 
 from ..data.application.registry_snapshot import (  # noqa: TID251
@@ -508,6 +508,13 @@ class SmokeRunner(Protocol):
 
 def _json_value(value: object) -> object:
     """Normalizes dataclass/config values into deterministic JSON-compatible forms."""
+    if isinstance(value, FeatureFlags) and not value.mfcc_stats:
+        # Keep the settings digest of prepared plans that use the original layout.
+        return {
+            member.name: getattr(value, member.name)
+            for member in fields(value)
+            if member.name != "mfcc_stats"
+        }
     if is_dataclass(value) and not isinstance(value, type):
         # Walk fields directly instead of asdict(): asdict deep-copies leaf values,
         # which raises TypeError on read-only fields (e.g. a MappingProxyType). The

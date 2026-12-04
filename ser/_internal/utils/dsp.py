@@ -222,6 +222,9 @@ def extract_feature_from_signal(
     if portable and sample_rate != CANONICAL_SAMPLE_RATE:
         raise ValueError("Version 3 requires canonical 16000 Hz audio.")
     active_feature_flags = feature_flags if feature_flags is not None else FeatureFlags()
+    include_mfcc_stats = getattr(active_feature_flags, "mfcc_stats", False)
+    if include_mfcc_stats and (not portable or not active_feature_flags.mfcc):
+        raise ValueError("MFCC statistics require version 3 and enabled MFCCs.")
     if not legacy and audio.size < _MIN_TONNETZ_SAMPLES:
         raise ValueError(
             f"Audio is too short for version {version}. Need {_MIN_TONNETZ_SAMPLES} samples."
@@ -233,6 +236,7 @@ def extract_feature_from_signal(
         raise ValueError("Audio buffer is not finite everywhere.")
     n_fft: int = min(prepared_audio.size, 2048)
     feature_parts: list[NDArray[np.float64]] = []
+    mfcc_stats: NDArray[np.float64] | None = None
     try:
         with _scoped_feature_extraction_warning_filters():
             stft_magnitude: CanonicalSamples = np.abs(librosa.stft(prepared_audio, n_fft=n_fft))
@@ -249,20 +253,19 @@ def extract_feature_from_signal(
                 )
 
             if active_feature_flags.mfcc:
-                mfccs: NDArray[np.float64] = np.mean(
-                    (
-                        librosa.feature.mfcc(
-                            y=prepared_audio, sr=sample_rate, n_mfcc=40, n_fft=n_fft
-                        )
-                        if mel_spectrogram is None
-                        else librosa.feature.mfcc(
-                            S=librosa.power_to_db(mel_spectrogram.astype(np.float64, copy=False)),
-                            n_mfcc=40,
-                        )
-                    ),
-                    axis=1,
+                mfcc_frames = (
+                    librosa.feature.mfcc(y=prepared_audio, sr=sample_rate, n_mfcc=40, n_fft=n_fft)
+                    if mel_spectrogram is None
+                    else librosa.feature.mfcc(
+                        S=librosa.power_to_db(mel_spectrogram.astype(np.float64, copy=False)),
+                        n_mfcc=40,
+                    )
                 )
-                feature_parts.append(np.asarray(mfccs, dtype=np.float64))
+                feature_parts.append(np.asarray(mfcc_frames.mean(axis=1), dtype=np.float64))
+                if include_mfcc_stats:
+                    low = mfcc_frames[:10]
+                    lower, upper = np.quantile(low, (0.1, 0.9), axis=1)
+                    mfcc_stats = np.concatenate((low.std(axis=1), lower, upper))
 
             if active_feature_flags.chroma:
                 chroma: NDArray[np.float64] = np.mean(
@@ -330,6 +333,8 @@ def extract_feature_from_signal(
         logger.debug("Feature extraction failed.")
         raise
 
+    if mfcc_stats is not None:
+        feature_parts.append(mfcc_stats)
     if not feature_parts:
         return np.empty(0, dtype=np.float64)
     vector = np.concatenate(feature_parts).astype(np.float64, copy=False)

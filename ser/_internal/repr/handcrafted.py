@@ -64,6 +64,8 @@ class HandcraftedBackend(FeatureBackend):
             feature_size += 7
         if self._feature_flags.tonnetz:
             feature_size += 6
+        if getattr(self._feature_flags, "mfcc_stats", False):
+            feature_size += 30
         return feature_size
 
     def prepare_runtime(self) -> None:

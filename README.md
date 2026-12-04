@@ -69,7 +69,8 @@ Transcription is requested by default for batch inference; install the
 `all` is an alias for `full`.
 For emotion-only `medium` inference with an ONNX Int8 head, install `medium-onnx`
 instead: it adds CPU ONNX Runtime without PyTorch, and reads the encoder graph from
-`SER_MEDIUM_ONNX_PATH` (see the [integration guide](docs/integration.md#install-the-core)).
+`SER_MEDIUM_ONNX_PATH`.
+Follow the [medium ONNX graph recipe](docs/integration.md#getting-the-medium-onnx-graph) to export and verify it.
 
 For development, with uv and Make installed, clone the repo and run `make setup`
 to install the runtime and development dependencies and configure Git hooks:
