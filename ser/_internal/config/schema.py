@@ -226,7 +226,7 @@ class FeatureFlags:
     mel: bool = True
     contrast: bool = True
     tonnetz: bool = True
-    mfcc_stats: bool = False
+    mfcc_stats: bool | None = None
 
 
 @dataclass(frozen=True)

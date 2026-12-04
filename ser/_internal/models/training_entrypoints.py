@@ -50,13 +50,14 @@ def train_model(*, settings: AppConfig) -> None:
         version == PORTABLE_FEATURE_VERSION
         and isinstance(settings, AppConfig)
         and settings.feature_flags.mfcc
+        and settings.feature_flags.mfcc_stats is None
     ):
-        flags = settings.feature_flags
+        with_stats = replace(settings.feature_flags, mfcc_stats=True)
         plan = _training_orchestration.prepared_plan_for_operation(settings)
-        if plan is None or plan.windowing_policy.get("feature_contract") != fast_feature_contract(
-            flags, feature_version=version
-        ):
-            settings = replace(settings, feature_flags=replace(flags, mfcc_stats=True))
+        if plan is not None and plan.windowing_policy.get(
+            "feature_contract"
+        ) == fast_feature_contract(with_stats, feature_version=version):
+            settings = replace(settings, feature_flags=with_stats)
 
     _fast_training.training_inventory_destination(settings=settings)
     _artifact_safe.model_created_at()

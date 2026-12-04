@@ -180,9 +180,8 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
         "mel",
         "contrast",
         "tonnetz",
-        "mfcc_stats",
     ]
-    assert manifest["features"]["dimension"] == 223
+    assert manifest["features"]["dimension"] == 193
     assert manifest["features"]["version"] == report["data_controls"]["feature_version"] == 3
     assert manifest["required"] == []
     with UtteranceAnalyzer.load(
@@ -198,7 +197,6 @@ def test_train_publishes_conforming_model_and_predicts_without_model_unpickling(
     features = extract_feature_from_signal(
         canonical.samples,
         canonical.sample_rate,
-        feature_flags=FeatureFlags(mfcc_stats=True),
         feature_version=3,
     )
     verified = verify_artifact(path.read_bytes())
@@ -271,7 +269,7 @@ def test_fast_training_calibrates_only_on_dev_and_delivers_calibrated_scores(
     canonical = canonicalize(decoded, feature_version=3)
     windows = extract_fast_windows(
         canonical,
-        HandcraftedBackend(feature_flags=FeatureFlags(mfcc_stats=True), feature_version=3),
+        HandcraftedBackend(feature_version=3),
         deadline_monotonic_s=float("inf"),
     )
     assert windows.spans == ((0.0, 3.0), (1.0, 4.0), (2.0, 4.25))
@@ -1478,19 +1476,37 @@ def test_v3_single_file_and_quality_gate_use_the_analyzers_scores(
 
 
 @pytest.mark.parametrize(
-    ("opts", "version"),
-    [((), 3), (("--fast-feature-version", "2"), 2), (("--fast-feature-version", "3"), 3)],
-    ids=["default", "explicit-2", "explicit-3"],
+    ("opts", "version", "mfcc_stats"),
+    [
+        ((), 3, None),
+        (("--fast-feature-version", "2"), 2, None),
+        (("--fast-feature-version", "3"), 3, None),
+        ((), 3, False),
+        ((), 3, True),
+    ],
+    ids=["default", "explicit-2", "explicit-3", "stats-off", "stats-on"],
 )
 def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
     tmp_path: Path,
     opts: tuple[str, ...],
     version: int,
+    mfcc_stats: bool | None,
 ) -> None:
     from ser._internal.models.training_orchestration import training_operation_scope
     from ser._internal.models.training_readiness import TrainingOperation
 
     sample = _generated_corpus(tmp_path)
+    override = ""
+    if mfcc_stats is not None:
+        override = (
+            "from dataclasses import replace\n"
+            "from ser._internal.models import training_entrypoints\n"
+            "train = training_entrypoints.train_model\n"
+            "def train_with_stats(*, settings):\n"
+            f"    flags = replace(settings.feature_flags, mfcc_stats={mfcc_stats!r})\n"
+            "    train(settings=replace(settings, feature_flags=flags))\n"
+            "training_entrypoints.train_model = train_with_stats\n"
+        )
     (tmp_path / "sitecustomize.py").write_text(
         "import numpy as np\n"
         "from sklearn.pipeline import Pipeline\n"
@@ -1503,7 +1519,7 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
         "    np.save('test-rows.npy', rows, allow_pickle=False)\n"
         "    return predict(self, rows, **kwargs)\n"
         "Pipeline.fit = observe_fit\n"
-        "Pipeline.predict = observe_predict\n"
+        "Pipeline.predict = observe_predict\n" + override
     )
     trained = _cli(tmp_path, "--train", "--preflight", "off", *opts)
     assert trained.returncode == 0, trained.stderr
@@ -1511,9 +1527,10 @@ def test_fast_training_v3_evaluation_and_manifest_share_the_selected_contract(
     verified = verify_artifact(path.read_bytes())
     report = json.loads(path.with_name("training_report.json").read_text())
     controls = report["data_controls"]
-    expected_width = 223 if version == 3 else 193
+    use_stats = mfcc_stats is True
+    expected_width = 223 if use_stats else 193
     assert verified.classifier.n_features_in_ == expected_width
-    flags = FeatureFlags(mfcc_stats=version == 3)
+    flags = FeatureFlags(mfcc_stats=use_stats)
     revision = fast_feature_contract(flags, feature_version=version)
     assert verified.feature_version == controls["feature_version"] == version
     assert controls["feature_contract"] == revision

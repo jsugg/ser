@@ -89,6 +89,8 @@ export EXPECTED_MODEL_SHA256=<publisher-digest>
 Fast training writes feature version 3 by default. Use `ser --train --fast-feature-version 2`
 to train version 2. Pass the same flag when preparing features and when reusing the prepared plan.
 Run `ser models show MODEL.ser` and read `manifest.features.version`.
+A model trained with `mfcc_stats` requires the ser release that introduces the option or later,
+since earlier releases refuse it with `Invalid safe model enabled features.`
 Existing version 1 and 2 models keep their feature calculations and scores in the same environment.
 
 The seventh spectral-contrast number covers 3300–3600 Hz in version 3 and 6400–8000 Hz in

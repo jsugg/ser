@@ -861,9 +861,9 @@
                 "value": "True"
               },
               "mfcc_stats": {
-                "annotation": "bool",
+                "annotation": "bool | None",
                 "kind": "attribute",
-                "value": "False"
+                "value": "None"
               },
               "tonnetz": {
                 "annotation": "bool",
@@ -3103,9 +3103,9 @@
                 "value": "True"
               },
               "mfcc_stats": {
-                "annotation": "bool",
+                "annotation": "bool | None",
                 "kind": "attribute",
-                "value": "False"
+                "value": "None"
               },
               "tonnetz": {
                 "annotation": "bool",

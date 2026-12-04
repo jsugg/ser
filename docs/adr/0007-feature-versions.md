@@ -68,9 +68,9 @@ when preparing and reusing a training plan. The opened artifact selects
 canonical conversion and extraction for all scoring paths. Versions 1 and 2
 keep their existing conversion and extraction byte for byte in the same environment.
 
-All three versions have the same feature groups, order and dimensions. Versions
-2 and 3 require 1,536 samples because harmonic filtering is unreliable
-with fewer than four STFT frames. At the canonical rate that is 96 ms. The
+All three versions share a 193-column layout with the five base feature groups
+enabled. Versions 2 and 3 require 1,536 samples because harmonic filtering
+is unreliable with fewer than four STFT frames. At the canonical rate that is 96 ms. The
 analyser's default minimum is 0.3 s, or 4,800 canonical samples.
 
 Use `ser models show MODEL.ser` and read `manifest.features.version`.
@@ -81,6 +81,16 @@ version. Training reports record `data_controls.feature_version` and
 `data_controls.feature_contract`. Older reports use the contract prefix.
 Readers refuse unknown versions. Training feature cache keys include the version,
 and version 3 keys also include the resampler distribution version.
+
+2026-12-04: version 3 accepts `FeatureFlags(mfcc_stats=True)` in the settings
+passed to `ser.api.train` when MFCCs are enabled. It appends the standard
+deviation and the 10th and 90th percentiles of the first ten MFCCs in each
+window. The full layout is 223 columns. Fresh training uses the base layout
+by default. The artifact records the option in `features.enabled`, and the
+feature contract and cache key carry `+mfcc_stats`. Prepared plans retain
+their recorded layout when the option is omitted. An explicit setting must
+match the plan. Earlier readers refuse an artifact with the option with
+`Invalid safe model enabled features.`
 
 2026-11-30: version 3 replaced version 2 as the training default. Over 25
 speaker-disjoint splits of the RAVDESS and CREMA-D fast model, the mean clip
