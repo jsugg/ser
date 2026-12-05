@@ -205,6 +205,9 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
     worker = request.max_threads is not None
     if request.encoder_runtime is not None:
         head = load_medium_head(request)
+        if worker:
+            # Warm the scorer's SciPy import while the worker is still small.
+            import_numerical("scipy.special")
         onnx_encoder = _load_onnx_encoder(request)
         if head.expected_feature_size != onnx_encoder.feature_dim * 2:
             onnx_encoder.close()

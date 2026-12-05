@@ -182,3 +182,35 @@ def load_with_stalled_session(request: BackendLoadRequest) -> AnalysisBackend:
     from ser._internal.analysis.medium import load_medium
 
     return load_medium(request)
+
+
+def load_with_startup_spawn_audit(request: BackendLoadRequest) -> AnalysisBackend:
+    import os
+    from unittest.mock import patch
+
+    from ser._internal.analysis import medium
+
+    log = Path(os.environ["SER_TEST_GRAPH_SPAWN_AUDIT"])
+    load_encoder = medium._load_onnx_encoder
+    graph_started = False
+
+    def audit(event: str, args: tuple[object, ...]) -> None:
+        if graph_started and event in {
+            "os.fork",
+            "os.forkpty",
+            "os.posix_spawn",
+            "subprocess.Popen",
+            "_posixsubprocess.fork_exec",
+        }:
+            with log.open("a") as evidence:
+                print(event, file=evidence)
+
+    def start_graph(load_request: BackendLoadRequest) -> medium.OnnxXLSRBackend:
+        nonlocal graph_started
+        graph_started = True
+        log.write_text("graph started\n")
+        return load_encoder(load_request)
+
+    sys.addaudithook(audit)
+    with patch.object(medium, "_load_onnx_encoder", start_graph):
+        return medium.load_medium(request)

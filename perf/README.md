@@ -43,7 +43,11 @@ measure that artifact. Consumers should compare the verdict's model digest to th
 `--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 5 and 60 s.
 U7 takes the maximum p95 real-time factor across the fixed 2, 5, 10 and 30 s clips, pooling
 repeats per length. It requires at most 0.5 and a slowest first result of at most 20 s.
-U8 compares the largest whole-run sampled tree RSS against 1,000,000,000 bytes.
+U8 compares the largest whole-run sampled process-tree PSS against 1,000,000,000 bytes.
+PSS apportions shared pages among their mappers, so a short-lived fork does not add a
+second copy of its parent's resident pages. The verdict retains both tree RSS and PSS
+peaks for each run and labels the gated metric explicitly. Other benchmark modes
+continue to report RSS.
 When the model declares a proven-language set, every call passes its first member as the
 language hint; otherwise calls pass none. A call returning `ok` or `low_confidence` counts as a
 completed analysis: the whole computation ran and produced scores, and only the verdict was

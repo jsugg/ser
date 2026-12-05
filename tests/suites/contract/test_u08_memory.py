@@ -30,10 +30,27 @@ from tests.suites.contract._support import (
     samples_of,
 )
 from tests.suites.contract.conftest import ContractModel, Served
+from tests.suites.unit.analysis._onnx_stand_in import load_with_startup_spawn_audit
 
+from ser._internal.analysis import backend as backend_module
 from ser.api import UtteranceAnalyzer
 
 PEAK_MEMORY_LIMIT_BYTES = 1_000_000_000
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="checks the Linux ONNX worker startup")
+def test_medium_worker_spawns_no_children_from_graph_load_until_first_result(
+    generated_medium: ContractModel, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = tmp_path / "graph-spawn-audit"
+    monkeypatch.setenv("SER_TEST_GRAPH_SPAWN_AUDIT", str(log))
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": load_with_startup_spawn_audit}
+    )
+    with generated_medium.load() as analyzer:
+        assert analyzer.analyze(samples_of(2.0), sample_rate_hz=16_000)["status"] == "ok"
+        assert log.read_text().splitlines() == ["graph started"]
+
 
 _TREE_PEAK_FROM_LOAD = """
 import json, os, sys
@@ -118,4 +135,4 @@ def test_the_release_default_model_peaks_within_one_gigabyte(
     request: pytest.FixtureRequest,
 ) -> None:
     verdict = check_release_verdict(request.config, "u8")
-    print(f"U8 release model peak {verdict['measured']} bytes (limit {verdict['limit']})")
+    print(f"U8 release model peak PSS {verdict['measured']} bytes (limit {verdict['limit']})")

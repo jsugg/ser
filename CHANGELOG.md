@@ -24,7 +24,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Medium ONNX analysis workers on glibc release unused heap pages between encoder chunks,
-  reducing peak memory on long clips.
+  reducing peak memory on long clips. The reference diagnostic measured 111 MB less
+  peak RSS and 4.4% higher p95 real-time factor.
+- Medium ONNX workers import the SciPy scorer before opening the encoder graph. The
+  first SciPy import can still launch NumPy's one-time CPU probe in an inline analyser.
+- U8 measures proportional resident memory, which counts shared pages only once across
+  a fork. The 1 GB limit and worst-run rule still apply.
 
 ## [1.5.0] - 2026-12-05
 

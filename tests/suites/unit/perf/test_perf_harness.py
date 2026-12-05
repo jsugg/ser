@@ -271,11 +271,55 @@ def test_whole_run_peak_survives_clip_reset() -> None:
     assert sampler.run_peak_kib() == 4096
 
 
+def test_tree_pss_counts_fork_inherited_pages_once() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            """
+import json, mmap, os
+from perf.system import tree_rss_kib, tree_rss_pss_kib
+
+size = 24 * 1024**2
+with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as pages:
+    for offset in range(0, size, mmap.PAGESIZE):
+        pages[offset] = 1
+    parent = os.getpid()
+    rss_before = tree_rss_kib(parent)
+    _, pss_before = tree_rss_pss_kib(parent)
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(write_fd)
+        os.read(read_fd, 1)
+        os._exit(0)
+    os.close(read_fd)
+    try:
+        rss_after = tree_rss_kib(parent)
+        _, pss_after = tree_rss_pss_kib(parent)
+    finally:
+        os.close(write_fd)
+        os.waitpid(pid, 0)
+    print(json.dumps([rss_after - rss_before, pss_after - pss_before]))
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    rss_growth, pss_growth = json.loads(result.stdout)
+    assert rss_growth >= 20 * 1024
+    assert 0 <= pss_growth < 4 * 1024
+
+
 def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "cold_start_s": 2.0,
         "first_status": "ok",
         "peak_rss_bytes": 1_000_000_000,
+        "peak_pss_bytes": 1_000_000_000,
         "pinned_cpus": "2,3",
         "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
         "other_busy_cores": 0.25,
@@ -321,6 +365,33 @@ def test_release_check_prints_one_json_verdict(
     assert (result["limit"], result["measured"]) == (
         (0.5, pytest.approx(ratio)) if gate == "u7" else (1_000_000_000, 1_000_000_000)
     )
+
+
+@pytest.mark.parametrize("peak,passed", [(1_000_000_000, True), (1_000_000_001, False)])
+def test_u8_gates_on_worst_pss_and_reports_rss(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    candidate_args: list[str],
+    peak: int,
+    passed: bool,
+) -> None:
+    peaks = iter((800_000_000, peak, 850_000_000))
+
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert pin
+        return _release_run(cfg) | {
+            "peak_rss_bytes": 1_200_000_000,
+            "peak_pss_bytes": next(peaks),
+        }
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert run.main(["--release-check", "u8", *candidate_args]) == int(not passed)
+    result = json.loads(capsys.readouterr().out)
+    assert result["memory_metric"] == "pss"
+    assert result["measured"] == peak
+    assert result["measurements"][1]["peak_rss_bytes"] == 1_200_000_000
+    assert result["measurements"][1]["peak_pss_bytes"] == peak
+    assert "onnxruntime" in result["libraries"]
 
 
 @pytest.mark.parametrize("option", ["--runs", "--repeats"])

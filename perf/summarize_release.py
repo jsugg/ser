@@ -58,6 +58,12 @@ def summarize(directory: Path) -> tuple[dict[str, Any], list[str]]:
     model = u7["model"] or {}
     machine = u7["machine"]
     peak = u8["measured"]
+    measured_pss = u8.get("memory_metric") == "pss"
+    peak_rss = (
+        max((row["peak_rss_bytes"] for row in u8["measurements"]), default=None)
+        if measured_pss
+        else peak
+    )
     summary = {
         "verdict": "PASS" if not errors else "FAIL",
         "commit": u7["ser"]["commit"],
@@ -66,10 +72,12 @@ def summarize(directory: Path) -> tuple[dict[str, Any], list[str]]:
         "model_sha256": model.get("model_sha256"),
         "first_result_s": u7.get("first_result_s"),
         "p95_rtf": u7["measured"],
-        "peak_rss_mib": peak / (1024 * 1024) if peak is not None else None,
+        "peak_rss_mib": peak_rss / (1024 * 1024) if peak_rss is not None else None,
         "host_cpu": machine["cpu_model"],
         "host_ram_gib": machine["mem_total_gib"],
     }
+    if measured_pss:
+        summary["peak_pss_mib"] = peak / (1024 * 1024) if peak is not None else None
     return summary, errors
 
 
@@ -83,10 +91,15 @@ def _markdown(summary: dict[str, Any]) -> str:
         "first_result_s": "first_result_s",
         "p95_rtf": "p95 RTF",
         "peak_rss_mib": "Peak RSS (MiB)",
+        "peak_pss_mib": "Peak PSS (MiB)",
         "host_cpu": "Host CPU",
         "host_ram_gib": "Host RAM (GiB)",
     }
-    rows = [(label, summary.get(key)) for key, label in labels.items()]
+    rows = [
+        (label, summary.get(key))
+        for key, label in labels.items()
+        if key != "peak_pss_mib" or key in summary
+    ]
     return (
         "| Field | Value |\n|---|---|\n"
         + "\n".join(f"| {key} | {value if value is not None else 'n/a'} |" for key, value in rows)

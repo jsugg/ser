@@ -90,6 +90,25 @@ def tree_rss_kib(pid: int, proc: Path = Path("/proc")) -> int:
     return total
 
 
+def tree_rss_pss_kib(pid: int, proc: Path = Path("/proc")) -> tuple[int, int]:
+    """Sum RSS and proportional RSS over one snapshot of the process tree."""
+    rss = pss = 0
+    for member in process_tree(pid, proc):
+        try:
+            rollup = (proc / str(member) / "smaps_rollup").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            if member == pid:
+                raise
+            continue  # The descendant exited or became a zombie.
+        resident = re.search(r"^Rss:\s+(\d+)\s+kB", rollup, re.MULTILINE)
+        proportional = re.search(r"^Pss:\s+(\d+)\s+kB", rollup, re.MULTILINE)
+        if resident is None or proportional is None:
+            raise RuntimeError(f"RSS or PSS missing from smaps_rollup for PID {member}.")
+        rss += int(resident.group(1))
+        pss += int(proportional.group(1))
+    return rss, pss
+
+
 def git_commit(repo: Path, *, include_untracked: bool = False) -> tuple[str, bool]:
     """HEAD commit and whether the work tree has uncommitted changes."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}

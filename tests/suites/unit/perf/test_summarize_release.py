@@ -169,6 +169,21 @@ def test_failed_pair_lists_check(tmp_path: Path, case: str, reason: str) -> None
     assert result.returncode == 1 and reason in result.stderr
 
 
+def test_summarize_preserves_distinct_pss_and_rss(tmp_path: Path) -> None:
+    path, _, u8 = _write_pair(tmp_path)
+    u8["memory_metric"] = "pss"
+    for measurement in u8["measurements"]:
+        measurement["peak_pss_bytes"] = 500_000_000
+        measurement["peak_rss_bytes"] = 1_200_000_000
+    (path / "u8.json").write_text(json.dumps(u8))
+
+    result = _run(path, "--json")
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert summary["peak_pss_mib"] == 500_000_000 / 1024**2
+    assert summary["peak_rss_mib"] == 1_200_000_000 / 1024**2
+
+
 def test_missing_file_is_a_failure(tmp_path: Path) -> None:
     (tmp_path / "u7.json").write_text("{}")
     result = _run(tmp_path)
