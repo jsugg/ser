@@ -30,6 +30,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first SciPy import can still launch NumPy's one-time CPU probe in an inline analyser.
 - The U8 memory check counts a process that shares its parent's address space once.
   The 1 GB limit and worst-run rule remain unchanged.
+  U8 verdicts use schema v2 with `memory_metric: rss_per_address_space`.
 
 ## [1.5.0] - 2026-12-05
 

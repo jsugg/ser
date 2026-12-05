@@ -147,6 +147,10 @@ class ReleaseMemorySampler:
         for pid in tree[1:]:
             base = self._proc / str(pid)
             try:
+                observed = _process_stat(base)
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
+                observed = None
+            try:
                 status = (base / "status").read_text()
             except (FileNotFoundError, PermissionError, ProcessLookupError):
                 continue
@@ -155,7 +159,7 @@ class ReleaseMemorySampler:
                 continue
             child_rss = int(match.group(1))
             rss += child_rss
-            address = self._owner(pid, base, addresses)
+            address = self._owner(pid, base, observed, addresses)
             addresses[pid] = address
             # Sequential RSS reads of an active shared address space can differ.
             resident[address] = max(resident.get(address, 0), child_rss)
@@ -165,12 +169,16 @@ class ReleaseMemorySampler:
         self.dedup_samples += int(dedup)
         return sum(resident.values())
 
-    def _owner(self, pid: int, base: Path, addresses: dict[int, int]) -> int:
-        try:
-            observed = _process_stat(base)
-            parent, flags, _ = observed
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
+    def _owner(
+        self,
+        pid: int,
+        base: Path,
+        observed: tuple[int, int, str] | None,
+        addresses: dict[int, int],
+    ) -> int:
+        if observed is None:
             return pid
+        parent, flags, _ = observed
         if not flags & _PF_FORKNOEXEC or parent not in addresses:
             return pid
         try:

@@ -275,10 +275,8 @@ def test_whole_run_peak_survives_clip_reset() -> None:
     assert sampler.run_peak_kib() == 4096
 
 
-@pytest.mark.parametrize("mode", ["spawn", "fork", "denied"])
-def test_release_rss_counts_only_shared_address_spaces_once(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
-) -> None:
+@pytest.mark.parametrize("mode", ["spawn", "fork"])
+def test_release_rss_counts_only_shared_address_spaces_once(tmp_path: Path, mode: str) -> None:
     fifo = tmp_path / "hold-child"
     os.mkfifo(fifo)
     worker = subprocess.Popen(
@@ -325,13 +323,7 @@ with mmap.mmap(-1, 24 * 1024**2, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as
             assert time.monotonic() < until
             time.sleep(0.01)
 
-        if mode == "denied":
-
-            def denied(*args: int) -> bool:
-                raise PermissionError(errno.EPERM, "kcmp blocked")
-
-            monkeypatch.setattr(system, "_same_address_space", denied)
-        elif mode == "spawn":
+        if mode == "spawn":
             try:
                 if not system._same_address_space(*pids):
                     pytest.skip("posix_spawn does not share its pre-exec address space")
@@ -343,11 +335,10 @@ with mmap.mmap(-1, 24 * 1024**2, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as
         assert sample.dedup_samples == int(mode == "spawn")
         if mode == "spawn":
             assert measured - before < 4 * 1024
+            assert sample.checks_unavailable == 0
         else:
             assert measured == sample.peak_rss_kib
             assert measured - before >= 20 * 1024
-        if mode == "denied":
-            assert sample.checks_unavailable == 1
 
         until = time.monotonic() + 5
         while True:
@@ -369,6 +360,43 @@ with mmap.mmap(-1, 24 * 1024**2, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as
             worker.stdin.close()
         if worker.stdout is not None:
             worker.stdout.close()
+
+
+@pytest.mark.parametrize("mode", ["shared", "refused", "reused"])
+def test_release_rss_conservatively_attributes_child_memory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    root = tmp_path / "1"
+    child = tmp_path / "2"
+    root.mkdir()
+    child.mkdir()
+    (root / "status").write_text("VmRSS:\t4100 kB\n")
+    (child / "status").write_text("VmRSS:\t3000 kB\n")
+    identity = (1, 0x40, "100")
+    read_text = Path.read_text
+
+    def read_status(path: Path) -> str:
+        nonlocal identity
+        status = read_text(path)
+        if path == child / "status" and mode == "reused":
+            identity = (1, 0x40, "200")
+        return status
+
+    def compare(parent: int, pid: int) -> bool:
+        assert (parent, pid) == (1, 2)
+        if mode == "refused":
+            raise PermissionError(errno.EPERM, "kcmp blocked")
+        return True
+
+    monkeypatch.setattr(Path, "read_text", read_status)
+    monkeypatch.setattr(system, "process_tree", lambda *_, **_kwargs: [1, 2])
+    monkeypatch.setattr(system, "_process_stat", lambda _: identity)
+    monkeypatch.setattr(system, "_same_address_space", compare)
+    sample = system.ReleaseMemorySampler(1, proc=tmp_path)
+    assert sample() == (4100 if mode == "shared" else 7100)
+    assert sample.peak_rss_kib == 7100
+    assert sample.dedup_samples == int(mode == "shared")
+    assert sample.checks_unavailable == int(mode == "refused")
 
 
 def test_release_rss_skips_unreadable_children_and_requires_root(
@@ -419,9 +447,11 @@ def test_release_rss_reader_failure_is_surfaced_by_sampler(
 ) -> None:
     attempted = threading.Event()
 
-    def unreadable(*args: object, **kwargs: object) -> list[int]:
-        attempted.set()
-        raise OSError("cannot read the tree")
+    def unreadable(pid: int, *args: object, **kwargs: object) -> list[int]:
+        if not attempted.is_set():
+            attempted.set()
+            raise OSError("cannot read the tree")
+        return [pid]
 
     monkeypatch.setattr(system, "process_tree", unreadable)
     sampler = ThreadedPeakSampler(system.ReleaseMemorySampler(os.getpid()))

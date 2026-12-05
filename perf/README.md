@@ -51,10 +51,13 @@ unavailable address-space comparisons. The 20 ms sampler wait and worst-run rule
 unchanged.
 
 When the model declares a proven-language set, every call passes its first member as the
-language hint. A call returning `ok` or `low_confidence` counts as a completed analysis.
-A missing result or any other status, including `language_unproven`, invalidates either
-check. The `failures` field names its run, clip and status. Each run reports its first
-result's `first_status` and the per-clip status counts for timed calls and warm-ups.
+language hint; otherwise calls pass none. A call returning `ok` or `low_confidence` counts as a
+completed analysis: the whole computation ran and produced scores, and only the verdict was
+withheld. A missing result or any other status, `language_unproven` included, invalidates either
+check, and `failures` names its run, clip and status. Each run's `cells` give the count of every
+status per clip, and `first_status` the status of its first result.
+Warm-up calls follow the same status rule, and each cell reports their counts separately in
+`warmup_status_counts`.
 
 Before each run a release check waits, for up to 600 s, until the one-minute load average is at
 most 1.0: each run keeps two cores busy for minutes, so without the wait the next run would start
