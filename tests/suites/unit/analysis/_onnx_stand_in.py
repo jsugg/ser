@@ -118,6 +118,53 @@ def load_without_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     return load_medium(request)
 
 
+def load_with_heap_probe(request: BackendLoadRequest) -> AnalysisBackend:
+    """Leave freed native scratch pages between two long encoder chunks."""
+    import ctypes
+    import os
+
+    def anonymous_rss_kib() -> int:
+        fields = Path("/proc/self/smaps_rollup").read_text().splitlines()
+        return next(int(line.split()[1]) for line in fields if line.startswith("Anonymous:"))
+
+    libc = ctypes.CDLL(None)
+    libc.malloc.argtypes = (ctypes.c_size_t,)
+    libc.malloc.restype = ctypes.c_void_p
+    libc.free.argtypes = (ctypes.c_void_p,)
+    libc.free.restype = None
+    backend = load_with_fake_onnxruntime(request)
+    (session,) = FakeInferenceSession.created
+    original_run = session.run
+    before: int | None = None
+    touched = 0
+    probe = Path(os.environ["SER_TEST_ONNX_HEAP_PROBE"])
+
+    def run(
+        output_names: list[str] | None, input_feed: dict[str, NDArray[np.float32]]
+    ) -> list[NDArray[np.float32]]:
+        nonlocal before, touched
+        if input_feed["input_values"].size != 160_000 or probe.exists():
+            return original_run(output_names, input_feed)
+        if before is not None:
+            probe.write_text(f"{touched} {anonymous_rss_kib() - before}")
+            return original_run(output_names, input_feed)
+        outputs = original_run(output_names, input_feed)
+        size = 24 * 1024**2
+        before = anonymous_rss_kib()
+        buffer = libc.malloc(size)
+        if not buffer:
+            raise MemoryError("Could not allocate the test scratch buffer.")
+        try:
+            ctypes.memset(buffer, 1, size)
+            touched = anonymous_rss_kib() - before
+        finally:
+            libc.free(buffer)
+        return outputs
+
+    session.run = run  # type: ignore[method-assign]
+    return backend
+
+
 def load_with_stalled_session(request: BackendLoadRequest) -> AnalysisBackend:
     """Worker loader: session creation records the staged graph, then outlives the deadline."""
     import os

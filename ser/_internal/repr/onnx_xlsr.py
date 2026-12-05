@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -319,6 +319,7 @@ class OnnxXLSRBackend:
         onnx_sha256: str,
         onnx_size_bytes: int,
         max_chunk_seconds: int = ONNX_MAX_CHUNK_SECONDS,
+        between_chunks: Callable[[], None] | None = None,
     ) -> None:
         if max_chunk_seconds <= 0:
             raise ValueError("max_chunk_seconds must be a positive integer.")
@@ -329,6 +330,7 @@ class OnnxXLSRBackend:
         self._onnx_sha256 = onnx_sha256
         self._onnx_size_bytes = onnx_size_bytes
         self._max_chunk_seconds = max_chunk_seconds
+        self._between_chunks = between_chunks
 
     @property
     def backend_id(self) -> str:
@@ -387,6 +389,8 @@ class OnnxXLSRBackend:
         chunk_ends: list[NDArray[np.float64]] = []
 
         for start_index in range(0, int(normalized_audio.size), chunk_size_samples):
+            if start_index and self._between_chunks is not None:
+                self._between_chunks()
             end_index = min(start_index + chunk_size_samples, int(normalized_audio.size))
             audio_chunk = normalized_audio[start_index:end_index]
             if audio_chunk.size == 0:
@@ -475,6 +479,7 @@ def load_verified_onnx_encoder(
     expected_size_bytes: int,
     max_threads: int,
     staging_dir: Path | str | None = None,
+    between_chunks: Callable[[], None] | None = None,
 ) -> OnnxXLSRBackend:
     """Loads a local ONNX Int8 XLS-R graph after single-read size and SHA-256 verification."""
     if not isinstance(expected_sha256, str) or _DIGEST.fullmatch(expected_sha256) is None:
@@ -499,4 +504,5 @@ def load_verified_onnx_encoder(
         hidden_size=hidden_size,
         onnx_sha256=expected_sha256,
         onnx_size_bytes=expected_size_bytes,
+        between_chunks=between_chunks,
     )
