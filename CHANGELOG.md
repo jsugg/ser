@@ -21,6 +21,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   card of a model trained on a test-only dataset is assessed as `test_overlap` on it; a card made
   without an inventory is now flagged on every dataset it names.
 
+### Fixed
+
+- Medium ONNX analysis workers on glibc release unused heap pages between encoder chunks,
+  reducing peak memory on long clips.
+
 ## [1.5.0] - 2026-12-05
 
 ### Added

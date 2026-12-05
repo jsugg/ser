@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import os
+import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -137,6 +139,23 @@ class _OnnxMediumBackend(MediumBackend):
         super().close()
 
 
+def _glibc_heap_trimmer() -> Callable[[], None] | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        libc_version = os.confstr("CS_GNU_LIBC_VERSION")
+        if not libc_version or not libc_version.startswith("glibc "):
+            return None
+        malloc_trim = ctypes.CDLL(None).malloc_trim
+    except (AttributeError, OSError, ValueError):
+        return None
+
+    def trim() -> None:
+        malloc_trim(0)
+
+    return trim
+
+
 def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
     runtime = request.encoder_runtime
     assert runtime is not None
@@ -157,6 +176,7 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
             expected_size_bytes=runtime.onnx_size_bytes,
             max_threads=request.onnx_threads,
             staging_dir=request.onnx_staging_dir,
+            between_chunks=_glibc_heap_trimmer() if request.max_threads is not None else None,
         )
     except OnnxGraphDigestMismatch:
         raise _MediumOnnxRefused(
