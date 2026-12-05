@@ -12,6 +12,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `SER_TRAIN_ON_TEST_ONLY_DATASETS=true` lets training fit MESD, which it otherwise leaves out.
   Its rows join the training partition whole on every profile (rows marked `dev` stay a
   calibration holdout), and the training report and the model's dataset licences name it.
+- `SER_MEDIUM_POOLED_CACHE=true` makes medium training cache the pooled windows the head is fitted
+  on instead of encoder frames, about a twelfth of the disk, with a byte-identical model.
 
 ### Changed
 

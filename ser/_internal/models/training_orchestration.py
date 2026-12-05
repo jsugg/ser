@@ -201,13 +201,22 @@ def _recipe_digest(settings: AppConfig) -> str:
 
 
 def _cache_keys(settings: AppConfig, namespace: str) -> tuple[str, ...]:
-    """Returns current cache-relative keys bound to their exact content digests."""
+    """Returns current cache-relative keys bound to their exact content digests.
+
+    In a medium namespace only the active cache mode's entries count: pooled entries
+    with ``SER_MEDIUM_POOLED_CACHE``, frame entries without it.
+    """
+    from ser._internal.data.pooled_feature_cache import pooled_cache_enabled
+
     root = validated_cache_root(settings, namespace)
+    pooled = pooled_cache_enabled()
+    medium = namespace.startswith("medium_embeddings")
     return tuple(
         sorted(
             f"{path.relative_to(root)}:{hash_file(path)}"
             for path in root.rglob("*.npz")
             if path.is_file()
+            and (not medium or (path.relative_to(root).parts[0] == "pooled") == pooled)
         )
     )
 

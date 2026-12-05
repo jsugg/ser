@@ -20,6 +20,7 @@ from ser._internal.analysis.medium import _clamp_window_spans
 from ser._internal.analysis.pipeline import validated_scores
 from ser._internal.config.schema import encoder_analysis_file
 from ser._internal.data import EmbeddingCache, Utterance
+from ser._internal.data.pooled_feature_cache import PooledFeatureCache, pooled_cache_enabled
 from ser._internal.models.artifact_safe import (
     Calibration,
     EncoderRuntime,
@@ -44,7 +45,10 @@ from ser._internal.models.fast_training import (
     prepared_window_ids,
     training_inventory_destination,
 )
-from ser._internal.models.medium_feature_dataset import encode_medium_sequence
+from ser._internal.models.medium_feature_dataset import (
+    encode_medium_sequence,
+    pool_medium_sequence,
+)
 from ser._internal.models.medium_noise_controls import (
     MediumNoiseControlStats,
     merge_medium_noise_stats,
@@ -126,6 +130,16 @@ def eligible_calibration_dev(
     return True
 
 
+def medium_embedding_cache(path: Path, *, dtype: str) -> EmbeddingCache:
+    """The frame cache, or the pooled cache when ``SER_MEDIUM_POOLED_CACHE`` opts in.
+
+    Pooled entries are bound to the namespace (which carries the graph digest) and dtype.
+    """
+    if not pooled_cache_enabled():
+        return EmbeddingCache(path)
+    return PooledFeatureCache(path, encoder_identity={"namespace": path.name, "dtype": dtype})
+
+
 def _pool_dev_example(
     sample: Utterance,
     backend: XLSRBackend,
@@ -134,6 +148,27 @@ def _pool_dev_example(
     settings: AppConfig,
     logger: logging.Logger,
 ) -> _CalibrationExample:
+    if isinstance(cache, PooledFeatureCache):
+        pooled = pool_medium_sequence(
+            audio_path=str(sample.audio_path),
+            start_seconds=sample.start_seconds,
+            duration_seconds=sample.duration_seconds,
+            backend=backend,
+            cache=cache,
+            model_id=model_id,
+            settings=settings,
+        )
+        spans = _clamp_window_spans(
+            list(
+                zip(
+                    pooled.window_start_seconds.tolist(),
+                    pooled.window_end_seconds.tolist(),
+                    strict=True,
+                )
+            ),
+            pooled.sequence_end_seconds,
+        )
+        return sample, spans, pooled.features[: len(spans)]
     encoded = encode_medium_sequence(
         audio_path=str(sample.audio_path),
         start_seconds=sample.start_seconds,
@@ -285,7 +320,9 @@ def prepare_medium_xlsr_training(
             resolve_model_id=resolve_model_id,
             resolve_runtime_selectors=resolve_runtime_selectors,
             build_backend=build_backend,
-            build_cache=lambda: EmbeddingCache(embedding_cache_path),
+            build_cache=lambda: medium_embedding_cache(
+                embedding_cache_path, dtype=resolve_runtime_selectors()[1]
+            ),
             build_feature_dataset=build_feature_dataset,
         ),
     )
@@ -634,7 +671,9 @@ def train_medium_profile_model(
             and (prepare_only or encoder_calibration_enabled("medium"))
             and eligible_calibration_dev(dev, filtered_y, logger, profile="medium")
         ):
-            cache = EmbeddingCache(settings.tmp_folder / embedding_cache_name)
+            cache = medium_embedding_cache(
+                settings.tmp_folder / embedding_cache_name, dtype=resolved_dtype
+            )
             backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)
             calibration_examples = [
                 _pool_dev_example(sample, backend, cache, resolved_model_id, settings, logger)

@@ -191,8 +191,8 @@ def _run(
         OPENBLAS_NUM_THREADS="1",
         NUMBA_NUM_THREADS="1",
         CUDA_VISIBLE_DEVICES="",
-        **extra_env,
     )
+    env.update(extra_env)
     command = [sys.executable, "-c", args[0]] if module == "-c" else [sys.executable, "-m", module]
     result = subprocess.run(
         [*command, *(args[1:] if module == "-c" else args)],
@@ -284,6 +284,52 @@ def test_int8_training_publishes_a_calibrated_onnx_head_without_torch(tmp_path: 
     assert record["status"] == "ok"
     assert max(record["labels"], key=record["labels"].get) == "sad"
     assert _imports(tmp_path) == ""
+
+
+def test_a_pooled_cache_trains_the_same_head_and_stores_no_frames(tmp_path: Path) -> None:
+    _corpus(tmp_path)
+    _graph(tmp_path / "model-cache" / "onnx")
+    digest = hashlib.sha256(GRAPH).hexdigest()
+    train = (
+        "--train",
+        "--profile",
+        "medium",
+        "--encoder-runtime",
+        "onnx_int8",
+        "--preflight",
+        "off",
+    )
+    models: dict[str, bytes] = {}
+    for run, cache_mode in (
+        ("frames", "false"),
+        ("frames-hit", "false"),
+        ("pooled", "true"),
+        ("pooled-hit", "true"),
+    ):
+        trained = _run(
+            tmp_path,
+            *train,
+            SER_TMP_DIR=str(tmp_path / f"tmp-{cache_mode}"),
+            SER_MODELS_DIR=str(tmp_path / run),
+            SER_MODEL_CREATED_AT="2026-01-01T00:00:00Z",
+            SER_MEDIUM_POOLED_CACHE=cache_mode,
+        )
+        assert trained.returncode == 0, trained.stderr
+        (model,) = (tmp_path / run).rglob("*.ser")
+        models[run] = model.read_bytes()
+
+    assert verify_artifact(models["pooled-hit"]).calibration is not None
+    assert models["frames"] == models["frames-hit"] == models["pooled"] == models["pooled-hit"]
+    frame_entries = list(
+        (tmp_path / "tmp-false" / f"medium_embeddings_onnx_int8_{digest}").rglob("*.npz")
+    )
+    pooled_root = tmp_path / "tmp-true" / f"medium_embeddings_onnx_int8_{digest}"
+    pooled_entries = list(pooled_root.rglob("*.npz"))
+    assert len(pooled_entries) == len(frame_entries) == 18
+    assert {entry.relative_to(pooled_root).parts[0] for entry in pooled_entries} == {"pooled"}
+    assert sum(entry.stat().st_size for entry in pooled_entries) < sum(
+        entry.stat().st_size for entry in frame_entries
+    )
 
 
 def test_onnx_model_option_selects_a_graph_outside_the_cache(tmp_path: Path) -> None:

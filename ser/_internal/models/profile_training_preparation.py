@@ -56,8 +56,13 @@ def build_medium_feature_dataset(
     initial_noise_stats: _StatsT,
     window_meta_factory: Callable[[str, str, str], _MetaT],
     handle_sample_failure: Callable[[_UtteranceT, Exception], bool] | None = None,
+    pool_utterance: Callable[[_UtteranceT], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, list[str], list[_MetaT], _StatsT]:
-    """Builds a medium-profile feature matrix from utterance-level embeddings."""
+    """Builds a medium-profile feature matrix from utterance-level embeddings.
+
+    ``pool_utterance``, when given, returns a clip's pooled windows directly and replaces
+    encoding, windowing and pooling.
+    """
     feature_blocks: list[np.ndarray] = []
     labels: list[str] = []
     meta: list[_MetaT] = []
@@ -70,8 +75,13 @@ def build_medium_feature_dataset(
 
     total = len(utterances)
     for processed, utterance in enumerate(utterances, start=1):
+        encoded: EncodedSequence | None = None
+        pooled: np.ndarray | None = None
         try:
-            encoded = encode_sequence(utterance)
+            if pool_utterance is None:
+                encoded = encode_sequence(utterance)
+            else:
+                pooled = pool_utterance(utterance)
         except Exception as error:
             if handle_sample_failure is not None and handle_sample_failure(utterance, error):
                 record_preparation_progress(
@@ -81,12 +91,13 @@ def build_medium_feature_dataset(
                 )
                 continue
             raise
-        windows = build_pooling_windows(
-            encoded,
-            window_size_seconds,
-            window_stride_seconds,
-        )
-        pooled = pool_features(encoded, windows)
+        if encoded is not None:
+            windows = build_pooling_windows(
+                encoded,
+                window_size_seconds,
+                window_stride_seconds,
+            )
+            pooled = pool_features(encoded, windows)
         filtered, stats = apply_noise_controls(np.asarray(pooled, dtype=np.float64))
         feature_blocks.append(filtered)
         row_count = int(filtered.shape[0])

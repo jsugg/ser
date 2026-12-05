@@ -84,3 +84,16 @@ support; unsupported worker/platform execution is rejected rather than running u
 quarantine ledgers, feature payloads, and plans use atomic publication; no partial document is
 treated as ready. Quarantine ledger reuse identity excludes wall-clock fields while JSONL/report
 timestamps remain available for audit.
+
+Medium training caches each clip's encoder frames. With `SER_MEDIUM_POOLED_CACHE=true` it caches
+the pooled windows the head is fitted on instead, under `pooled/` in the same graph-bound cache
+directory; the key adds to the frame key (audio digest, model, segment, audio form) the pooling
+code, the exact window size and stride, the namespace (which carries the graph digest) and the
+runtime dtype. Entries with no windows or non-finite values are recomputed, and a prepared plan
+hashes only the entries of its own cache mode. The key also holds the exact segment start and
+duration and `CANONICAL_AUDIO_REVISION` (`ser/_internal/data/pooled_feature_cache.py`), which must be
+bumped by hand whenever decoding, channel mixing, sample slicing or resampling changes. A dependency
+upgrade that changes decoding without a code change is not detected: clear the pooled cache after such
+an upgrade. Entries are float64 and lossless, so the trained head is byte-identical
+to one trained from frames, at a fraction of the disk. A pooled cache cannot serve a different window
+policy; frames can.

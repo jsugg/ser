@@ -9,8 +9,10 @@ from typing import TypeVar, cast
 import numpy as np
 
 from ser._internal.data import EmbeddingCache, Utterance
+from ser._internal.data.pooled_feature_cache import POOLING_ID, PooledFeatureCache, PooledFeatures
 from ser._internal.models.feature_runtime_encoding import (
     MEDIUM_AUDIO_FORM,
+    compute_encoded_sequence,
     encode_sequence_with_cache,
     read_canonical_audio,
     resolve_effective_model_id,
@@ -79,6 +81,82 @@ def encode_medium_sequence(
     )
 
 
+def _code_id(function: object) -> str:
+    return f"{getattr(function, '__module__', '?')}.{getattr(function, '__qualname__', '?')}"
+
+
+def pool_medium_sequence(
+    *,
+    audio_path: str,
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+    backend: XLSRBackend,
+    cache: PooledFeatureCache,
+    model_id: str | None,
+    settings: AppConfig,
+    build_pooling_windows: Callable[
+        [EncodedSequence, float, float],
+        Sequence[PoolingWindow],
+    ] = _build_pooling_windows,
+    pool_features: Callable[
+        [EncodedSequence, Sequence[PoolingWindow]],
+        np.ndarray,
+    ] = mean_std_pool,
+) -> PooledFeatures:
+    """Returns one clip's pooled medium windows, encoding only on a pooled-cache miss."""
+    from ser._internal.models.training_orchestration import (  # noqa: TID251
+        record_cache_activity,
+    )
+
+    runtime = settings.medium_runtime
+
+    def _compute() -> PooledFeatures:
+        encoded = compute_encoded_sequence(
+            audio_path=audio_path,
+            start_seconds=start_seconds,
+            duration_seconds=duration_seconds,
+            backend=backend,
+            read_audio=read_canonical_audio,
+        )
+        windows = build_pooling_windows(
+            encoded,
+            runtime.pool_window_size_seconds,
+            runtime.pool_window_stride_seconds,
+        )
+        return PooledFeatures(
+            features=np.asarray(pool_features(encoded, windows), dtype=np.float64),
+            window_start_seconds=np.array([window.start_seconds for window in windows]),
+            window_end_seconds=np.array([window.end_seconds for window in windows]),
+            sequence_end_seconds=float(encoded.frame_end_seconds[-1]),
+            backend_id=encoded.backend_id,
+        )
+
+    pooled, cache_hit = cache.get_or_compute_pooled(
+        audio_path=audio_path,
+        backend_id=backend.backend_id,
+        model_id=resolve_effective_model_id(
+            model_id,
+            default_model_id=resolve_medium_model_id(settings),
+        ),
+        frame_size_seconds=runtime.pool_window_size_seconds,
+        frame_stride_seconds=runtime.pool_window_stride_seconds,
+        start_seconds=start_seconds,
+        duration_seconds=duration_seconds,
+        audio_form=MEDIUM_AUDIO_FORM,
+        pooling="|".join(
+            (
+                POOLING_ID,
+                _code_id(build_pooling_windows),
+                _code_id(pool_features),
+                _code_id(read_canonical_audio),
+            )
+        ),
+        compute=_compute,
+    )
+    record_cache_activity(cache_hit=cache_hit, recomputed=False)
+    return pooled
+
+
 def build_medium_feature_dataset(
     *,
     utterances: Sequence[_UtteranceT],
@@ -118,9 +196,23 @@ def build_medium_feature_dataset(
             model_id=model_id,
         )
 
+    def _pool_utterance(utterance: _UtteranceT) -> np.ndarray:
+        return pool_medium_sequence(
+            audio_path=str(utterance.audio_path),
+            start_seconds=utterance.start_seconds,
+            duration_seconds=utterance.duration_seconds,
+            backend=backend,
+            cache=cast(PooledFeatureCache, cache),
+            model_id=model_id,
+            settings=settings,
+            build_pooling_windows=build_pooling_windows,
+            pool_features=pool_features,
+        ).features
+
     return _build_prepared_medium_feature_dataset(
         utterances=utterances,
         encode_sequence=_encode_utterance,
+        pool_utterance=_pool_utterance if isinstance(cache, PooledFeatureCache) else None,
         window_size_seconds=runtime_config.pool_window_size_seconds,
         window_stride_seconds=runtime_config.pool_window_stride_seconds,
         build_pooling_windows=build_pooling_windows,
@@ -137,4 +229,4 @@ def build_medium_feature_dataset(
     )
 
 
-__all__ = ["build_medium_feature_dataset", "encode_medium_sequence"]
+__all__ = ["build_medium_feature_dataset", "encode_medium_sequence", "pool_medium_sequence"]
