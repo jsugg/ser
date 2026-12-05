@@ -7,8 +7,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-06
+
 ### Added
 
+- The consumer contract suite also runs against a generated medium ONNX model in CI, and the
+  release gate runs it against the head and graph a release record names.
+- Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
+  The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
 - `SER_TRAIN_ON_TEST_ONLY_DATASETS=true` lets training fit MESD, which it otherwise leaves out.
   Its rows join the training partition whole on every profile (rows marked `dev` stay a
   calibration holdout), and the training report and the model's dataset licences name it.
@@ -17,6 +23,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `soxr` is now a direct dependency (`soxr>=1.0.0,<2.0.0`); it was already installed through the
+  audio library, and resampling now calls it directly.
+- Reduced peak memory for medium ONNX analysis by disabling weight prepacking, calling SoXR
+  directly for canonical audio resampling, and releasing unused heap pages before worker extraction.
 - `ser bench make-card` lists the model's recorded training datasets in `provenance.named`, so the
   card of a model trained on a test-only dataset is assessed as `test_overlap` on it; a card made
   without an inventory is now flagged on every dataset it names.
@@ -31,22 +41,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The U8 memory check counts a process that shares its parent's address space once.
   The 1 GB limit and worst-run rule remain unchanged.
   U8 verdicts use schema v2 with `memory_metric: rss_per_address_space`.
-
-## [1.5.0] - 2026-12-05
-
-### Added
-
-- The consumer contract suite also runs against a generated medium ONNX model in CI, and the
-  release gate runs it against the head and graph a release record names.
-- Fast feature version 3 supports opt-in MFCC statistics via `FeatureFlags(mfcc_stats=True)`.
-  The option adds 30 columns to the 193-column base layout and is recorded in the safe model.
-
-### Changed
-
-- `soxr` is now a direct dependency (`soxr>=1.0.0,<2.0.0`); it was already installed through the
-  audio library, and resampling now calls it directly.
-- Reduced peak memory for medium ONNX analysis by disabling weight prepacking, calling SoXR
-  directly for canonical audio resampling, and releasing unused heap pages before worker extraction.
 
 ## [1.4.0] - 2026-12-04
 
