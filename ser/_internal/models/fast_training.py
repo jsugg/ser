@@ -26,6 +26,7 @@ from ser._internal.analysis.pipeline import validated_scores
 from ser._internal.data import Utterance
 from ser._internal.data.data_loader import CheckedFastData
 from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
+from ser._internal.data.test_only_datasets import test_only_marker
 from ser._internal.features.feature_extractor import (
     decode_fast_training_audio,
     fast_feature_contract,
@@ -678,6 +679,10 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
             "evaluation_unit": "window",
             "fit_thread_limit": FIT_THREAD_LIMIT,
             **classifier_controls,
+            **test_only_marker(
+                item.corpus
+                for item in (*fit_utterances, *(sample for sample, _ in calibration_examples))
+            ),
         },
     )
     skipped_clips = len(state.quarantine_records)

@@ -16,7 +16,6 @@ from numpy.typing import NDArray
 from sklearn.model_selection import train_test_split
 
 from ser._internal.data.adapters.ravdess import build_ravdess_utterances
-from ser._internal.data.catalog.public_datasets import MESD_CORPUS_ID
 from ser._internal.data.curation_ledger import load_builtin_curation_ledger
 from ser._internal.data.dataset_audit import audit_dataset_recipe
 from ser._internal.data.dataset_prepare import (
@@ -28,6 +27,10 @@ from ser._internal.data.label_ontology import resolve_label_ontology
 from ser._internal.data.manifest import Utterance
 from ser._internal.data.manifest_jsonl import load_manifest_jsonl
 from ser._internal.data.recipe import load_dataset_recipe
+from ser._internal.data.test_only_datasets import (
+    TEST_ONLY_CORPUS_IDS,
+    train_on_test_only_datasets,
+)
 from ser._internal.features.feature_extractor import (
     _extract_feature_for_settings,
     fast_training_vectors,
@@ -69,7 +72,14 @@ def _load_utterances_for_settings(
         raise RuntimeError("Strict dataset audit requires an explicit versioned dataset recipe.")
 
     def _validate_utterances(utterances: list[Utterance]) -> list[Utterance] | None:
-        training_rows = [row for row in utterances if row.corpus != MESD_CORPUS_ID]
+        if train_on_test_only_datasets():
+            training_rows = utterances
+            logger.info(
+                "Including %d test-only dataset rows in training (opted in).",
+                sum(row.corpus in TEST_ONLY_CORPUS_IDS for row in utterances),
+            )
+        else:
+            training_rows = [row for row in utterances if row.corpus not in TEST_ONLY_CORPUS_IDS]
         if len(training_rows) != len(utterances):
             logger.info(
                 "Excluded %d test-only MESD rows from training.",

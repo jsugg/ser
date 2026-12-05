@@ -104,7 +104,7 @@ def make_model_card(
             if inventory_ref
             else []
         ),
-        "named": [],
+        "named": sorted({record.name for record in manifest.provenance.datasets}),
         "calibrator_sha256": None,
     }
     model_slug = (
