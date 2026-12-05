@@ -25,14 +25,15 @@ from pathlib import Path
 import pytest
 from tests.suites.contract._release_checks import check_release_verdict
 from tests.suites.contract._support import (
+    WorkerWatch,
     clean_environment,
+    observed_spawns,
     peak_and_current_rss_bytes,
+    probe_lines,
     samples_of,
 )
 from tests.suites.contract.conftest import ContractModel, Served
-from tests.suites.unit.analysis._onnx_stand_in import load_with_startup_spawn_audit
 
-from ser._internal.analysis import backend as backend_module
 from ser.api import UtteranceAnalyzer
 
 PEAK_MEMORY_LIMIT_BYTES = 1_000_000_000
@@ -42,14 +43,16 @@ PEAK_MEMORY_LIMIT_BYTES = 1_000_000_000
 def test_medium_worker_spawns_no_children_from_graph_load_until_first_result(
     generated_medium: ContractModel, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    log = tmp_path / "graph-spawn-audit"
-    monkeypatch.setenv("SER_TEST_GRAPH_SPAWN_AUDIT", str(log))
-    monkeypatch.setattr(
-        backend_module, "backend_loaders", lambda: {"medium": load_with_startup_spawn_audit}
-    )
-    with generated_medium.load() as analyzer:
+    graph = generated_medium.graph
+    assert graph is not None
+    watch = WorkerWatch(tmp_path / "tap", tmp_path / "probe", tmp_path / "cache")
+    watch.cache_home.mkdir()
+    monkeypatch.setenv("SER_CONTRACT_SPAWN_GRAPH", str(graph.path))
+    with observed_spawns(watch, tmp_path), generated_medium.load() as analyzer:
         assert analyzer.analyze(samples_of(2.0), sample_rate_hz=16_000)["status"] == "ok"
-        assert log.read_text().splitlines() == ["graph started"]
+        audit = probe_lines(watch.probe.read_text(), "AUDIT")
+        assert any(line.endswith("ser.contract.graph_start") for line in audit)
+        assert not [line for line in audit if "ser.contract.graph_child" in line]
 
 
 _TREE_PEAK_FROM_LOAD = """
