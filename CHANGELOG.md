@@ -17,6 +17,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `make fmt`, `make lint`, and `make type` include `scripts/`.
 - `ser bench make-card` lists the model's recorded training datasets in `provenance.named`, so the
   card of a model trained on a test-only dataset is assessed as `test_overlap` on it; a card made
   without an inventory is now flagged on every dataset it names.

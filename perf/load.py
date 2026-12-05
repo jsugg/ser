@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import select
+import selectors
 import subprocess
 import sys
 import time
@@ -42,10 +42,10 @@ def contenders(prefix: list[str], count: int) -> Iterator[list[subprocess.Popen[
             )
         for worker in workers:
             assert worker.stdout is not None
-            if not select.select([worker.stdout], [], [], 15)[0] or (
-                worker.stdout.readline().strip() != "ready"
-            ):
-                raise RuntimeError("CPU load generator did not become ready")
+            with selectors.DefaultSelector() as selector:
+                selector.register(worker.stdout, selectors.EVENT_READ)
+                if not selector.select(timeout=15) or worker.stdout.readline().strip() != "ready":
+                    raise RuntimeError("CPU load generator did not become ready")
         yield workers
         if any(worker.poll() is not None for worker in workers):
             raise RuntimeError("CPU load stopped before the measurement ended")

@@ -37,20 +37,20 @@ setup-runtime:
 	SER_SETUP_INCLUDE_DEV=false ./scripts/setup_compatible_env.sh
 
 fmt:
-	uv run --frozen --extra dev pyupgrade --py312-plus --exit-zero-even-if-changed $$(rg --files ser tests perf -g '*.py')
-	uv run --frozen --extra dev ruff check --fix --ignore TID251 ser tests perf
-	uv run --frozen --extra dev isort ser tests perf
-	uv run --frozen --extra dev black ser tests perf
+	uv run --frozen --extra dev pyupgrade --py312-plus --exit-zero-even-if-changed $$(rg --files ser tests perf scripts -g '*.py')
+	uv run --frozen --extra dev ruff check --fix --ignore TID251 ser tests perf scripts
+	uv run --frozen --extra dev isort ser tests perf scripts
+	uv run --frozen --extra dev black ser tests perf scripts
 
 lint:
-	uv run --frozen --extra dev ruff check --ignore TID251 ser tests perf
+	uv run --frozen --extra dev ruff check --ignore TID251 ser tests perf scripts
 	bash ./scripts/run_import_lint.sh
-	uv run --frozen --extra dev black --check ser tests perf
-	uv run --frozen --extra dev isort --check-only ser tests perf
+	uv run --frozen --extra dev black --check ser tests perf scripts
+	uv run --frozen --extra dev isort --check-only ser tests perf scripts
 
 type:
-	uv run --frozen --extra dev mypy ser tests perf
-	uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests perf
+	uv run --frozen --extra dev mypy ser tests perf scripts
+	uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests perf scripts
 
 type-completeness:
 	uv run --frozen --extra dev python scripts/check_type_completeness.py
