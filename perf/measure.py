@@ -28,6 +28,7 @@ class ThreadedPeakSampler:
         self._interval = interval_s
         self._peak = 0
         self._run_peak = 0
+        self._failure: Exception | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -46,6 +47,8 @@ class ThreadedPeakSampler:
         return self._sample()
 
     def run_peak_kib(self) -> int:
+        if self._failure is not None:
+            raise self._failure
         self._sample()
         return self._run_peak
 
@@ -57,8 +60,11 @@ class ThreadedPeakSampler:
             return self._peak
 
     def _loop(self) -> None:
-        while not self._stop.wait(self._interval):
-            self._sample()
+        try:
+            while not self._stop.wait(self._interval):
+                self._sample()
+        except Exception as exc:
+            self._failure = exc
 
 
 def measure_cell(

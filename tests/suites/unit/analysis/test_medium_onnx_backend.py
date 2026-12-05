@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import platform
 import sys
 import tempfile
 import time
@@ -133,6 +134,29 @@ def test_onnx_head_scores_identically_in_worker(
     worker = _analyze(onnx_head, WORKER)
     assert worker["status"] == "ok"
     assert without_timing(cast(Any, worker)) == without_timing(cast(Any, inline))
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.libc_ver()[0] != "glibc",
+    reason="reads Linux RSS for the glibc allocator",
+)
+def test_onnx_worker_releases_native_scratch_between_chunks(
+    onnx_head: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = tmp_path / "heap-kib"
+    monkeypatch.delenv("GLIBC_TUNABLES", raising=False)
+    monkeypatch.setenv("MALLOC_MMAP_MAX_", "65536")
+    monkeypatch.setenv("MALLOC_MMAP_THRESHOLD_", str(32 * 1024**2))
+    monkeypatch.setenv("MALLOC_TRIM_THRESHOLD_", str(128 * 1024**2))
+    monkeypatch.setenv("SER_TEST_ONNX_HEAP_PROBE", str(probe))
+    monkeypatch.setattr(
+        backend_module, "backend_loaders", lambda: {"medium": stand_in.load_with_heap_probe}
+    )
+
+    assert _analyze(onnx_head, WORKER, 30.0)["status"] == "ok"
+    touched_kib, retained_kib = map(int, probe.read_text().split())
+    assert touched_kib >= 20 * 1024
+    assert retained_kib <= 8 * 1024
 
 
 @pytest.mark.process_isolation

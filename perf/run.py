@@ -29,7 +29,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 
 
 RELEASE_SCHEMA = "ser.perf.release/v1"
+MEMORY_RELEASE_SCHEMA = "ser.perf.release/v2"
+RELEASE_MEMORY_METRIC = "rss_per_address_space"
 PROFILES = ("fast", "medium", "accurate")
 # A withheld verdict still ran the whole computation and produced scores.
 RELEASE_COMPLETED = frozenset({"ok", "low_confidence"})
@@ -165,7 +167,10 @@ def _load_attempt(cfg: dict[str, Any], phase: str, timeout_s: float) -> Any:
 def run_cell_child(cfg: dict[str, Any]) -> int:
     """One fresh caller, with an optional second worker start in the same caller."""
     pid = os.getpid()
-    sampler = ThreadedPeakSampler(lambda: system.tree_rss_kib(pid))
+    memory = system.ReleaseMemorySampler(pid) if cfg.get("deduplicate_address_spaces") else None
+    sampler = ThreadedPeakSampler(
+        memory if memory is not None else lambda: system.tree_rss_kib(pid)
+    )
     idle_kib = None
     cells: list[dict[str, Any]] = []
     analyzer = None
@@ -204,16 +209,29 @@ def run_cell_child(cfg: dict[str, Any]) -> int:
             )
     finally:
         sampler.stop()
-        peak_kib = sampler.run_peak_kib()
-        if analyzer is not None:
-            analyzer.close()
+        try:
+            peak_kib = sampler.run_peak_kib()
+        finally:
+            if analyzer is not None:
+                analyzer.close()
     times = os.times()
+    rss_kib = peak_kib if memory is None else memory.peak_rss_kib
+    memory_measurement = (
+        {
+            "peak_rss_per_address_space_bytes": peak_kib * 1024,
+            "address_space_dedup_samples": memory.dedup_samples,
+            "address_space_checks_unavailable": memory.checks_unavailable,
+        }
+        if memory is not None
+        else {}
+    )
     _emit(
         {
             "event": "done",
             "idle_rss_mib": None if idle_kib is None else idle_kib / 1024,
-            "peak_rss_mib": peak_kib / 1024,
-            "peak_rss_bytes": peak_kib * 1024,
+            "peak_rss_mib": rss_kib / 1024,
+            "peak_rss_bytes": rss_kib * 1024,
+            **memory_measurement,
             "cells": cells,
             "worker_start_timeout_s": timeout_s,
             "cpu_seconds": times.user + times.system + times.children_user + times.children_system,
@@ -566,7 +584,7 @@ def _print_release(result: dict[str, Any]) -> int:
 
 def _release_measurement(number: int, run: dict[str, Any]) -> dict[str, Any]:
     cold = run.get("starts", {}).get("cold", {})
-    return {
+    measurement = {
         "run": number,
         "first_result_s": run["cold_start_s"],
         "first_status": run["first_status"],
@@ -592,6 +610,14 @@ def _release_measurement(number: int, run: dict[str, Any]) -> dict[str, Any]:
             for cell in run["cells"]
         ],
     }
+    for field in (
+        "peak_rss_per_address_space_bytes",
+        "address_space_dedup_samples",
+        "address_space_checks_unavailable",
+    ):
+        if field in run:
+            measurement[field] = run[field]
+    return measurement
 
 
 def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
@@ -604,8 +630,14 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
     latency = args.release_check == "u7"
     machine = _machine(os.cpu_count() or 0)
     machine.pop("thread_env")
+    libraries: dict[str, str | None] = {name: version(name) for name in RELEASE_LIBRARIES}
+    if not latency:
+        try:
+            libraries["onnxruntime"] = version("onnxruntime")
+        except PackageNotFoundError:
+            libraries["onnxruntime"] = None
     result: dict[str, Any] = {
-        "schema": RELEASE_SCHEMA,
+        "schema": RELEASE_SCHEMA if latency else MEMORY_RELEASE_SCHEMA,
         "check": args.release_check,
         "limit": targets.p95_real_time_factor if latency else targets.steady_memory_bytes,
         "unit": "real_time_factor" if latency else "bytes",
@@ -619,7 +651,7 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         "ser": {"commit": commit, "dirty": dirty},
         "analyser": {"record_version": UTTERANCE_SCHEMA_VERSION, "version": __version__},
         "machine": machine,
-        "libraries": {name: version(name) for name in RELEASE_LIBRARIES},
+        "libraries": libraries,
         "started_utc": started,
         "threads": 2,
         "pinned_cpus": None,
@@ -635,6 +667,9 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
         "failures": [],
     }
     cfg = _cell_config(args, model_path, DURATIONS_S)
+    if not latency:
+        result["memory_metric"] = RELEASE_MEMORY_METRIC
+        cfg["deduplicate_address_spaces"] = True
     result.update(
         worker_nice=cfg["worker_nice"],
         worker_start_timeout_s=cfg["worker_start_timeout_s"],
@@ -719,7 +754,7 @@ def _release_mode(args: argparse.Namespace, model_path: Path | None) -> int:
             ),
         )
     else:
-        peak = max((r["peak_rss_bytes"] for r in with_result), default=None)
+        peak = max((r["peak_rss_per_address_space_bytes"] for r in with_result), default=None)
         result.update(
             measured=peak,
             passed=valid and peak is not None and peak <= targets.steady_memory_bytes,

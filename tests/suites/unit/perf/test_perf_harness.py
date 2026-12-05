@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -271,11 +275,203 @@ def test_whole_run_peak_survives_clip_reset() -> None:
     assert sampler.run_peak_kib() == 4096
 
 
+@pytest.mark.parametrize("mode", ["spawn", "fork"])
+def test_release_rss_counts_only_shared_address_spaces_once(tmp_path: Path, mode: str) -> None:
+    fifo = tmp_path / "hold-child"
+    os.mkfifo(fifo)
+    worker = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            """
+import mmap, os, sys
+with mmap.mmap(-1, 24 * 1024**2, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as pages:
+    for offset in range(0, len(pages), mmap.PAGESIZE):
+        pages[offset] = 1
+    print("ready", flush=True)
+    sys.stdin.read(1)
+    if sys.argv[2] == "fork":
+        child = os.fork()
+        if not child:
+            os.close(os.open(sys.argv[1], os.O_RDONLY))
+            os._exit(0)
+    else:
+        child = os.posix_spawn(
+            "/bin/true", ["/bin/true"], os.environ,
+            file_actions=[(os.POSIX_SPAWN_OPEN, 10, sys.argv[1], os.O_RDONLY, 0)],
+        )
+    os.waitpid(child, 0)
+""",
+            str(fifo),
+            mode,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert worker.stdin is not None and worker.stdout is not None
+        assert select.select([worker.stdout], [], [], 10)[0]
+        assert worker.stdout.readline() == b"ready\n"
+        sample = system.ReleaseMemorySampler(worker.pid)
+        before = sample()
+        worker.stdin.write(b"x")
+        worker.stdin.flush()
+        until = time.monotonic() + 5
+        while len(pids := system.process_tree(worker.pid)) < 2:
+            assert time.monotonic() < until
+            time.sleep(0.01)
+
+        if mode == "spawn":
+            try:
+                if not system._same_address_space(*pids):
+                    pytest.skip("posix_spawn does not share its pre-exec address space")
+            except OSError as exc:
+                pytest.skip(f"address-space identity is unavailable: {exc}")
+
+        measured = sample()
+        assert sample.peak_rss_kib - before >= 20 * 1024
+        assert sample.dedup_samples == int(mode == "spawn")
+        if mode == "spawn":
+            assert measured - before < 4 * 1024
+            assert sample.checks_unavailable == 0
+        else:
+            assert measured == sample.peak_rss_kib
+            assert measured - before >= 20 * 1024
+
+        until = time.monotonic() + 5
+        while True:
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno != errno.ENXIO or time.monotonic() >= until:
+                    raise
+                time.sleep(0.01)
+            else:
+                os.close(fd)
+                break
+        assert worker.wait(timeout=5) == 0
+    finally:
+        if worker.poll() is None:
+            os.killpg(worker.pid, signal.SIGKILL)
+            worker.wait(timeout=5)
+        if worker.stdin is not None:
+            worker.stdin.close()
+        if worker.stdout is not None:
+            worker.stdout.close()
+
+
+@pytest.mark.parametrize("mode", ["shared", "refused", "reused"])
+def test_release_rss_conservatively_attributes_child_memory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    root = tmp_path / "1"
+    child = tmp_path / "2"
+    root.mkdir()
+    child.mkdir()
+    (root / "status").write_text("VmRSS:\t4100 kB\n")
+    (child / "status").write_text("VmRSS:\t3000 kB\n")
+    identity = (1, 0x40, "100")
+    read_text = Path.read_text
+
+    def read_status(path: Path) -> str:
+        nonlocal identity
+        status = read_text(path)
+        if path == child / "status" and mode == "reused":
+            identity = (1, 0x40, "200")
+        return status
+
+    def compare(parent: int, pid: int) -> bool:
+        assert (parent, pid) == (1, 2)
+        if mode == "refused":
+            raise PermissionError(errno.EPERM, "kcmp blocked")
+        return True
+
+    monkeypatch.setattr(Path, "read_text", read_status)
+    monkeypatch.setattr(system, "process_tree", lambda *_, **_kwargs: [1, 2])
+    monkeypatch.setattr(system, "_process_stat", lambda _: identity)
+    monkeypatch.setattr(system, "_same_address_space", compare)
+    sample = system.ReleaseMemorySampler(1, proc=tmp_path)
+    assert sample() == (4100 if mode == "shared" else 7100)
+    assert sample.peak_rss_kib == 7100
+    assert sample.dedup_samples == int(mode == "shared")
+    assert sample.checks_unavailable == int(mode == "refused")
+
+
+def test_release_rss_skips_unreadable_children_and_requires_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "1"
+    unreadable = tmp_path / "2"
+    root.mkdir()
+    unreadable.mkdir()
+    (root / "status").write_text("VmRSS:\t4321 kB\n")
+    monkeypatch.setattr(system, "process_tree", lambda *_, **_kwargs: [1, 2, 3])
+    read_text = Path.read_text
+
+    def read(path: Path) -> str:
+        if path == unreadable / "status":
+            raise PermissionError(path)
+        return read_text(path)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    sample = system.ReleaseMemorySampler(1, proc=tmp_path)
+    assert sample() == 4321
+    (root / "status").unlink()
+    with pytest.raises(FileNotFoundError):
+        sample()
+
+
+def test_release_rss_skips_unreadable_descendant_tasks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "1"
+    root.mkdir()
+    (root / "status").write_text("VmRSS:\t4321 kB\n")
+    child = tmp_path / "2"
+    child.mkdir()
+    (child / "status").write_text("VmRSS:\t1234 kB\n")
+
+    def children(pid: int, _proc: Path) -> list[int]:
+        if pid == 1:
+            return [2]
+        raise PermissionError(child / "task")
+
+    monkeypatch.setattr(system, "_children", children)
+    assert system.ReleaseMemorySampler(1, proc=tmp_path)() == 5555
+
+
+def test_release_rss_reader_failure_is_surfaced_by_sampler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempted = threading.Event()
+
+    def unreadable(pid: int, *args: object, **kwargs: object) -> list[int]:
+        if not attempted.is_set():
+            attempted.set()
+            raise OSError("cannot read the tree")
+        return [pid]
+
+    monkeypatch.setattr(system, "process_tree", unreadable)
+    sampler = ThreadedPeakSampler(system.ReleaseMemorySampler(os.getpid()))
+    sampler.start()
+    try:
+        assert attempted.wait(5)
+    finally:
+        sampler.stop()
+    with pytest.raises(OSError, match="cannot read the tree"):
+        sampler.run_peak_kib()
+
+
 def _release_run(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "cold_start_s": 2.0,
         "first_status": "ok",
         "peak_rss_bytes": 1_000_000_000,
+        "peak_rss_per_address_space_bytes": 1_000_000_000,
+        "address_space_dedup_samples": 0,
+        "address_space_checks_unavailable": 0,
         "pinned_cpus": "2,3",
         "host_load": {"before": {"load_1m": 2.0}, "after": {"load_1m": 2.0}},
         "other_busy_cores": 0.25,
@@ -321,6 +517,41 @@ def test_release_check_prints_one_json_verdict(
     assert (result["limit"], result["measured"]) == (
         (0.5, pytest.approx(ratio)) if gate == "u7" else (1_000_000_000, 1_000_000_000)
     )
+
+
+@pytest.mark.parametrize("peak,passed", [(1_000_000_000, True), (1_000_000_001, False)])
+def test_u8_gates_on_worst_rss_per_address_space_and_reports_raw_rss(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    candidate_args: list[str],
+    peak: int,
+    passed: bool,
+) -> None:
+    peaks = iter((800_000_000, peak, 850_000_000))
+
+    def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
+        assert pin
+        return _release_run(cfg) | {
+            "peak_rss_bytes": 1_200_000_000,
+            "peak_rss_per_address_space_bytes": next(peaks),
+            "address_space_dedup_samples": 2,
+            "address_space_checks_unavailable": 1,
+        }
+
+    monkeypatch.setattr(run, "run_cell", measure)
+    assert run.main(["--release-check", "u8", *candidate_args]) == int(not passed)
+    result = json.loads(capsys.readouterr().out)
+    assert result["schema"] == "ser.perf.release/v2"
+    assert result["memory_metric"] == "rss_per_address_space"
+    assert result["measured"] == peak
+    assert result["measurements"][1]["peak_rss_bytes"] == 1_200_000_000
+    assert result["measurements"][1]["peak_rss_per_address_space_bytes"] == peak
+    assert result["measurements"][1]["address_space_dedup_samples"] == 2
+    assert result["measurements"][1]["address_space_checks_unavailable"] == 1
+    schema = json.loads(Path(run.__file__).with_name("release.schema.json").read_text())
+    result.pop("memory_metric")
+    assert validate(result, schema)
+    assert "onnxruntime" in result["libraries"]
 
 
 @pytest.mark.parametrize("option", ["--runs", "--repeats"])
