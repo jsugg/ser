@@ -28,8 +28,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   peak RSS and 4.4% higher p95 real-time factor.
 - Medium ONNX workers import the SciPy scorer before opening the encoder graph. The
   first SciPy import can still launch NumPy's one-time CPU probe in an inline analyser.
-- U8 measures proportional resident memory, which counts shared pages only once across
-  a fork. The 1 GB limit and worst-run rule still apply.
+- The U8 memory check counts a process that shares its parent's address space once.
+  The 1 GB limit and worst-run rule remain unchanged.
 
 ## [1.5.0] - 2026-12-05
 

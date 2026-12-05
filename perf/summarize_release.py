@@ -58,10 +58,10 @@ def summarize(directory: Path) -> tuple[dict[str, Any], list[str]]:
     model = u7["model"] or {}
     machine = u7["machine"]
     peak = u8["measured"]
-    measured_pss = u8.get("memory_metric") == "pss"
+    deduplicated = u8.get("memory_metric") == "rss_per_address_space"
     peak_rss = (
         max((row["peak_rss_bytes"] for row in u8["measurements"]), default=None)
-        if measured_pss
+        if deduplicated
         else peak
     )
     summary = {
@@ -76,8 +76,10 @@ def summarize(directory: Path) -> tuple[dict[str, Any], list[str]]:
         "host_cpu": machine["cpu_model"],
         "host_ram_gib": machine["mem_total_gib"],
     }
-    if measured_pss:
-        summary["peak_pss_mib"] = peak / (1024 * 1024) if peak is not None else None
+    if deduplicated:
+        summary["peak_rss_per_address_space_mib"] = (
+            peak / (1024 * 1024) if peak is not None else None
+        )
     return summary, errors
 
 
@@ -91,14 +93,14 @@ def _markdown(summary: dict[str, Any]) -> str:
         "first_result_s": "first_result_s",
         "p95_rtf": "p95 RTF",
         "peak_rss_mib": "Peak RSS (MiB)",
-        "peak_pss_mib": "Peak PSS (MiB)",
+        "peak_rss_per_address_space_mib": "Peak RSS per address space (MiB)",
         "host_cpu": "Host CPU",
         "host_ram_gib": "Host RAM (GiB)",
     }
     rows = [
         (label, summary.get(key))
         for key, label in labels.items()
-        if key != "peak_pss_mib" or key in summary
+        if key != "peak_rss_per_address_space_mib" or key in summary
     ]
     return (
         "| Field | Value |\n|---|---|\n"

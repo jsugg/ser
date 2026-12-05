@@ -25,7 +25,8 @@ With ``SER_CONTRACT_DENY_WRITES=1`` every file write is also refused with
 ``EACCES``, as on a read-only file system. The probe file is opened before the
 audit hook is installed, so the probe's own writes are not counted.
 ``SER_CONTRACT_SPAWN_GRAPH`` marks the first opening of that graph in the worker
-and records any subsequent attempt to start a child process.
+and records subsequent Python audit events for child process creation. Native
+process creation without a Python audit event is outside this probe's view.
 Without ``SER_CONTRACT_PROBE_LOG`` this module does nothing.
 """
 
@@ -48,7 +49,14 @@ _DENY_WRITES = os.environ.get("SER_CONTRACT_DENY_WRITES") == "1"
 _ONNX_OBSERVATION = os.environ.get("SER_CONTRACT_ONNX", "")
 _ONNX_GRAPH = os.fsencode(os.environ.get("SER_CONTRACT_SPAWN_GRAPH", ""))
 _PROCESS_EVENTS = frozenset(
-    {"os.fork", "os.forkpty", "os.posix_spawn", "subprocess.Popen", "_posixsubprocess.fork_exec"}
+    {
+        "os.fork",
+        "os.forkpty",
+        "os.posix_spawn",
+        "os.system",
+        "subprocess.Popen",
+        "_posixsubprocess.fork_exec",
+    }
 )
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _WRITE_EVENTS = frozenset(

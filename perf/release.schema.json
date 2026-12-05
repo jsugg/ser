@@ -3,7 +3,7 @@
   "additionalProperties": false,
   "properties": {
     "schema": {
-      "const": "ser.perf.release/v1"
+      "enum": ["ser.perf.release/v1", "ser.perf.release/v2"]
     },
     "check": {
       "enum": [
@@ -22,7 +22,7 @@
       ]
     },
     "memory_metric": {
-      "const": "pss"
+      "const": "rss_per_address_space"
     },
     "measured": {
       "type": [
@@ -453,8 +453,16 @@
             "type": "integer",
             "minimum": 0
           },
-          "peak_pss_bytes": {
-            "type": ["integer", "null"],
+          "peak_rss_per_address_space_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "address_space_dedup_samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "address_space_checks_unavailable": {
+            "type": "integer",
             "minimum": 0
           },
           "pinned_cpus": {
@@ -607,6 +615,34 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema": {"const": "ser.perf.release/v2"}
+        }
+      },
+      "then": {
+        "required": ["memory_metric"],
+        "properties": {
+          "check": {"const": "u8"},
+          "libraries": {"required": ["onnxruntime"]},
+          "measurements": {
+            "items": {
+              "required": [
+                "peak_rss_per_address_space_bytes",
+                "address_space_dedup_samples",
+                "address_space_checks_unavailable"
+              ]
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {"memory_metric": false}
+      }
+    }
+  ],
   "required": [
     "schema",
     "check",

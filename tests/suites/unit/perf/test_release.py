@@ -133,7 +133,9 @@ def measure(cfg: dict[str, Any], pin: bool) -> dict[str, Any]:
         "cold_start_s": 1.0,
         "first_status": "ok",
         "peak_rss_bytes": 100,
-        "peak_pss_bytes": 100,
+        "peak_rss_per_address_space_bytes": 100,
+        "address_space_dedup_samples": 0,
+        "address_space_checks_unavailable": 0,
         "pinned_cpus": "4,5",
         "host_load": {
             "before": {"load_1m": 2.0, "busiest": ["private-process"]},

@@ -43,19 +43,18 @@ measure that artifact. Consumers should compare the verdict's model digest to th
 `--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 5 and 60 s.
 U7 takes the maximum p95 real-time factor across the fixed 2, 5, 10 and 30 s clips, pooling
 repeats per length. It requires at most 0.5 and a slowest first result of at most 20 s.
-U8 compares the largest whole-run sampled process-tree PSS against 1,000,000,000 bytes.
-PSS apportions shared pages among their mappers, so a short-lived fork does not add a
-second copy of its parent's resident pages. The verdict retains both tree RSS and PSS
-peaks for each run and labels the gated metric explicitly. Other benchmark modes
-continue to report RSS.
+U8 compares the largest sampled process-tree RSS against 1,000,000,000 bytes.
+A pre-exec child that shares its parent's address space is counted once. A child with its
+own address space, or one the kernel cannot compare, is counted in full. The U8 v2 verdict
+includes both RSS peaks, the number of samples with deduplication, and the number of
+unavailable address-space comparisons. The 20 ms sampler wait and worst-run rule are
+unchanged.
+
 When the model declares a proven-language set, every call passes its first member as the
-language hint; otherwise calls pass none. A call returning `ok` or `low_confidence` counts as a
-completed analysis: the whole computation ran and produced scores, and only the verdict was
-withheld. A missing result or any other status, `language_unproven` included, invalidates either
-check, and `failures` names its run, clip and status. Each run's `cells` give the count of every
-status per clip, and `first_status` the status of its first result.
-Warm-up calls follow the same status rule, and each cell reports their counts separately in
-`warmup_status_counts`.
+language hint. A call returning `ok` or `low_confidence` counts as a completed analysis.
+A missing result or any other status, including `language_unproven`, invalidates either
+check. The `failures` field names its run, clip and status. Each run reports its first
+result's `first_status` and the per-clip status counts for timed calls and warm-ups.
 
 Before each run a release check waits, for up to 600 s, until the one-minute load average is at
 most 1.0: each run keeps two cores busy for minutes, so without the wait the next run would start

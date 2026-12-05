@@ -138,4 +138,6 @@ def test_the_release_default_model_peaks_within_one_gigabyte(
     request: pytest.FixtureRequest,
 ) -> None:
     verdict = check_release_verdict(request.config, "u8")
-    print(f"U8 release model peak PSS {verdict['measured']} bytes (limit {verdict['limit']})")
+    print(
+        f"U8 release model peak RSS per address space {verdict['measured']} bytes (limit {verdict['limit']})"
+    )
