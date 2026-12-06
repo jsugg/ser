@@ -79,9 +79,10 @@ def _allowed(path: Path, name: str, function: str | None) -> bool:
                 "ser._internal.repr.onnx_xlsr",
                 "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
             }
-        if path.name == "test_release_gate.py" and function == (
-            "test_the_release_record_checks_the_graph_against_both_pins"
-        ):
+        if path.name == "test_release_gate.py" and function in {
+            "test_the_release_record_checks_the_graph_against_both_pins",
+            "test_generated_medium_does_not_clobber_source_pinned_release_model",
+        }:
             return name in {
                 "ser._internal.repr.onnx_xlsr",
                 "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",

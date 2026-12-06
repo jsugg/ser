@@ -242,7 +242,11 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
     mark = contract_served.watch.mark()
 
     try:
-        with caller.watching() as found, warnings.catch_warnings(record=True) as caught:
+        with (
+            contract_model.approved(),
+            caller.watching() as found,
+            warnings.catch_warnings(record=True) as caught,
+        ):
             warnings.simplefilter("always")
             record, elapsed = call_bounded(
                 lambda: analyzer.analyze(path),

@@ -111,6 +111,14 @@ def write_medium_model(
     )
 
 
+def graph_approval(graph: OnnxGraph) -> str:
+    """Serialises the generated graph's pin for ``_probe/sitecustomize.py``."""
+    from ser._internal.config.schema import default_profile_model_id
+
+    repo, _, revision = default_profile_model_id("medium").partition("@")
+    return json.dumps([repo, revision, graph.sha256, graph.size_bytes])
+
+
 @contextmanager
 def approved_graph(graph: OnnxGraph) -> Iterator[str]:
     """Pins the generated graph as the default Int8 graph in this process for the block.
@@ -128,6 +136,6 @@ def approved_graph(graph: OnnxGraph) -> Iterator[str]:
         {**original, (repo, revision): approved}
     )
     try:
-        yield json.dumps([repo, revision, graph.sha256, graph.size_bytes])
+        yield graph_approval(graph)
     finally:
         onnx_xlsr.PINNED_ONNX_GRAPHS = original  # type: ignore[misc]
