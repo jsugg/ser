@@ -33,11 +33,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAGMENTS_DIRNAME = "changelog.d"
 README_NAME = "README.md"
 CATEGORIES = {"added": "Added", "changed": "Changed", "fixed": "Fixed", "removed": "Removed"}
-NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(?P<category>[a-z]+)\.md")
+NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(?P<category>[a-z]+)\.md", re.ASCII)
 UNRELEASED_HEADING = "## [Unreleased]"
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
-DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-FENCE_RE = re.compile(r"[ \t]*(?:```|~~~)")
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+", re.ASCII)
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+FENCE_RE = re.compile(r"[ \t]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+)?(?:```|~~~)", re.ASCII)
+HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)", re.ASCII)
+CATEGORY_HEADING_RE = re.compile(r"### (added|changed|fixed|removed)", re.ASCII | re.IGNORECASE)
 UNRELEASED_LINK_RE = re.compile(
     r"^\[Unreleased\]: (?P<base>\S+)/compare/v(?P<previous>\S+)\.\.\.HEAD$"
 )
@@ -211,15 +213,15 @@ def _merged_body(body: list[str], fragments: Sequence[Fragment]) -> list[str]:
     blocks: list[tuple[str, list[str]]] = []
     current = preamble
     for line in body:
-        if line.startswith("### "):
-            heading = known.get(line[4:].strip().lower())
-            if heading is None:
+        if HEADING_RE.match(line):
+            match = CATEGORY_HEADING_RE.fullmatch(line)
+            if match is None:
                 raise ChangelogError(
-                    f"unknown subsection '{line.strip()}' under {UNRELEASED_HEADING}; "
+                    f"unsupported heading {line!r} under {UNRELEASED_HEADING}; "
                     "use ### Added, ### Changed, ### Fixed or ### Removed"
                 )
             current = []
-            blocks.append((heading, current))
+            blocks.append((known[match.group(1).lower()], current))
         else:
             current.append(line)
     by_heading: dict[str, list[str]] = {heading: [] for heading in CATEGORIES.values()}
@@ -272,23 +274,6 @@ def _validate_release(version: str, date: str) -> None:
         raise ChangelogError(f"date {date!r} is not a calendar date") from error
 
 
-def _version_section(changelog: str, version: str) -> tuple[str, str] | None:
-    lines = changelog.splitlines()
-    prefix = f"## [{version}]"
-    start = next((index for index, line in enumerate(lines) if line.startswith(prefix)), None)
-    if start is None:
-        return None
-    end = next(
-        (
-            index
-            for index in range(start + 1, len(lines))
-            if lines[index].startswith("## ") or lines[index].startswith("[")
-        ),
-        len(lines),
-    )
-    return lines[start], "\n".join(lines[start + 1 : end])
-
-
 def release_changelog(
     changelog: str, fragments: Sequence[Fragment], version: str, date: str
 ) -> str:
@@ -333,13 +318,8 @@ def changelog_decision(
 
 
 def _has_skip_marker(message: str) -> bool:
-    in_fence = False
-    for line in message.splitlines():
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        elif not in_fence and line == SKIP_LINE:
-            return True
-    return False
+    lines = [line for line in message.split("\n") if line.strip()]
+    return bool(lines) and lines[-1] == SKIP_LINE
 
 
 def _git(args: Sequence[str], cwd: Path | None = None) -> str:
@@ -350,9 +330,13 @@ def _git(args: Sequence[str], cwd: Path | None = None) -> str:
 
 
 def _pull_request_changes(base: str, head: str) -> tuple[list[tuple[str, str]], list[str]]:
-    diff = _git(["diff", "--name-status", "--no-renames", "-z", f"{base}...{head}", "--"])
+    diff = _git(["diff", "--raw", "--no-abbrev", "--no-renames", "-z", f"{base}...{head}", "--"])
     fields = [field for field in diff.split("\0") if field]
-    changes = list(zip(fields[0::2], fields[1::2], strict=True))
+    changes: list[tuple[str, str]] = []
+    for meta, path in zip(fields[0::2], fields[1::2], strict=True):
+        _, _, old_blob, new_blob, status = meta.split(" ")
+        if old_blob != new_blob:
+            changes.append((status, path))
     log = _git(["log", "-z", "--format=%B", f"{base}..{head}", "--"])
     return changes, [message for message in log.split("\0") if message.strip()]
 
@@ -369,8 +353,8 @@ def _run_guard(base: str, head: str) -> int:
         _error(
             "changelog: this pull request changes ser/ but adds no "
             f"{FRAGMENTS_DIRNAME}/<short-slug>.<category>.md fragment and does not edit "
-            f"CHANGELOG.md. Add a fragment, or, when users cannot see the change, put a line "
-            f"that is exactly '{SKIP_LINE}' in a commit message."
+            f"CHANGELOG.md. Add a fragment, or, when users cannot see the change, end a commit "
+            f"message with a line that is exactly '{SKIP_LINE}'."
         )
         return EXIT_FAILURE
     print(f"changelog: {decision.value}")
@@ -418,27 +402,41 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     )
 
 
-def _require_committed(changelog_path: Path, fragments_dir: Path) -> None:
+RESTORE_HINT = (
+    f"restore fragments an interrupted release deleted with: git restore {FRAGMENTS_DIRNAME}"
+)
+
+
+def _require_committed(
+    changelog_path: Path, fragments_dir: Path, fragments: list[Fragment]
+) -> None:
+    root = changelog_path.resolve().parent
     paths = [str(changelog_path.resolve()), str(fragments_dir.resolve())]
     try:
-        status = _git(
-            ["status", "--porcelain", "--untracked-files=all", "--", *paths],
-            cwd=changelog_path.resolve().parent,
-        )
+        status = _git(["status", "--porcelain", "--untracked-files=all", "--", *paths], cwd=root)
+        tracked = _git(["ls-files", "--full-name", "-z", "--", *paths], cwd=root)
+        toplevel = Path(_git(["rev-parse", "--show-toplevel"], cwd=root).strip())
     except ChangelogError as error:
         raise ChangelogError(
-            "--release runs only on CHANGELOG.md and changelog.d/ inside a git work tree, so git "
-            f"can restore an interrupted run ({error})"
+            "--release runs only on CHANGELOG.md and changelog.d/ tracked in a git work tree, "
+            f"so git can restore an interrupted run ({error})"
         ) from error
-    if status.strip():
+    tracked_paths = {toplevel / name for name in tracked.split("\0") if name}
+    problems = status.rstrip().splitlines()
+    problems += [
+        f"not tracked: {fragment.path.name}"
+        for fragment in fragments
+        if fragment.path.resolve() not in tracked_paths
+        and not any(line.endswith(f"/{fragment.path.name}") for line in problems)
+    ]
+    if problems:
         raise ChangelogError(
-            "--release starts only when CHANGELOG.md and changelog.d/ have no uncommitted "
-            "change, so git can restore an interrupted run; commit or stash first:\n"
-            + status.rstrip()
+            "--release starts only when CHANGELOG.md and every file in changelog.d/ are "
+            "committed; commit them first (" + RESTORE_HINT + "):\n" + "\n".join(problems)
         )
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_temporary(path: Path, text: str) -> str:
     descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
@@ -446,59 +444,36 @@ def _write_atomic(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temp_name, stat.S_IMODE(path.stat().st_mode))
-        os.replace(temp_name, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temp_name)
         raise
-
-
-def _resume(heading: str, section: str, version: str, date: str, fragments: list[Fragment]) -> int:
-    if heading != f"## [{version}] - {date}":
-        raise ChangelogError(
-            f"CHANGELOG.md already has '{heading}'; finishing an interrupted release needs the "
-            "same version and date"
-        )
-    released = f"\n{section}\n"
-    stray = [
-        fragment.path.name
-        for fragment in fragments
-        if not all(f"\n{bullet}\n" in released for bullet in fragment.bullets)
-    ]
-    if stray:
-        raise ChangelogError(
-            f"{version} is already released and does not contain {', '.join(stray)}; "
-            "release it under a new version"
-        )
-    for fragment in fragments:
-        fragment.path.unlink()
-    print(f"changelog: {version} already released; removed {len(fragments)} leftover fragment(s).")
-    return EXIT_CLEAN
+    return temp_name
 
 
 def _run_release(changelog_path: Path, fragments_dir: Path, version: str, date: str) -> int:
+    if changelog_path.is_symlink():
+        raise ChangelogError(f"{changelog_path} is a symbolic link; --release needs a regular file")
     _validate_release(version, date)
     fragments = load_fragments(fragments_dir)
-    changelog = changelog_path.read_text(encoding="utf-8")
-    existing = _version_section(changelog, version)
-    if existing is not None:
-        return _resume(*existing, version, date, fragments)
-    _require_committed(changelog_path, fragments_dir)
-    released = release_changelog(changelog, fragments, version, date)
+    _require_committed(changelog_path, fragments_dir, fragments)
+    released = release_changelog(
+        changelog_path.read_text(encoding="utf-8"), fragments, version, date
+    )
     try:
-        _write_atomic(changelog_path, released)
+        temp_name = _write_temporary(changelog_path, released)
     except OSError as error:
         raise ChangelogError(
-            f"could not write {changelog_path} ({error}); it and the fragments are unchanged"
+            f"could not write the new changelog ({error}); nothing changed"
         ) from error
     try:
         for fragment in fragments:
             fragment.path.unlink()
+        os.replace(temp_name, changelog_path)
     except BaseException:
-        _error(
-            f"changelog: {version} is written but some fragments remain; run the same "
-            "--release command again to remove them"
-        )
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_name)
+        _error(f"changelog: release interrupted; CHANGELOG.md is unchanged; {RESTORE_HINT}")
         raise
     print(f"changelog: released {version} with {len(fragments)} fragment(s).")
     return EXIT_CLEAN

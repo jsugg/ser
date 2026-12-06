@@ -84,19 +84,22 @@ pull requests do not conflict. Format and commands: [changelog.d/README.md](chan
 - The pre-push stage (and so CI `code-quality`) runs `python scripts/assemble_changelog.py --check`.
 - CI `code-quality` fails a pull request that changes `ser/` unless it adds or modifies a fragment
   or adds or modifies `CHANGELOG.md` (deleting either does not count); the test jobs do not wait
-  on it and still report. To opt out, put a line that is exactly `skip-changelog` (lowercase, no
-  surrounding spaces, outside a fenced code block) in one of the pull request's commit messages. A
+  on it and still report. To opt out, end one of the pull request's commit messages with a line
+  that is exactly `skip-changelog` (lowercase, no surrounding spaces, the last non-blank line). A
   commit line rather than a label or the PR body because a push re-runs CI while label and body
   edits do not.
+- These checks catch a forgotten entry and accidental loss or corruption of changelog text; they
+  are not a defence against someone who deliberately crafts input to get past them. Review is the
+  control for that.
 - `skip-changelog` is legitimate only for changes with no user-visible effect (tests only, CI
   only, an internal refactor with identical behaviour); a reviewer may refuse it and ask for a
   fragment.
 - Releases run `python scripts/assemble_changelog.py --release X.Y.Z --date YYYY-MM-DD`, which
   moves the unreleased entries and the fragments under the new version and deletes the fragments.
-  It starts only when `CHANGELOG.md` and `changelog.d/` have no uncommitted change, so git can
-  restore any interrupted run; it replaces `CHANGELOG.md` atomically and deletes fragments only
-  after that. If it stops while deleting fragments, run the same command again: it removes the
-  fragments already in that version's section and refuses, naming the file, for any that is not.
+  It starts only when `CHANGELOG.md` and every file in `changelog.d/` are committed, and refuses
+  a version that already has a section. It writes the new changelog to a temporary file, deletes
+  the fragments, then replaces `CHANGELOG.md`, so an interrupted run leaves the old changelog;
+  `git restore changelog.d` brings back any deleted fragment, and the release can be rerun.
 
 ## Boundary Commands (When Required)
 Run the boundary lane whenever your change touches `ser/api.py`, `ser/_internal/api/*`, `ser/__main__.py`, or boundary contract tests:

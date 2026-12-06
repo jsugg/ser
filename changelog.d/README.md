@@ -6,5 +6,5 @@ Each pull request that changes what users see adds one file here instead of edit
 - Content: one or more `- ` bullets in plain words saying what changed for a user; wrap long bullets with an indented line. Nothing else: no headings, no fenced code blocks.
 - Check: `python scripts/assemble_changelog.py --check` (runs in the pre-push gate and CI).
 - Preview the result: `python scripts/assemble_changelog.py --preview`.
-- Release: `python scripts/assemble_changelog.py --release X.Y.Z --date YYYY-MM-DD` writes the fragments into `CHANGELOG.md` and deletes them. It needs `CHANGELOG.md` and `changelog.d/` committed; if interrupted, run the same command again.
-- A pull request that changes `ser/` needs an added or modified fragment, an added or modified `CHANGELOG.md`, or a commit-message line that is exactly `skip-changelog`.
+- Release: `python scripts/assemble_changelog.py --release X.Y.Z --date YYYY-MM-DD` writes the fragments into `CHANGELOG.md` and deletes them. It needs `CHANGELOG.md` and every fragment committed; if interrupted, the old changelog is intact and `git restore changelog.d` brings the fragments back.
+- A pull request that changes `ser/` needs an added or modified fragment, an added or modified `CHANGELOG.md`, or a commit message whose last non-blank line is exactly `skip-changelog`.

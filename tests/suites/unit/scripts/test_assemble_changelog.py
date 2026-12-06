@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -129,6 +130,7 @@ def test_valid_fragment_names_are_accepted(assembler: _Assembler, name: str) -> 
         "under_score.added.md",
         "slug.added.md\n",
         "slug.added.md\nx",
+        "slug\u0663.added.md",
     ],
 )
 def test_invalid_fragment_names_are_rejected(assembler: _Assembler, name: str) -> None:
@@ -165,6 +167,9 @@ def test_check_passes_for_valid_fragments_and_is_idempotent(
         ("-No space.\n", "line 1 is not a bullet"),
         ("- Example:\n  ```python\n  x = 1\n", "line 2 starts a fenced code block"),
         ("- Example:\n~~~\n", "line 2 starts a fenced code block"),
+        ("- Ok.\n- ```python\n", "line 2 starts a fenced code block"),
+        ("- ~~~\n", "line 1 starts a fenced code block"),
+        ("- Steps:\n  1. ```\n", "line 2 starts a fenced code block"),
     ],
 )
 def test_check_rejects_malformed_content(
@@ -291,6 +296,32 @@ def test_preview_and_release_refuse_an_unknown_subsection(
         assembler.render_unreleased(changelog, fragments)
     with pytest.raises(Exception, match="'### Security'"):
         assembler.release_changelog(changelog, fragments, "1.6.0", "2026-12-07")
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "###\tSecurity",
+        " ### Security",
+        "#### Security",
+        "# Notes",
+        "###",
+        "### Added extra",
+        "## Added",
+    ],
+)
+def test_preview_and_release_refuse_any_other_heading_form(
+    assembler: _Assembler, heading: str
+) -> None:
+    changelog = CHANGELOG.replace("### Fixed\n", f"{heading}\n\n- Entry.\n\n### Fixed\n", 1)
+    if heading == "## Added":
+        changelog = CHANGELOG.replace("### Fixed\n", " ## Added\n\n- Entry.\n\n### Fixed\n", 1)
+        heading = " ## Added"
+
+    with pytest.raises(Exception, match=re.escape(repr(heading))):
+        assembler.render_unreleased(changelog, [])
+    with pytest.raises(Exception, match=re.escape(repr(heading))):
+        assembler.release_changelog(changelog, [], "1.6.0", "2026-12-07")
 
 
 def test_duplicate_headings_in_any_case_merge_in_source_order(assembler: _Assembler) -> None:
@@ -425,6 +456,8 @@ def test_release_round_trip_on_a_copy(
         ("1.6.0", "2026-13-40"),
         ("1.6.0", "2026-12-07\n"),
         ("1.6.0", "20261207"),
+        ("\uff19.\u0669.\u096f", "2026-12-07"),
+        ("1.6.0", "\u0662026-12-07"),
         ("1.5.0", "2026-12-07"),
     ],
 )
@@ -455,13 +488,23 @@ def test_release_refuses_invalid_fragments_without_writing(
     assert _tree(tmp_path) == before
 
 
-@pytest.mark.parametrize("dirt", ["changelog", "untracked-fragment", "deleted-fragment"])
-def test_release_refuses_uncommitted_changes(
+@pytest.mark.parametrize(
+    ("dirt", "named"),
+    [
+        ("changelog", "CHANGELOG.md"),
+        ("untracked-fragment", "late.added.md"),
+        ("ignored-fragment", "late.added.md"),
+        ("modified-fragment", "tweak.changed.md"),
+        ("deleted-fragment", "git restore changelog.d"),
+    ],
+)
+def test_release_refuses_uncommitted_or_untracked_files_by_name(
     assembler: _Assembler,
     tmp_path: Path,
     write: Callable[[str, str], Path],
     capsys: pytest.CaptureFixture[str],
     dirt: str,
+    named: str,
 ) -> None:
     write("tweak.changed.md", "- Changed thing.\n")
     changelog_path = _release_repo(tmp_path)
@@ -469,12 +512,17 @@ def test_release_refuses_uncommitted_changes(
         changelog_path.write_text(CHANGELOG + "\n", encoding="utf-8")
     elif dirt == "untracked-fragment":
         write("late.added.md", "- Late.\n")
+    elif dirt == "ignored-fragment":
+        (tmp_path / ".gitignore").write_text("changelog.d/late.added.md\n", encoding="utf-8")
+        write("late.added.md", "- Late.\n")
+    elif dirt == "modified-fragment":
+        write("tweak.changed.md", "- Changed thing, edited.\n")
     else:
         (tmp_path / "changelog.d" / "tweak.changed.md").unlink()
     before = _tree(tmp_path)
 
     assert _release(assembler, "1.6.0", tmp_path) == 1
-    assert "uncommitted" in capsys.readouterr().err
+    assert named in capsys.readouterr().err
     assert _tree(tmp_path) == before
 
 
@@ -489,13 +537,32 @@ def test_release_refuses_outside_a_git_work_tree(
     assert _tree(tmp_path) == before
 
 
-@pytest.mark.parametrize("failing", ["fsync", "replace"])
-def test_failed_write_leaves_changelog_and_fragments_untouched(
+def test_release_refuses_a_symlinked_changelog(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write("tweak.changed.md", "- Changed thing.\n")
+    (tmp_path / "HISTORY.md").write_text(CHANGELOG, encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").symlink_to("HISTORY.md")
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "ci-contracts@example.invalid")
+    _git(tmp_path, "config", "user.name", "CI Contracts")
+    _commit(tmp_path, "initial")
+    before = _tree(tmp_path)
+
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert "symbolic link" in capsys.readouterr().err
+    assert (tmp_path / "CHANGELOG.md").is_symlink()
+    assert _tree(tmp_path) == before
+
+
+def test_failed_temporary_write_leaves_everything_untouched(
     assembler: _Assembler,
     tmp_path: Path,
     write: Callable[[str, str], Path],
     monkeypatch: pytest.MonkeyPatch,
-    failing: str,
 ) -> None:
     write("tweak.changed.md", "- Changed thing.\n")
     _release_repo(tmp_path)
@@ -504,7 +571,7 @@ def test_failed_write_leaves_changelog_and_fragments_untouched(
     def boom(*_args: object, **_kwargs: object) -> None:
         raise OSError(27, "File too large")
 
-    monkeypatch.setattr(os, failing, boom)
+    monkeypatch.setattr(os, "fsync", boom)
     status = _release(assembler, "1.6.0", tmp_path)
     monkeypatch.undo()
 
@@ -512,61 +579,89 @@ def test_failed_write_leaves_changelog_and_fragments_untouched(
     assert _tree(tmp_path) == before
 
 
-def test_interrupted_release_resumes_with_the_same_version(
+@pytest.mark.parametrize("point", ["after-temp-write", "after-first-unlink", "after-last-unlink"])
+def test_interrupted_release_keeps_old_changelog_and_recovers_with_git_restore(
     assembler: _Assembler,
     tmp_path: Path,
     write: Callable[[str, str], Path],
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    point: str,
 ) -> None:
-    write("a-first.added.md", "- First.\n")
+    write("a-first.added.md", "- First.\n- Also first,\n  wrapped.\n")
     write("b-second.fixed.md", "- Second.\n")
+    write("c-third.removed.md", "- Third.\n")
     changelog_path = _release_repo(tmp_path)
+    committed = _tree(tmp_path)
+    expected = _content_lines(
+        CHANGELOG[CHANGELOG.index("## [Unreleased]") : CHANGELOG.index("## [1.5.0]")]
+    )
+    for name, content in committed.items():
+        if name.startswith("changelog.d/") and not name.endswith("README.md"):
+            expected += _content_lines(content.decode("utf-8"))
     real_unlink = Path.unlink
     calls: list[Path] = []
 
-    def interrupt_second(path: Path, missing_ok: bool = False) -> None:
+    def interrupting_unlink(path: Path, missing_ok: bool = False) -> None:
         calls.append(path)
-        if len(calls) == 2:
+        if (point == "after-temp-write" and len(calls) == 1) or (
+            point == "after-first-unlink" and len(calls) == 2
+        ):
             raise KeyboardInterrupt
         real_unlink(path, missing_ok=missing_ok)
 
-    monkeypatch.setattr(Path, "unlink", interrupt_second)
+    def interrupting_replace(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "unlink", interrupting_unlink)
+    if point == "after-last-unlink":
+        monkeypatch.setattr(os, "replace", interrupting_replace)
     with pytest.raises(KeyboardInterrupt):
         _release(assembler, "1.6.0", tmp_path)
     monkeypatch.undo()
-    released = changelog_path.read_text(encoding="utf-8")
-    assert (tmp_path / "changelog.d" / "b-second.fixed.md").exists()
 
+    after = _tree(tmp_path)
+    assert after["CHANGELOG.md"] == committed["CHANGELOG.md"]
+    assert set(after) <= set(committed)
+    deleted = set(committed) - set(after)
+    if deleted:
+        capsys.readouterr()
+        assert _release(assembler, "1.6.0", tmp_path) == 1
+        assert "git restore changelog.d" in capsys.readouterr().err
+        assert _tree(tmp_path) == after
+
+    _git(tmp_path, "restore", "changelog.d")
+    assert _tree(tmp_path) == committed
     assert _release(assembler, "1.6.0", tmp_path) == 0
-    assert changelog_path.read_text(encoding="utf-8") == released
+    released = changelog_path.read_text(encoding="utf-8")
+    section = released[released.index("## [1.6.0]") : released.index("## [1.5.0]")]
+    assert _content_lines(section) == expected
     assert sorted(path.name for path in (tmp_path / "changelog.d").iterdir()) == ["README.md"]
 
-    _commit(tmp_path, "release 1.6.0")
-    assert _release(assembler, "1.7.0", tmp_path, "2026-12-08") == 1
-    final = changelog_path.read_text(encoding="utf-8")
-    assert final == released
-    assert final.count("- Second.") == 1
 
-
-def test_resume_refuses_a_fragment_not_in_the_released_section(
+def test_release_refuses_an_existing_version_even_with_matching_bullets(
     assembler: _Assembler,
     tmp_path: Path,
     write: Callable[[str, str], Path],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    write("a-first.added.md", "- First.\n")
+    write("first.added.md", "- same wording\n")
     changelog_path = _release_repo(tmp_path)
     assert _release(assembler, "1.6.0", tmp_path) == 0
     _commit(tmp_path, "release 1.6.0")
-    write("later.fixed.md", "- Later.\n")
-    _commit(tmp_path, "later fragment")
-    before = _tree(tmp_path)
+    write("duplicate.added.md", "- same wording\n- same wording\n")
+    write("new.fixed.md", "- same wording\n")
     capsys.readouterr()
 
+    before = _tree(tmp_path)
     assert _release(assembler, "1.6.0", tmp_path) == 1
-    assert "later.fixed.md" in capsys.readouterr().err
     assert _tree(tmp_path) == before
-    assert changelog_path.read_text(encoding="utf-8").count("- Later.") == 0
+
+    _commit(tmp_path, "fragments")
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert _tree(tmp_path) == before
+    assert "already has a section for 1.6.0" in capsys.readouterr().err
+    assert changelog_path.read_text(encoding="utf-8").count("- same wording") == 1
 
 
 def test_preview_prints_the_section(
@@ -625,6 +720,15 @@ def test_repository_fragments_are_valid(assembler: _Assembler, repo_root: Path) 
         ([("M", "ser/api.py")], ["refactor: x\n\nskip-changelog\n"], "skipped"),
         ([("M", "ser/api.py")], ["fix: y", "chore: z\n\nskip-changelog"], "skipped"),
         ([("M", "ser/api.py")], ["x\n\n```\ncode\n```\nskip-changelog\n"], "skipped"),
+        ([("M", "ser/api.py")], ["refactor: x\n\nskip-changelog\n\n  \n"], "skipped"),
+        ([("M", "ser/api.py")], ["refactor: x\n\nskip-changelog\nmore text\n"], "missing"),
+        ([("M", "ser/api.py")], ["refactor: x\n\nprefix\x0cskip-changelog\n"], "missing"),
+        (
+            [("M", "ser/api.py")],
+            ["x\n\n~~~~text\n```\n~~~\nskip-changelog\n```\n~~~~\n"],
+            "missing",
+        ),
+        ([("M", "ser/api.py")], ["refactor: x\n\nskip-changelog\r\n"], "missing"),
         ([("M", "ser/api.py")], ["refactor: x\n\nno skip-changelog here\n"], "missing"),
         ([("M", "ser/api.py")], ["chore: z\n\n  Skip-Changelog  \n"], "missing"),
         ([("M", "ser/api.py")], ["chore: z\n\nSKIP-CHANGELOG\n"], "missing"),
@@ -698,6 +802,24 @@ def test_guard_cli_reads_the_pull_request_range(repo_root: Path, guard_repo: Pat
     present = _guard(script, guard_repo, base, fragment_head)
     assert present.returncode == 0, present.stderr
     assert "fragment" in present.stdout
+
+
+@pytest.mark.parametrize("target", ["CHANGELOG.md", "changelog.d/old.fixed.md"])
+def test_guard_cli_ignores_mode_only_entry_changes(
+    repo_root: Path, guard_repo: Path, target: str
+) -> None:
+    script = repo_root / "scripts" / "assemble_changelog.py"
+    (guard_repo / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+    (guard_repo / "changelog.d" / "old.fixed.md").write_text("- Old.\n", encoding="utf-8")
+    base = _commit(guard_repo, "entries")
+    (guard_repo / "ser" / "api.py").write_text("x = 5\n", encoding="utf-8")
+    (guard_repo / target).chmod(0o755)
+    head = _commit(guard_repo, "feat: change with a mode-only entry change")
+    assert "100755" in _git(guard_repo, "diff", "--raw", base, head, "--", target)
+
+    completed = _guard(script, guard_repo, base, head)
+
+    assert completed.returncode == 1, completed.stdout
 
 
 def test_guard_cli_honours_skip_line_in_a_commit(repo_root: Path, guard_repo: Path) -> None:
