@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import os
 import re
 import stat
@@ -25,6 +24,7 @@ from ser._internal.repr.backend import (
     PoolingWindow,
     overlap_frame_mask,
 )
+from ser._internal.runtime.onnx_runtime import import_onnxruntime
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 
 ONNX_MAX_CHUNK_SECONDS: Final[int] = 10
@@ -242,7 +242,7 @@ def _staged_verified_onnx_path(
 def _create_onnx_session(model_path: Path, *, max_threads: int) -> _OnnxSession:
     """Creates a CPU-only ORT session from a verified file path with arena/pattern disabled."""
     try:
-        ort = importlib.import_module("onnxruntime")
+        ort = import_onnxruntime()
     except ModuleNotFoundError as err:
         raise RuntimeError(
             "Medium ONNX encoder requires optional dependency `onnxruntime`. "

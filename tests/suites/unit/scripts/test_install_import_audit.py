@@ -219,6 +219,34 @@ def test_the_medium_check_allows_only_onnxruntime_and_writes_the_model_outside_i
     assert 'if __name__ == "__main__":\n    main()\nPY\n' in text
 
 
+@pytest.mark.parametrize("ci", [True, False])
+def test_the_medium_check_requires_a_sandbox_for_the_unset_probe(tmp_path: Path, ci: bool) -> None:
+    for tool in ("unshare", "strace", "uv"):
+        shim = tmp_path / tool
+        shim.write_text("#!/bin/sh\nexit 37\n", encoding="utf-8")
+        shim.chmod(0o755)
+    env = {
+        **os.environ,
+        "CI": "true" if ci else "false",
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "ORT_DISABLE_TELEMETRY": "1",
+    }
+    result = subprocess.run(
+        ["bash", str(WORKFLOWS / "check_medium_onnx_install.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if ci:
+        assert result.returncode == 1
+        assert "no usable network sandbox" in result.stderr.lower()
+    else:
+        assert any(line.startswith("NOT ENFORCED:") for line in result.stdout.splitlines())
+        assert "this check does not download interpreters" in result.stderr
+
+
 def test_the_stand_in_writer_writes_the_contract_fixture_pair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

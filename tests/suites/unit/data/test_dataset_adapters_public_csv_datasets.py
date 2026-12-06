@@ -224,10 +224,10 @@ def test_build_att_hack_manifest_jsonl_preserves_social_attitudes(
     assert {item.label for item in utterances} == {"friendly", "dominant"}
 
 
-def test_build_coraa_ser_manifest_jsonl_preserves_non_neutral_labels(
+def test_build_coraa_ser_manifest_jsonl_preserves_raw_labels_with_custom_ontology(
     tmp_path: Path,
 ) -> None:
-    """CORAA adapter should preserve non-neutral labels with custom ontology."""
+    """The source labels remain available as metadata under a custom ontology."""
 
     audio_root = tmp_path / "raw" / "coraa-ser"
     audio_root.mkdir(parents=True, exist_ok=True)
@@ -256,7 +256,9 @@ def test_build_coraa_ser_manifest_jsonl_preserves_non_neutral_labels(
     assert {item.corpus for item in utterances} == {CORAA_SER_CORPUS_ID}
     assert {item.dataset_policy_id for item in utterances} == {CORAA_SER_DATASET_POLICY_ID}
     assert {item.dataset_license_id for item in utterances} == {CORAA_SER_DATASET_LICENSE_ID}
-    assert {item.label for item in utterances} == {"neutral", "non_neutral_female"}
+    assert all(item.label is None for item in utterances)
+    assert {item.raw_label for item in utterances} == {"neutral", "non_neutral_female"}
+    assert {item.binary_affect for item in utterances} == {"neutral", "non_neutral"}
 
 
 def test_build_spanish_meacorpus_manifest_jsonl_maps_ekman_labels(

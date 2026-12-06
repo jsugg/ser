@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -215,7 +214,7 @@ def test_int8_selection_binds_selectors_cache_and_settings_digest(tmp_path: Path
 def test_the_medium_backend_factory_loads_the_verified_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(sys.modules, "onnxruntime", stand_in.fake_onnxruntime())
+    stand_in.check_onnxruntime_import(monkeypatch)
     monkeypatch.setattr(stand_in.FakeInferenceSession, "created", [])
     settings = _settings(tmp_path, _encoder(tmp_path))
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ser._internal.data.catalog.public_datasets import MESD_MANIFEST_SPEC
+from ser._internal.data.manifest import VadTarget
 
 _TOKEN_LABEL_MAP: dict[str, str] = {
     "anger": "angry",
@@ -61,6 +63,18 @@ _MESD_NAME = re.compile(
 )
 
 _ESCORPUS_PE_VAD_PATTERN = re.compile(r"-(\d{2})-(\d{2})-(\d{2})$")
+_ESCORPUS_PE_MIN_RATING = 1
+_ESCORPUS_PE_MAX_RATING = 5
+
+type BinaryAffect = Literal["neutral", "non_neutral"]
+_CORAA_BINARY_AFFECT: dict[str, BinaryAffect] = {
+    "neutral": "neutral",
+    "non_neutral_female": "non_neutral",
+    "non_neutral_male": "non_neutral",
+}
+_CORAA_SOURCE_LABEL = re.compile(
+    r"_(non[-_]?neutral(?:[-_]?(?:female|male))?|neutral)(?:_[0-9]+)?$"
+)
 
 
 def infer_label_from_path_tokens(path: Path) -> str | None:
@@ -72,6 +86,35 @@ def infer_label_from_path_tokens(path: Path) -> str | None:
         if mapped is not None:
             return mapped
     return None
+
+
+def parse_escorpus_pe_vad(path: Path) -> VadTarget | None:
+    """Parses the exact filename-encoded ESCorpus-PE ``-VV-AA-DD`` ratings as a ``VadTarget``.
+
+    Ratings are integers on the corpus' 1..5 scale, mapped linearly to ``[-1, 1]`` via
+    ``(rating - 3) / 2``. Returns ``None`` when the suffix is absent or any rating is out of range;
+    no categorical emotion is derived.
+    """
+    match = _ESCORPUS_PE_VAD_PATTERN.search(path.stem)
+    if match is None:
+        return None
+    ratings = [int(token) for token in match.groups()]
+    if any(not _ESCORPUS_PE_MIN_RATING <= rating <= _ESCORPUS_PE_MAX_RATING for rating in ratings):
+        return None
+    valence, arousal, dominance = ((rating - 3) / 2.0 for rating in ratings)
+    target = VadTarget(valence=valence, arousal=arousal, dominance=dominance)
+    target.validate()
+    return target
+
+
+def has_escorpus_pe_vad_suffix(path: Path) -> bool:
+    """True when the filename carries the ESCorpus-PE ``-VV-AA-DD`` rating suffix."""
+    return _ESCORPUS_PE_VAD_PATTERN.search(path.stem) is not None
+
+
+def coraa_ser_binary_affect(raw_label: str) -> BinaryAffect | None:
+    """Maps an exact CORAA-SER source label to ``neutral`` / ``non_neutral``; else ``None``."""
+    return _CORAA_BINARY_AFFECT.get(raw_label.strip().lower().replace("-", "_"))
 
 
 def infer_escorpus_pe_label(path: Path) -> str | None:
@@ -140,23 +183,25 @@ def infer_att_hack_label(path: Path) -> str | None:
 
 
 def infer_coraa_ser_label(path: Path) -> str | None:
-    """Infers one CORAA-SER label from canonical filename patterns."""
-    normalized = path.stem.lower().replace("-", "_")
-    compact = normalized.replace("_", "")
-    if "nonneutralfemale" in compact:
-        return "non_neutral_female"
-    if "nonneutralmale" in compact:
-        return "non_neutral_male"
-    tokens = [token for token in re.split(r"[^a-z0-9]+", normalized) if token]
-    if "neutral" in tokens:
-        return "neutral"
-    return None
+    """Reads the source label at the end of a CORAA-SER training filename."""
+    match = _CORAA_SOURCE_LABEL.search(path.stem.lower())
+    if match is None:
+        return None
+    return {
+        "neutral": "neutral",
+        "nonneutralfemale": "non_neutral_female",
+        "nonneutralmale": "non_neutral_male",
+    }.get(match[1].replace("-", "").replace("_", ""))
 
 
 __all__ = [
+    "BinaryAffect",
+    "coraa_ser_binary_affect",
+    "has_escorpus_pe_vad_suffix",
     "infer_att_hack_label",
     "infer_coraa_ser_label",
     "infer_escorpus_pe_label",
     "infer_label_from_path_tokens",
     "infer_mesd_label",
+    "parse_escorpus_pe_vad",
 ]
