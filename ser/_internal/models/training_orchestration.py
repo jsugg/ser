@@ -112,6 +112,7 @@ class TrainingRunState:
     preparation_started_at: float | None = None
     containment_counts: Counter[str] = field(default_factory=Counter)
     medium_noise_stats_by_sample: dict[str, object] = field(default_factory=dict)
+    warned_manifest_dev_carve: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -40,6 +40,21 @@ its qualification record (`benchmarks/datasets/records/mesd.json`, whose digest 
 without it, or when the record fails a check, MESD is left out and the script prints it under `not_admitted`. The same sources
 give the same bytes.
 
+## Training on a benchmark bundle
+
+Build a manifest with `train`, `dev` and `test` splits using rows from the bundle's `train`
+and `dev` ledger partitions only; never include rows from the bundle's `test` partition.
+Omitting a `dev` split in a two-split (`train`/`test`) manifest causes `fast` training to carve
+a development split out of `train` (`manifest_split+dev`) and emit a warning. Set
+`DATASET_FOLDER` so the manifest paths resolve within the bundle's `audio/` directory, and set
+`SER_TRAINING_INVENTORY_FILE` to an inventory path. This lets `ser --train` record the rows it
+actually fitted and lets the model card reach provenance level `verified`.
+
+## Before the first run
+
+Warm `NUMBA_CACHE_DIR` with one `ser` analysis before `ser bench run`. A cold Numba cache can
+make worker startup exceed the 60-second start timeout.
+
 ## The comparator
 
 Without `--comparator`, `run` derives the comparator from the installed `fast` model file, which
@@ -97,6 +112,11 @@ trained on, and the card's inventory is that list:
 The run reads the digest from the file whose SHA-256 the card pins. The level stays `declared` (or `unknown` without
 a publisher list) when the file records no digest, the inventory differs from the recorded list, or an entry is not a
 row of the bundle's identity ledger.
+
+## Selection plans
+
+A selection plan needs entries for both `en` and `es`. Set `required_datasets: []` for a
+language when the bundle has no dataset for it.
 
 ## Output
 

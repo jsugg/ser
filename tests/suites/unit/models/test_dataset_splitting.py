@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from ser._internal.config.schema import DatasetConfig, RuntimeFlags, TrainingConfig
-from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
+from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, SplitName, Utterance
 from ser._internal.models.dataset_splitting import (
     _partition_speakers,
     split_utterances_three_way,
 )
+from ser._internal.models.training_orchestration import training_operation_scope
+from ser._internal.models.training_readiness import TrainingOperation
 from ser.config import AppConfig
 
 logger = logging.getLogger(__name__)
@@ -117,3 +122,133 @@ def test_three_way_split_scales_linearly_on_large_inventory(tmp_path: Path) -> N
     assert metadata.split_strategy == "hash_stratified_split+dev"
     assert len(train) + len(dev) + len(test) == len(samples)
     assert elapsed < 30.0, f"three-way split took {elapsed:.1f}s; expected linear-time completion"
+
+
+def _two_split_manifest_samples() -> list[Utterance]:
+    """Builds a speaker-grouped two-split (train/test) manifest with 2 clips per speaker."""
+    samples: list[Utterance] = []
+    for speaker_idx in range(10):
+        split: SplitName = "train" if speaker_idx < 8 else "test"
+        for clip_idx in range(2):
+            idx = speaker_idx * 2 + clip_idx
+            samples.append(
+                Utterance(
+                    schema_version=MANIFEST_SCHEMA_VERSION,
+                    sample_id=f"fixture:{idx}",
+                    corpus="fixture",
+                    audio_path=Path(f"{idx}.wav"),
+                    label="calm" if clip_idx == 0 else "happy",
+                    speaker_id=f"speaker-{speaker_idx}",
+                    split=split,
+                )
+            )
+    return samples
+
+
+def test_manifest_split_warns_when_training_rows_are_carved_into_dev(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two-split manifests disclose how many clips and groups moved from train to dev."""
+    samples = _two_split_manifest_samples()
+    fast_settings = replace(_settings(tmp_path), runtime_flags=RuntimeFlags(medium_profile=False))
+
+    with caplog.at_level(logging.WARNING):
+        train, dev, test, metadata = split_utterances_three_way(
+            samples=samples,
+            settings=fast_settings,
+            logger=logger,
+        )
+
+    assert metadata.split_strategy == "manifest_split+dev"
+    assert len(train) + len(dev) == 16
+    assert len(dev) > 0
+    assert len(test) == 4
+    dev_groups = {item.speaker_id for item in dev}
+    group_word = "group" if len(dev_groups) == 1 else "groups"
+    warning_records = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warning_records) == 1
+    message = warning_records[0].getMessage()
+    assert "manifest_split+dev" in message
+    assert f"{len(dev)} of 16 train clips" in message
+    assert f"{len(dev_groups)} speaker {group_word}" in message
+    assert "dev split" in message
+
+
+def test_manifest_three_way_split_does_not_warn_when_dev_is_present(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Native three-way manifests do not carve training rows into dev."""
+    samples = [
+        Utterance(
+            schema_version=MANIFEST_SCHEMA_VERSION,
+            sample_id=f"fixture:{index}",
+            corpus="fixture",
+            audio_path=Path(f"{index}.wav"),
+            label="calm" if index % 2 == 0 else "happy",
+            speaker_id=f"speaker-{index}",
+            split="train" if index < 6 else "dev" if index < 9 else "test",
+        )
+        for index in range(12)
+    ]
+    fast_settings = replace(_settings(tmp_path), runtime_flags=RuntimeFlags(medium_profile=False))
+
+    with caplog.at_level(logging.WARNING):
+        _, _, _, metadata = split_utterances_three_way(
+            samples=samples,
+            settings=fast_settings,
+            logger=logger,
+        )
+
+    assert metadata.split_strategy == "manifest_three_way_split"
+    warning_records = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning_records == []
+
+
+def test_fast_non_manifest_split_does_not_warn_when_dev_is_carved(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Default non-manifest fast splitting has no user-declared train split to warn about."""
+    samples = [
+        _utterance(
+            index,
+            "calm" if index % 2 == 0 else "happy",
+            speaker=f"speaker-{index // 2}",
+        )
+        for index in range(20)
+    ]
+    fast_settings = replace(_settings(tmp_path), runtime_flags=RuntimeFlags(medium_profile=False))
+
+    with caplog.at_level(logging.WARNING):
+        _, _, _, metadata = split_utterances_three_way(
+            samples=samples,
+            settings=fast_settings,
+            logger=logger,
+        )
+
+    assert metadata.split_strategy == "stratified_speaker_holdout+dev"
+    warning_records = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning_records == []
+
+
+def test_manifest_dev_carve_warning_emits_once_per_training_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repeated three-way splits within one training run emit the dev-carve warning once."""
+    samples = _two_split_manifest_samples()
+    fast_settings = replace(_settings(tmp_path), runtime_flags=RuntimeFlags(medium_profile=False))
+
+    with caplog.at_level(logging.WARNING):
+        with training_operation_scope(TrainingOperation()):
+            split_utterances_three_way(samples=samples, settings=fast_settings, logger=logger)
+            split_utterances_three_way(samples=samples, settings=fast_settings, logger=logger)
+
+    first_run_warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(first_run_warnings) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with training_operation_scope(TrainingOperation()):
+            split_utterances_three_way(samples=samples, settings=fast_settings, logger=logger)
+
+    second_run_warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(second_run_warnings) == 1

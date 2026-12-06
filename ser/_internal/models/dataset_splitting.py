@@ -542,6 +542,22 @@ def _validate_manifest_partition_speaker_isolation(
                 )
 
 
+def _should_warn_manifest_dev_carve() -> bool:
+    """Returns whether the manifest dev-carve warning should be emitted in this run."""
+    from ser._internal.models.training_orchestration import (  # noqa: TID251
+        current_training_state,
+        training_operation_active,
+    )
+
+    if not training_operation_active():
+        return True
+    state = current_training_state()
+    if state.warned_manifest_dev_carve:
+        return False
+    state.warned_manifest_dev_carve = True
+    return True
+
+
 def _split_utterances_three_way(
     *,
     samples: list[Utterance],
@@ -576,6 +592,31 @@ def _split_utterances_three_way(
         settings=dev_settings,
         logger=logger,
     )
+    if (
+        resolve_profile_name(settings) == "fast"
+        and metadata.split_strategy == "manifest_split"
+        and _should_warn_manifest_dev_carve()
+    ):
+        if dev_metadata.speaker_grouped:
+            group_count = dev_metadata.test_unique_speakers
+            group_word = "group" if group_count == 1 else "groups"
+            logger.warning(
+                "Training manifest has no dev split (manifest_split+dev): moved %d of %d "
+                "train clips (%d speaker %s) to dev. Supply an explicit dev split in the "
+                "manifest to keep all train clips for training.",
+                len(dev),
+                len(initial_train),
+                group_count,
+                group_word,
+            )
+        else:
+            logger.warning(
+                "Training manifest has no dev split (manifest_split+dev): moved %d of %d "
+                "train clips to dev. Supply an explicit dev split in the manifest to keep "
+                "all train clips for training.",
+                len(dev),
+                len(initial_train),
+            )
     return (
         train,
         dev,
