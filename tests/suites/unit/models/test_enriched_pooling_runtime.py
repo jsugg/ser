@@ -22,6 +22,7 @@ from ser._internal.config.schema import default_profile_model_id
 from ser._internal.data.pooled_feature_cache import PooledFeatureCache
 from ser._internal.heads.torch_trainer import _export_to_sklearn_pipeline
 from ser._internal.models.artifact_safe import (
+    _POOLING_FEATURE_MULTIPLIERS,
     MAX_FILE_SIZE,
     EncoderSpec,
     InvalidModelDataError,
@@ -34,7 +35,12 @@ from ser._internal.models.training_orchestration import (
     _run_selected_backend_smoke_unbounded,
     resolve_pooling_strategy_for_profile,
 )
-from ser._internal.pool import mean_std_pool, mean_std_q10_q90_pool
+from ser._internal.pool import (
+    POOLING_STRATEGIES,
+    mean_std_pool,
+    mean_std_q10_q90_pool,
+    pooled_feature_multiplier,
+)
 from ser._internal.repr.backend import EncodedSequence
 from ser._internal.runtime.accurate_execution import run_accurate_inference_once
 from ser._internal.runtime.medium_execution import run_medium_inference_once
@@ -487,3 +493,8 @@ def test_accurate_research_readiness_and_training_agree_on_mean_std(
     )
     assert smoke.feature_dim == 16
     assert smoke.cache_round_trip is True
+
+
+def test_artifact_safe_pooling_multipliers_match_stats_pool_registry() -> None:
+    expected = {strategy: pooled_feature_multiplier(strategy) for strategy in POOLING_STRATEGIES}
+    assert _POOLING_FEATURE_MULTIPLIERS == expected

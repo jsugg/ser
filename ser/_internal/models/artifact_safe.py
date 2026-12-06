@@ -33,6 +33,10 @@ _UTC_TIMESTAMP = re.compile(
     r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)\Z"
 )
 _ENCODER_BACKENDS = {"medium": "hf_xlsr", "accurate": "hf_whisper"}
+_POOLING_FEATURE_MULTIPLIERS: dict[str, int] = {
+    "mean_std": 2,
+    "mean_std_q10_q90": 4,
+}
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6, "mfcc_stats": 30}
@@ -603,8 +607,6 @@ def _frame_seconds(value: object, profile: str) -> float:
 
 
 def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
-    from ser._internal.pool.stats_pool import POOLING_STRATEGIES, pooled_feature_multiplier
-
     identifier = _text(features.get("model_id"), "encoder model id")
     if not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?@[0-9a-f]{40}", identifier, re.ASCII):
         raise _invalid("pinned encoder model id")
@@ -612,11 +614,11 @@ def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
     if (
         features.get("backend_id") != _ENCODER_BACKENDS[profile]
         or not isinstance(pooling_strategy, str)
-        or pooling_strategy not in POOLING_STRATEGIES
+        or pooling_strategy not in _POOLING_FEATURE_MULTIPLIERS
     ):
         raise _invalid(f"{profile} encoder or pooling strategy")
     dimension = _positive(features.get("expected_feature_dim"), "feature dimension")
-    multiplier = pooled_feature_multiplier(pooling_strategy)
+    multiplier = _POOLING_FEATURE_MULTIPLIERS[pooling_strategy]
     if dimension % multiplier:
         raise _invalid(
             "mean/std pooled dimension"
