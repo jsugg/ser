@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
@@ -1805,3 +1806,133 @@ def test_low_level_libc_exchange_unavailability_leaves_existing_out_intact(
         exporter.export_medium_onnx(cache_dir, out_dir, force=True)
     assert (out_dir / "medium-xlsr-int8.onnx").read_bytes() == b"intact-v1-onnx"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["cache", "out"]
+
+
+_PARITY_NUM_LAYERS = 4
+_PARITY_HIDDEN_SIZE = 8
+_PARITY_TRACE_SAMPLES = 1_600
+_PARITY_RUN_SAMPLES = 2_400
+_PARITY_TRUNCATING_POLICIES = frozenset({"2", "1,3", "1:3"})
+_PARITY_POLICIES = ("last", "2", "4", "1,3", "1:3", "mean_all", "-2", "0")
+
+
+def _build_tiny_wav2vec2_like_encoder(torch_mod: Any, *, stable_layer_norm: bool) -> Any:
+    """Builds a deterministic stand-in for Hugging Face ``Wav2Vec2Encoder[StableLayerNorm]``."""
+    nn = torch_mod.nn
+    module_base = cast(type[object], nn.Module)
+
+    class _Block(module_base):  # type: ignore[valid-type, misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(_PARITY_HIDDEN_SIZE)
+            self.proj = nn.Linear(_PARITY_HIDDEN_SIZE, _PARITY_HIDDEN_SIZE)
+
+        def forward(self, hidden: Any) -> Any:
+            return hidden + torch_mod.tanh(self.proj(self.norm(hidden)))
+
+    class _Encoder(module_base):  # type: ignore[valid-type, misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_norm = nn.LayerNorm(_PARITY_HIDDEN_SIZE)
+            self.layers = nn.ModuleList(_Block() for _ in range(_PARITY_NUM_LAYERS))
+
+    class _TinyWav2Vec2(module_base):  # type: ignore[valid-type, misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                do_stable_layer_norm=stable_layer_norm, conv_kernel=(4,), conv_stride=(4,)
+            )
+            self.feature_extractor = nn.Conv1d(1, _PARITY_HIDDEN_SIZE, kernel_size=4, stride=4)
+            self.encoder = _Encoder()
+
+        def forward(self, input_values: Any, output_hidden_states: bool = False) -> Any:
+            hidden = self.feature_extractor(input_values.unsqueeze(1)).transpose(1, 2)
+            if not self.config.do_stable_layer_norm:
+                hidden = self.encoder.layer_norm(hidden)
+            states = []
+            for layer in self.encoder.layers:
+                states.append(hidden)
+                hidden = layer(hidden)
+            if self.config.do_stable_layer_norm:
+                hidden = self.encoder.layer_norm(hidden)
+            states.append(hidden)
+            return SimpleNamespace(
+                last_hidden_state=hidden,
+                hidden_states=tuple(states) if output_hidden_states else None,
+            )
+
+    torch_mod.manual_seed(1234)
+    model: Any = _TinyWav2Vec2()
+    with torch_mod.no_grad():
+        for param in model.parameters():
+            param.copy_(param + 0.1 * torch_mod.randn_like(param))
+    return model.eval()
+
+
+@pytest.mark.parametrize("stable_layer_norm", [True, False], ids=["stable-ln", "post-ln"])
+@pytest.mark.parametrize("policy_text", _PARITY_POLICIES)
+def test_real_torch_onnx_export_matches_untruncated_reference(
+    exporter: _ExporterModule,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    policy_text: str,
+    stable_layer_norm: bool,
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    policy = parse_layer_selection_policy(policy_text)
+    model = _build_tiny_wav2vec2_like_encoder(torch_mod, stable_layer_norm=stable_layer_norm)
+    assert len(model.encoder.layers) == _PARITY_NUM_LAYERS
+
+    generator = torch_mod.Generator().manual_seed(7)
+    waveform = torch_mod.randn(1, _PARITY_RUN_SAMPLES, generator=generator)
+    with torch_mod.no_grad():
+        reference_outputs = model(input_values=waveform, output_hidden_states=True)
+    reference = extract_selected_hidden_state(
+        outputs=reference_outputs,
+        policy=policy,
+        normalize=lambda tensor: np.ascontiguousarray(
+            cast(Any, tensor).detach().cpu().numpy()[0], dtype=np.float32
+        ),
+    )
+
+    verified = SimpleNamespace(
+        model=model,
+        model_id=DEFAULT_REPO,
+        revision=DEFAULT_REVISION,
+        file_digests=PINNED_DIGESTS,
+    )
+    monkeypatch.setattr(
+        exporter, "load_verified_encoder", lambda *_a, **_k: verified, raising=False
+    )
+    monkeypatch.setattr(exporter, "DUMMY_TRACE_SAMPLES", _PARITY_TRACE_SAMPLES, raising=False)
+    if "dynamo" not in inspect.signature(torch_mod.onnx.export).parameters:
+        real_onnx_export = torch_mod.onnx.export
+
+        def _legacy_onnx_export(*args: Any, dynamo: bool = False, **kwargs: Any) -> Any:
+            assert dynamo is False
+            return real_onnx_export(*args, **kwargs)
+
+        monkeypatch.setattr(torch_mod.onnx, "export", _legacy_onnx_export)
+
+    fp32_path = tmp_path / "tiny-fp32.onnx"
+    exporter._load_and_export_fp32_onnx(  # type: ignore[attr-defined]
+        torch_mod=torch_mod,
+        cache_dir=tmp_path / "cache",
+        pinned_digests=PINNED_DIGESTS,
+        fp32_path=fp32_path,
+        local_files_only=True,
+        layer_policy=policy,
+    )
+
+    expected_layers = (
+        max(policy.indices) if policy_text in _PARITY_TRUNCATING_POLICIES else _PARITY_NUM_LAYERS
+    )
+    assert len(model.encoder.layers) == expected_layers
+
+    session = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"])
+    (ort_out,) = session.run(None, {"input_values": waveform.numpy()})
+    assert ort_out.shape == (1, *reference.shape)
+    assert np.allclose(ort_out[0], reference, atol=1e-4, rtol=1e-4)
