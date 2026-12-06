@@ -476,6 +476,119 @@ def test_early_stopping_inventory_keeps_the_seeded_weights(
     assert {row["sample_id"] for row in records if row["stage"] == "fit"} == set(ids)
 
 
+def test_inventory_capture_keeps_rng_state_and_restores_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sklearn.neural_network import _multilayer_perceptron as sklearn_mlp
+
+    from ser._internal.models.training_inventory import capture_early_stopping
+
+    original = sklearn_mlp.train_test_split
+    vectors = np.random.default_rng(3).normal(size=(40, 6))
+    labels = ["calm", "sad"] * 20
+    baseline = MLPClassifier(
+        hidden_layer_sizes=(3,), max_iter=3, random_state=7, early_stopping=True
+    )
+    model = MLPClassifier(hidden_layer_sizes=(3,), max_iter=3, random_state=7, early_stopping=True)
+    monkeypatch.delenv(VARIABLE, raising=False)
+    with capture_early_stopping(baseline), pytest.warns(ConvergenceWarning):
+        baseline.fit(vectors, labels)
+    assert sklearn_mlp.train_test_split is original
+
+    monkeypatch.setenv(VARIABLE, str(tmp_path / "rows.jsonl"))
+    with capture_early_stopping(model), pytest.warns(ConvergenceWarning):
+        assert sklearn_mlp.train_test_split is not original
+        model.fit(vectors, labels)
+    assert sklearn_mlp.train_test_split is original
+    np.testing.assert_equal(
+        vars(model)["_random_state"].get_state(), vars(baseline)["_random_state"].get_state()
+    )
+
+    with pytest.raises(RuntimeError, match="fit interrupted"), capture_early_stopping(model):
+        raise RuntimeError("fit interrupted")
+    assert sklearn_mlp.train_test_split is original
+
+
+@pytest.mark.filterwarnings("ignore:Stochastic Optimizer")
+def test_overlapping_fits_observe_only_their_own_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sklearn.neural_network import _multilayer_perceptron as sklearn_mlp
+
+    from ser._internal.models.training_inventory import capture_early_stopping
+
+    monkeypatch.setenv(VARIABLE, str(tmp_path / "rows.jsonl"))
+    held = _record_validation_indices(monkeypatch)
+    original = sklearn_mlp.train_test_split
+    vectors = np.random.default_rng(3).normal(size=(60, 6))
+    vectors[:, 0] = np.arange(len(vectors))
+    labels = ["calm", "sad"] * 30
+    first = MLPClassifier(hidden_layer_sizes=(3,), max_iter=1, early_stopping=True, random_state=2)
+    second = MLPClassifier(hidden_layer_sizes=(3,), max_iter=1, early_stopping=True, random_state=8)
+    second_ready = Event()
+    first_finished = Event()
+
+    def fit_second() -> None:
+        with capture_early_stopping(second):
+            second_ready.set()
+            assert first_finished.wait(timeout=10)
+            second.fit(vectors, labels)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            with capture_early_stopping(first):
+                other = executor.submit(fit_second)
+                assert second_ready.wait(timeout=10)
+                first.fit(vectors[:40], labels[:40])
+            assert sklearn_mlp.train_test_split is not original
+        finally:
+            first_finished.set()
+        other.result(timeout=10)
+
+    assert sklearn_mlp.train_test_split is original
+    assert [vars(model)["_inventory_validation_indices"] for model in (first, second)] == held
+
+
+@pytest.mark.parametrize("hook_present", [False, True], ids=["missing-hook", "no-call"])
+def test_unobserved_validation_records_ambiguous_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    hook_present: bool,
+) -> None:
+    from sklearn.neural_network import _multilayer_perceptron as sklearn_mlp
+
+    from ser._internal.models.training_inventory import (
+        capture_early_stopping,
+        staged_inventory_bytes,
+    )
+
+    monkeypatch.setenv(VARIABLE, str(tmp_path / "rows.jsonl"))
+    if not hook_present:
+        monkeypatch.delattr(sklearn_mlp, "train_test_split")
+    vectors = np.random.default_rng(3).normal(size=(40, 6))
+    labels = ["calm", "sad"] * 20
+    # The solver fits the estimator without calling the stochastic validation hook.
+    model = MLPClassifier(
+        hidden_layer_sizes=(3,), max_iter=1, solver="lbfgs", random_state=2, early_stopping=True
+    )
+    with capture_early_stopping(model), pytest.warns(ConvergenceWarning):
+        model.fit(vectors, labels)
+
+    ids = [f"ravdess:{index}.wav" for index in range(len(vectors))]
+    inventory = staged_inventory_bytes(model, ids, _fit_rows(ids), ())
+    rows = [json.loads(line) for line in inventory.splitlines()]
+    assert len(rows) == len(ids)
+    assert {row["sample_id"] for row in rows} == set(ids)
+    assert {row["stage"] for row in rows} == {"fit_or_early_stop"}
+    assert sum("fit_or_early_stop" in record.message for record in caplog.records) == 1
+    if not hook_present:
+        assert not hasattr(sklearn_mlp, "train_test_split")
+
+
 def test_torch_validation_rows_keep_their_own_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

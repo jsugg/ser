@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from copy import copy
+from contextvars import ContextVar
+from importlib import import_module
+from threading import Lock
 from typing import Any, cast
 
 import numpy as np
@@ -23,14 +26,71 @@ from ser._internal.data.manifest import Utterance
 
 TRAINING_INVENTORY_ENV = "SER_TRAINING_INVENTORY_FILE"
 
+type _Split = Callable[..., list[Any]]
+
+_VALIDATION_SPLITS: ContextVar[list[tuple[int, ...]] | None] = ContextVar(
+    "_VALIDATION_SPLITS", default=None
+)
+_SPLIT_LOCK = Lock()
+_split_users = 0
+_original_split: _Split | None = None
+
 
 def _classifier(model: object) -> object:
     return model.steps[-1][1] if isinstance(model, Pipeline) and model.steps else model
 
 
+def _split_with_indices(split: _Split) -> _Split:
+    def capture(*arrays: Any, **kwargs: Any) -> list[Any]:
+        observed = _VALIDATION_SPLITS.get()
+        if observed is None or not arrays:
+            return split(*arrays, **kwargs)
+        shape = getattr(arrays[0], "shape", ())
+        if not shape:
+            return split(*arrays, **kwargs)
+        # sklearn draws one set of indices and applies it to every supplied array.
+        result = split(*arrays, np.arange(shape[0]), **kwargs)
+        observed.append(tuple(map(int, result[-1])))
+        return result[:-2]
+
+    return capture
+
+
+@contextmanager
+def _observe_validation_splits() -> Iterator[list[tuple[int, ...]]]:
+    global _original_split, _split_users
+
+    observed: list[tuple[int, ...]] = []
+    try:
+        namespace = import_module("sklearn.neural_network._multilayer_perceptron").__dict__
+    except ImportError:
+        yield observed
+        return
+
+    with _SPLIT_LOCK:
+        if _split_users == 0:
+            split = cast(_Split | None, namespace.get("train_test_split"))
+            if callable(split):
+                _original_split = split
+                namespace["train_test_split"] = _split_with_indices(split)
+        _split_users += 1
+
+    # Concurrent fits share the wrapper but only an active context records its rows.
+    token = _VALIDATION_SPLITS.set(observed)
+    try:
+        yield observed
+    finally:
+        _VALIDATION_SPLITS.reset(token)
+        with _SPLIT_LOCK:
+            _split_users -= 1
+            if _split_users == 0 and _original_split is not None:
+                namespace["train_test_split"] = _original_split
+                _original_split = None
+
+
 @contextmanager
 def capture_early_stopping(model: object) -> Iterator[None]:
-    """Record sklearn's validation indices without advancing the fitter's RNG."""
+    """Record the validation rows sklearn actually uses."""
     classifier = _classifier(model)
     if not isinstance(classifier, MLPClassifier):
         yield
@@ -41,32 +101,15 @@ def capture_early_stopping(model: object) -> Iterator[None]:
         yield
         return
 
-    from sklearn.model_selection import train_test_split
-
-    fitter: Any = classifier
-    stochastic_fit = fitter._fit_stochastic
-    previous_override = state.get("_fit_stochastic")
-
-    def capture(x: np.ndarray, y: np.ndarray, *args: Any, **kwargs: Any) -> None:
-        # Sklearn has initialized the weights at this point. Reuse a copy of its RNG
-        # and the encoded targets it uses to stratify binary classification.
-        _, validation = train_test_split(
-            np.arange(len(x)),
-            random_state=copy(fitter._random_state),
-            test_size=classifier.validation_fraction,
-            stratify=y if fitter.n_outputs_ == 1 else None,
-        )
-        stochastic_fit(x, y, *args, **kwargs)
-        state["_inventory_validation_indices"] = tuple(map(int, validation))
-
-    state["_fit_stochastic"] = capture
-    try:
+    with _observe_validation_splits() as observed:
         yield
-    finally:
-        if previous_override is None:
-            del state["_fit_stochastic"]
-        else:
-            state["_fit_stochastic"] = previous_override
+    if len(observed) == 1:
+        state["_inventory_validation_indices"] = observed[0]
+    else:
+        state["_inventory_validation_indices"] = None
+        logging.getLogger(__name__).warning(
+            "Could not observe the early-stopping split. Recording rows as fit_or_early_stop."
+        )
 
 
 def _audio_sha256(sample: Utterance) -> str | None:
@@ -101,11 +144,12 @@ def staged_inventory_bytes(
     calibration_samples = {sample.sample_id: sample for sample in calibration}
     holdout = set(cast(Sequence[str], getattr(model, "_inventory_holdout_ids", ())))
     sklearn_indices = cast(
-        Sequence[int], getattr(_classifier(model), "_inventory_validation_indices", ())
+        Sequence[int] | None, getattr(_classifier(model), "_inventory_validation_indices", ())
     )
-    validation = holdout | {train_windows[index] for index in sklearn_indices}
+    validation = holdout | {train_windows[index] for index in sklearn_indices or ()}
+    fit_stage = "fit_or_early_stop" if sklearn_indices is None else "fit"
     stages = {
-        "fit": {
+        fit_stage: {
             sample_id: audio for sample_id, audio in fit_hashes.items() if sample_id not in holdout
         },
         "early_stop": {sample_id: fit_hashes.get(sample_id) for sample_id in validation},

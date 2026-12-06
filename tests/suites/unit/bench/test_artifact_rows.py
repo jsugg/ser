@@ -68,6 +68,29 @@ def test_a_model_trained_on_bundle_rows_with_a_matching_inventory_is_verified(
     assert assess_provenance(card, bundle).result_flags("synth-beta") == ()
 
 
+def test_an_ambiguous_early_stop_row_is_checked_for_overlap(
+    tmp_path: Path, written: synth.WrittenBundle
+) -> None:
+    entries = [
+        {
+            **_rows(written, "test")[0],
+            "schema": "ser.bench.training-inventory/v2",
+            "stage": "fit_or_early_stop",
+        }
+    ]
+    card = _card(
+        tmp_path / "m",
+        entries,
+        _digest(entries),
+        stages=[{"name": "fit_or_early_stop", "source_collections": [], "all_rows_known": True}],
+        publisher_list=False,
+    )
+    assessment = assess_provenance(card, load_bundle(written.root))
+    assert assessment.level == "unknown"
+    assert assessment.test_overlap_rows == 1
+    assert assessment.test_overlap == frozenset({"synth-alpha"})
+
+
 def test_an_empty_bound_inventory_is_unknown(tmp_path: Path, written: synth.WrittenBundle) -> None:
     card = _card(tmp_path / "m", [], _digest([]))
     assessment = assess_provenance(card, load_bundle(written.root))
