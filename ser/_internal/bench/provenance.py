@@ -267,9 +267,9 @@ def _staged_counts(card: LoadedModelCard, bundle: LoadedBundle) -> tuple[int, in
     return unidentified, overlap
 
 
-def _effective_level(
-    card: LoadedModelCard, bundle: LoadedBundle, *, unidentified: int, overlap: int
-) -> ProvenanceLevel:
+def effective_level(card: LoadedModelCard, bundle: LoadedBundle) -> ProvenanceLevel:
+    """V2 requires artifact binding, a usable identity per row and no test row overlap."""
+    unidentified, overlap = _staged_counts(card, bundle)
     provenance = card.card["provenance"]
     if unidentified:
         return "unknown"
@@ -292,12 +292,6 @@ def _effective_level(
     if provenance["level"] == "unknown" or provenance["publisher_list"] is None:
         return "unknown"
     return "declared"
-
-
-def effective_level(card: LoadedModelCard, bundle: LoadedBundle) -> ProvenanceLevel:
-    """V2 requires artifact binding, a usable identity per row and no test row overlap."""
-    unidentified, overlap = _staged_counts(card, bundle)
-    return _effective_level(card, bundle, unidentified=unidentified, overlap=overlap)
 
 
 def check_against_manifest(card: LoadedModelCard, manifest: ModelManifest) -> None:
@@ -539,7 +533,7 @@ def assess_provenance(
         return frozenset({dataset}) | collections.get(dataset, frozenset())
 
     unidentified_count, overlap_count = _staged_counts(card, bundle)
-    level = _effective_level(card, bundle, unidentified=unidentified_count, overlap=overlap_count)
+    level = effective_level(card, bundle)
     unledgered_datasets = frozenset(dataset for dataset, _ in unledgered)
     own_rows_only = frozenset(
         d
