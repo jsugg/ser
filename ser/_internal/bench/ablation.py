@@ -262,6 +262,8 @@ class ConfusionPair:
     label: str
     predicted: str
     mean_clips: float
+    count: int = 0
+    rate: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,16 +434,24 @@ def _score_corpus(
         out=np.full(valid_counts.shape, np.nan),
         where=valid_counts != 0,
     )
-    mean_confusion = confusion.sum(axis=1).mean(axis=0)
+    total_confusion = confusion.sum(axis=(0, 1))
+    mean_confusion = total_confusion / len(OUTER_SEEDS)
+    pooled_support = support[:, 0].sum(axis=0)
     mean_recall = _recall(hits[:, 0], support[:, 0]).mean(axis=0)
     top_pairs = sorted(
         (
-            ConfusionPair(label, predicted, float(mean_confusion[i, j]))
+            ConfusionPair(
+                label=label,
+                predicted=predicted,
+                mean_clips=float(mean_confusion[i, j]),
+                count=(pair_count := int(round(float(total_confusion[i, j])))),
+                rate=pair_count / int(round(float(pooled_support[i]))),
+            )
             for i, label in enumerate(REFERENCE_LABELS)
             for j, predicted in enumerate(_CONFUSION_LABELS)
-            if i != j and mean_confusion[i, j] > 0
+            if i != j and total_confusion[i, j] > 0
         ),
-        key=lambda pair: (-pair.mean_clips, pair.label, pair.predicted),
+        key=lambda pair: (-pair.count, pair.label, pair.predicted),
     )
     point_scores = CorpusBreakdown(
         clips=int(support[0, 0].sum()),
@@ -638,6 +648,53 @@ def compare_arms(
     return AblationReport(
         OUTER_SEEDS, BOOTSTRAP_RESAMPLES, baseline_breakdown, arms, _select_winner(arms)
     )
+
+
+def _md_cell(value: str) -> str:
+    return value.replace("|", r"\|").replace("\n", " ").replace("\r", " ")
+
+
+def format_confusion_diagnostics_markdown(
+    report: AblationReport, *, corpus_aliases: Mapping[str, str] | None = None
+) -> str:
+    """Render compact per-arm, per-corpus class recall and top-5 confusion pairs."""
+    aliases = corpus_aliases or {}
+    labels = tuple(
+        label
+        for label in REFERENCE_LABELS
+        if any(label in breakdown.recall for breakdown in report.baseline.corpora.values())
+    )
+    header = ["Arm", "Corpus", *labels, "Top confusions (`true -> pred: count, rate`)"]
+    align = ["---", "---", *("---:" for _ in labels), "---"]
+    lines = [
+        "### Per-Class Recall & Top Confusions",
+        "",
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(align) + " |",
+    ]
+    arm_breakdowns: list[tuple[str, Breakdown]] = [
+        ("Baseline", report.baseline),
+        *((name, arm.breakdown) for name, arm in report.arms.items()),
+    ]
+    for corpus in report.baseline.corpora:
+        display_corpus = aliases.get(corpus, corpus)
+        for arm_name, breakdown in arm_breakdowns:
+            score = breakdown.corpora[corpus]
+            recall_cells = [
+                f"{score.recall[label]:.4f}" if label in score.recall else "—" for label in labels
+            ]
+            confusions = "; ".join(
+                f"{pair.label} -> {pair.predicted}: {pair.count} ({pair.rate:.1%})"
+                for pair in score.top_confusions
+            )
+            row = [
+                _md_cell(arm_name),
+                _md_cell(display_corpus),
+                *recall_cells,
+                confusions or "None",
+            ]
+            lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
 
 
 def summarize_final(
