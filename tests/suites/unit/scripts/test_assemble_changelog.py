@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from types import ModuleType
@@ -125,6 +127,8 @@ def test_valid_fragment_names_are_accepted(assembler: _Assembler, name: str) -> 
         "slug.fixed.extra.md",
         ".gitkeep.added.md",
         "under_score.added.md",
+        "slug.added.md\n",
+        "slug.added.md\nx",
     ],
 )
 def test_invalid_fragment_names_are_rejected(assembler: _Assembler, name: str) -> None:
@@ -159,6 +163,8 @@ def test_check_passes_for_valid_fragments_and_is_idempotent(
         ("-\n", "line 1 is an empty bullet"),
         ("- \n", "line 1 is an empty bullet"),
         ("-No space.\n", "line 1 is not a bullet"),
+        ("- Example:\n  ```python\n  x = 1\n", "line 2 starts a fenced code block"),
+        ("- Example:\n~~~\n", "line 2 starts a fenced code block"),
     ],
 )
 def test_check_rejects_malformed_content(
@@ -272,22 +278,60 @@ def test_render_groups_by_category_in_file_name_order_after_existing_entries(
     )
 
 
-def test_render_keeps_unknown_existing_subsections_after_known_ones(
+def test_preview_and_release_refuse_an_unknown_subsection(
     assembler: _Assembler, fragments_dir: Path, write: Callable[[str, str], Path]
 ) -> None:
     changelog = CHANGELOG.replace(
         "### Fixed\n", "### Security\n\n- Hardened parser.\n\n### Fixed\n", 1
     )
     write("new.added.md", "- New.\n")
+    fragments = assembler.load_fragments(fragments_dir)
 
-    section = assembler.render_unreleased(changelog, assembler.load_fragments(fragments_dir))
+    with pytest.raises(Exception, match="'### Security'"):
+        assembler.render_unreleased(changelog, fragments)
+    with pytest.raises(Exception, match="'### Security'"):
+        assembler.release_changelog(changelog, fragments, "1.6.0", "2026-12-07")
 
-    assert section.index("### Fixed") < section.index("### Security")
-    assert section.endswith("### Security\n\n- Hardened parser.\n")
+
+def test_duplicate_headings_in_any_case_merge_in_source_order(assembler: _Assembler) -> None:
+    changelog = CHANGELOG.replace("### Added\n", "### added\n\n- First spelling.\n\n### Added\n", 1)
+
+    section = assembler.render_unreleased(changelog, [])
+
+    assert section.count("### Added") == 1
+    assert "### added" not in section
+    assert section.index("- First spelling.") < section.index("- Existing added entry")
+
+
+def _content_lines(text: str) -> Counter[str]:
+    return Counter(line for line in text.splitlines() if line.strip() and not line.startswith("#"))
+
+
+def test_release_keeps_every_line_exactly_once(
+    assembler: _Assembler, fragments_dir: Path, write: Callable[[str, str], Path]
+) -> None:
+    changelog = CHANGELOG.replace(
+        "### Fixed\n",
+        "### added\n\n- Lower-case heading entry.\n\n### FIXED\n\n- Shouted fix.\n\n### Fixed\n",
+        1,
+    )
+    write("one.added.md", "- Fragment added,\n  wrapped.\n")
+    write("two.removed.md", "- Fragment removed.\n- Second removal.\n")
+    write("three.fixed.md", "- Fragment fixed.\n")
+    fragments = assembler.load_fragments(fragments_dir)
+    unreleased = changelog[changelog.index("## [Unreleased]") : changelog.index("## [1.5.0]")]
+    expected = _content_lines(unreleased)
+    for fragment in fragments:
+        expected += _content_lines(fragment.path.read_text(encoding="utf-8"))
+
+    released = assembler.release_changelog(changelog, fragments, "1.6.0", "2026-12-07")
+    section = released[released.index("## [1.6.0]") : released.index("## [1.5.0]")]
+
+    assert _content_lines(section) == expected
 
 
 def test_render_drops_empty_existing_subsections(assembler: _Assembler) -> None:
-    changelog = "## [Unreleased]\n\n### Added\n\n### Security\n\n## [1.0.0] - 2026-01-01\n"
+    changelog = "## [Unreleased]\n\n### Added\n\n### Fixed\n\n## [1.0.0] - 2026-01-01\n"
 
     assert assembler.render_unreleased(changelog, []) == "## [Unreleased]\n"
 
@@ -312,29 +356,51 @@ def test_render_of_empty_unreleased_without_fragments(assembler: _Assembler) -> 
     assert assembler.render_unreleased(changelog, []) == "## [Unreleased]\n"
 
 
+def _release_repo(root: Path, changelog: str = CHANGELOG) -> Path:
+    """Commits CHANGELOG.md and changelog.d/ under root; --release starts only from a clean tree."""
+    changelog_path = root / "CHANGELOG.md"
+    changelog_path.write_text(changelog, encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "ci-contracts@example.invalid")
+    _git(root, "config", "user.name", "CI Contracts")
+    _commit(root, "initial")
+    return changelog_path
+
+
+def _release(assembler: _Assembler, version: str, root: Path, date: str = "2026-12-07") -> int:
+    return assembler.main(
+        [
+            "--release",
+            version,
+            "--date",
+            date,
+            "--changelog",
+            str(root / "CHANGELOG.md"),
+            "--fragments",
+            str(root / "changelog.d"),
+        ]
+    )
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+
+
 def test_release_round_trip_on_a_copy(
     assembler: _Assembler, tmp_path: Path, fragments_dir: Path, write: Callable[[str, str], Path]
 ) -> None:
-    changelog_path = tmp_path / "CHANGELOG.md"
-    changelog_path.write_text(CHANGELOG, encoding="utf-8")
     write("tweak.changed.md", "- Changed thing.\n")
     write("bug.fixed.md", "- Fixed bug.\n")
+    changelog_path = _release_repo(tmp_path)
     expected_section = assembler.render_unreleased(
         CHANGELOG, assembler.load_fragments(fragments_dir)
     )
 
-    status = assembler.main(
-        [
-            "--release",
-            "1.6.0",
-            "--date",
-            "2026-12-07",
-            "--changelog",
-            str(changelog_path),
-            "--fragments",
-            str(fragments_dir),
-        ]
-    )
+    status = _release(assembler, "1.6.0", tmp_path)
 
     assert status == 0
     released = changelog_path.read_text(encoding="utf-8")
@@ -349,45 +415,158 @@ def test_release_round_trip_on_a_copy(
     assert assembler.render_unreleased(released, []) == "## [Unreleased]\n"
 
 
-def test_release_refuses_existing_version_and_bad_arguments(
-    assembler: _Assembler, tmp_path: Path, fragments_dir: Path, write: Callable[[str, str], Path]
+@pytest.mark.parametrize(
+    ("version", "date"),
+    [
+        ("1.6", "2026-12-07"),
+        ("1.6.0\n", "2026-12-07"),
+        ("1.6.0 ", "2026-12-07"),
+        ("v1.6.0", "2026-12-07"),
+        ("1.6.0", "2026-13-40"),
+        ("1.6.0", "2026-12-07\n"),
+        ("1.6.0", "20261207"),
+        ("1.5.0", "2026-12-07"),
+    ],
+)
+def test_release_refuses_bad_arguments_without_writing(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    version: str,
+    date: str,
 ) -> None:
-    changelog_path = tmp_path / "CHANGELOG.md"
-    changelog_path.write_text(CHANGELOG, encoding="utf-8")
     write("tweak.changed.md", "- Changed thing.\n")
-    common = ["--changelog", str(changelog_path), "--fragments", str(fragments_dir)]
+    _release_repo(tmp_path)
+    before = _tree(tmp_path)
 
-    assert assembler.main(["--release", "1.5.0", "--date", "2026-12-07", *common]) == 1
-    assert assembler.main(["--release", "1.6", "--date", "2026-12-07", *common]) == 1
-    assert assembler.main(["--release", "1.6.0", "--date", "2026-13-40", *common]) == 1
-    assert changelog_path.read_text(encoding="utf-8") == CHANGELOG
-    assert (fragments_dir / "tweak.changed.md").exists()
+    assert _release(assembler, version, tmp_path, date) == 1
+    assert _tree(tmp_path) == before
 
 
 def test_release_refuses_invalid_fragments_without_writing(
-    assembler: _Assembler, tmp_path: Path, fragments_dir: Path, write: Callable[[str, str], Path]
+    assembler: _Assembler, tmp_path: Path, write: Callable[[str, str], Path]
 ) -> None:
-    changelog_path = tmp_path / "CHANGELOG.md"
-    changelog_path.write_text(CHANGELOG, encoding="utf-8")
     write("ok.added.md", "- Fine.\n")
     write("broken.added.md", "not a bullet\n")
+    _release_repo(tmp_path)
+    before = _tree(tmp_path)
 
-    status = assembler.main(
-        [
-            "--release",
-            "1.6.0",
-            "--date",
-            "2026-12-07",
-            "--changelog",
-            str(changelog_path),
-            "--fragments",
-            str(fragments_dir),
-        ]
-    )
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("dirt", ["changelog", "untracked-fragment", "deleted-fragment"])
+def test_release_refuses_uncommitted_changes(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    capsys: pytest.CaptureFixture[str],
+    dirt: str,
+) -> None:
+    write("tweak.changed.md", "- Changed thing.\n")
+    changelog_path = _release_repo(tmp_path)
+    if dirt == "changelog":
+        changelog_path.write_text(CHANGELOG + "\n", encoding="utf-8")
+    elif dirt == "untracked-fragment":
+        write("late.added.md", "- Late.\n")
+    else:
+        (tmp_path / "changelog.d" / "tweak.changed.md").unlink()
+    before = _tree(tmp_path)
+
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert "uncommitted" in capsys.readouterr().err
+    assert _tree(tmp_path) == before
+
+
+def test_release_refuses_outside_a_git_work_tree(
+    assembler: _Assembler, tmp_path: Path, write: Callable[[str, str], Path]
+) -> None:
+    write("tweak.changed.md", "- Changed thing.\n")
+    (tmp_path / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+    before = _tree(tmp_path)
+
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("failing", ["fsync", "replace"])
+def test_failed_write_leaves_changelog_and_fragments_untouched(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    write("tweak.changed.md", "- Changed thing.\n")
+    _release_repo(tmp_path)
+    before = _tree(tmp_path)
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError(27, "File too large")
+
+    monkeypatch.setattr(os, failing, boom)
+    status = _release(assembler, "1.6.0", tmp_path)
+    monkeypatch.undo()
 
     assert status == 1
-    assert changelog_path.read_text(encoding="utf-8") == CHANGELOG
-    assert (fragments_dir / "ok.added.md").exists()
+    assert _tree(tmp_path) == before
+
+
+def test_interrupted_release_resumes_with_the_same_version(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write("a-first.added.md", "- First.\n")
+    write("b-second.fixed.md", "- Second.\n")
+    changelog_path = _release_repo(tmp_path)
+    real_unlink = Path.unlink
+    calls: list[Path] = []
+
+    def interrupt_second(path: Path, missing_ok: bool = False) -> None:
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", interrupt_second)
+    with pytest.raises(KeyboardInterrupt):
+        _release(assembler, "1.6.0", tmp_path)
+    monkeypatch.undo()
+    released = changelog_path.read_text(encoding="utf-8")
+    assert (tmp_path / "changelog.d" / "b-second.fixed.md").exists()
+
+    assert _release(assembler, "1.6.0", tmp_path) == 0
+    assert changelog_path.read_text(encoding="utf-8") == released
+    assert sorted(path.name for path in (tmp_path / "changelog.d").iterdir()) == ["README.md"]
+
+    _commit(tmp_path, "release 1.6.0")
+    assert _release(assembler, "1.7.0", tmp_path, "2026-12-08") == 1
+    final = changelog_path.read_text(encoding="utf-8")
+    assert final == released
+    assert final.count("- Second.") == 1
+
+
+def test_resume_refuses_a_fragment_not_in_the_released_section(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write("a-first.added.md", "- First.\n")
+    changelog_path = _release_repo(tmp_path)
+    assert _release(assembler, "1.6.0", tmp_path) == 0
+    _commit(tmp_path, "release 1.6.0")
+    write("later.fixed.md", "- Later.\n")
+    _commit(tmp_path, "later fragment")
+    before = _tree(tmp_path)
+    capsys.readouterr()
+
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert "later.fixed.md" in capsys.readouterr().err
+    assert _tree(tmp_path) == before
+    assert changelog_path.read_text(encoding="utf-8").count("- Later.") == 0
 
 
 def test_preview_prints_the_section(
@@ -441,9 +620,20 @@ def test_repository_fragments_are_valid(assembler: _Assembler, repo_root: Path) 
         ([("M", "ser/api.py"), ("A", "changelog.d/README.md")], [], "missing"),
         ([("M", "ser/api.py"), ("A", "changelog.d/bad name.txt")], [], "missing"),
         ([("M", "ser/api.py"), ("M", "CHANGELOG.md")], [], "changelog"),
+        ([("M", "ser/api.py"), ("A", "CHANGELOG.md")], [], "changelog"),
+        ([("M", "ser/api.py"), ("D", "CHANGELOG.md")], [], "missing"),
         ([("M", "ser/api.py")], ["refactor: x\n\nskip-changelog\n"], "skipped"),
-        ([("M", "ser/api.py")], ["fix: y", "chore: z\n\n  Skip-Changelog  \n"], "skipped"),
+        ([("M", "ser/api.py")], ["fix: y", "chore: z\n\nskip-changelog"], "skipped"),
+        ([("M", "ser/api.py")], ["x\n\n```\ncode\n```\nskip-changelog\n"], "skipped"),
         ([("M", "ser/api.py")], ["refactor: x\n\nno skip-changelog here\n"], "missing"),
+        ([("M", "ser/api.py")], ["chore: z\n\n  Skip-Changelog  \n"], "missing"),
+        ([("M", "ser/api.py")], ["chore: z\n\nSKIP-CHANGELOG\n"], "missing"),
+        ([("M", "ser/api.py")], ["chore: z\n\n    skip-changelog\n"], "missing"),
+        ([("M", "ser/api.py")], ["chore: z\n\nskip-changelog \n"], "missing"),
+        ([("M", "ser/api.py")], ["chore: z\n\n> skip-changelog\n"], "missing"),
+        ([("M", "ser/api.py")], ["x\n\n```\nskip-changelog\n```\n"], "missing"),
+        ([("M", "ser/api.py")], ["x\n\n~~~text\nskip-changelog\n~~~\n"], "missing"),
+        ([("M", "ser/api.py")], ["x\n\n  ```\nskip-changelog\n  ```\n"], "missing"),
         ([("M", "service/x.py")], [], "not_required"),
     ],
 )

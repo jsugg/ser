@@ -357,6 +357,50 @@ def test_core_install_job_runs_the_check_on_each_supported_python(repo_root: Pat
     assert "failure)" in report_run and "allowed" not in report_run
 
 
+_AGGREGATE_GATES = (
+    "CODE_QUALITY_RESULT",
+    "RESOLVE_RESULT",
+    "TESTS_RESULT",
+    "COVERAGE_RESULT",
+    "CONTRACT_GATES_RESULT",
+    "BUILD_RESULT",
+    "CORE_INSTALL_RESULT",
+    "MEDIUM_ONNX_INSTALL_RESULT",
+)
+
+
+def _run_aggregate(
+    repo_root: Path, tmp_path: Path, results: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    script = str(
+        _step_by_name(
+            _job(_workflow(repo_root, "ci.yml"), "required-ci"), "Evaluate required CI gates"
+        )["run"]
+    )
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "RUN_FULL": "true",
+        "DOCS_ONLY": "false",
+        "CLASSIFIER_REASON": "full_ci_required",
+        "CHANGES_RESULT": "success",
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        **{gate: "success" for gate in _AGGREGATE_GATES},
+        **results,
+    }
+    return subprocess.run(
+        ["bash", "-e", "-c", script], env=environment, text=True, capture_output=True, check=False
+    )
+
+
+def test_ci_required_aggregate_fails_when_any_gate_fails(repo_root: Path, tmp_path: Path) -> None:
+    """Executes the aggregate shell: all gates passing succeeds, any one failing or skipped fails."""
+    assert _run_aggregate(repo_root, tmp_path, {}).returncode == 0
+    for gate in ("CHANGES_RESULT", *_AGGREGATE_GATES):
+        for result in ("failure", "skipped", "cancelled"):
+            completed = _run_aggregate(repo_root, tmp_path, {gate: result})
+            assert completed.returncode != 0, f"aggregate passed with {gate}={result}"
+
+
 def test_no_ci_job_or_step_is_allowed_to_fail(repo_root: Path) -> None:
     """Every job and step of ci.yml fails the run when it fails."""
     allowed = []
