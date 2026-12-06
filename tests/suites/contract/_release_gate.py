@@ -40,6 +40,7 @@ NONCE_ENV = "SER_RELEASE_GATE_NONCE"
 SUITE_DIR = Path(__file__).resolve().parent
 RELEASE_CHECKS = (
     "test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser",
+    "test_u01_import.py::test_a_clean_medium_onnx_install_analyses_without_torch_for_a_medium_release",
     "test_u07_latency.py::test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_cores",
     "test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length",
     "test_u07_start_environment.py::test_the_installed_modules_the_worker_starts_with_have_current_bytecode",

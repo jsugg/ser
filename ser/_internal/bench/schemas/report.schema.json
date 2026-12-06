@@ -383,6 +383,17 @@
           ],
           "type": "string"
         },
+        "provenance_qualifier": {
+          "const": "calibration_rows_not_recorded"
+        },
+        "provenance_reason": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "provenance_test_overlap_rows": {
+          "minimum": 1,
+          "type": "integer"
+        },
         "public_label_set_id": {
           "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",
           "type": "string"
@@ -2891,6 +2902,17 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "provenance_qualifier": {
+          "const": "calibration_rows_not_recorded"
+        },
+        "provenance_reason": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "provenance_test_overlap_rows": {
+          "minimum": 1,
+          "type": "integer"
         },
         "public_label_set_id": {
           "pattern": "^([a-z0-9][a-z0-9-]*-[0-9]+-v[0-9]+|labels:[0-9a-f]{64})$(?!\\n)",

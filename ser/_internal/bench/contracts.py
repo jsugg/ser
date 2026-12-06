@@ -30,6 +30,8 @@ SCHEMA_IDENTITY_LEDGER: Final = "ser.bench.identity-ledger/v1"
 SCHEMA_DATASET_CARD: Final = "ser.bench.dataset-card/v1"
 SCHEMA_MODEL_CARD: Final = "ser.bench.model-card/v1"
 SCHEMA_TRAINING_INVENTORY: Final = "ser.bench.training-inventory/v1"
+SCHEMA_STAGED_TRAINING_INVENTORY: Final = "ser.bench.training-inventory/v2"
+CALIBRATION_ROWS_NOT_RECORDED: Final = "calibration_rows_not_recorded"
 SCHEMA_PREDICTIONS: Final = "ser.bench.predictions/v1"
 SCHEMA_REPORT: Final = "ser.bench.report/v1"
 SCHEMA_REPLAY_MANIFEST: Final = "ser.bench.replay-manifest/v1"
@@ -58,6 +60,7 @@ type SchemaId = Literal[
     "ser.bench.selection-plan/v1",
     "ser.bench.split-ledger/v1",
     "ser.bench.training-inventory/v1",
+    "ser.bench.training-inventory/v2",
 ]
 
 PREPROCESSING_CONTRACT: Final = "ser-preproc-v1"
@@ -472,6 +475,7 @@ class Provenance(TypedDict):
     stages: list[TrainingStage]
     named: list[str]
     calibrator_sha256: str | None
+    qualifier: NotRequired[Literal["calibration_rows_not_recorded"]]
 
 
 class ModelCard(TypedDict):
@@ -488,11 +492,12 @@ class ModelCard(TypedDict):
 
 
 class TrainingInventoryEntry(TypedDict):
-    """One known training row: a bundle ``sample_id`` or an external ``audio_sha256``."""
+    """An utterance used in one stage, with its available identities."""
 
     stage: str
     sample_id: str | None
     audio_sha256: str | None
+    schema: NotRequired[Literal["ser.bench.training-inventory/v2"]]
 
 
 class CodeVersion(TypedDict):
@@ -692,6 +697,9 @@ class ReportModel(ModelIdentityRef):
     distribution: Distribution
     card_sha256: str
     training_inventory_sha256: str | None
+    provenance_qualifier: NotRequired[Literal["calibration_rows_not_recorded"]]
+    provenance_reason: NotRequired[str]
+    provenance_test_overlap_rows: NotRequired[int]
 
 
 class ReportConfiguration(TypedDict):

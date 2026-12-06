@@ -16,6 +16,7 @@ from ser._internal.data.test_only_datasets import (
     test_only_marker,
     train_on_test_only_datasets,
 )
+from ser._internal.models.training_inventory import capture_early_stopping
 from ser._internal.models.training_orchestration import build_training_robustness_provenance
 from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_types import (
@@ -135,15 +136,85 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
+def _parse_wave2_float_env(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Strictly parses an opt-in Wave 2 float env var; unset uses default, blank/invalid raises."""
+    import math
+
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    if not stripped:
+        raise TorchHeadConfigError(f"{name} must be a finite number when set, got empty value.")
+    try:
+        value = float(stripped)
+    except ValueError as err:
+        raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.") from err
+    if not math.isfinite(value):
+        raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.")
+    if (min_value is not None and value < min_value) or (
+        max_value is not None and value > max_value
+    ):
+        raise TorchHeadConfigError(f"{name} must be in [{min_value}, {max_value}], got {value!r}.")
+    return value
+
+
+def _parse_wave2_optional_int_env(
+    name: str,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int | None:
+    """Strictly parses an opt-in Wave 2 integer env var; unset returns None, blank/invalid raises."""
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        raise TorchHeadConfigError(
+            f"{name} must be an integer in [{min_value}, {max_value}] when set, got empty value."
+        )
+    digits = stripped[1:] if stripped.startswith(("+", "-")) else stripped
+    if not digits or not digits.isascii() or not digits.isdecimal():
+        raise TorchHeadConfigError(f"{name} must be an integer, got {raw!r}.")
+    try:
+        value = int(stripped, 10)
+    except ValueError as err:
+        raise TorchHeadConfigError(
+            f"{name} must be an integer in [{min_value}, {max_value}], got invalid integer."
+        ) from err
+    if not (min_value <= value <= max_value):
+        raise TorchHeadConfigError(
+            f"{name} must be an integer in [{min_value}, {max_value}], got {value!r}."
+        )
+    return value
+
+
 def _build_torch_head_config(settings: object) -> Any:
-    from ser._internal.heads.torch_trainer import TorchHeadTrainConfig
+    from ser._internal.heads.torch_trainer import (
+        MAX_DISTILL_TEMPERATURE,
+        MAX_ENSEMBLE_SEEDS,
+        MAX_LOGIT_ADJUST_TAU,
+        MIN_DISTILL_TEMPERATURE,
+        TorchHeadTrainConfig,
+    )
 
     nn_cfg = getattr(settings, "nn", None)
     hidden = getattr(nn_cfg, "hidden_layer_sizes", (300,))
     seed = int(getattr(nn_cfg, "random_state", 42))
     batch_size_raw = getattr(nn_cfg, "batch_size", 256)
     batch_size = int(batch_size_raw) if isinstance(batch_size_raw, int) else 256
-    return TorchHeadTrainConfig(
+    cfg = TorchHeadTrainConfig(
         hidden_dims=tuple(int(d) for d in hidden),
         dropout=_float_env("SER_TORCH_HEAD_DROPOUT", 0.25),
         learning_rate=_float_env("SER_TORCH_HEAD_LR", 1e-3),
@@ -154,8 +225,100 @@ def _build_torch_head_config(settings: object) -> Any:
         label_smoothing=_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
         noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
         mixup_alpha=_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
+        logit_adjust_tau=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_LOGIT_ADJUST_TAU",
+            0.0,
+            min_value=0.0,
+            max_value=MAX_LOGIT_ADJUST_TAU,
+        ),
+        ensemble_seeds=_parse_wave2_optional_int_env(
+            "SER_TORCH_HEAD_ENSEMBLE_SEEDS",
+            min_value=2,
+            max_value=MAX_ENSEMBLE_SEEDS,
+        ),
+        distill_temperature=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_DISTILL_TEMP",
+            2.0,
+            min_value=MIN_DISTILL_TEMPERATURE,
+            max_value=MAX_DISTILL_TEMPERATURE,
+        ),
+        distill_alpha=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_DISTILL_ALPHA",
+            0.5,
+            min_value=0.0,
+            max_value=1.0,
+        ),
         seed=seed,
     )
+    cfg.validate()
+    return cfg
+
+
+def _has_wave2_torch_options(torch_cfg: Any | None) -> bool:
+    return torch_cfg is not None and (
+        torch_cfg.logit_adjust_tau > 0.0 or torch_cfg.ensemble_seeds is not None
+    )
+
+
+def _torch_wave2_fields(torch_cfg: Any) -> dict[str, object]:
+    """Returns the opt-in Wave 2 loss/distillation fields (distinguishing teacher vs student Mixup)."""
+    is_ensemble = torch_cfg.ensemble_seeds is not None
+    return {
+        "teacher_mixup_alpha": torch_cfg.mixup_alpha,
+        "student_mixup_alpha": 0.0 if is_ensemble else torch_cfg.mixup_alpha,
+        "logit_adjust_tau": torch_cfg.logit_adjust_tau,
+        "ensemble_seeds": torch_cfg.ensemble_seeds if is_ensemble else 1,
+        "distill_temperature": torch_cfg.distill_temperature,
+        "distill_alpha": torch_cfg.distill_alpha,
+    }
+
+
+def _torch_head_report_controls(
+    torch_cfg: Any,
+    *,
+    effective_weighting: str,
+    fit_windows: int,
+    holdout_windows: int,
+    fit_dtype: str | None = None,
+    compact: bool = False,
+) -> dict[str, object]:
+    """Builds Torch head controls for reports; preserves exact main keys when Wave 2 is off."""
+    if compact:
+        controls: dict[str, object] = {
+            "trainer": "torch",
+            "sample_weighting": effective_weighting,
+            "fit_windows": fit_windows,
+            "early_stop_holdout_windows": holdout_windows,
+        }
+    else:
+        controls = {
+            "trainer": "torch",
+            "hidden_layer_sizes": torch_cfg.hidden_dims,
+            "dropout": torch_cfg.dropout,
+            "learning_rate": torch_cfg.learning_rate,
+            "weight_decay": torch_cfg.weight_decay,
+            "label_smoothing": torch_cfg.label_smoothing,
+            "noise_std": torch_cfg.noise_std,
+            "mixup_alpha": torch_cfg.mixup_alpha,
+            "max_epochs": torch_cfg.max_epochs,
+            "patience": torch_cfg.patience,
+            "sample_weighting": effective_weighting,
+        }
+        if fit_dtype is not None:
+            controls["fit_dtype"] = fit_dtype
+    if _has_wave2_torch_options(torch_cfg):
+        if not compact:
+            controls["fit_windows"] = fit_windows
+            controls["early_stop_holdout_windows"] = holdout_windows
+        controls.update(_torch_wave2_fields(torch_cfg))
+    return controls
+
+
+def _torch_wave2_provenance(torch_cfg: Any | None) -> dict[str, object]:
+    """Returns Wave 2 provenance block only when opt-in loss/distillation controls are active."""
+    if not _has_wave2_torch_options(torch_cfg):
+        return {}
+    return {"torch_head_training": _torch_wave2_fields(torch_cfg)}
 
 
 def _compute_hierarchical_weights(
@@ -192,12 +355,11 @@ def _carve_grouped_early_stop_holdout(
     y_train: Sequence[str],
     train_meta: Sequence[object] | None,
     train_utterances: Sequence[object] | None,
-    sample_weight: np.ndarray | None,
     holdout_fraction: float = 0.10,
 ) -> tuple[
     np.ndarray,
     list[str],
-    np.ndarray | None,
+    Sequence[object] | None,
     np.ndarray | None,
     list[str] | None,
     list[str] | None,
@@ -205,14 +367,14 @@ def _carve_grouped_early_stop_holdout(
     """Carves a deterministic speaker/utterance-disjoint early-stopping holdout from ``x_train``.
 
     This keeps the trainer completely isolated from calibration ``dev`` rows and independent of
-    the calibration toggle. Returns ``(x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids)``.
-    If fewer than 2 distinct groups or classes exist, returns the full train set with no holdout.
+    the calibration toggle. Returns ``(x_fit, y_fit, fit_meta, x_val, y_val, val_sample_ids)``.
+    If fewer than 3 distinct groups or 2 classes exist, returns the full train set with no holdout.
     """
     import hashlib
 
     y_list = [str(item) for item in y_train]
     if not train_meta or len(train_meta) != len(y_list):
-        return x_train, y_list, sample_weight, None, None, None
+        return x_train, y_list, train_meta, None, None, None
 
     from ser._internal.data.manifest import Utterance
     from ser._internal.models.dataset_splitting import resolve_corpus_scoped_speaker_id
@@ -244,26 +406,26 @@ def _carve_grouped_early_stop_holdout(
         key=lambda g: hashlib.sha256(f"torch-early-stop-v1:{g}".encode()).hexdigest(),
     )
     if len(unique_groups) < 3:
-        return x_train, y_list, sample_weight, None, None, None
+        return x_train, y_list, train_meta, None, None, None
 
     n_val_groups = max(1, min(len(unique_groups) - 1, round(len(unique_groups) * holdout_fraction)))
     val_groups = set(unique_groups[:n_val_groups])
     fit_idx = [i for i, g in enumerate(groups) if g not in val_groups]
     val_idx = [i for i, g in enumerate(groups) if g in val_groups]
     if not fit_idx or not val_idx:
-        return x_train, y_list, sample_weight, None, None, None
+        return x_train, y_list, train_meta, None, None, None
     fit_classes = {y_list[i] for i in fit_idx}
     val_classes = {y_list[i] for i in val_idx}
     if len(fit_classes) < 2 or not val_classes.issubset(fit_classes):
-        return x_train, y_list, sample_weight, None, None, None
+        return x_train, y_list, train_meta, None, None, None
 
     x_fit = x_train[fit_idx]
     y_fit = [y_list[i] for i in fit_idx]
-    w_fit = sample_weight[fit_idx] if sample_weight is not None else None
+    fit_meta = [train_meta[i] for i in fit_idx]
     x_val = x_train[val_idx]
     y_val = [y_list[i] for i in val_idx]
     val_sids = [sample_ids[i] for i in val_idx]
-    return x_fit, y_fit, w_fit, x_val, y_val, val_sids
+    return x_fit, y_fit, fit_meta, x_val, y_val, val_sids
 
 
 def execute_default_profile_training(
@@ -309,22 +471,26 @@ def execute_default_profile_training(
                 dev_sample_ids=dev_sample_ids,
             )
             model.steps[:] = result.pipeline.steps
+            vars(model)["_inventory_holdout_ids"] = (
+                tuple(dev_sample_ids or ()) if result.best_dev_uar is not None else ()
+            )
             return model
         fit_callable = getattr(cast(_PredictableModel, model), "fit", None)
         if not callable(fit_callable):
             raise RuntimeError("Training model does not expose callable fit(...).")
-        if sample_weight is not None:
-            if isinstance(model, Pipeline) and model.steps:
-                step_name = model.steps[-1][0]
-                fit_result = fit_callable(
-                    train_x,
-                    train_y,
-                    **{f"{step_name}__sample_weight": sample_weight},
-                )
+        with capture_early_stopping(model):
+            if sample_weight is not None:
+                if isinstance(model, Pipeline) and model.steps:
+                    step_name = model.steps[-1][0]
+                    fit_result = fit_callable(
+                        train_x,
+                        train_y,
+                        **{f"{step_name}__sample_weight": sample_weight},
+                    )
+                else:
+                    fit_result = fit_callable(train_x, train_y, sample_weight=sample_weight)
             else:
-                fit_result = fit_callable(train_x, train_y, sample_weight=sample_weight)
-        else:
-            fit_result = fit_callable(train_x, train_y)
+                fit_result = fit_callable(train_x, train_y)
         return cast(object | None, fit_result)
 
     def _predict_model(
@@ -483,14 +649,25 @@ def run_medium_profile_training(
     """Runs medium-profile training execution and persists report artifacts."""
 
     weighting_mode = resolve_sample_weighting_mode()
-    sample_weight = (
-        _compute_hierarchical_weights(prepared.train_meta, prepared.y_train)
-        if weighting_mode == "hierarchical"
-        else None
-    )
-    effective_weighting = "hierarchical" if sample_weight is not None else "unweighted"
     trainer_mode = resolve_head_trainer_mode()
     torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    x_fit: np.ndarray = prepared.x_train.astype(np.float32, copy=False)
+    y_fit: Sequence[str] = prepared.y_train
+    fit_meta: Sequence[object] | None = prepared.train_meta
+    x_val: np.ndarray | None = None
+    y_val: list[str] | None = None
+    val_sample_ids: list[str] | None = None
+    if trainer_mode == "torch":
+        x_fit, y_fit, fit_meta, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
+            x_train=x_fit,
+            y_train=prepared.y_train,
+            train_meta=prepared.train_meta,
+            train_utterances=prepared.train_utterances,
+        )
+    w_fit = (
+        _compute_hierarchical_weights(fit_meta, y_fit) if weighting_mode == "hierarchical" else None
+    )
+    effective_weighting = "hierarchical" if w_fit is not None else "unweighted"
     classifier_controls: dict[str, object] = {}
 
     def create_validated_classifier() -> _ModelT:
@@ -499,20 +676,13 @@ def run_medium_profile_training(
         if trainer_mode == "torch" and torch_cfg is not None:
             classifier_controls.clear()
             classifier_controls.update(
-                {
-                    "trainer": "torch",
-                    "hidden_layer_sizes": torch_cfg.hidden_dims,
-                    "dropout": torch_cfg.dropout,
-                    "learning_rate": torch_cfg.learning_rate,
-                    "weight_decay": torch_cfg.weight_decay,
-                    "label_smoothing": torch_cfg.label_smoothing,
-                    "noise_std": torch_cfg.noise_std,
-                    "mixup_alpha": torch_cfg.mixup_alpha,
-                    "max_epochs": torch_cfg.max_epochs,
-                    "patience": torch_cfg.patience,
-                    "sample_weighting": effective_weighting,
-                    "fit_dtype": "float32",
-                }
+                _torch_head_report_controls(
+                    torch_cfg,
+                    effective_weighting=effective_weighting,
+                    fit_windows=int(x_fit.shape[0]),
+                    holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
+                    fit_dtype="float32",
+                )
             )
             return model
         if (
@@ -555,25 +725,8 @@ def run_medium_profile_training(
         **(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
+        **_torch_wave2_provenance(torch_cfg),
     }
-    x_fit: np.ndarray = prepared.x_train.astype(np.float32, copy=False)
-    y_fit: Sequence[str] = prepared.y_train
-    w_fit = sample_weight
-    x_val: np.ndarray | None = None
-    y_val: list[str] | None = None
-    val_sample_ids: list[str] | None = None
-    if trainer_mode == "torch":
-        x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
-            x_train=x_fit,
-            y_train=prepared.y_train,
-            train_meta=prepared.train_meta,
-            train_utterances=prepared.train_utterances,
-            sample_weight=sample_weight,
-        )
-        classifier_controls["fit_windows"] = int(x_fit.shape[0])
-        classifier_controls["early_stop_holdout_windows"] = (
-            int(x_val.shape[0]) if x_val is not None else 0
-        )
     execution = execute_default_profile_training(
         create_classifier=create_validated_classifier,
         x_train=x_fit,
@@ -688,12 +841,25 @@ def run_accurate_profile_training(
         prepared.split_metadata.split_strategy,
     )
     weighting_mode = resolve_sample_weighting_mode()
-    sample_weight = (
-        _compute_hierarchical_weights(prepared.train_meta, prepared.y_train)
-        if weighting_mode == "hierarchical"
-        else None
+    trainer_mode = resolve_head_trainer_mode()
+    torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    x_fit: np.ndarray = prepared.x_train
+    y_fit: Sequence[str] = prepared.y_train
+    fit_meta: Sequence[object] | None = prepared.train_meta
+    x_val: np.ndarray | None = None
+    y_val: list[str] | None = None
+    val_sample_ids: list[str] | None = None
+    if trainer_mode == "torch":
+        x_fit, y_fit, fit_meta, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
+            x_train=x_fit,
+            y_train=prepared.y_train,
+            train_meta=prepared.train_meta,
+            train_utterances=prepared.train_utterances,
+        )
+    w_fit = (
+        _compute_hierarchical_weights(fit_meta, y_fit) if weighting_mode == "hierarchical" else None
     )
-    effective_weighting = "hierarchical" if sample_weight is not None else "unweighted"
+    effective_weighting = "hierarchical" if w_fit is not None else "unweighted"
     provenance = build_provenance_metadata(
         settings=settings,
         backend_id=backend_id,
@@ -705,33 +871,20 @@ def run_accurate_profile_training(
         **(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
+        **_torch_wave2_provenance(torch_cfg),
     }
-    trainer_mode = resolve_head_trainer_mode()
-    torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
-    x_fit: np.ndarray = prepared.x_train
-    y_fit: Sequence[str] = prepared.y_train
-    w_fit = sample_weight
-    x_val: np.ndarray | None = None
-    y_val: list[str] | None = None
-    val_sample_ids: list[str] | None = None
     accurate_classifier_controls: dict[str, object] = {}
     if effective_weighting != "unweighted":
         accurate_classifier_controls["sample_weighting"] = effective_weighting
-    if trainer_mode == "torch":
-        x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
-            x_train=x_fit,
-            y_train=prepared.y_train,
-            train_meta=prepared.train_meta,
-            train_utterances=prepared.train_utterances,
-            sample_weight=sample_weight,
-        )
+    if trainer_mode == "torch" and torch_cfg is not None:
         accurate_classifier_controls.update(
-            {
-                "trainer": "torch",
-                "sample_weighting": effective_weighting,
-                "fit_windows": int(x_fit.shape[0]),
-                "early_stop_holdout_windows": int(x_val.shape[0]) if x_val is not None else 0,
-            }
+            _torch_head_report_controls(
+                torch_cfg,
+                effective_weighting=effective_weighting,
+                fit_windows=int(x_fit.shape[0]),
+                holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
+                compact=True,
+            )
         )
     execution = execute_default_profile_training(
         create_classifier=create_classifier,

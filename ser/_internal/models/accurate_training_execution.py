@@ -167,6 +167,10 @@ def build_prepared_accurate_training_runner(
                     raise ValueError(
                         "Accurate calibration dev utterances overlap fitted or test rows."
                     )
+            raw_meta = _artifact.get("metadata") if isinstance(_artifact, dict) else None
+            raw_prov = raw_meta.get("provenance") if isinstance(raw_meta, dict) else None
+            raw_tht = raw_prov.get("torch_head_training") if isinstance(raw_prov, dict) else None
+            tht_block = dict(raw_tht) if isinstance(raw_tht, dict) else None
             path, calibration = persist_encoder_model(
                 model,
                 profile="accurate",
@@ -177,6 +181,7 @@ def build_prepared_accurate_training_runner(
                 train_utterances=prepared.train_utterances,
                 split_digest=current_split_digest(settings),
                 calibration_examples=prepared.calibration_examples,
+                torch_head_training=tht_block,
             )
             return path
 

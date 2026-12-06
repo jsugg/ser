@@ -13,10 +13,11 @@ runtime without requiring PyTorch at inference time.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -24,6 +25,15 @@ from sklearn.metrics import recall_score
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelBinarizer, StandardScaler
+
+MAX_ENSEMBLE_SEEDS: Final[int] = 32
+MIN_DISTILL_TEMPERATURE: Final[float] = 0.05
+MAX_DISTILL_TEMPERATURE: Final[float] = 100.0
+MAX_LOGIT_ADJUST_TAU: Final[float] = 20.0
+
+
+class TorchHeadConfigError(ValueError):
+    """Invalid opt-in Torch head configuration (surfaces as CLI usage error, exit code 2)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +50,49 @@ class TorchHeadTrainConfig:
     label_smoothing: float = 0.05
     noise_std: float = 0.0
     mixup_alpha: float = 0.0
+    logit_adjust_tau: float = 0.0
+    ensemble_seeds: int | None = None
+    distill_temperature: float = 2.0
+    distill_alpha: float = 0.5
     seed: int = 42
+
+    def validate(self) -> None:
+        """Validates opt-in Wave 2 logit-adjustment and distillation controls before fitting."""
+        for name, value in (
+            ("logit_adjust_tau", self.logit_adjust_tau),
+            ("distill_temperature", self.distill_temperature),
+            ("distill_alpha", self.distill_alpha),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise TorchHeadConfigError(f"{name} must be a finite number, got {value!r}.")
+        if not (0.0 <= self.logit_adjust_tau <= MAX_LOGIT_ADJUST_TAU):
+            raise TorchHeadConfigError(
+                f"logit_adjust_tau must be in [0.0, {MAX_LOGIT_ADJUST_TAU}], "
+                f"got {self.logit_adjust_tau!r}."
+            )
+        if not (MIN_DISTILL_TEMPERATURE <= self.distill_temperature <= MAX_DISTILL_TEMPERATURE):
+            raise TorchHeadConfigError(
+                f"distill_temperature must be in "
+                f"[{MIN_DISTILL_TEMPERATURE}, {MAX_DISTILL_TEMPERATURE}], "
+                f"got {self.distill_temperature!r}."
+            )
+        if not (0.0 <= self.distill_alpha <= 1.0):
+            raise TorchHeadConfigError(
+                f"distill_alpha must be in [0.0, 1.0], got {self.distill_alpha!r}."
+            )
+        if self.ensemble_seeds is not None and (
+            isinstance(self.ensemble_seeds, bool)
+            or not isinstance(self.ensemble_seeds, int)
+            or not (2 <= self.ensemble_seeds <= MAX_ENSEMBLE_SEEDS)
+        ):
+            raise TorchHeadConfigError(
+                f"ensemble_seeds must be None (single seed) or an integer in "
+                f"[2, {MAX_ENSEMBLE_SEEDS}], got {self.ensemble_seeds!r}."
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +147,9 @@ def _export_to_sklearn_pipeline(
     seed: int,
 ) -> Pipeline:
     """Builds a fitted ``Pipeline(StandardScaler, MLPClassifier)`` holding the trained weights."""
+    for w, b in linear_layers:
+        if not (np.all(np.isfinite(w)) and np.all(np.isfinite(b))):
+            raise ValueError("Trained torch head produced non-finite weights; refusing export.")
     clf = MLPClassifier(
         hidden_layer_sizes=hidden_dims,
         activation="relu",
@@ -154,6 +209,60 @@ def _scoped_torch_determinism(torch_mod: Any, *, seed: int) -> Iterator[None]:
             torch_mod.set_num_threads(prev_threads)
 
 
+def _compute_log_class_priors(
+    y_idx: NDArray[np.int64],
+    n_classes: int,
+) -> NDArray[np.float32]:
+    counts = np.bincount(y_idx, minlength=n_classes).astype(np.float64)
+    priors = np.maximum(counts, 1.0) / float(max(1, len(y_idx)))
+    return np.asarray(np.log(priors), dtype=np.float32)
+
+
+def _compute_binary_log_prior_odds(y_idx: NDArray[np.int64]) -> float:
+    """Returns ``log(pi_1 / pi_0)`` for binary logit adjustment on training counts."""
+    counts = np.bincount(y_idx, minlength=2).astype(np.float64)
+    n_neg = max(1.0, float(counts[0]))
+    n_pos = max(1.0, float(counts[1]))
+    return float(math.log(n_pos / n_neg))
+
+
+def _binary_loss_per_sample(
+    *,
+    F: Any,
+    logits: Any,
+    targets_idx: Any,
+    label_smoothing: float,
+) -> Any:
+    """Computes binary cross-entropy with logits and optional label smoothing."""
+    y_float = targets_idx.to(dtype=logits.dtype)
+    if label_smoothing > 0.0:
+        y_float = y_float * (1.0 - label_smoothing) + 0.5 * label_smoothing
+    return F.binary_cross_entropy_with_logits(logits, y_float, reduction="none")
+
+
+def _multiclass_loss_per_sample(
+    *,
+    F: Any,
+    logits: Any,
+    targets: Any,
+    label_smoothing: float,
+) -> Any:
+    """Computes multiclass cross-entropy with optional label smoothing."""
+    return F.cross_entropy(logits, targets, reduction="none", label_smoothing=label_smoothing)
+
+
+def _predict_pipeline_logits(
+    pipeline: Pipeline, x_scaled: NDArray[np.float32]
+) -> NDArray[np.float32]:
+    clf = cast(Any, pipeline.steps[-1][1])
+    values = np.asarray(x_scaled, dtype=np.float64)
+    for idx, (coefs, bias) in enumerate(zip(clf.coefs_, clf.intercepts_, strict=True)):
+        values = values @ coefs + bias
+        if idx < len(clf.coefs_) - 1:
+            np.maximum(values, 0.0, out=values)
+    return values.astype(np.float32, copy=False)
+
+
 def train_torch_mlp_head(
     *,
     x_train: NDArray[np.floating[Any]],
@@ -165,9 +274,16 @@ def train_torch_mlp_head(
     dev_sample_ids: Sequence[str] | None = None,
     auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None = None,
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None = None,
+    teacher_logits: NDArray[np.floating[Any]] | None = None,
 ) -> TorchHeadTrainResult:
-    """Trains a PyTorch ReLU MLP head and exports it as a ``.ser``-compatible sklearn Pipeline."""
+    """Trains a PyTorch ReLU MLP head and exports it as a ``.ser``-compatible sklearn Pipeline.
+
+    When ``config.ensemble_seeds > 1``, trains an ensemble of ``ensemble_seeds`` heads with
+    distinct deterministic seeds, averages their teacher logits on ``x_train``, and distills
+    the ensemble into a single ``.ser``-compatible student head (zero inference overhead).
+    """
     cfg = config or TorchHeadTrainConfig()
+    cfg.validate()
     torch, nn, F = _import_torch()
 
     x_tr_raw = np.asarray(x_train, dtype=np.float32)
@@ -200,6 +316,67 @@ def train_torch_mlp_head(
         else:
             has_dev = False
 
+    if cfg.ensemble_seeds is not None and teacher_logits is None:
+        member_logits: list[NDArray[np.float32]] = []
+        for offset in range(cfg.ensemble_seeds):
+            member_cfg = TorchHeadTrainConfig(
+                hidden_dims=cfg.hidden_dims,
+                dropout=cfg.dropout,
+                learning_rate=cfg.learning_rate,
+                weight_decay=cfg.weight_decay,
+                batch_size=cfg.batch_size,
+                max_epochs=cfg.max_epochs,
+                patience=cfg.patience,
+                label_smoothing=cfg.label_smoothing,
+                noise_std=cfg.noise_std,
+                mixup_alpha=cfg.mixup_alpha,
+                logit_adjust_tau=cfg.logit_adjust_tau,
+                ensemble_seeds=None,
+                seed=cfg.seed + offset * 1009,
+            )
+            member = train_torch_mlp_head(
+                x_train=x_tr_raw,
+                y_train=y_tr_str,
+                config=member_cfg,
+                sample_weight=sample_weight,
+                x_dev=x_dev,
+                y_dev=y_dev,
+                dev_sample_ids=dev_sample_ids,
+                auxiliary_targets=auxiliary_targets,
+                auxiliary_masks=auxiliary_masks,
+            )
+            member_logits.append(_predict_pipeline_logits(member.pipeline, x_tr_scaled))
+        avg_teacher = np.mean(np.stack(member_logits, axis=0), axis=0).astype(np.float32)
+        student_cfg = TorchHeadTrainConfig(
+            hidden_dims=cfg.hidden_dims,
+            dropout=cfg.dropout,
+            learning_rate=cfg.learning_rate,
+            weight_decay=cfg.weight_decay,
+            batch_size=cfg.batch_size,
+            max_epochs=cfg.max_epochs,
+            patience=cfg.patience,
+            label_smoothing=cfg.label_smoothing,
+            noise_std=cfg.noise_std,
+            mixup_alpha=0.0,
+            logit_adjust_tau=cfg.logit_adjust_tau,
+            ensemble_seeds=None,
+            distill_temperature=cfg.distill_temperature,
+            distill_alpha=cfg.distill_alpha,
+            seed=cfg.seed + 99991,
+        )
+        return train_torch_mlp_head(
+            x_train=x_tr_raw,
+            y_train=y_tr_str,
+            config=student_cfg,
+            sample_weight=sample_weight,
+            x_dev=x_dev,
+            y_dev=y_dev,
+            dev_sample_ids=dev_sample_ids,
+            auxiliary_targets=auxiliary_targets,
+            auxiliary_masks=auxiliary_masks,
+            teacher_logits=avg_teacher,
+        )
+
     rng = np.random.default_rng(cfg.seed)
     with _scoped_torch_determinism(torch, seed=cfg.seed):
         return _train_torch_mlp_head_scoped(
@@ -219,6 +396,9 @@ def train_torch_mlp_head(
             dev_sample_ids=dev_sample_ids,
             auxiliary_targets=auxiliary_targets,
             auxiliary_masks=auxiliary_masks,
+            teacher_logits=(
+                np.asarray(teacher_logits, dtype=np.float32) if teacher_logits is not None else None
+            ),
         )
 
 
@@ -240,6 +420,7 @@ def _train_torch_mlp_head_scoped(
     dev_sample_ids: Sequence[str] | None,
     auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None,
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None,
+    teacher_logits: NDArray[np.float32] | None = None,
 ) -> TorchHeadTrainResult:
 
     # Build shared trunk + primary head (binary uses 1 output logit for sklearn parity).
@@ -291,6 +472,17 @@ def _train_torch_mlp_head_scoped(
 
     x_tr_t = torch.from_numpy(x_tr_scaled)
     y_tr_t = torch.from_numpy(y_tr_idx)
+    teacher_t = torch.from_numpy(teacher_logits) if teacher_logits is not None else None
+    log_priors_t = (
+        torch.from_numpy(_compute_log_class_priors(y_tr_idx, len(classes)))
+        if cfg.logit_adjust_tau > 0.0 and len(classes) > 2
+        else None
+    )
+    binary_prior_offset = (
+        cfg.logit_adjust_tau * _compute_binary_log_prior_odds(y_tr_idx)
+        if cfg.logit_adjust_tau > 0.0 and len(classes) == 2
+        else 0.0
+    )
     w_tr_t = (
         torch.from_numpy(np.asarray(sample_weight, dtype=np.float32))
         if sample_weight is not None
@@ -357,45 +549,77 @@ def _train_torch_mlp_head_scoped(
             logits = primary_head(features)
 
             if len(classes) == 2:
-                y_float = yb.to(dtype=torch.float32)
-                if cfg.label_smoothing > 0.0:
-                    y_float = y_float * (1.0 - cfg.label_smoothing) + 0.5 * cfg.label_smoothing
+                raw_bin = logits.squeeze(1)
+                adj_bin = raw_bin + binary_prior_offset if binary_prior_offset != 0.0 else raw_bin
                 if use_mixup:
-                    y_float_b = yb_b.to(dtype=torch.float32)
-                    if cfg.label_smoothing > 0.0:
-                        y_float_b = (
-                            y_float_b * (1.0 - cfg.label_smoothing) + 0.5 * cfg.label_smoothing
-                        )
-                    loss_a = F.binary_cross_entropy_with_logits(
-                        logits.squeeze(1), y_float, reduction="none"
+                    loss_a = _binary_loss_per_sample(
+                        F=F,
+                        logits=adj_bin,
+                        targets_idx=yb,
+                        label_smoothing=cfg.label_smoothing,
                     )
-                    loss_b = F.binary_cross_entropy_with_logits(
-                        logits.squeeze(1), y_float_b, reduction="none"
+                    loss_b = _binary_loss_per_sample(
+                        F=F,
+                        logits=adj_bin,
+                        targets_idx=yb_b,
+                        label_smoothing=cfg.label_smoothing,
                     )
                     per_sample = lam * loss_a * wb + (1.0 - lam) * loss_b * wb_b
                 else:
                     per_sample = (
-                        F.binary_cross_entropy_with_logits(
-                            logits.squeeze(1), y_float, reduction="none"
+                        _binary_loss_per_sample(
+                            F=F,
+                            logits=adj_bin,
+                            targets_idx=yb,
+                            label_smoothing=cfg.label_smoothing,
                         )
                         * wb
                     )
             else:
+                adj_logits = (
+                    logits + cfg.logit_adjust_tau * log_priors_t
+                    if log_priors_t is not None
+                    else logits
+                )
                 if use_mixup:
-                    loss_a = F.cross_entropy(
-                        logits, yb, reduction="none", label_smoothing=cfg.label_smoothing
+                    loss_a = _multiclass_loss_per_sample(
+                        F=F,
+                        logits=adj_logits,
+                        targets=yb,
+                        label_smoothing=cfg.label_smoothing,
                     )
-                    loss_b = F.cross_entropy(
-                        logits, yb_b, reduction="none", label_smoothing=cfg.label_smoothing
+                    loss_b = _multiclass_loss_per_sample(
+                        F=F,
+                        logits=adj_logits,
+                        targets=yb_b,
+                        label_smoothing=cfg.label_smoothing,
                     )
                     per_sample = lam * loss_a * wb + (1.0 - lam) * loss_b * wb_b
                 else:
                     per_sample = (
-                        F.cross_entropy(
-                            logits, yb, reduction="none", label_smoothing=cfg.label_smoothing
+                        _multiclass_loss_per_sample(
+                            F=F,
+                            logits=adj_logits,
+                            targets=yb,
+                            label_smoothing=cfg.label_smoothing,
                         )
                         * wb
                     )
+
+            if teacher_t is not None and not use_mixup:
+                tb = teacher_t[idx_t]
+                temp = cfg.distill_temperature
+                if len(classes) == 2:
+                    t_prob = torch.sigmoid(tb.squeeze(1) / temp)
+                    s_log_prob = F.logsigmoid(logits.squeeze(1) / temp)
+                    s_log_1m = F.logsigmoid(-logits.squeeze(1) / temp)
+                    kd = -(t_prob * s_log_prob + (1.0 - t_prob) * s_log_1m) * (temp * temp)
+                else:
+                    t_prob = torch.softmax(tb / temp, dim=1)
+                    s_log_prob = F.log_softmax(logits / temp, dim=1)
+                    kd = F.kl_div(s_log_prob, t_prob, reduction="none").sum(dim=1) * (temp * temp)
+                alpha = cfg.distill_alpha
+                per_sample = (1.0 - alpha) * per_sample + alpha * kd * wb
 
             if multitask_loss is not None:
                 task_losses: dict[str, Any] = {"primary_emotion": per_sample}

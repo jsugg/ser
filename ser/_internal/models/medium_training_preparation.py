@@ -29,7 +29,6 @@ from ser._internal.models.artifact_safe import (
     encode_model,
     model_created_at,
     scaled_probabilities,
-    training_inventory_bytes,
     verify_artifact,
 )
 from ser._internal.models.dataset_splitting import (
@@ -59,6 +58,7 @@ from ser._internal.models.medium_onnx_training import (
     selected_onnx_encoder,
 )
 from ser._internal.models.training_execution import run_medium_profile_training
+from ser._internal.models.training_inventory import staged_inventory_bytes
 from ser._internal.models.training_orchestration import (
     PreparedFeaturePayload,
     canonical_train_partition,
@@ -347,6 +347,7 @@ def persist_encoder_model(
     profile: Literal["medium", "accurate"],
     calibration_examples: Sequence[_CalibrationExample] = (),
     encoder_runtime: EncoderRuntime | None = None,
+    torch_head_training: dict[str, object] | None = None,
 ) -> tuple[Path, Calibration | None]:
     created_at = model_created_at()
     path = encoder_analysis_file(settings.models, profile)
@@ -355,7 +356,13 @@ def persist_encoder_model(
     fitted_ids = set(train_windows)
     fitted = [sample for sample in train_utterances if sample.sample_id in fitted_ids]
     check_fitted_rows(train_windows, fitted_count, fitted)
-    inventory = training_inventory_bytes(train_windows) if inventory_path else None
+    inventory = (
+        staged_inventory_bytes(
+            model, train_windows, fitted, [sample for sample, _, _ in calibration_examples]
+        )
+        if inventory_path
+        else None
+    )
     from ser._internal.models.training_orchestration import prepared_plan_for_operation
     from ser._internal.repr.layer_selection import resolve_layer_selection_policy
 
@@ -389,6 +396,7 @@ def persist_encoder_model(
         ),
         encoder_runtime=encoder_runtime,
         encoder_layer_policy=export_layer_policy,
+        torch_head_training=torch_head_training,
     )
     calibration = None
     if calibration_examples:
@@ -463,6 +471,10 @@ def run_medium_profile_training_from_prepared(
             if any(sample.sample_id in fitted_or_test for sample, _, _ in calibration_examples):
                 raise ValueError("Medium calibration dev utterances overlap fitted or test rows.")
             examples = calibration_examples
+        raw_meta = _artifact.get("metadata") if isinstance(_artifact, dict) else None
+        raw_prov = raw_meta.get("provenance") if isinstance(raw_meta, dict) else None
+        raw_tht = raw_prov.get("torch_head_training") if isinstance(raw_prov, dict) else None
+        tht_block = dict(raw_tht) if isinstance(raw_tht, dict) else None
         path, calibration = persist_encoder_model(
             model,
             profile="medium",
@@ -474,6 +486,7 @@ def run_medium_profile_training_from_prepared(
             split_digest=current_split_digest(settings),
             calibration_examples=examples,
             encoder_runtime=encoder_runtime_for(onnx_encoder) if onnx_encoder else None,
+            torch_head_training=tht_block,
         )
         return path
 
