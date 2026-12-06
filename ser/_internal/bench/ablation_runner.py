@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
 from threading import Event, Thread
@@ -25,8 +26,10 @@ from ser._internal.bench.ablation import (
     OUTER_SEEDS,
     DevClip,
     Prediction,
+    compare_arms,
     parse_scoring_plan,
     partition_dev,
+    read_predictions,
     summarize_final,
 )
 from ser._internal.bench.canonical_json import dumps_document, dumps_lines, loads_strict, sha256_hex
@@ -57,7 +60,7 @@ from ser._internal.models.training_support import create_classifier
 from ser._internal.models.training_types import EncoderCalibrationExample
 from ser._internal.models.utterance_sampling import window_sample_weights
 from ser._internal.repr.layer_selection import resolve_layer_selection_policy
-from ser.config import AppConfig, get_settings
+from ser.config import AppConfig
 from ser.runtime.contracts import TrainingAudioForm
 
 ARMS: Final = ("Baseline", "A", "B", "C", "D1", "D2")
@@ -374,6 +377,7 @@ def run_arms(
     train: Sequence[SourceClip],
     dev: Sequence[SourceClip],
     *,
+    settings: AppConfig,
     cache_root: Path,
     graph: Path,
     out: Path,
@@ -407,7 +411,6 @@ def run_arms(
             counts.dev_select_clips,
         )
 
-    settings = get_settings()
     cache = _open_cache(cache_root, graph, out, settings)
     split_digest = _input_digest(train, fit, select)
     runtime = cache.settings.medium_runtime
@@ -488,18 +491,27 @@ def run_final(
     test_manifest: Path,
     load_test: Callable[[], Sequence[SourceClip]],
     *,
+    settings: AppConfig,
     cache_root: Path,
     graph: Path,
     out: Path,
     arm: str,
     report_path: Path,
 ) -> None:
-    """Score the promoted arm's saved heads on a separate test manifest."""
+    """Score the promoted arm once, claiming the run before reading the test manifest.
+
+    Manually deleting the claim marker is outside what this tool defends against.
+    """
     final_dir = out / "final-frozen"
     with _heartbeat(f"final-frozen {arm}"), _job_lock(final_dir, cache_root):
         output = final_dir / "predictions.jsonl"
+        claim = final_dir / "claim.json"
         if output.exists():
             raise ValueError(f"final evaluation already published at {output}")
+        if claim.exists():
+            raise ValueError(
+                f"final evaluation is spent because test access was claimed at {claim}"
+            )
         report_bytes = report_path.read_bytes()
         report = loads_strict(report_bytes)
         if not isinstance(report, dict) or "winner" not in report:
@@ -508,10 +520,18 @@ def run_final(
             raise ValueError("the compare report has no winner")
         if report["winner"] != arm or arm not in ARMS[1:]:
             raise ValueError("the final arm must match the compare report winner")
-        if completion_hashes(out) != report.get("done_sha256"):
+        done_sha256 = report.pop("done_sha256", None)
+        if completion_hashes(out) != done_sha256:
             raise ValueError("compare report completion record hashes do not match this run")
-        plan = parse_scoring_plan(report.get("plan"))
-        cache = _open_cache(cache_root, graph, out, get_settings())
+        plan = parse_scoring_plan(report.pop("plan", None))
+        recomputed = compare_arms(
+            read_predictions(out / ARMS[0]),
+            {name: read_predictions(out / name) for name in ARMS[1:]},
+            plan=plan,
+        )
+        if dumps_document(asdict(recomputed)) != dumps_document(report):
+            raise ValueError("compare report does not match the recomputed comparison")
+        cache = _open_cache(cache_root, graph, out, settings)
         run_bytes = (out / "run.json").read_bytes()
         run_record = loads_strict(run_bytes)
         if not isinstance(run_record, dict) or not isinstance(
@@ -544,30 +564,70 @@ def run_final(
             model = verify_artifact(artifact)
             if model.encoder_runtime != encoder_runtime_for(cache.encoder):
                 raise ValueError(f"model for {arm} seed={seed} used a different cache graph")
+            if model.calibration is None:
+                raise ValueError(f"model for {arm} seed={seed} is missing its dev-fit temperature")
             models.append(model)
-        test = sorted(load_test(), key=lambda source: source.clip.key)
-        if not test or len({source.clip.key for source in test}) != len(test):
-            raise ValueError(f"{test_manifest} must contain unique held-out test clips")
-        if any((row.clip.corpus, row.clip.group_id) in seen_groups for row in test):
-            raise ValueError("test contains a corpus group used in train or dev")
-        with threadpool_limits(limits=FIT_THREAD_LIMIT):
-            examples = _examples(cache, test)
-            predictions = [
-                row
-                for model, seed in zip(models, OUTER_SEEDS, strict=True)
-                for row in _predict(model, examples, test, seed, "test")
-            ]
-        results = summarize_final(predictions, plan.corpus_labels)
+        if completion_hashes(out) != done_sha256:
+            raise ValueError(
+                "arm completion records changed during final validation; rerun compare"
+            )
+        if not test_manifest.is_file():
+            raise ValueError(f"test manifest is missing or not a file: {test_manifest}")
+
+        report_sha256 = sha256_hex(report_bytes)
         atomic_write_bytes(
-            final_dir / "metrics.json",
+            claim,
             dumps_document(
                 {
                     "arm": arm,
-                    "report_sha256": sha256_hex(report_bytes),
-                    "seeds": OUTER_SEEDS,
-                    "corpora": {corpus: asdict(scores) for corpus, scores in results.items()},
+                    "report_sha256": report_sha256,
+                    "claimed_at": datetime.now(UTC).isoformat(),
                 }
             ),
         )
-        atomic_write_bytes(output, _prediction_lines(predictions))
+        try:
+            test = sorted(load_test(), key=lambda source: source.clip.key)
+            if not test or len({source.clip.key for source in test}) != len(test):
+                raise ValueError(f"{test_manifest} must contain unique held-out test clips")
+            if any((row.clip.corpus, row.clip.group_id) in seen_groups for row in test):
+                raise ValueError("test contains a corpus group used in train or dev")
+            corpora = {row.clip.corpus for row in test}
+            if missing := corpora - plan.corpus_labels.keys():
+                raise ValueError(f"missing label set for test corpora {sorted(missing)}")
+            scorable = {
+                row.clip.corpus
+                for row in test
+                if row.sample.require_label() in plan.corpus_labels[row.clip.corpus]
+            }
+            if unscorable := corpora - scorable:
+                raise ValueError(
+                    f"test corpora have no clips in their scoring label sets: {sorted(unscorable)}"
+                )
+            for row in test:
+                if not row.sample.audio_path.is_file():
+                    raise ValueError(f"test audio file is missing: {row.sample.audio_path}")
+            with threadpool_limits(limits=FIT_THREAD_LIMIT):
+                examples = _examples(cache, test)
+                predictions = [
+                    row
+                    for model, seed in zip(models, OUTER_SEEDS, strict=True)
+                    for row in _predict(model, examples, test, seed, "test")
+                ]
+            results = summarize_final(predictions, plan.corpus_labels)
+            atomic_write_bytes(
+                final_dir / "metrics.json",
+                dumps_document(
+                    {
+                        "arm": arm,
+                        "report_sha256": report_sha256,
+                        "seeds": OUTER_SEEDS,
+                        "corpora": {corpus: asdict(scores) for corpus, scores in results.items()},
+                    }
+                ),
+            )
+            atomic_write_bytes(output, _prediction_lines(predictions))
+        except Exception as error:
+            raise ValueError(
+                f"final evaluation is spent because test access was claimed at {claim}. {error}"
+            ) from error
         _LOG.info("final-frozen %s completed at %s", arm, output)

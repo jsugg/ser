@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -14,13 +14,14 @@ from ser._internal.bench.ablation import (
     OUTER_SEEDS,
     AblationReport,
     Breakdown,
-    DevClip,
-    Prediction,
     ScoringPlan,
     compare_arms,
     metric_label,
+    parse_clip,
     parse_scoring_plan,
     partition_dev,
+    read_jsonl_rows,
+    read_predictions,
 )
 from ser._internal.bench.ablation_runner import (
     ARMS,
@@ -29,66 +30,21 @@ from ser._internal.bench.ablation_runner import (
     run_arms,
     run_final,
 )
-from ser._internal.bench.canonical_json import (
-    JsonValue,
-    dumps_document,
-    dumps_lines,
-    loads_strict,
-)
+from ser._internal.bench.canonical_json import dumps_document, dumps_lines, loads_strict
 from ser._internal.data import Utterance
 from ser._internal.data.label_ontology import resolve_label_ontology
 from ser.config import get_settings
-
-
-def _rows(path: Path) -> Iterator[dict[str, JsonValue]]:
-    with path.open("rb") as handle:
-        for line_number, line in enumerate(handle, 1):
-            try:
-                row = loads_strict(line)
-                if not isinstance(row, dict):
-                    raise ValueError("expected a JSON object")
-                yield row
-            except ValueError as error:
-                raise ValueError(f"{path}:{line_number}: {error}") from error
-
-
-def _text(row: dict[str, JsonValue], key: str) -> str:
-    value = row.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{key} must be a nonempty string")
-    return value
 
 
 def _plan(path: Path) -> ScoringPlan:
     return parse_scoring_plan(loads_strict(path.read_bytes()))
 
 
-def _clip(row: dict[str, JsonValue]) -> DevClip:
-    return DevClip(_text(row, "corpus"), _text(row, "clip_id"), _text(row, "group_id"))
-
-
-def _predictions(path: Path) -> Iterator[Prediction]:
-    if path.is_dir():
-        for outer_seed in OUTER_SEEDS:
-            yield from _predictions(path / str(outer_seed) / "predictions.jsonl")
-        return
-    for row in _rows(path):
-        seed, values = row.get("seed"), row.get("probabilities")
-        if not isinstance(seed, int) or isinstance(seed, bool) or not isinstance(values, dict):
-            raise ValueError(f"{path}: seed must be an integer and probabilities a JSON object")
-        probabilities = {}
-        for label, value in values.items():
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                raise ValueError(f"{path}: probabilities must be JSON numbers")
-            probabilities[label] = float(value)
-        yield Prediction(_clip(row), seed, _text(row, "label"), probabilities, _text(row, "split"))
-
-
 def _partition(path: Path, out_dir: Path) -> None:
-    source = list(_rows(path))
+    source = list(read_jsonl_rows(path))
     if any(row.get("split") != "dev" for row in source):
         raise ValueError(f"{path} must have only original dev rows")
-    clips = [_clip(row) for row in source]
+    clips = [parse_clip(row) for row in source]
     result = partition_dev(clips)
     records = {clip.key: row for clip, row in zip(clips, source, strict=True)}
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -131,13 +87,14 @@ def _breakdown(name: str, scores: Breakdown) -> list[str]:
     return lines
 
 
-def _markdown(report: AblationReport) -> str:
+def _markdown(report: AblationReport, diagnostics: Sequence[str]) -> str:
     winner = "Baseline stands." if report.winner is None else f"Promote {_cell(report.winner)}."
     lines = [
         "# Ablation comparison on dev-select",
         "",
         winner,
         "",
+        *(line for notice in diagnostics for line in (notice, "")),
         "| Arm | Metric | Baseline | Candidate | Δ | Paired 95% CI for Δ |",
         "| --- | --- | ---: | ---: | ---: | --- |",
     ]
@@ -180,13 +137,19 @@ def _compare(args: argparse.Namespace) -> None:
             raise ValueError("compare requires all six runner arm directories from one --out-dir")
         done_sha256 = completion_hashes(out)
     report = compare_arms(
-        _predictions(args.baseline),
-        {name: _predictions(path) for name, path in paths.items()},
+        read_predictions(args.baseline),
+        {name: read_predictions(path) for name, path in paths.items()},
         plan=plan,
     )
     if out is not None and completion_hashes(out) != done_sha256:
         raise ValueError("arm completion records changed during compare; rerun compare")
-    markdown = _markdown(report)
+    diagnostics = []
+    for role in plan.diagnostics:
+        if role.optional and role.corpus not in report.baseline.corpora:
+            notice = f"Optional diagnostic {_cell(role.name)} ({_cell(role.corpus)}) is absent."
+            logging.getLogger(__name__).warning("%s", notice)
+            diagnostics.append(notice)
+    markdown = _markdown(report, diagnostics)
     json_report = dumps_document(
         asdict(report) | {"done_sha256": done_sha256, "plan": asdict(plan)}
     )
@@ -203,11 +166,11 @@ def _compare(args: argparse.Namespace) -> None:
 def _sources(path: Path, split: str) -> list[SourceClip]:
     ontology = resolve_label_ontology(get_settings())
     sources = []
-    for row in _rows(path):
+    for row in read_jsonl_rows(path):
         if row.get("split") != split:
             raise ValueError(f"{path} must have only {split} rows")
         key = "clip_id" if "clip_id" in row else "sample_id"
-        clip = DevClip(_text(row, "corpus"), _text(row, key), _text(row, "group_id"))
+        clip = parse_clip(row | {"clip_id": row.get(key)})
         sample = Utterance.from_record(
             row | {"sample_id": clip.clip_id}, base_dir=path.parent, ontology=ontology
         )
@@ -237,6 +200,7 @@ def _run(args: argparse.Namespace) -> None:
         run_final(
             args.test,
             lambda: _sources(args.test, "test"),
+            settings=get_settings(),
             arm=args.arm,
             report_path=args.report,
             **cache_args,
@@ -251,6 +215,7 @@ def _run(args: argparse.Namespace) -> None:
         run_arms(
             _sources(args.train, "train"),
             _sources(args.dev, "dev"),
+            settings=get_settings(),
             arms=(args.arm,),
             seeds=(args.seed,),
             **cache_args,

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
+from shutil import copytree
 from typing import cast
 
 import numpy as np
@@ -21,6 +23,7 @@ from ser._internal.bench.ablation import (
     Prediction,
     ScoringPlan,
     compare_arms,
+    parse_clip,
     partition_dev,
     promotion_failures,
 )
@@ -186,7 +189,9 @@ def test_rejects_unpaired_or_invalid_predictions(change: str) -> None:
         compare_arms(baseline, {"A": candidate}, plan=_PLAN)
 
 
-def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> None:
+def test_cli_partitions_dev_and_writes_both_report_formats(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     dev = tmp_path / "dev.jsonl"
     dev.write_text(
         "".join(
@@ -259,6 +264,9 @@ def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> No
     assert report["winner"] == "A"
     assert "diagnostic.negative_recall" in report["arms"]["A"]["metrics"]
     assert "secondary.uar" not in report["arms"]["A"]["metrics"]
+    absent = "Optional diagnostic secondary (corpus-f) is absent."
+    assert md.read_text(encoding="utf-8").splitlines().count(absent) == 1
+    assert caplog.messages.count(absent) == 1
 
 
 @pytest.mark.parametrize(
@@ -342,6 +350,37 @@ def test_corpus_scoring_uses_benchmark_projection_and_tally() -> None:
     actual = report.baseline.corpora[corpus]
     assert (actual.clips, actual.groups) == (2, 2)
     assert (actual.uar, actual.ece) == (float(benchmark.uar), float(benchmark.ece))
+
+
+def test_scoring_excludes_plan_labels_with_no_clips_from_projection() -> None:
+    corpus = "corpus-a"
+    rows = [
+        Prediction(DevClip(corpus, label, "group"), seed, label, {label: 0.4, "surprised": 0.6})
+        for seed in OUTER_SEEDS
+        for label in _LABELS
+    ]
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: (*_LABELS, "surprised")})
+    report = compare_arms(rows, {"A": rows}, plan=plan)
+    assert report.baseline.corpora[corpus].recall == {"angry": 1, "happy": 1}
+    assert report.arms["A"].metrics["primary.uar"].candidate == 1
+
+
+def test_scoring_counts_failed_rows_in_recall_denominators() -> None:
+    corpus = "corpus-a"
+    rows = [
+        Prediction(DevClip(corpus, clip, "group"), seed, label, {predicted: 1.0})
+        for seed in OUTER_SEEDS
+        for clip, label, predicted in (
+            ("ok", "angry", "angry"),
+            ("failed", "angry", "surprised"),
+            ("other", "happy", "happy"),
+        )
+    ]
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: _LABELS})
+    report = compare_arms(rows, {"A": rows}, plan=plan)
+    assert report.baseline.corpora[corpus].recall == {"angry": 0.5, "happy": 1}
+    assert report.arms["A"].metrics["primary.uar"].candidate == 0.75
+    assert report.arms["A"].metrics["primary.worst_class_recall"].candidate == 0.5
 
 
 def test_diagnostic_breakdown_and_overlapping_interval_tie_break() -> None:
@@ -527,7 +566,7 @@ def test_runner_fits_resumes_and_scores_test_once(
     ]
     fit_args = args + ["--train", str(train), "--dev", str(dev)]
     caplog.set_level("INFO")
-    dev_clips = [_cli._clip(json.loads(line)) for line in dev.read_bytes().splitlines()]
+    dev_clips = [parse_clip(json.loads(line)) for line in dev.read_bytes().splitlines()]
     partitions = partition_dev(dev_clips)
     fit_ids = {clip.clip_id for clip in partitions.dev_fit}
     assert len(fit_ids) == 4 and len(partitions.dev_select) == 2
@@ -642,7 +681,6 @@ def test_runner_fits_resumes_and_scores_test_once(
         for arm in ablation_runner.ARMS
     }
 
-    # This absent test manifest proves refusal precedes any attempt to read test.
     final_args = args[:-2] + ["--final-frozen", "--test", str(tmp_path / "unopened.jsonl")]
     report_args = ["--report", str(report_path)]
     assert main(final_args + ["--arm", "A"]) == 2
@@ -652,6 +690,22 @@ def test_runner_fits_resumes_and_scores_test_once(
     report_path.write_bytes(dumps_document(report | {"winner": None}))
     assert main(final_args + report_args + ["--arm", "A"]) == 2
     assert "no winner" in capsys.readouterr().err
+    original_sources = _cli._sources
+
+    def unexpected_test_read(*args: object) -> None:
+        pytest.fail("the final runner began to read the test manifest")
+
+    test_manifest = manifest("test", 1)
+    tampered_args = [*final_args[:-1], str(test_manifest), *report_args, "--arm"]
+    with monkeypatch.context() as patch:
+        patch.setattr(_cli, "_sources", unexpected_test_read)
+        report_path.write_bytes(dumps_document(report | {"winner": "B"}))
+        assert main(tampered_args + ["B"]) == 2
+        assert "does not match the recomputed comparison" in capsys.readouterr().err
+        report["arms"]["B"]["promotion_failures"] = []
+        report_path.write_bytes(dumps_document(report))
+        assert main(tampered_args + ["A"]) == 2
+        assert "does not match the recomputed comparison" in capsys.readouterr().err
     report_path.write_bytes(report_bytes)
 
     marker = out / "B" / "137" / "done.json"
@@ -666,7 +720,39 @@ def test_runner_fits_resumes_and_scores_test_once(
     assert "completion record hashes" in capsys.readouterr().err
     marker.write_bytes(marker_bytes)
 
-    final_args[-1] = str(manifest("test", 1))
+    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert "test manifest" in capsys.readouterr().err
+    assert not (out / "final-frozen" / "claim.json").exists()
+
+    final_args[-1] = str(test_manifest)
+    failed_out = tmp_path / "failed-run"
+    copytree(out, failed_out)
+    failed_args = final_args.copy()
+    failed_args[failed_args.index("--out-dir") + 1] = str(failed_out)
+    claim_path = failed_out / "final-frozen" / "claim.json"
+    test_manifest.write_bytes(test_manifest.read_bytes().replace(b'"crema-d"', b'"test-corpus"'))
+
+    def read_claimed_manifest(path: Path, split: str) -> list[ablation_runner.SourceClip]:
+        claim = json.loads(claim_path.read_bytes())
+        assert claim["arm"] == "A"
+        assert claim["report_sha256"] == sha256(report_bytes).hexdigest()
+        assert datetime.fromisoformat(claim["claimed_at"]).utcoffset() == timedelta(0)
+        return cast(list[ablation_runner.SourceClip], original_sources(path, split))
+
+    def unexpected_cache_read(*args: object) -> None:
+        pytest.fail("the final runner read test features before validating corpus label sets")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_cli, "_sources", read_claimed_manifest)
+        patch.setattr(ablation_runner._Cache, "read", unexpected_cache_read)
+        assert main(failed_args + report_args + ["--arm", "A"]) == 2
+        error = capsys.readouterr().err
+        assert "spent" in error and "missing label set" in error and "test-corpus" in error
+        patch.setattr(_cli, "_sources", unexpected_test_read)
+        assert main(failed_args + report_args + ["--arm", "A"]) == 2
+        assert "spent" in capsys.readouterr().err
+
+    test_manifest.write_bytes(test_manifest.read_bytes().replace(b'"test-corpus"', b'"crema-d"'))
     assert main(final_args + report_args + ["--arm", "A"]) == 0, capsys.readouterr().err
     metrics = json.loads((out / "final-frozen" / "metrics.json").read_bytes())
     assert metrics["arm"] == "A"
@@ -674,6 +760,9 @@ def test_runner_fits_resumes_and_scores_test_once(
     assert metrics["corpora"]["crema-d"]["clips"] == 2
     assert main(final_args + report_args + ["--arm", "A"]) == 2
     assert "final evaluation already published" in capsys.readouterr().err
+    (out / "final-frozen" / "predictions.jsonl").unlink()
+    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert "spent" in capsys.readouterr().err
 
     # Removing a dev-select entry must fail before a fresh arm enters fitting.
     missing_id = partitions.dev_select[0].clip_id

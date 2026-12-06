@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import numpy as np
@@ -14,7 +15,7 @@ from numpy.typing import NDArray
 
 from ser._internal.bench import scoring
 from ser._internal.bench.bootstrap import draw_indices
-from ser._internal.bench.canonical_json import JsonValue, format_probability
+from ser._internal.bench.canonical_json import JsonValue, format_probability, loads_strict
 from ser._internal.bench.contracts import BOOTSTRAP_RESAMPLES, REFERENCE_LABELS
 
 OUTER_SEEDS: Final = (42, 137, 2026)
@@ -198,6 +199,54 @@ class Prediction:
     label: str
     probabilities: Mapping[str, float]
     split: str = "dev-select"
+
+
+def read_jsonl_rows(path: Path) -> Iterator[dict[str, JsonValue]]:
+    with path.open("rb") as handle:
+        for line_number, line in enumerate(handle, 1):
+            try:
+                row = loads_strict(line)
+                if not isinstance(row, dict):
+                    raise ValueError("expected a JSON object")
+                yield row
+            except ValueError as error:
+                raise ValueError(f"{path}:{line_number}: {error}") from error
+
+
+def required_text(row: dict[str, JsonValue], key: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a nonempty string")
+    return value
+
+
+def parse_clip(row: dict[str, JsonValue]) -> DevClip:
+    return DevClip(
+        required_text(row, "corpus"), required_text(row, "clip_id"), required_text(row, "group_id")
+    )
+
+
+def read_predictions(path: Path) -> Iterator[Prediction]:
+    if path.is_dir():
+        for outer_seed in OUTER_SEEDS:
+            yield from read_predictions(path / str(outer_seed) / "predictions.jsonl")
+        return
+    for row in read_jsonl_rows(path):
+        seed, values = row.get("seed"), row.get("probabilities")
+        if not isinstance(seed, int) or isinstance(seed, bool) or not isinstance(values, dict):
+            raise ValueError(f"{path}: seed must be an integer and probabilities a JSON object")
+        probabilities = {}
+        for label, value in values.items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ValueError(f"{path}: probabilities must be JSON numbers")
+            probabilities[label] = float(value)
+        yield Prediction(
+            parse_clip(row),
+            seed,
+            required_text(row, "label"),
+            probabilities,
+            required_text(row, "split"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
