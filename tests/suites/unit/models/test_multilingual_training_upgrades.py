@@ -651,3 +651,192 @@ def test_torch_head_logit_adjustment_focal_and_ensemble_distillation() -> None:
     assert raw1 == raw2
     verified = verify_artifact(raw1)
     assert verified.classifier.predict_proba(x_dev).shape == (18, 3)
+
+
+def test_focal_loss_is_differentiable_through_modulator_multiclass_and_binary() -> None:
+    """Blocker 1 regression: focal modulator (1 - p_t)^gamma must keep gradients."""
+    import torch
+    from torch.nn import functional as F
+
+    from ser._internal.heads.torch_trainer import (
+        _binary_loss_per_sample,
+        _multiclass_loss_per_sample,
+    )
+
+    # Multiclass interior probability check against finite differences.
+    logits = torch.tensor([[0.8, -0.3, 0.1]], dtype=torch.float64, requires_grad=True)
+    targets = torch.tensor([0], dtype=torch.long)
+    loss = _multiclass_loss_per_sample(
+        F=F, torch=torch, logits=logits, targets=targets, label_smoothing=0.05, focal_gamma=1.5
+    ).sum()
+    loss.backward()
+    assert logits.grad is not None
+    grad_actual = float(logits.grad[0, 0].item())
+
+    eps = 1e-6
+    with torch.no_grad():
+        lp = logits.detach().clone()
+        lm = logits.detach().clone()
+        lp[0, 0] += eps
+        lm[0, 0] -= eps
+        f_plus = float(
+            _multiclass_loss_per_sample(
+                F=F, torch=torch, logits=lp, targets=targets, label_smoothing=0.05, focal_gamma=1.5
+            ).item()
+        )
+        f_minus = float(
+            _multiclass_loss_per_sample(
+                F=F, torch=torch, logits=lm, targets=targets, label_smoothing=0.05, focal_gamma=1.5
+            ).item()
+        )
+    grad_fd = (f_plus - f_minus) / (2.0 * eps)
+    assert np.isclose(grad_actual, grad_fd, rtol=1e-4, atol=1e-6)
+
+    # Binary interior probability check against finite differences.
+    bin_logits = torch.tensor([0.7], dtype=torch.float64, requires_grad=True)
+    bin_targets = torch.tensor([1], dtype=torch.long)
+    bin_loss = _binary_loss_per_sample(
+        F=F,
+        torch=torch,
+        logits=bin_logits,
+        targets_idx=bin_targets,
+        label_smoothing=0.05,
+        focal_gamma=1.5,
+    ).sum()
+    bin_loss.backward()
+    assert bin_logits.grad is not None
+    bin_grad_actual = float(bin_logits.grad[0].item())
+    with torch.no_grad():
+        bp = bin_logits.detach().clone() + eps
+        bm = bin_logits.detach().clone() - eps
+        bf_plus = float(
+            _binary_loss_per_sample(
+                F=F,
+                torch=torch,
+                logits=bp,
+                targets_idx=bin_targets,
+                label_smoothing=0.05,
+                focal_gamma=1.5,
+            ).item()
+        )
+        bf_minus = float(
+            _binary_loss_per_sample(
+                F=F,
+                torch=torch,
+                logits=bm,
+                targets_idx=bin_targets,
+                label_smoothing=0.05,
+                focal_gamma=1.5,
+            ).item()
+        )
+    assert np.isclose(bin_grad_actual, (bf_plus - bf_minus) / (2.0 * eps), rtol=1e-4, atol=1e-6)
+
+
+def test_torch_head_config_and_env_reject_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocker 2 regression: invalid numeric/integer/range settings raise ValueError."""
+    from ser._internal.models.training_execution import _build_torch_head_config
+
+    for bad_cfg in (
+        TorchHeadTrainConfig(logit_adjust_tau=-0.5),
+        TorchHeadTrainConfig(logit_adjust_tau=float("inf")),
+        TorchHeadTrainConfig(focal_gamma=float("nan")),
+        TorchHeadTrainConfig(distill_temperature=0.0),
+        TorchHeadTrainConfig(distill_temperature=-2.0),
+        TorchHeadTrainConfig(distill_alpha=-0.1),
+        TorchHeadTrainConfig(distill_alpha=1.5),
+        TorchHeadTrainConfig(ensemble_seeds=0),
+        TorchHeadTrainConfig(ensemble_seeds=-3),
+        TorchHeadTrainConfig(ensemble_seeds=100),
+    ):
+        with pytest.raises(ValueError):
+            bad_cfg.validate()
+
+    for env_name, bad_val in (
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "0"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "-3"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1.5"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1000000000"),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "not-a-float"),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "nan"),
+        ("SER_TORCH_HEAD_FOCAL_GAMMA", "inf"),
+        ("SER_TORCH_HEAD_DISTILL_TEMP", "-5"),
+        ("SER_TORCH_HEAD_DISTILL_ALPHA", "-1"),
+    ):
+        monkeypatch.setenv(env_name, bad_val)
+        with pytest.raises(ValueError):
+            _build_torch_head_config(SimpleNamespace())
+        monkeypatch.delenv(env_name, raising=False)
+
+
+def test_binary_focal_and_logit_adjustment_and_pairwise_combinations() -> None:
+    """Major 3 + pairwise loss combinations: binary tau/gamma take effect and all pairs run cleanly."""
+    rng = np.random.default_rng(29)
+    x_bin = np.vstack([rng.normal(-0.8, 1.0, (40, 6)), rng.normal(0.8, 1.0, (8, 6))]).astype(
+        np.float32
+    )
+    y_bin = ["angry"] * 40 + ["sad"] * 8
+
+    base = train_torch_mlp_head(
+        x_train=x_bin,
+        y_train=y_bin,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,), max_epochs=10, batch_size=16, label_smoothing=0.0, seed=5
+        ),
+    )
+    with_tau = train_torch_mlp_head(
+        x_train=x_bin,
+        y_train=y_bin,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,),
+            max_epochs=10,
+            batch_size=16,
+            label_smoothing=0.0,
+            logit_adjust_tau=0.75,
+            seed=5,
+        ),
+    )
+    with_gamma = train_torch_mlp_head(
+        x_train=x_bin,
+        y_train=y_bin,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,),
+            max_epochs=10,
+            batch_size=16,
+            label_smoothing=0.0,
+            focal_gamma=1.5,
+            seed=5,
+        ),
+    )
+    p_base = np.asarray(base.pipeline.predict_proba(x_bin), dtype=np.float64)
+    p_tau = np.asarray(with_tau.pipeline.predict_proba(x_bin), dtype=np.float64)
+    p_gamma = np.asarray(with_gamma.pipeline.predict_proba(x_bin), dtype=np.float64)
+    assert np.max(np.abs(p_base - p_tau)) > 1e-3
+    assert np.max(np.abs(p_base - p_gamma)) > 1e-3
+
+    # Pairwise combinations on multiclass: (focal+smoothing), (focal+tau), (smoothing+tau), (all 3).
+    x_mc = np.vstack(
+        [
+            rng.normal(-1.5, 0.8, (24, 6)),
+            rng.normal(0.0, 0.8, (12, 6)),
+            rng.normal(1.5, 0.8, (6, 6)),
+        ]
+    ).astype(np.float32)
+    y_mc = ["neutral"] * 24 + ["happy"] * 12 + ["angry"] * 6
+    for ls, tau, gamma in ((0.05, 0.0, 1.5), (0.0, 1.0, 1.5), (0.05, 1.0, 0.0), (0.05, 1.0, 1.5)):
+        out = train_torch_mlp_head(
+            x_train=x_mc,
+            y_train=y_mc,
+            config=TorchHeadTrainConfig(
+                hidden_dims=(12,),
+                max_epochs=6,
+                batch_size=12,
+                label_smoothing=ls,
+                logit_adjust_tau=tau,
+                focal_gamma=gamma,
+                seed=11,
+            ),
+        )
+        probs = np.asarray(out.pipeline.predict_proba(x_mc), dtype=np.float64)
+        assert np.all(np.isfinite(probs))
+        assert np.allclose(probs.sum(axis=1), 1.0)

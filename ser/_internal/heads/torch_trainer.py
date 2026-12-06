@@ -13,10 +13,11 @@ runtime without requiring PyTorch at inference time.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -24,6 +25,8 @@ from sklearn.metrics import recall_score
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelBinarizer, StandardScaler
+
+MAX_ENSEMBLE_SEEDS: Final[int] = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,72 @@ class TorchHeadTrainConfig:
     distill_temperature: float = 2.0
     distill_alpha: float = 0.5
     seed: int = 42
+
+    def validate(self) -> None:
+        """Validates finite numeric bounds and integer counts before fitting."""
+        if not self.hidden_dims or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in self.hidden_dims
+        ):
+            raise ValueError("hidden_dims must be a non-empty tuple of positive integers.")
+        for name, value in (
+            ("dropout", self.dropout),
+            ("learning_rate", self.learning_rate),
+            ("weight_decay", self.weight_decay),
+            ("label_smoothing", self.label_smoothing),
+            ("noise_std", self.noise_std),
+            ("mixup_alpha", self.mixup_alpha),
+            ("logit_adjust_tau", self.logit_adjust_tau),
+            ("focal_gamma", self.focal_gamma),
+            ("distill_temperature", self.distill_temperature),
+            ("distill_alpha", self.distill_alpha),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"{name} must be a finite number, got {value!r}.")
+        if not (0.0 <= self.dropout < 1.0):
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {self.dropout!r}.")
+        if self.learning_rate <= 0.0:
+            raise ValueError(f"learning_rate must be > 0, got {self.learning_rate!r}.")
+        if self.weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be >= 0, got {self.weight_decay!r}.")
+        if not (0.0 <= self.label_smoothing <= 0.5):
+            raise ValueError(
+                f"label_smoothing must be in [0.0, 0.5], got {self.label_smoothing!r}."
+            )
+        if self.noise_std < 0.0:
+            raise ValueError(f"noise_std must be >= 0, got {self.noise_std!r}.")
+        if self.mixup_alpha < 0.0:
+            raise ValueError(f"mixup_alpha must be >= 0, got {self.mixup_alpha!r}.")
+        if self.logit_adjust_tau < 0.0:
+            raise ValueError(f"logit_adjust_tau must be >= 0, got {self.logit_adjust_tau!r}.")
+        if self.focal_gamma < 0.0:
+            raise ValueError(f"focal_gamma must be >= 0, got {self.focal_gamma!r}.")
+        if self.distill_temperature <= 0.0:
+            raise ValueError(f"distill_temperature must be > 0, got {self.distill_temperature!r}.")
+        if not (0.0 <= self.distill_alpha <= 1.0):
+            raise ValueError(f"distill_alpha must be in [0.0, 1.0], got {self.distill_alpha!r}.")
+        for name, count in (
+            ("batch_size", self.batch_size),
+            ("max_epochs", self.max_epochs),
+            ("patience", self.patience),
+            ("seed", self.seed),
+        ):
+            if isinstance(count, bool) or not isinstance(count, int):
+                raise ValueError(f"{name} must be an integer, got {count!r}.")
+        if self.batch_size < 1 or self.max_epochs < 1 or self.patience < 1:
+            raise ValueError("batch_size, max_epochs, and patience must be >= 1.")
+        if (
+            isinstance(self.ensemble_seeds, bool)
+            or not isinstance(self.ensemble_seeds, int)
+            or not (1 <= self.ensemble_seeds <= MAX_ENSEMBLE_SEEDS)
+        ):
+            raise ValueError(
+                f"ensemble_seeds must be an integer in [1, {MAX_ENSEMBLE_SEEDS}], "
+                f"got {self.ensemble_seeds!r}."
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +237,41 @@ def _compute_log_class_priors(
     return np.asarray(np.log(priors), dtype=np.float32)
 
 
+def _compute_binary_log_prior_odds(y_idx: NDArray[np.int64]) -> float:
+    """Returns ``log(pi_1 / pi_0)`` for binary logit adjustment on training counts."""
+    counts = np.bincount(y_idx, minlength=2).astype(np.float64)
+    n_neg = max(1.0, float(counts[0]))
+    n_pos = max(1.0, float(counts[1]))
+    return float(math.log(n_pos / n_neg))
+
+
+def _binary_loss_per_sample(
+    *,
+    F: Any,
+    torch: Any,
+    logits: Any,
+    targets_idx: Any,
+    label_smoothing: float,
+    focal_gamma: float,
+) -> Any:
+    """Computes differentiable binary focal cross-entropy with optional label smoothing.
+
+    When ``label_smoothing > 0``, the BCE target is ``y_s = y*(1 - s) + 0.5*s`` while the
+    focal modulating factor ``(1 - p_t)^gamma`` uses the true class probability ``p_t``
+    with full gradient flow through ``logits``.
+    """
+    y_float = targets_idx.to(dtype=logits.dtype)
+    if label_smoothing > 0.0:
+        y_float = y_float * (1.0 - label_smoothing) + 0.5 * label_smoothing
+    bce = F.binary_cross_entropy_with_logits(logits, y_float, reduction="none")
+    if focal_gamma <= 0.0:
+        return bce
+    p_pos = torch.sigmoid(logits)
+    pt = torch.where(targets_idx == 1, p_pos, 1.0 - p_pos).clamp(1e-6, 1.0)
+    modulator = (1.0 - pt).pow(focal_gamma)
+    return modulator * bce
+
+
 def _multiclass_loss_per_sample(
     *,
     F: Any,
@@ -177,13 +281,18 @@ def _multiclass_loss_per_sample(
     label_smoothing: float,
     focal_gamma: float,
 ) -> Any:
+    """Computes differentiable multiclass focal cross-entropy with optional label smoothing.
+
+    When ``label_smoothing > 0``, the CE target is ``(1 - s)*one_hot(y) + s/K`` while the
+    focal modulating factor ``(1 - p_t)^gamma`` uses the true class probability ``p_t``
+    with full gradient flow through ``logits``.
+    """
     ce = F.cross_entropy(logits, targets, reduction="none", label_smoothing=label_smoothing)
     if focal_gamma <= 0.0:
         return ce
-    with torch.no_grad():
-        probs = torch.softmax(logits, dim=1)
-        pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
-        modulator = (1.0 - pt).pow(focal_gamma)
+    probs = torch.softmax(logits, dim=1)
+    pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
+    modulator = (1.0 - pt).pow(focal_gamma)
     return modulator * ce
 
 
@@ -219,6 +328,7 @@ def train_torch_mlp_head(
     the ensemble into a single ``.ser``-compatible student head (zero inference overhead).
     """
     cfg = config or TorchHeadTrainConfig()
+    cfg.validate()
     torch, nn, F = _import_torch()
 
     x_tr_raw = np.asarray(x_train, dtype=np.float32)
@@ -415,6 +525,11 @@ def _train_torch_mlp_head_scoped(
         if cfg.logit_adjust_tau > 0.0 and len(classes) > 2
         else None
     )
+    binary_prior_offset = (
+        cfg.logit_adjust_tau * _compute_binary_log_prior_odds(y_tr_idx)
+        if cfg.logit_adjust_tau > 0.0 and len(classes) == 2
+        else 0.0
+    )
     w_tr_t = (
         torch.from_numpy(np.asarray(sample_weight, dtype=np.float32))
         if sample_weight is not None
@@ -481,26 +596,35 @@ def _train_torch_mlp_head_scoped(
             logits = primary_head(features)
 
             if len(classes) == 2:
-                y_float = yb.to(dtype=torch.float32)
-                if cfg.label_smoothing > 0.0:
-                    y_float = y_float * (1.0 - cfg.label_smoothing) + 0.5 * cfg.label_smoothing
+                raw_bin = logits.squeeze(1)
+                adj_bin = raw_bin + binary_prior_offset if binary_prior_offset != 0.0 else raw_bin
                 if use_mixup:
-                    y_float_b = yb_b.to(dtype=torch.float32)
-                    if cfg.label_smoothing > 0.0:
-                        y_float_b = (
-                            y_float_b * (1.0 - cfg.label_smoothing) + 0.5 * cfg.label_smoothing
-                        )
-                    loss_a = F.binary_cross_entropy_with_logits(
-                        logits.squeeze(1), y_float, reduction="none"
+                    loss_a = _binary_loss_per_sample(
+                        F=F,
+                        torch=torch,
+                        logits=adj_bin,
+                        targets_idx=yb,
+                        label_smoothing=cfg.label_smoothing,
+                        focal_gamma=cfg.focal_gamma,
                     )
-                    loss_b = F.binary_cross_entropy_with_logits(
-                        logits.squeeze(1), y_float_b, reduction="none"
+                    loss_b = _binary_loss_per_sample(
+                        F=F,
+                        torch=torch,
+                        logits=adj_bin,
+                        targets_idx=yb_b,
+                        label_smoothing=cfg.label_smoothing,
+                        focal_gamma=cfg.focal_gamma,
                     )
                     per_sample = lam * loss_a * wb + (1.0 - lam) * loss_b * wb_b
                 else:
                     per_sample = (
-                        F.binary_cross_entropy_with_logits(
-                            logits.squeeze(1), y_float, reduction="none"
+                        _binary_loss_per_sample(
+                            F=F,
+                            torch=torch,
+                            logits=adj_bin,
+                            targets_idx=yb,
+                            label_smoothing=cfg.label_smoothing,
+                            focal_gamma=cfg.focal_gamma,
                         )
                         * wb
                     )
@@ -543,7 +667,7 @@ def _train_torch_mlp_head_scoped(
 
             if teacher_t is not None and not use_mixup:
                 tb = teacher_t[idx_t]
-                temp = max(1e-3, cfg.distill_temperature)
+                temp = cfg.distill_temperature
                 if len(classes) == 2:
                     t_prob = torch.sigmoid(tb.squeeze(1) / temp)
                     s_log_prob = F.logsigmoid(logits.squeeze(1) / temp)
@@ -553,7 +677,7 @@ def _train_torch_mlp_head_scoped(
                     t_prob = torch.softmax(tb / temp, dim=1)
                     s_log_prob = F.log_softmax(logits / temp, dim=1)
                     kd = F.kl_div(s_log_prob, t_prob, reduction="none").sum(dim=1) * (temp * temp)
-                alpha = max(0.0, min(1.0, cfg.distill_alpha))
+                alpha = cfg.distill_alpha
                 per_sample = (1.0 - alpha) * per_sample + alpha * kd * wb
 
             if multitask_loss is not None:
