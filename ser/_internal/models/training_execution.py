@@ -154,6 +154,11 @@ def _build_torch_head_config(settings: object) -> Any:
         label_smoothing=_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
         noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
         mixup_alpha=_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
+        logit_adjust_tau=_float_env("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", 0.0),
+        focal_gamma=_float_env("SER_TORCH_HEAD_FOCAL_GAMMA", 0.0),
+        ensemble_seeds=max(1, int(_float_env("SER_TORCH_HEAD_ENSEMBLE_SEEDS", 1))),
+        distill_temperature=_float_env("SER_TORCH_HEAD_DISTILL_TEMP", 2.0),
+        distill_alpha=_float_env("SER_TORCH_HEAD_DISTILL_ALPHA", 0.5),
         seed=seed,
     )
 
@@ -508,6 +513,9 @@ def run_medium_profile_training(
                     "label_smoothing": torch_cfg.label_smoothing,
                     "noise_std": torch_cfg.noise_std,
                     "mixup_alpha": torch_cfg.mixup_alpha,
+                    "logit_adjust_tau": torch_cfg.logit_adjust_tau,
+                    "focal_gamma": torch_cfg.focal_gamma,
+                    "ensemble_seeds": torch_cfg.ensemble_seeds,
                     "max_epochs": torch_cfg.max_epochs,
                     "patience": torch_cfg.patience,
                     "sample_weighting": effective_weighting,

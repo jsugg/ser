@@ -583,3 +583,71 @@ def test_main_cache_key_format_still_hits_under_default_policy(
         compute=lambda: (_ for _ in ()).throw(AssertionError("Expected cache hit")),
     )
     assert hit.cache_hit is True
+
+
+def test_torch_head_logit_adjustment_focal_and_ensemble_distillation() -> None:
+    rng = np.random.default_rng(19)
+    # Deliberately imbalanced 3-class dataset (60 majority, 10/10 minorities) to test
+    # logit adjustment + focal modulation + 3-seed ensemble distillation into one .ser head.
+    x_maj = rng.normal(loc=0.0, scale=0.6, size=(60, 8)).astype(np.float32)
+    x_min1 = rng.normal(loc=-2.2, scale=0.5, size=(10, 8)).astype(np.float32)
+    x_min2 = rng.normal(loc=2.2, scale=0.5, size=(10, 8)).astype(np.float32)
+    x_train = np.vstack([x_maj, x_min1, x_min2])
+    y_train = ["neutral"] * 60 + ["angry"] * 10 + ["sad"] * 10
+
+    x_dev = np.vstack(
+        [
+            rng.normal(loc=0.0, scale=0.6, size=(6, 8)).astype(np.float32),
+            rng.normal(loc=-2.2, scale=0.5, size=(6, 8)).astype(np.float32),
+            rng.normal(loc=2.2, scale=0.5, size=(6, 8)).astype(np.float32),
+        ]
+    )
+    y_dev = ["neutral"] * 6 + ["angry"] * 6 + ["sad"] * 6
+
+    cfg = TorchHeadTrainConfig(
+        hidden_dims=(24,),
+        dropout=0.1,
+        learning_rate=1e-2,
+        batch_size=16,
+        max_epochs=30,
+        patience=10,
+        logit_adjust_tau=1.0,
+        focal_gamma=1.5,
+        ensemble_seeds=3,
+        distill_temperature=2.0,
+        distill_alpha=0.5,
+        seed=77,
+    )
+    r1 = train_torch_mlp_head(
+        x_train=x_train, y_train=y_train, x_dev=x_dev, y_dev=y_dev, config=cfg
+    )
+    r2 = train_torch_mlp_head(
+        x_train=x_train, y_train=y_train, x_dev=x_dev, y_dev=y_dev, config=cfg
+    )
+
+    assert r1.best_dev_uar is not None and r1.best_dev_uar >= 0.85
+    raw1 = encode_model(
+        r1.pipeline,
+        model_id="distilled-head",
+        profile="fast",
+        feature_version=3,
+        enabled_features=None,
+        datasets=(),
+        split_ledger_digest="0" * 64,
+        ser_version="1.5.0",
+        created_at="2026-12-05T00:00:00Z",
+    )
+    raw2 = encode_model(
+        r2.pipeline,
+        model_id="distilled-head",
+        profile="fast",
+        feature_version=3,
+        enabled_features=None,
+        datasets=(),
+        split_ledger_digest="0" * 64,
+        ser_version="1.5.0",
+        created_at="2026-12-05T00:00:00Z",
+    )
+    assert raw1 == raw2
+    verified = verify_artifact(raw1)
+    assert verified.classifier.predict_proba(x_dev).shape == (18, 3)

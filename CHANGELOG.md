@@ -26,14 +26,20 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   encoders, bound into frame and pooled embedding cache keys, recorded in the `.ser` manifest,
   checked at analysis load time, and refused for the pinned last-layer-only medium ONNX Int8
   runtime.
+- Opt-in logit-adjusted softmax (`SER_TORCH_HEAD_LOGIT_ADJUST_TAU`), focal loss modulation
+  (`SER_TORCH_HEAD_FOCAL_GAMMA`), and multi-seed ensemble distillation into a single `.ser`
+  student head (`SER_TORCH_HEAD_ENSEMBLE_SEEDS`, `SER_TORCH_HEAD_DISTILL_TEMP`,
+  `SER_TORCH_HEAD_DISTILL_ALPHA`) for `SER_HEAD_TRAINER=torch` (defaults preserve single-seed
+  cross-entropy).
 
 ### Changed
 
 - `make fmt`, `make lint`, and `make type` include `scripts/`.
-- Training now rejects an explicit `train`/`dev`/`test` manifest when the same speaker (resolved
-  per corpus) appears in more than one partition (raising `Explicit manifest split leaks speaker
-  '<id>' across '<partA>' and '<partB>'`); previously such manifests were accepted. Fix the
-  manifest's split assignments so each speaker belongs to a single partition before retrying.
+- Medium and accurate training now reject an explicit `train`/`dev`/`test` manifest when the same
+  speaker (resolved per corpus) appears in more than one partition (raising `Explicit manifest
+  split leaks speaker '<id>' across '<partA>' and '<partB>'`); previously such manifests were
+  accepted (fast training keeps its existing `fast_split_digest` refusal). Fix the manifest's
+  split assignments so each speaker belongs to a single partition before retrying.
 - Prepared manifests whose rows carry stale policy or licence fields that conflict with the
   current dataset catalog (for example, older `escorpus-pe` manifests) are now rejected during
   manifest loading/preflight with the exact `ser data download --dataset <corpus> --skip-download`
