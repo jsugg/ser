@@ -583,3 +583,279 @@ def test_main_cache_key_format_still_hits_under_default_policy(
         compute=lambda: (_ for _ in ()).throw(AssertionError("Expected cache hit")),
     )
     assert hit.cache_hit is True
+
+
+def test_torch_head_logit_adjustment_and_ensemble_distillation() -> None:
+    rng = np.random.default_rng(19)
+    # Deliberately imbalanced 3-class dataset (60 majority, 10/10 minorities) to test
+    # logit adjustment + 3-seed ensemble distillation into one .ser head.
+    x_maj = rng.normal(loc=0.0, scale=0.6, size=(60, 8)).astype(np.float32)
+    x_min1 = rng.normal(loc=-2.2, scale=0.5, size=(10, 8)).astype(np.float32)
+    x_min2 = rng.normal(loc=2.2, scale=0.5, size=(10, 8)).astype(np.float32)
+    x_train = np.vstack([x_maj, x_min1, x_min2])
+    y_train = ["neutral"] * 60 + ["angry"] * 10 + ["sad"] * 10
+
+    x_dev = np.vstack(
+        [
+            rng.normal(loc=0.0, scale=0.6, size=(6, 8)).astype(np.float32),
+            rng.normal(loc=-2.2, scale=0.5, size=(6, 8)).astype(np.float32),
+            rng.normal(loc=2.2, scale=0.5, size=(6, 8)).astype(np.float32),
+        ]
+    )
+    y_dev = ["neutral"] * 6 + ["angry"] * 6 + ["sad"] * 6
+
+    cfg = TorchHeadTrainConfig(
+        hidden_dims=(24,),
+        dropout=0.1,
+        learning_rate=1e-2,
+        batch_size=16,
+        max_epochs=30,
+        patience=10,
+        logit_adjust_tau=1.0,
+        ensemble_seeds=3,
+        distill_temperature=2.0,
+        distill_alpha=0.5,
+        seed=77,
+    )
+    r1 = train_torch_mlp_head(
+        x_train=x_train, y_train=y_train, x_dev=x_dev, y_dev=y_dev, config=cfg
+    )
+    r2 = train_torch_mlp_head(
+        x_train=x_train, y_train=y_train, x_dev=x_dev, y_dev=y_dev, config=cfg
+    )
+
+    assert r1.best_dev_uar is not None and r1.best_dev_uar >= 0.85
+    raw1 = encode_model(
+        r1.pipeline,
+        model_id="distilled-head",
+        profile="fast",
+        feature_version=3,
+        enabled_features=None,
+        datasets=(),
+        split_ledger_digest="0" * 64,
+        ser_version="1.5.0",
+        created_at="2026-12-05T00:00:00Z",
+    )
+    raw2 = encode_model(
+        r2.pipeline,
+        model_id="distilled-head",
+        profile="fast",
+        feature_version=3,
+        enabled_features=None,
+        datasets=(),
+        split_ledger_digest="0" * 64,
+        ser_version="1.5.0",
+        created_at="2026-12-05T00:00:00Z",
+    )
+    assert raw1 == raw2
+    verified = verify_artifact(raw1)
+    assert verified.classifier.predict_proba(x_dev).shape == (18, 3)
+
+
+def test_torch_head_config_and_env_reject_invalid_values_with_exit_code_2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker 1/2 + Major 3 regression: exit_code=2, default report key parity, pre-existing kept."""
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+    from ser._internal.models.training_execution import (
+        _build_torch_head_config,
+        _torch_head_report_controls,
+    )
+    from ser._internal.runtime.commands import classify_training_exception
+
+    for bad_cfg in (
+        TorchHeadTrainConfig(logit_adjust_tau=-0.5),
+        TorchHeadTrainConfig(logit_adjust_tau=float("inf")),
+        TorchHeadTrainConfig(logit_adjust_tau=100.0),
+        TorchHeadTrainConfig(distill_temperature=0.0),
+        TorchHeadTrainConfig(distill_temperature=1e-50),
+        TorchHeadTrainConfig(distill_temperature=1e200),
+        TorchHeadTrainConfig(distill_temperature=-2.0),
+        TorchHeadTrainConfig(distill_alpha=-0.1),
+        TorchHeadTrainConfig(distill_alpha=1.5),
+        TorchHeadTrainConfig(ensemble_seeds=0),
+        TorchHeadTrainConfig(ensemble_seeds=1),
+        TorchHeadTrainConfig(ensemble_seeds=-3),
+        TorchHeadTrainConfig(ensemble_seeds=100),
+    ):
+        with pytest.raises(TorchHeadConfigError) as exc_info:
+            bad_cfg.validate()
+        disp = classify_training_exception(exc_info.value)
+        assert disp.exit_code == 2 and disp.include_traceback is False
+
+    for env_name, bad_val in (
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", ""),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "   "),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "0"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "-3"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1.5"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "²"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "9" * 4301),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1000000000"),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", ""),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "-1"),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "not-a-float"),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "nan"),
+        ("SER_TORCH_HEAD_DISTILL_TEMP", "0"),
+        ("SER_TORCH_HEAD_DISTILL_TEMP", "-5"),
+        ("SER_TORCH_HEAD_DISTILL_TEMP", "1e-50"),
+        ("SER_TORCH_HEAD_DISTILL_ALPHA", "-1"),
+        ("SER_TORCH_HEAD_DISTILL_ALPHA", "1.5"),
+    ):
+        monkeypatch.setenv(env_name, bad_val)
+        with pytest.raises(TorchHeadConfigError) as exc_info:
+            _build_torch_head_config(SimpleNamespace())
+        disp = classify_training_exception(exc_info.value)
+        assert disp.exit_code == 2 and disp.include_traceback is False
+        assert env_name in disp.message
+        monkeypatch.delenv(env_name, raising=False)
+
+    # Pre-existing settings accepted by main (including 1.0 dropout and 1.0 label_smoothing) stay accepted.
+    monkeypatch.setenv("SER_TORCH_HEAD_MAX_EPOCHS", "30.0")
+    monkeypatch.setenv("SER_TORCH_HEAD_LABEL_SMOOTHING", "1.0")
+    monkeypatch.setenv("SER_TORCH_HEAD_DROPOUT", "1.0")
+    compat_cfg = _build_torch_head_config(SimpleNamespace())
+    assert compat_cfg.max_epochs == 30
+    assert compat_cfg.label_smoothing == 1.0
+    assert compat_cfg.dropout == 1.0
+    assert compat_cfg.ensemble_seeds is None
+
+    # Blocker 1 regression: default medium/accurate report controls match main (5990a4e1) keys exactly.
+    main_medium_keys = {
+        "trainer",
+        "hidden_layer_sizes",
+        "dropout",
+        "learning_rate",
+        "weight_decay",
+        "label_smoothing",
+        "noise_std",
+        "mixup_alpha",
+        "max_epochs",
+        "patience",
+        "sample_weighting",
+        "fit_dtype",
+    }
+    med_controls = _torch_head_report_controls(
+        compat_cfg,
+        effective_weighting="unweighted",
+        fit_windows=57,
+        holdout_windows=3,
+        fit_dtype="float32",
+    )
+    assert set(med_controls.keys()) == main_medium_keys
+
+    main_accurate_keys = {
+        "trainer",
+        "sample_weighting",
+        "fit_windows",
+        "early_stop_holdout_windows",
+    }
+    acc_controls = _torch_head_report_controls(
+        compat_cfg,
+        effective_weighting="unweighted",
+        fit_windows=57,
+        holdout_windows=3,
+        compact=True,
+    )
+    assert set(acc_controls.keys()) == main_accurate_keys
+
+
+def test_production_logit_adjustment_wiring_matches_reference_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Minor 4: verifies real trainer logit-adjustment wiring on binary & multiclass."""
+    import torch
+
+    import ser._internal.heads.torch_trainer as trainer_mod
+
+    rng = np.random.default_rng(29)
+    # 1) Binary logit adjustment changes fitted probabilities on imbalanced data.
+    x_bin = np.vstack([rng.normal(-0.8, 1.0, (40, 6)), rng.normal(0.8, 1.0, (8, 6))]).astype(
+        np.float32
+    )
+    y_bin = ["angry"] * 40 + ["sad"] * 8
+    base = train_torch_mlp_head(
+        x_train=x_bin,
+        y_train=y_bin,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,), max_epochs=10, batch_size=16, label_smoothing=0.0, seed=5
+        ),
+    )
+    with_tau = train_torch_mlp_head(
+        x_train=x_bin,
+        y_train=y_bin,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,),
+            max_epochs=10,
+            batch_size=16,
+            label_smoothing=0.0,
+            logit_adjust_tau=0.75,
+            seed=5,
+        ),
+    )
+    p_base = np.asarray(base.pipeline.predict_proba(x_bin), dtype=np.float64)
+    p_tau = np.asarray(with_tau.pipeline.predict_proba(x_bin), dtype=np.float64)
+    assert np.max(np.abs(p_base - p_tau)) > 1e-3
+
+    # 2) Multiclass production trainer wiring: capture RAW head logits before adjustment and
+    # assert _multiclass_loss_per_sample receives raw_logits + tau * log(priors_from_y_mc).
+    x_mc = np.vstack(
+        [
+            rng.normal(-1.5, 0.8, (24, 6)),
+            rng.normal(0.0, 0.8, (12, 6)),
+            rng.normal(1.5, 0.8, (6, 6)),
+        ]
+    ).astype(np.float32)
+    y_mc = ["neutral"] * 24 + ["happy"] * 12 + ["angry"] * 6
+    tau, ls = 1.0, 0.05
+    captured_raw: list[np.ndarray] = []
+    captured_losses: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    orig_linear_forward = torch.nn.Linear.forward
+    orig_mc = trainer_mod._multiclass_loss_per_sample
+
+    def _spy_linear(self: torch.nn.Linear, inp: torch.Tensor) -> torch.Tensor:
+        out = orig_linear_forward(self, inp)
+        if self.out_features == 3:
+            captured_raw.append(out.detach().cpu().numpy().astype(np.float64))
+        return out
+
+    def _spy_mc(*, F: object, logits: object, targets: object, label_smoothing: float) -> object:
+        out = orig_mc(F=F, logits=logits, targets=targets, label_smoothing=label_smoothing)
+        assert isinstance(logits, torch.Tensor) and isinstance(targets, torch.Tensor)
+        assert isinstance(out, torch.Tensor)
+        captured_losses.append(
+            (
+                logits.detach().cpu().numpy().astype(np.float64),
+                targets.detach().cpu().numpy().astype(np.int64),
+                out.detach().cpu().numpy().astype(np.float64),
+            )
+        )
+        return out
+
+    monkeypatch.setattr(torch.nn.Linear, "forward", _spy_linear)
+    monkeypatch.setattr(trainer_mod, "_multiclass_loss_per_sample", _spy_mc)
+    train_torch_mlp_head(
+        x_train=x_mc,
+        y_train=y_mc,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,),
+            max_epochs=1,
+            batch_size=42,
+            label_smoothing=ls,
+            logit_adjust_tau=tau,
+            seed=11,
+        ),
+    )
+    assert len(captured_raw) == 1 and len(captured_losses) == 1
+    adj_np, tgt_np, actual_loss = captured_losses[0]
+    # Sorted classes are ['angry', 'happy', 'neutral'] -> counts [6, 12, 24] out of 42.
+    expected_log_priors = np.log(np.asarray([6.0, 12.0, 24.0], dtype=np.float64) / 42.0)
+    expected_adj = captured_raw[0] + tau * expected_log_priors[None, :]
+    assert np.allclose(adj_np, expected_adj, rtol=1e-5, atol=1e-6)
+    shifted = expected_adj - expected_adj.max(axis=1, keepdims=True)
+    probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
+    q = np.full_like(probs, ls / 3.0)
+    q[np.arange(len(tgt_np)), tgt_np] += 1.0 - ls
+    ref_loss = -np.sum(q * np.log(probs), axis=1)
+    assert np.allclose(actual_loss, ref_loss, rtol=1e-5, atol=1e-6)

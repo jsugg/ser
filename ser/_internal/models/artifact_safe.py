@@ -844,6 +844,7 @@ def encode_model(
     training_rows_sha256: str | None = None,
     encoder_runtime: EncoderRuntime | None = None,
     encoder_layer_policy: str | None = None,
+    torch_head_training: dict[str, object] | None = None,
 ) -> bytes:
     """Converts a fitted estimator's numeric prediction state to safe bytes."""
     from sklearn.neural_network import MLPClassifier
@@ -953,6 +954,11 @@ def encode_model(
                 **(
                     {"training_rows_sha256": training_rows_sha256}
                     if training_rows_sha256 is not None
+                    else {}
+                ),
+                **(
+                    {"torch_head_training": dict(torch_head_training)}
+                    if torch_head_training is not None
                     else {}
                 ),
                 "ser_version": ser_version,

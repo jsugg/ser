@@ -96,6 +96,13 @@ def normalize_provenance_metadata(raw_value: object) -> dict[str, object]:
     encoder = raw_value.get("encoder")
     if encoder is not None:
         normalized["encoder"] = _normalize_encoder_provenance(encoder)
+    torch_head_training = raw_value.get("torch_head_training")
+    if torch_head_training is not None:
+        if not isinstance(torch_head_training, dict):
+            raise ValueError(
+                "Model artifact metadata contains invalid provenance field 'torch_head_training'."
+            )
+        normalized["torch_head_training"] = dict(torch_head_training)
     return normalized
 
 
