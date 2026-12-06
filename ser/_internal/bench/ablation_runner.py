@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryFile
 from threading import Event, Thread
 from typing import Final
 
@@ -80,6 +81,24 @@ class _Cache:
     features: PooledFeatureCache
     settings: AppConfig
     encoder: MediumOnnxEncoder
+
+    def require_entry(self, sample: Utterance) -> None:
+        if not sample.audio_path.is_file():
+            raise ValueError(f"test audio file is missing: {sample.audio_path}")
+        runtime = self.settings.medium_runtime
+        entry = self.features._pooled_entry_path(
+            source_path=sample.audio_path,
+            backend_id="hf_xlsr",
+            model_id=_MODEL_ID,
+            frame_size_seconds=runtime.pool_window_size_seconds,
+            frame_stride_seconds=runtime.pool_window_stride_seconds,
+            start_seconds=sample.start_seconds,
+            duration_seconds=sample.duration_seconds,
+            audio_form=MEDIUM_AUDIO_FORM,
+            pooling=medium_pooling_id(),
+        )
+        if not entry.is_file():
+            raise ValueError(f"{sample.corpus}/{sample.sample_id}: missing pooled cache entry")
 
     def read(self, sample: Utterance) -> PooledFeatures:
         runtime = self.settings.medium_runtime
@@ -498,7 +517,7 @@ def run_final(
     arm: str,
     report_path: Path,
 ) -> None:
-    """Score the promoted arm once, claiming the run before reading the test manifest.
+    """Score the promoted arm once, claiming the run after validating prerequisites.
 
     Manually deleting the claim marker is outside what this tool defends against.
     """
@@ -573,6 +592,18 @@ def run_final(
             )
         if not test_manifest.is_file():
             raise ValueError(f"test manifest is missing or not a file: {test_manifest}")
+        test = sorted(load_test(), key=lambda source: source.clip.key)
+        if not test or len({source.clip.key for source in test}) != len(test):
+            raise ValueError(f"{test_manifest} must contain unique held-out test clips")
+        if any((row.clip.corpus, row.clip.group_id) in seen_groups for row in test):
+            raise ValueError("test contains a corpus group used in train or dev")
+        corpora = {row.clip.corpus for row in test}
+        if missing := corpora - plan.corpus_labels.keys():
+            raise ValueError(f"missing label set for test corpora {sorted(missing)}")
+        for row in test:
+            cache.require_entry(row.sample)
+        with TemporaryFile(dir=final_dir):
+            pass
 
         report_sha256 = sha256_hex(report_bytes)
         atomic_write_bytes(
@@ -586,14 +617,6 @@ def run_final(
             ),
         )
         try:
-            test = sorted(load_test(), key=lambda source: source.clip.key)
-            if not test or len({source.clip.key for source in test}) != len(test):
-                raise ValueError(f"{test_manifest} must contain unique held-out test clips")
-            if any((row.clip.corpus, row.clip.group_id) in seen_groups for row in test):
-                raise ValueError("test contains a corpus group used in train or dev")
-            corpora = {row.clip.corpus for row in test}
-            if missing := corpora - plan.corpus_labels.keys():
-                raise ValueError(f"missing label set for test corpora {sorted(missing)}")
             scorable = {
                 row.clip.corpus
                 for row in test
@@ -603,9 +626,6 @@ def run_final(
                 raise ValueError(
                     f"test corpora have no clips in their scoring label sets: {sorted(unscorable)}"
                 )
-            for row in test:
-                if not row.sample.audio_path.is_file():
-                    raise ValueError(f"test audio file is missing: {row.sample.audio_path}")
             with threadpool_limits(limits=FIT_THREAD_LIMIT):
                 examples = _examples(cache, test)
                 predictions = [

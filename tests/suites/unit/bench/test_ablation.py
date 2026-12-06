@@ -690,7 +690,6 @@ def test_runner_fits_resumes_and_scores_test_once(
     report_path.write_bytes(dumps_document(report | {"winner": None}))
     assert main(final_args + report_args + ["--arm", "A"]) == 2
     assert "no winner" in capsys.readouterr().err
-    original_sources = _cli._sources
 
     def unexpected_test_read(*args: object) -> None:
         pytest.fail("the final runner began to read the test manifest")
@@ -725,58 +724,79 @@ def test_runner_fits_resumes_and_scores_test_once(
     assert not (out / "final-frozen" / "claim.json").exists()
 
     final_args[-1] = str(test_manifest)
+    final_args += [*report_args, "--arm", "A"]
     failed_out = tmp_path / "failed-run"
     copytree(out, failed_out)
     failed_args = final_args.copy()
     failed_args[failed_args.index("--out-dir") + 1] = str(failed_out)
-    claim_path = failed_out / "final-frozen" / "claim.json"
-    test_manifest.write_bytes(test_manifest.read_bytes().replace(b'"crema-d"', b'"test-corpus"'))
-
-    def read_claimed_manifest(path: Path, split: str) -> list[ablation_runner.SourceClip]:
-        claim = json.loads(claim_path.read_bytes())
-        assert claim["arm"] == "A"
-        assert claim["report_sha256"] == sha256(report_bytes).hexdigest()
-        assert datetime.fromisoformat(claim["claimed_at"]).utcoffset() == timedelta(0)
-        return cast(list[ablation_runner.SourceClip], original_sources(path, split))
+    claim_path = out / "final-frozen" / "claim.json"
+    test_bytes = test_manifest.read_bytes()
+    test_manifest.write_bytes(test_bytes.replace(b'"crema-d"', b'"test-corpus"'))
 
     def unexpected_cache_read(*args: object) -> None:
         pytest.fail("the final runner read test features before validating corpus label sets")
 
     with monkeypatch.context() as patch:
-        patch.setattr(_cli, "_sources", read_claimed_manifest)
         patch.setattr(ablation_runner._Cache, "read", unexpected_cache_read)
-        assert main(failed_args + report_args + ["--arm", "A"]) == 2
+        assert main(final_args) == 2
         error = capsys.readouterr().err
-        assert "spent" in error and "missing label set" in error and "test-corpus" in error
+        assert "missing label set" in error and "test-corpus" in error
+        assert not claim_path.exists()
+
+    test_manifest.write_bytes(b"{")
+    assert main(final_args) == 2
+    assert not claim_path.exists()
+    test_manifest.write_bytes(test_bytes)
+
+    def pooled_entry(clip_id: str) -> Path:
+        return cache._pooled_entry_path(
+            source_path=tmp_path / f"{clip_id}.wav",
+            backend_id="hf_xlsr",
+            model_id=model_id,
+            frame_size_seconds=runtime.pool_window_size_seconds,
+            frame_stride_seconds=runtime.pool_window_stride_seconds,
+            start_seconds=None,
+            duration_seconds=None,
+            audio_form=MEDIUM_AUDIO_FORM,
+            pooling=medium_pooling_id(),
+        )
+
+    test_entry = pooled_entry("test-0-happy")
+    entry_bytes = test_entry.read_bytes()
+    test_entry.unlink()
+    assert main(final_args) == 2
+    assert "test-0-happy" in capsys.readouterr().err
+    assert not claim_path.exists()
+
+    test_entry.write_bytes(b"invalid")
+    assert main(failed_args) == 2
+    error = capsys.readouterr().err
+    assert "spent" in error and "Pooled feature cache entry is invalid" in error
+    failed_claim = failed_out / "final-frozen" / "claim.json"
+    claim = json.loads(failed_claim.read_bytes())
+    assert claim["arm"] == "A"
+    assert claim["report_sha256"] == sha256(report_bytes).hexdigest()
+    assert datetime.fromisoformat(claim["claimed_at"]).utcoffset() == timedelta(0)
+    test_entry.write_bytes(entry_bytes)
+    with monkeypatch.context() as patch:
         patch.setattr(_cli, "_sources", unexpected_test_read)
-        assert main(failed_args + report_args + ["--arm", "A"]) == 2
+        assert main(failed_args) == 2
         assert "spent" in capsys.readouterr().err
 
-    test_manifest.write_bytes(test_manifest.read_bytes().replace(b'"test-corpus"', b'"crema-d"'))
-    assert main(final_args + report_args + ["--arm", "A"]) == 0, capsys.readouterr().err
+    assert main(final_args) == 0, capsys.readouterr().err
     metrics = json.loads((out / "final-frozen" / "metrics.json").read_bytes())
     assert metrics["arm"] == "A"
     assert metrics["report_sha256"] == sha256(report_bytes).hexdigest()
     assert metrics["corpora"]["crema-d"]["clips"] == 2
-    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert main(final_args) == 2
     assert "final evaluation already published" in capsys.readouterr().err
     (out / "final-frozen" / "predictions.jsonl").unlink()
-    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert main(final_args) == 2
     assert "spent" in capsys.readouterr().err
 
     # Removing a dev-select entry must fail before a fresh arm enters fitting.
     missing_id = partitions.dev_select[0].clip_id
-    entry = cache._pooled_entry_path(
-        source_path=tmp_path / f"{missing_id}.wav",
-        backend_id="hf_xlsr",
-        model_id=model_id,
-        frame_size_seconds=runtime.pool_window_size_seconds,
-        frame_stride_seconds=runtime.pool_window_stride_seconds,
-        start_seconds=None,
-        duration_seconds=None,
-        audio_form=MEDIUM_AUDIO_FORM,
-        pooling=medium_pooling_id(),
-    )
+    entry = pooled_entry(missing_id)
 
     def unexpected_fit(*args: object, **kwargs: object) -> None:
         pytest.fail("fitting began before checking every dev-select cache entry")
