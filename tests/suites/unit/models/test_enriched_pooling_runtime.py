@@ -326,6 +326,7 @@ def test_load_safe_encoder_head_preserves_pooling_strategy() -> None:
     request = SimpleNamespace(
         artifact_format="safe",
         encoder_spec=verified.encoder_spec,
+        encoder_runtime=None,
         manifest=SimpleNamespace(identity=SimpleNamespace(labels=verified.labels)),
         payload=verified.payload,
         temperature=None,
