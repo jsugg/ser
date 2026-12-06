@@ -91,7 +91,7 @@ def test_onnx_import_guard_detects_direct_import_forms(source: str) -> None:
 
 
 def test_repository_routes_onnx_runtime_imports_through_the_policy() -> None:
-    violations = []
+    violations: list[str] = []
     for directory in ("ser", "scripts", "perf", "tests"):
         for path in (_ROOT / directory).rglob("*"):
             relative = path.relative_to(_ROOT).as_posix()
