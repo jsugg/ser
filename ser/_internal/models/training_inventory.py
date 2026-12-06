@@ -57,7 +57,7 @@ def capture_early_stopping(model: object) -> Iterator[None]:
             stratify=y if fitter.n_outputs_ == 1 else None,
         )
         stochastic_fit(x, y, *args, **kwargs)
-        state["_inventory_validation_indices"] = validation.tolist()
+        state["_inventory_validation_indices"] = tuple(map(int, validation))
 
     state["_fit_stochastic"] = capture
     try:

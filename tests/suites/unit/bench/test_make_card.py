@@ -208,7 +208,7 @@ def test_matching_inventory_is_marked_verified(
     assert effective_level(loaded, bundle) == "verified"
     assessment = assess_provenance(loaded, bundle)
     assert assessment.level == "verified"
-    assert loaded.card["provenance"]["qualifier"] == "calibration_rows_not_recorded"
+    assert loaded.card["provenance"].get("qualifier") == "calibration_rows_not_recorded"
     assert assessment.qualifier == "calibration_rows_not_recorded"
 
 
