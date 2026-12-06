@@ -157,6 +157,14 @@ def _glibc_heap_trimmer() -> Callable[[], None] | None:
 
 
 def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    layer_policy = resolve_layer_selection_policy()
+    if layer_policy.needs_hidden_states:
+        raise _MediumOnnxRefused(
+            f"SER_ENCODER_LAYER_POLICY={layer_policy.policy_id!r} is not supported with "
+            "encoder_runtime=onnx_int8; the pinned Int8 ONNX graph emits the last layer only."
+        )
     runtime = request.encoder_runtime
     assert runtime is not None
     if (

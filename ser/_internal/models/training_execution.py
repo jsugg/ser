@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Protocol, TypeVar, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 
 import numpy as np
 from sklearn.neural_network import MLPClassifier
@@ -26,6 +27,7 @@ from ser._internal.models.training_types import (
     SplitMetadataLike,
     TrainingEvaluation,
 )
+from ser._internal.models.utterance_sampling import window_sample_weights
 
 _UtteranceT = TypeVar("_UtteranceT")
 _MetaT = TypeVar("_MetaT")
@@ -103,6 +105,113 @@ def execute_profile_training(
     )
 
 
+type SampleWeightingMode = Literal["unweighted", "hierarchical"]
+type HeadTrainerMode = Literal["sklearn", "torch"]
+
+
+def resolve_sample_weighting_mode() -> SampleWeightingMode:
+    """Reads ``SER_SAMPLE_WEIGHTING`` (``unweighted`` default or ``hierarchical``)."""
+    raw = os.getenv("SER_SAMPLE_WEIGHTING", "").strip().lower()
+    if raw in {"hierarchical", "balanced", "utterance_balanced"}:
+        return "hierarchical"
+    return "unweighted"
+
+
+def resolve_head_trainer_mode() -> HeadTrainerMode:
+    """Reads ``SER_HEAD_TRAINER`` (``sklearn`` default or ``torch``)."""
+    raw = os.getenv("SER_HEAD_TRAINER", "").strip().lower()
+    if raw == "torch":
+        return "torch"
+    return "sklearn"
+
+
+def _float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _build_torch_head_config(settings: object) -> Any:
+    from ser._internal.heads.torch_trainer import TorchHeadTrainConfig
+
+    nn_cfg = getattr(settings, "nn", None)
+    hidden = getattr(nn_cfg, "hidden_layer_sizes", (300,))
+    seed = int(getattr(nn_cfg, "random_state", 42))
+    batch_size_raw = getattr(nn_cfg, "batch_size", 256)
+    batch_size = int(batch_size_raw) if isinstance(batch_size_raw, int) else 256
+    return TorchHeadTrainConfig(
+        hidden_dims=tuple(int(d) for d in hidden),
+        dropout=_float_env("SER_TORCH_HEAD_DROPOUT", 0.25),
+        learning_rate=_float_env("SER_TORCH_HEAD_LR", 1e-3),
+        weight_decay=_float_env("SER_TORCH_HEAD_WEIGHT_DECAY", 1e-2),
+        batch_size=batch_size,
+        max_epochs=int(_float_env("SER_TORCH_HEAD_MAX_EPOCHS", 80)),
+        patience=int(_float_env("SER_TORCH_HEAD_PATIENCE", 12)),
+        label_smoothing=_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
+        noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
+        mixup_alpha=_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
+        seed=seed,
+    )
+
+
+def _compute_hierarchical_weights(
+    train_meta: Sequence[object] | None,
+    y_train: Sequence[str],
+) -> np.ndarray | None:
+    if not train_meta or len(train_meta) != len(y_train):
+        return None
+    sample_ids: list[str] = []
+    corpora: list[str] = []
+    for meta in train_meta:
+        sid = getattr(meta, "sample_id", None)
+        corpus = getattr(meta, "corpus", None)
+        if (
+            not isinstance(sid, str)
+            or not sid.strip()
+            or not isinstance(corpus, str)
+            or not corpus.strip()
+        ):
+            return None
+        sample_ids.append(sid)
+        corpora.append(corpus)
+    weights = window_sample_weights(
+        sample_ids=sample_ids,
+        corpora=corpora,
+        labels=[str(item) for item in y_train],
+    )
+    return np.asarray(weights, dtype=np.float64)
+
+
+def _dev_arrays_from_calibration_examples(
+    calibration_examples: Sequence[tuple[object, object, np.ndarray]] | None,
+) -> tuple[np.ndarray | None, list[str] | None, list[str] | None]:
+    """Flattens speaker-disjoint dev calibration examples into window arrays for early stopping."""
+    if not calibration_examples:
+        return None, None, None
+    matrices: list[np.ndarray] = []
+    labels: list[str] = []
+    sample_ids: list[str] = []
+    for sample, _spans, vectors in calibration_examples:
+        arr = np.asarray(vectors, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            continue
+        req_label = getattr(sample, "require_label", None)
+        label = str(req_label()) if callable(req_label) else str(getattr(sample, "label", ""))
+        sid = str(getattr(sample, "sample_id", ""))
+        if not label or not sid:
+            continue
+        matrices.append(arr)
+        labels.extend([label] * int(arr.shape[0]))
+        sample_ids.extend([sid] * int(arr.shape[0]))
+    if not matrices:
+        return None, None, None
+    return np.vstack(matrices), labels, sample_ids
+
+
 def execute_default_profile_training(
     *,
     create_classifier: Callable[[], _ModelT],
@@ -120,6 +229,11 @@ def execute_default_profile_training(
         [_ModelT, dict[str, object]],
         _PersistedArtifactsT,
     ],
+    sample_weight: np.ndarray | None = None,
+    torch_head_config: Any = None,
+    x_dev: np.ndarray | None = None,
+    y_dev: Sequence[str] | None = None,
+    dev_sample_ids: Sequence[str] | None = None,
 ) -> ProfileTrainingExecution[_ModelT, _PersistedArtifactsT]:
     """Runs default fit/predict-string profile-training execution."""
 
@@ -128,10 +242,35 @@ def execute_default_profile_training(
         train_x: np.ndarray,
         train_y: Sequence[str],
     ) -> object | None:
+        if resolve_head_trainer_mode() == "torch" and isinstance(model, Pipeline):
+            from ser._internal.heads.torch_trainer import train_torch_mlp_head
+
+            result = train_torch_mlp_head(
+                x_train=train_x,
+                y_train=train_y,
+                config=torch_head_config,
+                sample_weight=sample_weight,
+                x_dev=x_dev,
+                y_dev=y_dev,
+                dev_sample_ids=dev_sample_ids,
+            )
+            model.steps[:] = result.pipeline.steps
+            return model
         fit_callable = getattr(cast(_PredictableModel, model), "fit", None)
         if not callable(fit_callable):
             raise RuntimeError("Training model does not expose callable fit(...).")
-        fit_result = fit_callable(train_x, train_y)
+        if sample_weight is not None:
+            if isinstance(model, Pipeline) and model.steps:
+                step_name = model.steps[-1][0]
+                fit_result = fit_callable(
+                    train_x,
+                    train_y,
+                    **{f"{step_name}__sample_weight": sample_weight},
+                )
+            else:
+                fit_result = fit_callable(train_x, train_y, sample_weight=sample_weight)
+        else:
+            fit_result = fit_callable(train_x, train_y)
         return cast(object | None, fit_result)
 
     def _predict_model(
@@ -285,14 +424,43 @@ def run_medium_profile_training(
     ],
     build_training_report: Callable[..., dict[str, object]],
     persist_training_report: Callable[[dict[str, object], Path], None],
+    calibration_examples: Sequence[tuple[object, object, np.ndarray]] = (),
 ) -> dict[str, object]:
     """Runs medium-profile training execution and persists report artifacts."""
 
+    weighting_mode = resolve_sample_weighting_mode()
+    sample_weight = (
+        _compute_hierarchical_weights(prepared.train_meta, prepared.y_train)
+        if weighting_mode == "hierarchical"
+        else None
+    )
+    effective_weighting = "hierarchical" if sample_weight is not None else "unweighted"
+    trainer_mode = resolve_head_trainer_mode()
+    torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
     classifier_controls: dict[str, object] = {}
 
     def create_validated_classifier() -> _ModelT:
         model = create_classifier()
         classifier = model.steps[-1][1] if isinstance(model, Pipeline) else model
+        if trainer_mode == "torch" and torch_cfg is not None:
+            classifier_controls.clear()
+            classifier_controls.update(
+                {
+                    "trainer": "torch",
+                    "hidden_layer_sizes": torch_cfg.hidden_dims,
+                    "dropout": torch_cfg.dropout,
+                    "learning_rate": torch_cfg.learning_rate,
+                    "weight_decay": torch_cfg.weight_decay,
+                    "label_smoothing": torch_cfg.label_smoothing,
+                    "noise_std": torch_cfg.noise_std,
+                    "mixup_alpha": torch_cfg.mixup_alpha,
+                    "max_epochs": torch_cfg.max_epochs,
+                    "patience": torch_cfg.patience,
+                    "sample_weighting": effective_weighting,
+                    "fit_dtype": "float32",
+                }
+            )
+            return model
         if (
             isinstance(classifier, MLPClassifier)
             and classifier.early_stopping
@@ -310,7 +478,7 @@ def run_medium_profile_training(
                     "alpha": classifier.alpha,
                     "early_stopping": classifier.early_stopping,
                     "n_iter_no_change": classifier.n_iter_no_change,
-                    "sample_weighting": "unweighted",
+                    "sample_weighting": effective_weighting,
                     "fit_dtype": "float32",
                 }
             )
@@ -330,7 +498,11 @@ def run_medium_profile_training(
     provenance = {
         **provenance,
         "training_robustness": build_training_robustness_provenance(),
+        **(
+            {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
+        ),
     }
+    x_dev, y_dev, dev_sample_ids = _dev_arrays_from_calibration_examples(calibration_examples)
     execution = execute_default_profile_training(
         create_classifier=create_validated_classifier,
         x_train=prepared.x_train.astype(np.float32, copy=False),
@@ -341,6 +513,11 @@ def run_medium_profile_training(
         min_support=min_support,
         evaluate_predictions=evaluate_predictions,
         attach_grouped_metrics=attach_grouped_metrics,
+        sample_weight=sample_weight,
+        torch_head_config=torch_cfg,
+        x_dev=x_dev,
+        y_dev=y_dev,
+        dev_sample_ids=dev_sample_ids,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
@@ -439,6 +616,13 @@ def run_accurate_profile_training(
         len(prepared.test_utterances),
         prepared.split_metadata.split_strategy,
     )
+    weighting_mode = resolve_sample_weighting_mode()
+    sample_weight = (
+        _compute_hierarchical_weights(prepared.train_meta, prepared.y_train)
+        if weighting_mode == "hierarchical"
+        else None
+    )
+    effective_weighting = "hierarchical" if sample_weight is not None else "unweighted"
     provenance = build_provenance_metadata(
         settings=settings,
         backend_id=backend_id,
@@ -447,7 +631,13 @@ def run_accurate_profile_training(
     provenance = {
         **provenance,
         "training_robustness": build_training_robustness_provenance(),
+        **(
+            {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
+        ),
     }
+    x_dev, y_dev, dev_sample_ids = _dev_arrays_from_calibration_examples(
+        getattr(prepared, "calibration_examples", ())
+    )
     execution = execute_default_profile_training(
         create_classifier=create_classifier,
         x_train=prepared.x_train,
@@ -458,6 +648,13 @@ def run_accurate_profile_training(
         min_support=min_support,
         evaluate_predictions=evaluate_predictions,
         attach_grouped_metrics=attach_grouped_metrics,
+        sample_weight=sample_weight,
+        torch_head_config=(
+            _build_torch_head_config(settings) if resolve_head_trainer_mode() == "torch" else None
+        ),
+        x_dev=x_dev,
+        y_dev=y_dev,
+        dev_sample_ids=dev_sample_ids,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
@@ -494,6 +691,11 @@ def run_accurate_profile_training(
                 **build_dataset_controls(utterances),
                 **_fitted_test_only_marker(execution.persisted_artifacts),
             },
+            **(
+                {"classifier": {"sample_weighting": effective_weighting}}
+                if effective_weighting != "unweighted"
+                else {}
+            ),
             "accurate_grouped_evaluation": build_grouped_evaluation_controls(
                 prepared.split_metadata
             ),

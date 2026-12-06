@@ -6,6 +6,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ser._internal.data.adapters.basis_global_emotions import (
+    build_basis_global_emotions_manifest_jsonl,
+)
+from ser._internal.data.adapters.emouerj import build_emouerj_manifest_jsonl
+from ser._internal.data.adapters.emovome import build_emovome_manifest_jsonl
+from ser._internal.data.adapters.meld import build_meld_manifest_jsonl
 from ser._internal.data.adapters.mesd import build_mesd_manifest_jsonl
 from ser._internal.data.adapters.public_csv_datasets import (
     build_asvp_esd_manifest_jsonl,
@@ -29,6 +35,7 @@ from ser._internal.data.public_dataset_downloads import (
     prepare_cafe_from_zenodo,
     prepare_coraa_ser_from_google_drive,
     prepare_emodb_2_from_zenodo,
+    prepare_emouerj_from_zenodo,
     prepare_emov_db_from_openslr,
     prepare_escorpus_pe_from_zenodo,
     prepare_jl_corpus_from_kaggle,
@@ -316,15 +323,204 @@ class SpanishMeacorpus2023DatasetStrategy(_AutoCsvLabelsDatasetStrategy):
         )
 
 
+class EmoUerjDatasetStrategy:
+    """Strategy for Brazilian Portuguese emoUERJ dataset operations."""
+
+    supports_source_overrides = False
+
+    def download(
+        self,
+        *,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        source_repo_id: str | None,
+        source_revision: str | None,
+    ) -> tuple[str | None, str | None]:
+        del descriptor, source_repo_id, source_revision
+        artifacts = prepare_emouerj_from_zenodo(dataset_root=dataset_root)
+        logger.info(
+            "emoUERJ source prepared (wav_files=%d source_manifest=%s)",
+            artifacts.files_seen,
+            artifacts.source_manifest_path,
+        )
+        return (None, None)
+
+    def prepare_manifest(
+        self,
+        *,
+        settings: AppConfig,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        ontology: LabelOntology,
+        manifest_path: Path,
+        language: str,
+        labels_csv_path: Path | None,
+        audio_base_dir: Path | None,
+        options: dict[str, str],
+    ) -> PreparedManifestResult:
+        del settings, descriptor, labels_csv_path, audio_base_dir
+        rows = build_emouerj_manifest_jsonl(
+            dataset_root=dataset_root,
+            ontology=ontology,
+            output_path=manifest_path,
+            default_language="pt-BR",
+        )
+        logger.info("Prepared %d emoUERJ rows.", len(rows))
+        return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
+
+
+class BasisGlobalEmotionsDatasetStrategy:
+    """Strategy for Basis Global Emotions (EN / ES / PT-BR / multilingual)."""
+
+    supports_source_overrides = True
+
+    def download(
+        self,
+        *,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        source_repo_id: str | None,
+        source_revision: str | None,
+    ) -> tuple[str | None, str | None]:
+        del descriptor, dataset_root
+        raise RuntimeError(
+            "Basis Global Emotions is manually gated on Hugging Face. "
+            "Request access at https://huggingface.co/datasets/basis-ai/basis-global-emotions, "
+            "download the desired locale parquet shards (e.g. en-*, es-*, pt-BR) into "
+            "--dataset-root, and re-run with --skip-download."
+        )
+
+    def prepare_manifest(
+        self,
+        *,
+        settings: AppConfig,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        ontology: LabelOntology,
+        manifest_path: Path,
+        language: str,
+        labels_csv_path: Path | None,
+        audio_base_dir: Path | None,
+        options: dict[str, str],
+    ) -> PreparedManifestResult:
+        del settings, descriptor
+        rows = build_basis_global_emotions_manifest_jsonl(
+            dataset_root=dataset_root,
+            ontology=ontology,
+            output_path=manifest_path,
+            labels_csv_path=labels_csv_path,
+            audio_base_dir=audio_base_dir,
+            default_language=language or "und",
+        )
+        logger.info("Prepared %d Basis Global Emotions rows.", len(rows))
+        return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
+
+
+class MeldDatasetStrategy:
+    """Strategy for MELD conversational English emotion dataset."""
+
+    supports_source_overrides = False
+
+    def download(
+        self,
+        *,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        source_repo_id: str | None,
+        source_revision: str | None,
+    ) -> tuple[str | None, str | None]:
+        del descriptor, dataset_root, source_repo_id, source_revision
+        raise RuntimeError(
+            "MELD requires manual download from https://affective-meld.github.io/ "
+            "(extract WAV audio from MELD.Raw into --dataset-root with train/dev/test CSVs) "
+            "and re-running with --skip-download."
+        )
+
+    def prepare_manifest(
+        self,
+        *,
+        settings: AppConfig,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        ontology: LabelOntology,
+        manifest_path: Path,
+        language: str,
+        labels_csv_path: Path | None,
+        audio_base_dir: Path | None,
+        options: dict[str, str],
+    ) -> PreparedManifestResult:
+        del settings, descriptor
+        rows = build_meld_manifest_jsonl(
+            dataset_root=dataset_root,
+            ontology=ontology,
+            output_path=manifest_path,
+            labels_csv_path=labels_csv_path,
+            audio_base_dir=audio_base_dir,
+            default_language=language or "en",
+        )
+        logger.info("Prepared %d MELD rows.", len(rows))
+        return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
+
+
+class EmovomeDatasetStrategy:
+    """Strategy for EMOVOME natural Spanish voice-message emotion dataset."""
+
+    supports_source_overrides = False
+
+    def download(
+        self,
+        *,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        source_repo_id: str | None,
+        source_revision: str | None,
+    ) -> tuple[str | None, str | None]:
+        del descriptor, dataset_root, source_repo_id, source_revision
+        raise RuntimeError(
+            "EMOVOME raw audio requires institutional access via "
+            "https://zenodo.org/records/10694370. Extract the archive into --dataset-root "
+            "and re-run with --skip-download."
+        )
+
+    def prepare_manifest(
+        self,
+        *,
+        settings: AppConfig,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        ontology: LabelOntology,
+        manifest_path: Path,
+        language: str,
+        labels_csv_path: Path | None,
+        audio_base_dir: Path | None,
+        options: dict[str, str],
+    ) -> PreparedManifestResult:
+        del settings, descriptor
+        rows = build_emovome_manifest_jsonl(
+            dataset_root=dataset_root,
+            ontology=ontology,
+            output_path=manifest_path,
+            labels_csv_path=labels_csv_path,
+            audio_base_dir=audio_base_dir,
+            default_language="es",
+        )
+        logger.info("Prepared %d EMOVOME rows.", len(rows))
+        return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
+
+
 __all__ = [
     "AsvpEsdDatasetStrategy",
     "AttHackDatasetStrategy",
+    "BasisGlobalEmotionsDatasetStrategy",
     "CafeDatasetStrategy",
     "CoraaSerDatasetStrategy",
+    "EmoUerjDatasetStrategy",
     "Emodb2DatasetStrategy",
     "EmovDbDatasetStrategy",
+    "EmovomeDatasetStrategy",
     "EscorpusPeDatasetStrategy",
     "JlCorpusDatasetStrategy",
+    "MeldDatasetStrategy",
     "MesdDatasetStrategy",
     "OreauFrenchEsdDatasetStrategy",
     "PavoqueDatasetStrategy",

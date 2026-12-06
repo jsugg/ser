@@ -155,6 +155,10 @@ def test_build_default_dataset_strategies_contains_expected_ids() -> None:
         "coraa-ser",
         "spanish-meacorpus-2023",
         "biic-podcast",
+        "emouerj",
+        "basis-global-emotions",
+        "meld",
+        "emovome",
     }
 
 

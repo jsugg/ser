@@ -871,9 +871,21 @@ class XLSRBackend:
         inputs: Mapping[str, object],
     ) -> NDArray[np.float32]:
         """Runs model forward pass and normalizes hidden-state outputs."""
+        from ser._internal.repr.layer_selection import (
+            extract_selected_hidden_state,
+            resolve_layer_selection_policy,
+            with_hidden_states_kwarg,
+        )
+
+        policy = resolve_layer_selection_policy()
+        call_inputs = with_hidden_states_kwarg(inputs, policy)
         with self._no_grad_context():
-            outputs = model(**inputs)
-        return self._normalize_hidden_state(outputs.last_hidden_state)
+            outputs = model(**call_inputs)
+        return extract_selected_hidden_state(
+            outputs=outputs,
+            policy=policy,
+            normalize=self._normalize_hidden_state,
+        )
 
     def _normalize_hidden_state(self, hidden_state: object) -> NDArray[np.float32]:
         """Normalizes model hidden state output into `(frames, hidden)` matrix."""

@@ -207,6 +207,10 @@ def research_recipe_v1() -> DatasetRecipe:
         "asvp-esd",
         "spanish-meacorpus-2023",
         "biic-podcast",
+        "emouerj",
+        "basis-global-emotions",
+        "meld",
+        "emovome",
     )
     policies = [
         CorpusRecipe(corpus=corpus, exact_primary_labels=CANONICAL_EMOTIONS)
@@ -249,10 +253,54 @@ def research_recipe_v1() -> DatasetRecipe:
     )
 
 
+def en_es_pt_recipe_v1() -> DatasetRecipe:
+    """Returns a speaker-disjoint multilingual recipe targeting EN, ES, and pt-BR."""
+    exact_corpora = (
+        "ravdess",
+        "crema-d",
+        "msp-podcast",
+        "jl-corpus",
+        "meld",
+        "basis-global-emotions",
+        "emovome",
+        "emouerj",
+        "mesd",
+    )
+    policies: list[CorpusRecipe] = [
+        CorpusRecipe(corpus=corpus, exact_primary_labels=CANONICAL_EMOTIONS)
+        for corpus in exact_corpora
+    ]
+    policies.extend(
+        (
+            CorpusRecipe(
+                corpus="emov-db",
+                exact_primary_labels=CANONICAL_EMOTIONS,
+                approximate_labels=frozenset({"anxious", "amused", "sleepy"}),
+            ),
+            CorpusRecipe(
+                corpus="escorpus-pe",
+                auxiliary_tasks=("vad", "language"),
+            ),
+            CorpusRecipe(
+                corpus="coraa-ser",
+                auxiliary_tasks=("binary_affect", "language", "text_alignment"),
+            ),
+        )
+    )
+    return DatasetRecipe(
+        recipe_id="en-es-pt-v1",
+        revision="1",
+        ontology_version="canonical-eight-v1",
+        corpora=tuple(policies),
+    )
+
+
 def load_dataset_recipe(value: str | Path) -> DatasetRecipe:
     """Loads a built-in recipe id or a versioned JSON recipe file."""
     if str(value) == "research-v1":
         return research_recipe_v1()
+    if str(value) == "en-es-pt-v1":
+        return en_es_pt_recipe_v1()
     path = Path(value).expanduser()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))

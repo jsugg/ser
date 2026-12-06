@@ -7,6 +7,29 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Dataset adapters, strategies, and catalog entries for `emouerj` (Brazilian Portuguese, Zenodo
+  5427549), `meld` (conversational English), `basis-global-emotions` (EN/ES/PT-BR/multilingual;
+  validated on synthetic fixtures only), and `emovome` (natural Spanish; validated on synthetic
+  fixtures only), plus the built-in `en-es-pt-v1` dataset recipe.
+- Opt-in hierarchical corpus × class × utterance-length sample weighting for medium and accurate
+  training via `SER_SAMPLE_WEIGHTING=hierarchical` (defaults to `unweighted`, preserving
+  byte-identical output when unset), recorded in the training report and provenance.
+- Opt-in PyTorch MLP head trainer (`SER_HEAD_TRAINER=torch`) with AdamW, cosine LR decay,
+  dropout, label smoothing, embedding-space noise/Mixup augmentation, utterance-level dev UAR
+  early stopping, and optional `MaskedUncertaintyWeightedLoss` auxiliary supervision, exporting
+  directly to the safe data-only `.ser` format without requiring PyTorch at inference time.
+- Opt-in encoder hidden-layer selection (`SER_ENCODER_LAYER_POLICY`) for XLS-R and Whisper
+  encoders, bound into frame and pooled embedding cache keys, recorded in the `.ser` manifest,
+  checked at analysis load time, and refused for the pinned last-layer-only medium ONNX Int8
+  runtime.
+
+### Fixed
+
+- Corrected catalog metadata for `escorpus-pe` (`research_only` / `custom-research-only`) and
+  `asvp-esd` (multilingual summary noting no dedicated Spanish code).
+
 ## [1.5.0] - 2026-12-06
 
 ### Added

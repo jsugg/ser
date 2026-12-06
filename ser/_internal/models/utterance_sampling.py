@@ -118,3 +118,43 @@ def sampling_contributions(
         "class": dict(sorted(classes.items())),
         "expected_duration_seconds": dict(sorted(duration.items())),
     }
+
+
+def window_sample_weights(
+    *,
+    sample_ids: list[str],
+    corpora: list[str],
+    labels: list[str],
+) -> list[float]:
+    """Computes hierarchical corpus × class × ``1 / windows`` weights per training window.
+
+    Uses :func:`utterance_sampling_distribution` (``sqrt(corpus)`` × ``inv-sqrt(class)``)
+    so no single large corpus, majority class, or long utterance dominates gradient updates.
+    Returns weights normalized to mean ``1.0`` across all windows.
+    """
+    n_rows = len(sample_ids)
+    if n_rows == 0 or len(corpora) != n_rows or len(labels) != n_rows:
+        raise ValueError("sample_ids, corpora, and labels must be non-empty and equal length.")
+
+    window_counts: Counter[str] = Counter(sample_ids)
+    seen: set[str] = set()
+    items: list[UtteranceSamplingItem] = []
+    for sample_id, corpus, label in zip(sample_ids, corpora, labels, strict=True):
+        if sample_id in seen:
+            continue
+        seen.add(sample_id)
+        items.append(
+            UtteranceSamplingItem(
+                sample_id=sample_id,
+                corpus=corpus,
+                label=label,
+                window_count=window_counts[sample_id],
+            )
+        )
+
+    probs = {row.sample_id: row.probability for row in utterance_sampling_distribution(items)}
+    raw = [probs[sid] / window_counts[sid] for sid in sample_ids]
+    mean_weight = sum(raw) / n_rows
+    if mean_weight <= 0.0:
+        return [1.0] * n_rows
+    return [value / mean_weight for value in raw]
