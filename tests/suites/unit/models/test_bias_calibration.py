@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import cast
 
@@ -258,6 +258,17 @@ def test_fit_and_fold_validation_errors() -> None:
     zeros = fit_class_bias_offsets(np.ones((5, 3)), np.zeros(5, dtype=np.intp), n_classes=3)
     assert np.array_equal(zeros, np.zeros(3, dtype=np.float64))
 
+    # Absent class with l2_reg == 0 has no finite minimizer and must be rejected.
+    partial_targets = np.array([0, 0, 1, 1, 2, 2], dtype=np.intp)
+    partial_logits = np.zeros((6, 4), dtype=np.float64)
+    with pytest.raises(ValueError, match="l2_reg must be > 0"):
+        fit_class_bias_offsets(partial_logits, partial_targets, n_classes=4, l2_reg=0.0)
+    # With l2_reg > 0, absent class is regularized cleanly to finite zero-sum offsets.
+    reg_offsets = fit_class_bias_offsets(partial_logits, partial_targets, n_classes=4, l2_reg=0.1)
+    assert reg_offsets.shape == (4,)
+    assert np.all(np.isfinite(reg_offsets))
+    assert abs(float(np.mean(reg_offsets))) < 1e-12
+
     pipe, _, _, _ = _fit_synthetic_multiclass_pipeline(seed=5)
     with pytest.raises(ValueError, match="shape"):
         fold_bias_into_pipeline(pipe, np.zeros(2, dtype=np.float64))
@@ -265,6 +276,45 @@ def test_fit_and_fold_validation_errors() -> None:
         fold_bias_into_pipeline(pipe, np.asarray([0.0, np.inf, 0.0, 0.0], dtype=np.float64))
     with pytest.raises(TypeError, match="Pipeline"):
         fold_bias_into_pipeline(cast(Pipeline, object()), np.zeros(4, dtype=np.float64))
+
+
+def test_gradient_optimality_and_extreme_logits_convergence_guard() -> None:
+    from scipy.special import expit
+
+    rng = np.random.default_rng(2026)
+
+    # Multiclass analytic gradient norm must vanish at optimum.
+    logits_mc = rng.normal(loc=0.0, scale=1.2, size=(60, 4))
+    targets_mc = np.repeat(np.arange(4, dtype=np.intp), 15)
+    reg = 0.1
+    offsets_mc = fit_class_bias_offsets(logits_mc, targets_mc, n_classes=4, l2_reg=reg)
+    shifted = logits_mc + offsets_mc[np.newaxis, :]
+    shifted -= np.max(shifted, axis=1, keepdims=True)
+    probs_mc = np.exp(shifted)
+    probs_mc /= np.sum(probs_mc, axis=1, keepdims=True)
+    weights_mc = np.full(60, 1.0 / (4 * 15), dtype=np.float64)
+    grad_mc = weights_mc @ probs_mc - np.full(4, 0.25, dtype=np.float64) + reg * offsets_mc
+    grad_mc -= float(np.mean(grad_mc))
+    assert float(np.max(np.abs(grad_mc))) < 1e-6
+
+    # Binary analytic gradient norm must vanish at optimum.
+    logits_bin = rng.normal(loc=-1.0, scale=1.0, size=(40, 1))
+    targets_bin = np.concatenate([np.zeros(30, dtype=np.intp), np.ones(10, dtype=np.intp)])
+    offsets_bin = fit_class_bias_offsets(logits_bin, targets_bin, n_classes=2, l2_reg=reg)
+    weights_bin = np.where(targets_bin == 0, 1.0 / (2 * 30), 1.0 / (2 * 10))
+    probs_bin = expit(logits_bin[:, 0] + offsets_bin[0])
+    grad_bin = float(np.dot(weights_bin, probs_bin - targets_bin)) + reg * float(offsets_bin[0])
+    assert abs(grad_bin) < 1e-6
+
+    # Extreme misclassified logits (1e18) saturate float64 line search; must raise rather than
+    # silently return an unconverged offset.
+    extreme_logits = np.asarray(
+        [[1e18, 0.0, 0.0], [1e18, 0.0, 0.0], [1e18, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    extreme_targets = np.asarray([0, 1, 2], dtype=np.intp)
+    with pytest.raises(ValueError, match="failed to converge"):
+        fit_class_bias_offsets(extreme_logits, extreme_targets, n_classes=3, l2_reg=0.1)
 
 
 def test_persist_encoder_model_default_off_parity_and_opt_in(
@@ -321,7 +371,7 @@ def test_persist_encoder_model_default_off_parity_and_opt_in(
     settings_false = replace(
         reload_settings(), models=replace(reload_settings().models, folder=dir_false)
     )
-    path_false, _ = persist_encoder_model(
+    path_false, cal_false = persist_encoder_model(
         pipe,
         settings=settings_false,
         encoder_model_id=default_profile_model_id("medium"),
@@ -332,9 +382,14 @@ def test_persist_encoder_model_default_off_parity_and_opt_in(
         profile="medium",
         calibration_examples=calibration_examples,
     )
-    assert path_false.read_bytes() == bytes_unset
+    assert cal_false is not None
+    bytes_false = path_false.read_bytes()
+    assert bytes_false == bytes_unset
+    assert asdict(cal_false) == asdict(cal_unset)
 
     verified_off = verify_artifact(bytes_unset)
+    verified_false = verify_artifact(bytes_false)
+    assert verified_false.manifest == verified_off.manifest
     off_preds = np.argmax(verified_off.classifier.logits(x_dev), axis=1).astype(np.intp)
     off_uar = _macro_uar(off_preds, y_dev, n_classes=4)
 

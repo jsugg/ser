@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+from collections.abc import Callable
 from typing import Final, cast
 
 import numpy as np
@@ -15,6 +16,7 @@ from sklearn.preprocessing import StandardScaler
 
 CALIBRATE_CLASS_BIAS_ENV: Final = "SER_CALIBRATE_CLASS_BIAS"
 _SUPPORTED_ACTIVATIONS: Final = frozenset({"identity", "logistic", "tanh", "relu"})
+_OPTIMALITY_GRAD_TOL: Final = 1e-5
 
 
 def class_bias_calibration_enabled() -> bool:
@@ -86,6 +88,55 @@ def pipeline_logits(pipeline: Pipeline, features: ArrayLike) -> NDArray[np.float
     return np.asarray(transformed, dtype=np.float64)
 
 
+def _solve_lbfgsb(
+    loss_and_grad: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+    x0: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Run L-BFGS-B with optimality verification and a single tighter retry on non-convergence."""
+    from scipy.optimize import minimize
+
+    result = minimize(
+        loss_and_grad,
+        x0,
+        method="L-BFGS-B",
+        jac=True,
+        options={"ftol": 1e-12, "gtol": 1e-9, "maxiter": 500},
+    )
+    candidate = np.asarray(result.x, dtype=np.float64)
+    _, grad = (
+        loss_and_grad(candidate)
+        if np.all(np.isfinite(candidate))
+        else (math.nan, np.full_like(x0, math.nan))
+    )
+    grad_inf = float(np.max(np.abs(grad))) if np.all(np.isfinite(grad)) else math.inf
+
+    if not result.success or not np.all(np.isfinite(candidate)) or grad_inf > _OPTIMALITY_GRAD_TOL:
+        start = candidate if np.all(np.isfinite(candidate)) else x0
+        result = minimize(
+            loss_and_grad,
+            start,
+            method="L-BFGS-B",
+            jac=True,
+            options={"ftol": 0.0, "gtol": 1e-11, "maxiter": 2000, "maxls": 50},
+        )
+        candidate = np.asarray(result.x, dtype=np.float64)
+        _, grad = (
+            loss_and_grad(candidate)
+            if np.all(np.isfinite(candidate))
+            else (math.nan, np.full_like(x0, math.nan))
+        )
+        grad_inf = float(np.max(np.abs(grad))) if np.all(np.isfinite(grad)) else math.inf
+
+    if not np.all(np.isfinite(candidate)) or not np.all(np.isfinite(grad)):
+        raise ValueError("Class bias optimization produced non-finite offsets or gradients.")
+    if grad_inf > _OPTIMALITY_GRAD_TOL:
+        raise ValueError(
+            "Class bias optimization failed to converge "
+            f"(success={result.success}, max|grad|={grad_inf:.3e}, message={result.message!r})."
+        )
+    return candidate
+
+
 def fit_class_bias_offsets(
     logits: NDArray[np.float64],
     targets: NDArray[np.intp],
@@ -105,8 +156,14 @@ def fit_class_bias_offsets(
     ``mean(b) == 0``. For binary (``n_classes == 2``), logits have shape ``(N, 1)``
     matching ``MLPClassifier`` / ``SafeClassifier`` logistic outputs and the returned
     offset vector has shape ``(1,)``.
+
+    Fallback and regularization constraints:
+    - If fewer than two distinct classes appear in ``targets``, returns an all-zero
+      offset vector as a deterministic no-op fallback.
+    - If two or more classes appear in ``targets`` but any class in ``0..n_classes-1``
+      has zero support, ``l2_reg > 0`` is required because an unregularized objective
+      has no finite minimizer for absent classes.
     """
-    from scipy.optimize import minimize
     from scipy.special import expit
 
     if isinstance(n_classes, bool) or not isinstance(n_classes, int) or n_classes < 2:
@@ -136,6 +193,8 @@ def fit_class_bias_offsets(
     present_count = int(np.count_nonzero(counts > 0))
     if present_count < 2:
         return np.zeros(expected_cols, dtype=np.float64)
+    if present_count < n_classes and reg == 0.0:
+        raise ValueError("l2_reg must be > 0 when any class has zero support in targets.")
 
     class_inv_freq = np.zeros(n_classes, dtype=np.float64)
     present_mask = counts > 0
@@ -158,14 +217,7 @@ def fit_class_bias_offsets(
             grad = float(np.dot(sample_weights, probs - y)) + reg * bias
             return loss, np.asarray([grad], dtype=np.float64)
 
-        result = minimize(
-            binary_loss_and_grad,
-            x0,
-            method="L-BFGS-B",
-            jac=True,
-            options={"ftol": 1e-12, "gtol": 1e-9, "maxiter": 500},
-        )
-        offsets = np.asarray(result.x, dtype=np.float64).reshape(1)
+        offsets = _solve_lbfgsb(binary_loss_and_grad, x0).reshape(1)
     else:
         rows = np.arange(logits_arr.shape[0], dtype=np.intp)
         class_weight_sums = np.zeros(n_classes, dtype=np.float64)
@@ -189,14 +241,7 @@ def fit_class_bias_offsets(
             grad = grad_centered - float(np.mean(grad_centered))
             return loss, np.asarray(grad, dtype=np.float64)
 
-        result = minimize(
-            multiclass_loss_and_grad,
-            x0,
-            method="L-BFGS-B",
-            jac=True,
-            options={"ftol": 1e-12, "gtol": 1e-9, "maxiter": 500},
-        )
-        offsets = np.asarray(result.x, dtype=np.float64).reshape(n_classes)
+        offsets = _solve_lbfgsb(multiclass_loss_and_grad, x0).reshape(n_classes)
         offsets = offsets - float(np.mean(offsets))
 
     if not np.all(np.isfinite(offsets)):
@@ -210,8 +255,11 @@ def fold_bias_into_pipeline(
 ) -> Pipeline:
     """Return a copy of ``pipeline`` with ``bias_offsets`` added to ``classifier.intercepts_[-1]``.
 
-    Never mutates the caller's pipeline in place. Preserves the output layer's floating-point
-    dtype so ``encode_model`` and ``SafeClassifier`` remain byte-format compatible.
+    Never mutates the caller's pipeline in place. The sum is accumulated in ``float64`` and
+    cast back to the output layer's original floating-point dtype so ``encode_model`` and
+    ``SafeClassifier`` remain byte-format compatible. For ``float32`` heads (such as
+    PyTorch-trained heads), the folded intercept rounds to ``float32`` precision, which is
+    exact to ``float32`` machine epsilon for normal model intercepts.
     """
     _, classifier = _extract_scaler_and_mlp(pipeline)
     offsets = np.asarray(bias_offsets, dtype=np.float64)
