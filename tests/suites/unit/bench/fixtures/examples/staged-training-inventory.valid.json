@@ -1,0 +1,6 @@
+{
+  "audio_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "sample_id": "outside:utterance.wav",
+  "schema": "ser.bench.training-inventory/v2",
+  "stage": "calibrate"
+}

@@ -89,14 +89,10 @@ def test_a_stage_name_and_its_inventory_reference_follow_one_lexical_rule(tmp_pa
 def test_a_verified_claim_gets_only_the_level_its_evidence_supports(tmp_path: Path) -> None:
     written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
     bundle = load_bundle(written.root)
-    with_list = load_model_card(
-        _runs.write_model(tmp_path / "a", "synth-a", level="verified", inventory=[])
-    )
+    with_list = load_model_card(_runs.write_model(tmp_path / "a", "synth-a", level="verified"))
     assert effective_level(with_list, bundle) == "declared"
     without = load_model_card(
-        _runs.write_model(
-            tmp_path / "b", "synth-b", level="verified", inventory=[], publisher_list=False
-        )
+        _runs.write_model(tmp_path / "b", "synth-b", level="verified", publisher_list=False)
     )
     assert effective_level(without, bundle) == "unknown"
     assert assess_provenance(without, bundle).level == "unknown"

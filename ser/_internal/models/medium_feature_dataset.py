@@ -85,6 +85,21 @@ def _code_id(function: object) -> str:
     return f"{getattr(function, '__module__', '?')}.{getattr(function, '__qualname__', '?')}"
 
 
+def medium_pooling_id(
+    build_pooling_windows: object = _build_pooling_windows,
+    pool_features: object = mean_std_pool,
+) -> str:
+    """Cache identity for the medium pooling and audio reader."""
+    return "|".join(
+        (
+            POOLING_ID,
+            _code_id(build_pooling_windows),
+            _code_id(pool_features),
+            _code_id(read_canonical_audio),
+        )
+    )
+
+
 def pool_medium_sequence(
     *,
     audio_path: str,
@@ -143,14 +158,7 @@ def pool_medium_sequence(
         start_seconds=start_seconds,
         duration_seconds=duration_seconds,
         audio_form=MEDIUM_AUDIO_FORM,
-        pooling="|".join(
-            (
-                POOLING_ID,
-                _code_id(build_pooling_windows),
-                _code_id(pool_features),
-                _code_id(read_canonical_audio),
-            )
-        ),
+        pooling=medium_pooling_id(build_pooling_windows, pool_features),
         compute=_compute,
     )
     record_cache_activity(cache_hit=cache_hit, recomputed=False)
@@ -229,4 +237,9 @@ def build_medium_feature_dataset(
     )
 
 
-__all__ = ["build_medium_feature_dataset", "encode_medium_sequence", "pool_medium_sequence"]
+__all__ = [
+    "build_medium_feature_dataset",
+    "encode_medium_sequence",
+    "medium_pooling_id",
+    "pool_medium_sequence",
+]

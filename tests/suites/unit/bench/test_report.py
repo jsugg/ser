@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from fractions import Fraction
+from math import lcm
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -16,7 +19,7 @@ from tests.suites.unit.bench import _toy as toy
 
 from ser._internal.bench import report as report_module
 from ser._internal.bench.audit import AuditResult, PairCounts, render_audit
-from ser._internal.bench.bootstrap import draw_indices, linear_percentile, resample_values
+from ser._internal.bench.bootstrap import draw_indices, interval, linear_percentile, resample_values
 from ser._internal.bench.bundle import LoadedBundle, load_bundle
 from ser._internal.bench.canonical_json import format_decimal
 from ser._internal.bench.contracts import (
@@ -703,7 +706,7 @@ def test_resampled_values_equal_the_reference_definition() -> None:
     for b, draw in enumerate(indices):
         for i in draw:
             weights[b, i] += 1
-    uar, macro_f1, ece = report_module._resampled(units, weights, labels, calibration=True)
+    samples = report_module._resampled(units, weights, labels, calibration=True)
 
     def reference(name: str) -> tuple[Fraction | None, ...]:
         def statistic(counts: Tally) -> Fraction | None:
@@ -712,8 +715,9 @@ def test_resampled_values_equal_the_reference_definition() -> None:
 
         return resample_values(units, indices, statistic)
 
-    assert (uar, macro_f1, ece) == (reference("uar"), reference("macro_f1"), reference("ece"))
-    assert any(v is not None and v.denominator > 2**64 for v in ece)
+    actual = _sample_fractions(samples)
+    assert actual == (reference("uar"), reference("macro_f1"), reference("ece"))
+    assert any(v is not None and v.denominator > 2**64 for v in actual[2])
 
 
 def _scored_row(probabilities: dict[str, str]) -> PredictionRow:
@@ -725,6 +729,154 @@ def _scored_row(probabilities: dict[str, str]) -> PredictionRow:
         error=None,
         probabilities=probabilities,
     )
+
+
+def _fraction_resamples(
+    units: Sequence[Tally], weights: np.ndarray[Any, np.dtype[np.int64]], labels: Sequence[str]
+) -> tuple[tuple[Fraction | None, ...], ...]:
+    """The original common-denominator ECE formula, reduced on every draw."""
+    denominator = lcm(*(c.denominator for unit in units for c in unit.bin_confidence.values()))
+    values: list[tuple[Fraction | None, Fraction | None, Fraction | None]] = []
+    for draw in weights:
+        counts = Tally.combine(zip(units, map(int, draw), strict=True))
+        metrics = compute_metrics(counts, labels)
+        if metrics is None:
+            values.append((None, None, None))
+            continue
+        gap = sum(
+            abs(
+                counts.bin_correct.get(m, 0) * denominator
+                - int(counts.bin_confidence.get(m, Fraction(0)) * denominator)
+            )
+            for m in range(1, 11)
+        )
+        ece = Fraction(gap, counts.n_valid * denominator) if counts.n_valid else None
+        values.append((metrics.uar, metrics.macro_f1, ece))
+    return tuple(zip(*values, strict=True))
+
+
+def _sample_fractions(values: report_module._Values) -> tuple[tuple[Fraction | None, ...], ...]:
+    def column(samples: report_module._Samples, scale: int = 1) -> tuple[Fraction | None, ...]:
+        return tuple(None if v is None else Fraction(v[0], v[1] * scale) for v in samples)
+
+    calibration = values.ece
+    assert calibration is not None
+    ece = tuple(calibration.exact(i) for i in range(len(values.uar)))
+    return column(values.uar), column(values.macro_f1), column(ece, calibration.scale)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_resampled_intervals_match_fraction_oracle(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    labels = ("angry", "happy", "neutral")
+    zero = Fraction(0)
+    names = ("uar", "macro_f1", "ece")
+
+    def random_row() -> RowScore:
+        true = str(rng.choice(labels))
+        if rng.random() < 0.25:
+            return RowScore(true, None, None, None)
+        confidence = Fraction(int(rng.integers(10**16)), 10**16 + int(rng.integers(10**15)))
+        return RowScore(true, str(rng.choice(labels)), confidence, zero)
+
+    resamples = []
+    scores = []
+    references = []
+    for n_units in (3, 9):
+        rows_by_unit = [
+            [random_row() for _ in range(int(rng.integers(1, 6)))] for _ in range(n_units)
+        ]
+        units = [tally(rows, labels) for rows in rows_by_unit]
+        indices = draw_indices("fraction-oracle", len(units), resamples=37)
+        weights = np.stack([np.bincount(draw, minlength=len(units)) for draw in indices])
+        metrics = compute_metrics(tally((r for rows in rows_by_unit for r in rows), labels), labels)
+        assert metrics is not None
+        samples = report_module._resampled(units, weights, labels, calibration=True)
+        score = report_module._Scored(metrics, samples)
+        expected = _fraction_resamples(units, weights, labels)
+        assert _sample_fractions(samples) == expected
+        expected_bounds = [interval(column) for column in expected]
+        assert [
+            report_module._metric_interval([samples], name) for name in names
+        ] == expected_bounds
+        actual, undefined = report_module._intervals(score)
+        assert actual == _rendered_intervals(names, expected_bounds)
+        assert undefined == any(
+            bounds is None and getattr(metrics, name) is not None
+            for name, bounds in zip(names, expected_bounds, strict=True)
+        )
+        resamples.append(samples)
+        scores.append(score)
+        references.append(expected)
+
+    expected_means = [
+        interval(report_module.mean_per_resample(columns))
+        for columns in zip(*references, strict=True)
+    ]
+    assert [report_module._metric_interval(resamples, name) for name in names] == expected_means
+    language = report_module._language_result(scores, ())
+    assert language["intervals"] == _rendered_intervals(names, expected_means)
+
+
+def _rendered_intervals(
+    names: Sequence[str], bounds: Sequence[tuple[Fraction, Fraction] | None]
+) -> dict[str, dict[str, str] | None]:
+    return {
+        name: (
+            None
+            if pair is None
+            else {"lower": format_decimal(pair[0]), "upper": format_decimal(pair[1])}
+        )
+        for name, pair in zip(names, bounds, strict=True)
+    }
+
+
+def test_calibration_orders_overlapping_bounds_exactly() -> None:
+    labels = ("angry", "happy")
+    scale = 10**30
+    units = [
+        tally([RowScore("angry", "angry", Fraction(scale // 2 + i, scale), Fraction(0))], labels)
+        for i in (2, 0, 3, 1, 1)
+    ]
+    weights = np.eye(len(units), dtype=np.int64) * len(units)
+    values = report_module._resampled(units, weights, labels, calibration=True)
+    calibration = values.ece
+    assert calibration is not None
+    assert max(calibration.lower) <= min(calibration.upper)
+    expected = _fraction_resamples(units, weights, labels)[2]
+    assert report_module._metric_interval([values], "ece") == interval(expected)
+
+
+def test_calibration_refuses_row_counts_its_integer_bounds_cannot_hold() -> None:
+    labels = ("angry", "happy")
+    unit = tally([RowScore("angry", "angry", Fraction(1, 2), Fraction(0))], labels)
+    rows = 1 << 61
+    huge = replace(unit, n_valid=rows)
+    weights = np.ones((1, 1), dtype=np.int64)
+    n_valid = np.array([rows], dtype=np.int64)
+    with pytest.raises(OverflowError, match="2\\*\\*61"):
+        report_module._calibration([huge], weights, n_valid)
+    below = replace(unit, n_valid=rows - 1)
+    assert report_module._calibration([below], weights, n_valid - 1) is not None
+
+
+@pytest.mark.parametrize("denominator", [11, 10**30 + 7])
+def test_resampling_does_not_construct_fractions(denominator: int) -> None:
+    labels = ("angry", "happy")
+    units = [
+        tally(
+            [RowScore("angry", "angry", Fraction(denominator // 2, denominator), Fraction(0))],
+            labels,
+        ),
+        tally([RowScore("happy", "angry", Fraction(5, 7), Fraction(0))] * 2, labels),
+    ]
+    weights = np.array([[2, 0], [1, 1], [0, 2]], dtype=np.int64)
+    with patch.object(report_module, "Fraction", wraps=Fraction) as fractions:
+        values = report_module._resampled(units, weights, labels, calibration=True)
+        assert fractions.call_count == 0
+        for name in ("uar", "macro_f1", "ece"):
+            assert report_module._metric_interval([values], name) is not None
+    assert fractions.call_count == 6
 
 
 @pytest.mark.parametrize(

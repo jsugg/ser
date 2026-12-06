@@ -12,18 +12,22 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from ser._internal.bench import canonical_json, schemas
 from ser._internal.bench.bundle import LoadedBundle, protocol_dataset_rule
 from ser._internal.bench.contracts import (
+    CALIBRATION_ROWS_NOT_RECORDED,
     LEGACY_LABEL_SET_ALIAS_PREFIX,
     LEGACY_LABEL_SET_PREFIX,
+    SCHEMA_STAGED_TRAINING_INVENTORY,
+    SCHEMA_TRAINING_INVENTORY,
     SYNTHETIC_DATASET_PREFIX,
     BundleDataset,
     ModelCard,
     ProvenanceLevel,
     ResultFlag,
+    SchemaId,
     TrainingInventoryEntry,
 )
 from ser._internal.bench.errors import ModelCardError
@@ -60,6 +64,9 @@ class ProvenanceAssessment:
     test_overlap: frozenset[str]
     separation_unverified: frozenset[str]
     overlap_unverified: frozenset[str]
+    qualifier: Literal["calibration_rows_not_recorded"] | None = None
+    reason: str | None = None
+    test_overlap_rows: int = 0
 
     def result_flags(self, dataset: str) -> tuple[ResultFlag, ...]:
         """Model flags on ``dataset``'s results, in code-point order."""
@@ -122,19 +129,33 @@ def _check_card_rules(card: ModelCard) -> None:
         raise _card_invalid("label_set.id is not the alias of its labels")
 
 
-def _read_inventory(data: bytes, stage_names: frozenset[str]) -> tuple[TrainingInventoryEntry, ...]:
+def uses_staged_inventory(entries: Sequence[TrainingInventoryEntry]) -> bool:
+    return bool(entries) and entries[0].get("schema") == SCHEMA_STAGED_TRAINING_INVENTORY
+
+
+def read_training_inventory(data: bytes) -> tuple[TrainingInventoryEntry, ...]:
+    """Read one inventory version, with the v2 marker included in its bound rows."""
     if data and not data.endswith(b"\n"):
         raise _card_invalid("the inventory does not end in a line feed")
     entries: list[TrainingInventoryEntry] = []
+    version: SchemaId | None = None
     for line in data.split(b"\n")[:-1]:
         try:
             entry = canonical_json.loads_strict(line)
-            schemas.validate("ser.bench.training-inventory/v1", entry)
+            schema: SchemaId = (
+                SCHEMA_STAGED_TRAINING_INVENTORY
+                if isinstance(entry, dict) and "schema" in entry
+                else SCHEMA_TRAINING_INVENTORY
+            )
+            schemas.validate(schema, entry)
         except ValueError:
             raise _card_invalid("an inventory line is invalid") from None
+        if version is not None and schema != version:
+            raise _card_invalid("inventory schema versions are mixed")
+        version = schema
         parsed = cast(TrainingInventoryEntry, entry)
-        if not _is_stage_name(parsed["stage"]) or parsed["stage"] not in stage_names:
-            raise _card_invalid("an inventory line names no stage of the card")
+        if not _is_stage_name(parsed["stage"]):
+            raise _card_invalid("an inventory line has an invalid stage name")
         entries.append(parsed)
     return tuple(entries)
 
@@ -201,7 +222,9 @@ def load_model_card(path: Path, *, inventory_path: Path | None = None) -> Loaded
         if inventory_sha256 != reference["sha256"]:
             raise _card_invalid("the inventory changed")
         names = frozenset(stage["name"] for stage in card["provenance"]["stages"])
-        inventory = _read_inventory(inventory_bytes, names)
+        inventory = read_training_inventory(inventory_bytes)
+        if any(entry["stage"] not in names for entry in inventory):
+            raise _card_invalid("an inventory line names no stage of the card")
     return LoadedModelCard(
         card=card,
         card_bytes=card_bytes,
@@ -222,31 +245,50 @@ def inventory_rows_sha256(entries: Iterable[TrainingInventoryEntry]) -> str:
     return _sha256(canonical_json.dumps_lines(entries))
 
 
-def _artifact_bound(card: LoadedModelCard, bundle: LoadedBundle) -> bool:
-    """The card's inventory is the list the artifact records, every entry a bundle row."""
-    recorded = card.artifact_training_rows_sha256
-    if recorded is None or card.inventory is None:
-        return False
-    rows = frozenset(e["sample_id"] for e in bundle.identity_ledger if e["kind"] == "row")
-    return (
-        all(e["sample_id"] in rows and e["audio_sha256"] is None for e in card.inventory)
-        and inventory_rows_sha256(card.inventory) == recorded
-    )
+def _staged_counts(card: LoadedModelCard, bundle: LoadedBundle) -> tuple[int, int]:
+    """Number of unidentified and overlapping v2 inventory rows."""
+    entries = card.inventory or ()
+    if not uses_staged_inventory(entries):
+        return 0, 0
+    identified = {entry["sample_id"] for entry in bundle.identity_ledger if entry["kind"] == "row"}
+    ledger_audio = {entry["sample_id"]: entry["audio_sha256"] for entry in bundle.split_ledger}
+    test = [entry for entry in bundle.split_ledger if entry["split"] == "test"]
+    test_ids = {entry["sample_id"] for entry in test}
+    test_audio = {entry["audio_sha256"] for entry in test} - {None}
+    unidentified = overlap = 0
+    for entry in entries:
+        sample_id, audio = entry["sample_id"], entry["audio_sha256"]
+        unidentified += sample_id not in identified and audio is None
+        overlap += (
+            sample_id in test_ids
+            or audio in test_audio
+            or (sample_id is not None and ledger_audio.get(sample_id) in test_audio)
+        )
+    return unidentified, overlap
 
 
 def effective_level(card: LoadedModelCard, bundle: LoadedBundle) -> ProvenanceLevel:
-    """The level the harness reports and selection uses (protocol 6.1, decision 3).
-
-    ``verified`` when the card claims it, has an inventory whose every entry is a
-    ``sample_id`` of the bundle's identity ledger, and ``inventory_rows_sha256`` of that
-    inventory equals ``artifact_training_rows_sha256``, the digest recorded in the
-    artifact the card pins. Otherwise a card claiming ``verified`` or ``declared`` is
-    ``declared`` if ``publisher_list`` is set and ``unknown`` otherwise; a card claiming
-    ``unknown`` is ``unknown``.
-    """
+    """V2 requires artifact binding, a usable identity per row and no test row overlap."""
+    unidentified, overlap = _staged_counts(card, bundle)
     provenance = card.card["provenance"]
-    if provenance["level"] == "verified" and _artifact_bound(card, bundle):
-        return "verified"
+    entries = card.inventory
+    if entries == () or unidentified:
+        return "unknown"
+    if (
+        provenance["level"] == "verified"
+        and entries is not None
+        and card.artifact_training_rows_sha256 is not None
+        and inventory_rows_sha256(entries) == card.artifact_training_rows_sha256
+    ):
+        if uses_staged_inventory(entries):
+            if not overlap:
+                return "verified"
+        else:
+            rows = {
+                entry["sample_id"] for entry in bundle.identity_ledger if entry["kind"] == "row"
+            }
+            if all(e["sample_id"] in rows and e["audio_sha256"] is None for e in entries):
+                return "verified"
     if provenance["level"] == "unknown" or provenance["publisher_list"] is None:
         return "unknown"
     return "declared"
@@ -388,11 +430,9 @@ def assess_provenance(
 
     ``level`` is ``effective_level(card, bundle)``. A known row is an inventory entry that
     resolves (protocol 6.1): a ``sample_id`` that is a row of the bundle's identity
-    ledger, or an external file given by ``audio_sha256``. An entry whose ``sample_id``
-    is not a bundle row is unresolved: it is no known row, it is not refused and does
-    not stop the run, and every check below still runs on the entries that resolve. An
-    inventory may mix all three; external entries never remove a check on bundle
-    entries.
+    ledger, or audio given by ``audio_sha256``. V2 checks both identities when
+    present. Unresolved entries do not stop the run, and the checks still run on
+    the entries that resolve.
 
     ``test_overlap`` holds dataset ``d`` when any of:
 
@@ -459,6 +499,7 @@ def assess_provenance(
     test_datasets = frozenset(e["dataset"] for e in bundle.split_ledger if e["split"] == "test")
 
     entries = card.inventory or ()
+    staged = uses_staged_inventory(entries)
     known = [e["sample_id"] for e in entries if e["sample_id"] in nodes]
     known_ids = frozenset(known)
     known_rows = [ledger[sample_id] for sample_id in known if sample_id in ledger]
@@ -470,7 +511,9 @@ def assess_provenance(
             if key[1] in known_ids and key[1] not in ledger
         }
     unresolved = bool(unledgered) or any(
-        e["sample_id"] is not None and e["sample_id"] not in nodes for e in entries
+        e["sample_id"] not in nodes
+        and (e["audio_sha256"] is None if staged else e["sample_id"] is not None)
+        for e in entries
     )
     known_groups = frozenset(
         group
@@ -481,7 +524,7 @@ def assess_provenance(
         audio
         for audio in (
             *(row["audio_sha256"] for row in known_rows),
-            *(e["audio_sha256"] for e in entries if e["sample_id"] is None),
+            *(e["audio_sha256"] for e in entries if staged or e["sample_id"] is None),
         )
         if audio is not None
     )
@@ -489,6 +532,7 @@ def assess_provenance(
     def names(dataset: str) -> frozenset[str]:
         return frozenset({dataset}) | collections.get(dataset, frozenset())
 
+    unidentified_count, overlap_count = _staged_counts(card, bundle)
     level = effective_level(card, bundle)
     unledgered_datasets = frozenset(dataset for dataset, _ in unledgered)
     own_rows_only = frozenset(
@@ -563,11 +607,23 @@ def assess_provenance(
         if dataset_card is not None and evidence.get(t) == frozenset({dataset_card["revision"]}):
             shares = frozenset(share["dataset"] for share in dataset_card["may_share"])
         overlap_unverified |= test_datasets & shares
+    reason = None
+    if card.inventory == ():
+        reason = "no rows recorded"
+    elif unidentified_count:
+        reason = f"{unidentified_count} inventory row(s) lack a usable identity"
     return ProvenanceAssessment(
         level=level,
         test_overlap=frozenset(test_overlap),
         separation_unverified=separation_unverified,
         overlap_unverified=frozenset(overlap_unverified),
+        qualifier=(
+            CALIBRATION_ROWS_NOT_RECORDED
+            if entries and not staged and all(e["stage"] == "fit" for e in entries)
+            else None
+        ),
+        reason=reason,
+        test_overlap_rows=overlap_count,
     )
 
 

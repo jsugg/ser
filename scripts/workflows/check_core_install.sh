@@ -164,116 +164,13 @@ PY
   exit
 fi
 
+# The shared import audit registers every interpreter of the venv through a .pth line, whatever
+# its environment, and logs to the venv (install_import_audit.py, which names what escapes).
 site_packages="$("$venv_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
-cat > "$site_packages/_core_install_import_audit.py" <<'PY'
-import importlib
-import importlib.util
-import os
-import sys
-
-HEAVY = {
-    "torch", "torchaudio", "transformers", "whisper", "stable_whisper",
-    "faster_whisper", "ctranslate2", "onnxruntime", "funasr", "demucs",
-    "huggingface_hub",
-}
-_log = os.environ.get("CORE_INSTALL_IMPORT_LOG")
-_role = "subprocess"
-
-
-def _record(event: str, detail: str = "") -> None:
-    try:
-        with open(_log, "a", encoding="utf-8") as handle:
-            handle.write(f"{os.getpid()} {os.getppid()} {_role} {event} {detail}\n")
-    except OSError:
-        pass
-
-
-def _check(name: object, how: str) -> None:
-    if isinstance(name, str) and name.partition(".")[0] in HEAVY:
-        _record("import", f"{name} {how}")
-
-
-def _audit(event: str, args: tuple) -> None:
-    global _role
-    if event != "import":
-        return
-    if _role == "spawn-child" and args[0] == "ser._internal.analysis.worker":
-        _role = "analysis-worker"
-        _record("identified")
-    _check(args[0], "import-statement")
-
-
-def _wrap_import_module(original):
-    def import_module(name, package=None):
-        resolved = name
-        if isinstance(name, str) and name.startswith("."):
-            try:
-                resolved = importlib.util.resolve_name(name, package)
-            except (ImportError, ValueError):
-                pass
-        _check(resolved, "importlib.import_module")
-        return original(name, package)
-
-    return import_module
-
-
-def _wrap_dunder_import(original):
-    def __import__(name, globals=None, locals=None, fromlist=(), level=0):
-        if level == 0:
-            _check(name, "importlib.__import__")
-        return original(name, globals, locals, fromlist, level)
-
-    return __import__
-
-
-if _log:
-    if os.environ.get("CORE_INSTALL_ROLE") and not os.environ.get("CORE_INSTALL_AUDITED"):
-        _role = os.environ["CORE_INSTALL_ROLE"]
-        os.environ["CORE_INSTALL_AUDITED"] = "1"
-    else:
-        command = " ".join(getattr(sys, "orig_argv", ()))
-        if "multiprocessing.resource_tracker" in command:
-            _role = "resource-tracker"
-        elif "multiprocessing.spawn" in command:
-            _role = "spawn-child"
-    _record("start")
-    sys.addaudithook(_audit)
-    importlib.import_module = _wrap_import_module(importlib.import_module)
-    importlib.__import__ = _wrap_dunder_import(importlib.__import__)
-PY
-echo "import _core_install_import_audit" > "$site_packages/_core_install_import_audit.pth"
-
-cat > "$work_dir/audit_check.py" <<'PY'
-import sys
-from pathlib import Path
-
-log = Path(sys.argv[1])
-lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-records = [line.split(" ", 4) for line in lines]
-roles = {pid: role for pid, _, role, _, _ in records}
-starts = {pid: ppid for pid, ppid, _, event, _ in records if event == "start"}
-problems = [
-    f"heavy module {detail.split()[0]} imported by the {role} process {pid}"
-    f" (parent {ppid}, via {detail.split()[1]})"
-    for pid, ppid, role, event, detail in records
-    if event == "import"
-]
-for top in ("probe", "doctor"):
-    if top not in roles.values():
-        problems.append(f"the {top} process did not start under the import audit")
-probes = {pid for pid, role in roles.items() if role == "probe"}
-workers = [
-    pid
-    for pid, role, event in ((r[0], r[2], r[3]) for r in records)
-    if event == "identified" and role == "analysis-worker" and starts.get(pid) in probes
-]
-if not workers:
-    problems.append("no analysis worker of the probe started under the import audit")
-print("audited processes: " + ", ".join(f"{roles[pid]} {pid}" for pid in starts))
-for problem in problems:
-    print(problem, file=sys.stderr)
-sys.exit(1 if problems else 0)
-PY
+cp "$repo_root/scripts/workflows/install_import_audit.py" "$site_packages/_install_import_audit.py"
+echo "import _install_import_audit; _install_import_audit.start()" \
+  > "$site_packages/_install_import_audit.pth"
+import_log="$work_dir/venv/install-import-audit.log"
 
 cat > "$work_dir/probe.py" <<'PY'
 import importlib.metadata as md
@@ -283,7 +180,7 @@ import warnings
 from dataclasses import fields
 from pathlib import Path
 
-from _core_install_import_audit import HEAVY
+from _install_import_audit import HEAVY
 
 RATE_HZ = 16_000
 
@@ -365,14 +262,14 @@ if __name__ == "__main__":
     main()
 PY
 
-import_log="$work_dir/imports.log"
 set +e
-CORE_INSTALL_IMPORT_LOG="$import_log" CORE_INSTALL_ROLE=probe "$venv_python" -I probe.py
+INSTALL_AUDIT_ROLE=probe "$venv_python" -I probe.py
 probe_status=$?
-doctor_output="$(CORE_INSTALL_IMPORT_LOG="$import_log" CORE_INSTALL_ROLE=doctor \
-  "$work_dir/venv/bin/ser" doctor --profile fast 2>&1)"
+doctor_output="$(INSTALL_AUDIT_ROLE=doctor "$work_dir/venv/bin/ser" doctor --profile fast 2>&1)"
 doctor_status=$?
-"$venv_python" -I audit_check.py "$import_log"
+# -S keeps the checker itself out of the audit.
+"$venv_python" -I -S "$repo_root/scripts/workflows/check_import_audit.py" "$import_log" \
+  --process probe --process doctor --worker-of probe
 audit_status=$?
 set -e
 

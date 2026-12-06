@@ -141,6 +141,8 @@ class RunOutcome:
     audit: AuditResult
     report_sha256: str | None
     """``None`` when the audit failed and nothing was observed."""
+    model_inventory_rows: int = 0
+    comparator_inventory_rows: int = 0
 
 
 LEGACY_FAST_ARTIFACT_SHA256: Final = (
@@ -904,7 +906,12 @@ def _run(
         staging,
         {REPORT_FILE: scored.report_bytes, REPORT_MARKDOWN_FILE: markdown.encode("utf-8")},
     )
-    return RunOutcome(audit, canonical_json.sha256_hex(scored.report_bytes))
+    return RunOutcome(
+        audit,
+        canonical_json.sha256_hex(scored.report_bytes),
+        model_inventory_rows=len(inputs.model.inventory or ()),
+        comparator_inventory_rows=len(inputs.comparator.inventory or ()),
+    )
 
 
 __all__ = [

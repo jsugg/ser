@@ -40,6 +40,23 @@ its qualification record (`benchmarks/datasets/records/mesd.json`, whose digest 
 without it, or when the record fails a check, MESD is left out and the script prints it under `not_admitted`. The same sources
 give the same bytes.
 
+## Training on a benchmark bundle
+
+Build a manifest with `train`, `dev` and `test` splits using rows from the bundle's `train`
+and `dev` ledger partitions only; never include rows from the bundle's `test` partition.
+Omitting a `dev` split or leaving any row unassigned causes training to move declared `train`
+clips into `dev` and emit a warning. Select the manifest with `SER_DATASET_MANIFESTS`, and
+write each row's `audio_path` as an absolute path or a path relative to the manifest file
+pointing into the bundle's `audio/` directory. Set `DATASET_FOLDER` to the bundle's `audio/`
+directory (or bundle root) so the audio files sit under an allowed media root, and set
+`SER_TRAINING_INVENTORY_FILE` to an inventory path. This lets `ser --train` record the rows it
+actually fitted and lets the model card reach provenance level `verified`.
+
+## Before the first run
+
+Warm `NUMBA_CACHE_DIR` with one `ser` analysis before `ser bench run`. A cold Numba cache can
+make worker startup exceed the 60-second start timeout.
+
 ## The comparator
 
 Without `--comparator`, `run` derives the comparator from the installed `fast` model file, which
@@ -85,18 +102,38 @@ directly to `ser bench eval-policy`.
 
 ## A verified model
 
-A card reaches provenance level `verified` only when the model file itself records the list of rows it was
-trained on, and the card's inventory is that list:
+Set `SER_TRAINING_INVENTORY_FILE` to a path before training a fast, medium or accurate model.
+Training writes a JSON Lines inventory with one record per utterance and stage. The model file records
+the inventory's SHA-256. Stages include fitting, early stopping and calibration when used.
 
-1. Train a `fast` model on a dataset manifest whose rows carry the bundle's `sample_id`s, with
-   `SER_TRAINING_INVENTORY_FILE` set to a path: `ser --train` writes the inventory of the rows it fitted there and
-   records its SHA-256 in the model file.
-2. Name that inventory in the card (`provenance.inventory`, with its SHA-256), unchanged: the same rows in the same
-   order. Set `provenance.level` to `verified` and list the stage `fit`.
+Pass that inventory to `ser bench make-card --inventory`. At benchmark time, the run checks the digest
+and verifies a nonempty inventory when every row has a bundle sample ID or a normalized audio hash,
+and no row matches a test row by ID or hash. Outside rows can be verified using hashes from the same
+audio normalization used by the bundle's split ledger. The report includes the number of overlapping
+inventory rows and gives a reason when the inventory is empty or a row lacks a usable identity.
 
-The run reads the digest from the file whose SHA-256 the card pins. The level stays `declared` (or `unknown` without
-a publisher list) when the file records no digest, the inventory differs from the recorded list, or an entry is not a
-row of the bundle's identity ledger.
+Older fit-only inventories retain their previous verdict. Cards generated from them and benchmark reports
+carry the qualifier `calibration_rows_not_recorded`.
+
+## Run archives
+
+`ser bench run` copies the full inventories to `inputs/model-inventory.jsonl` and
+`inputs/comparator-inventory.jsonl` for replay when those inventories are supplied. The archive
+contains training row sample IDs and audio hashes, including rows from outside the bundle. Treat
+the archive of a model trained on private data as private. The run's output gives the archived
+row count for each inventory.
+
+Audio hashes detect exact copies after the ledger's normalization. Trimming, padding or re-encoding
+a clip can change the normalized samples and evade the hash check. `verified` means the check
+found no identified overlap.
+
+Hashing 3.5-second 48 kHz stereo clips averaged 18 ms per clip in one measurement, about 30 minutes
+per 100,000 clips. Training recomputes the hashes each time it exports an inventory.
+
+## Selection plans
+
+A selection plan needs entries for both `en` and `es`. Set `required_datasets: []` for a
+language when the bundle has no dataset for it.
 
 ## Output
 

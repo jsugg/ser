@@ -39,13 +39,17 @@ from ser._internal.models.artifact_safe import (
     encode_model,
     model_created_at,
     scaled_probabilities,
-    training_inventory_bytes,
     verify_artifact,
 )
 from ser._internal.models.dataset_splitting import (
     fast_split_digest,
     split_utterances,
     split_utterances_three_way,
+)
+from ser._internal.models.training_inventory import (
+    TRAINING_INVENTORY_ENV,
+    capture_early_stopping,
+    staged_inventory_bytes,
 )
 from ser._internal.models.training_orchestration import (
     build_training_robustness_provenance,
@@ -67,7 +71,6 @@ from ser.runtime.contracts import LicenceClass, LicenceRecord, TrainingAudioForm
 type EmotionClassifier = MLPClassifier | Pipeline
 type _CalibrationExample = tuple[Utterance, NDArray[np.float64]]
 
-TRAINING_INVENTORY_ENV = "SER_TRAINING_INVENTORY_FILE"
 
 # The fit's matrix products sum in an order set by the native thread count.
 FIT_THREAD_LIMIT = 1
@@ -138,6 +141,7 @@ class PersistFastModelFn(Protocol):
         fit_utterances: Sequence[Utterance],
         split_ledger_digest: str,
         calibration_examples: Sequence[_CalibrationExample] = (),
+        train_windows: Sequence[str] = (),
     ) -> dict[str, object]: ...
 
 
@@ -398,18 +402,19 @@ def persist_fast_model(
     fit_utterances: Sequence[Utterance],
     split_ledger_digest: str,
     calibration_examples: Sequence[_CalibrationExample] = (),
+    train_windows: Sequence[str] = (),
 ) -> dict[str, object]:
     """Write fitted fast weights and the training feature and data contract.
 
-    With ``SER_TRAINING_INVENTORY_FILE`` set, the inventory of the fitted rows
-    (``training_inventory_bytes``) is staged beside its destination, the model is
-    published with its SHA-256 as ``provenance.training_rows_sha256``, and then the
-    inventory replaces its destination.
+    With ``SER_TRAINING_INVENTORY_FILE`` set, publish the model with the staged
+    inventory's SHA-256 before replacing the inventory file.
     """
     created_at = model_created_at()
     inventory_path = training_inventory_destination(path)
     inventory = (
-        training_inventory_bytes(item.sample_id for item in fit_utterances)
+        staged_inventory_bytes(
+            model, train_windows, fit_utterances, [sample for sample, _ in calibration_examples]
+        )
         if inventory_path
         else None
     )
@@ -485,10 +490,11 @@ def _fit_fast_classifier(
         )
 
     weights = _utterance_balanced_weights(sample_ids, labels)
-    if pipeline is None:
-        classifier.fit(x_train, labels, sample_weight=weights)
-    else:
-        pipeline.fit(x_train, labels, **{f"{step}__sample_weight": weights})
+    with capture_early_stopping(model):
+        if pipeline is None:
+            classifier.fit(x_train, labels, sample_weight=weights)
+        else:
+            pipeline.fit(x_train, labels, **{f"{step}__sample_weight": weights})
 
     return {
         "classifier": {
@@ -650,6 +656,7 @@ def train_fast_model(*, hooks: FastTrainingHooks) -> None:
         fit_utterances=fit_utterances,
         split_ledger_digest=split_digest,
         calibration_examples=calibration_examples,
+        train_windows=train_ids,
     )
     hooks.logger.info("Model saved (safe).")
 
