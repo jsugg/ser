@@ -139,6 +139,7 @@ def load_with_fake_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     """Worker loader: a fresh process with a fake ORT and torch/transformers blocked."""
     assert not loaded_forbidden()
     sys.meta_path.insert(0, ImportBlocker())
+    os.environ.setdefault(TELEMETRY_ENV, "1")
     sys.modules["onnxruntime"] = fake_onnxruntime()
     from ser._internal.analysis.medium import load_medium
 
@@ -222,6 +223,7 @@ def load_with_stalled_session(request: BackendLoadRequest) -> AnalysisBackend:
 
     module = fake_onnxruntime()
     module.InferenceSession = StalledSession  # type: ignore[attr-defined]
+    os.environ.setdefault(TELEMETRY_ENV, "1")
     sys.modules["onnxruntime"] = module
     from ser._internal.analysis.medium import load_medium
 

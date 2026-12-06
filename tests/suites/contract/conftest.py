@@ -84,6 +84,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(pytest.mark.contract)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _disable_onnxruntime_telemetry() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("ORT_DISABLE_TELEMETRY", "1")
+        yield
+
+
 @dataclass(frozen=True)
 class Models:
     """Data-only models from ``_safe_model.py`` and legacy pickles from
@@ -173,41 +180,11 @@ class ContractModel:
 
 @pytest.fixture(scope="package")
 def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
-    from onnx import TensorProto, checker, helper
     from tests.suites.contract._model_files import write_medium_model
+    from tests.suites.contract._onnx_graph import write_medium_graph
 
     directory = tmp_path_factory.mktemp(MODEL_MARKER + "-medium")
-    graph_path = directory / "encoder.onnx"
-    graph = helper.make_graph(
-        [
-            helper.make_node("Unsqueeze", ["input_values", "axis"], ["channels"]),
-            helper.make_node("Conv", ["channels", "difference"], ["steps"]),
-            helper.make_node("Abs", ["steps"], ["magnitude"]),
-            helper.make_node(
-                "AveragePool", ["magnitude"], ["pooled"], kernel_shape=[319], strides=[320]
-            ),
-            helper.make_node("Transpose", ["pooled"], ["frames"], perm=[0, 2, 1]),
-            helper.make_node("Tile", ["frames", "width"], ["last_hidden_state"]),
-        ],
-        "contract-medium",
-        [helper.make_tensor_value_info("input_values", TensorProto.FLOAT, [1, "samples"])],
-        [
-            helper.make_tensor_value_info(
-                "last_hidden_state", TensorProto.FLOAT, [1, "frames", 1024]
-            )
-        ],
-        [
-            helper.make_tensor("axis", TensorProto.INT64, [1], [1]),
-            helper.make_tensor("width", TensorProto.INT64, [3], [1, 1, 1024]),
-            helper.make_tensor("difference", TensorProto.FLOAT, [1, 1, 2], [-1.0, 1.0]),
-        ],
-    )
-    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
-    checker.check_model(model)
-    data = model.SerializeToString()
-    assert len(data) < 4096
-    graph_path.write_bytes(data)
-    pin = OnnxGraph(graph_path, hashlib.sha256(data).hexdigest(), len(data))
+    pin = write_medium_graph(directory / "encoder.onnx")
     return ContractModel(write_medium_model(directory / "head.ser", pin), pin)
 
 

@@ -84,6 +84,7 @@ def onnx_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def fake_ort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(stand_in.TELEMETRY_ENV, "1")
     monkeypatch.setitem(sys.modules, "onnxruntime", stand_in.fake_onnxruntime())
     monkeypatch.setattr(stand_in.FakeInferenceSession, "created", [])
 
@@ -158,30 +159,39 @@ def test_worker_sets_telemetry_flag_with_scrubbed_environment(
     assert os.environ[stand_in.TELEMETRY_ENV] == "0"
 
 
-def test_host_import_warns_once_with_unset_telemetry_flag(onnx_head: Path) -> None:
+@pytest.mark.parametrize(("preloaded", "warning_count"), [(True, 1), (False, 0)])
+def test_host_import_warns_once_with_unset_telemetry_flag(
+    onnx_head: Path, preloaded: bool, warning_count: int
+) -> None:
     environment = dict(os.environ)
     environment.pop(stand_in.TELEMETRY_ENV, None)
     script = """
+import os
 import sys
 from pathlib import Path
 
-from tests.suites.unit.analysis._onnx_stand_in import fake_onnxruntime
+from tests.suites.unit.analysis._onnx_stand_in import TelemetryImportProbe, fake_onnxruntime
 
 from ser._internal.repr.onnx_xlsr import _create_onnx_session
 
-sys.modules["onnxruntime"] = fake_onnxruntime()
-for _ in range(2):
-    _create_onnx_session(Path(sys.argv[1]), max_threads=1)
+if sys.argv[2] == "True":
+    sys.modules["onnxruntime"] = fake_onnxruntime()
+else:
+    sys.meta_path.insert(0, TelemetryImportProbe())
+path = Path(sys.argv[1])
+_create_onnx_session(path, max_threads=1)
+os.environ.pop("ORT_DISABLE_TELEMETRY", None)
+_create_onnx_session(path, max_threads=1)
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(onnx_head)],
+        [sys.executable, "-c", script, str(onnx_head), str(preloaded)],
         env=environment,
         capture_output=True,
         text=True,
         check=True,
         timeout=60,
     )
-    assert result.stderr.count("ORT_DISABLE_TELEMETRY=1") == 1, result.stderr
+    assert result.stderr.count("ORT_DISABLE_TELEMETRY=1") == warning_count, result.stderr
 
 
 @pytest.mark.skipif(

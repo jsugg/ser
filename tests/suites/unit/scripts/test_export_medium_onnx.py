@@ -198,6 +198,7 @@ def _load_script_module(monkeypatch: pytest.MonkeyPatch, module_name: str) -> _E
 
 @pytest.fixture
 def exporter(monkeypatch: pytest.MonkeyPatch) -> _ExporterModule:
+    monkeypatch.setenv("ORT_DISABLE_TELEMETRY", "1")
     return _load_script_module(monkeypatch, "export_medium_onnx_under_test")
 
 

@@ -11,18 +11,19 @@ from types import ModuleType
 
 _TELEMETRY_ENV = "ORT_DISABLE_TELEMETRY"
 _policy_lock = Lock()
+_default_applied = False
 _warned_about_host_import = False
 
 
 def import_onnxruntime(name: str = "onnxruntime") -> ModuleType:
     """Set the process default before the runtime can initialize telemetry."""
-    global _warned_about_host_import
+    global _default_applied, _warned_about_host_import
     warn = False
     with _policy_lock:
         if _TELEMETRY_ENV not in os.environ:
             if sys.modules.get("onnxruntime") is None:
-                os.environ.setdefault(_TELEMETRY_ENV, "1")
-            elif not _warned_about_host_import:
+                _default_applied = os.environ.setdefault(_TELEMETRY_ENV, "1") == "1"
+            elif not _default_applied and not _warned_about_host_import:
                 _warned_about_host_import = True
                 warn = True
     if warn:

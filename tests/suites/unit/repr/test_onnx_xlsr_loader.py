@@ -18,6 +18,11 @@ from ser._internal.repr import onnx_xlsr
 from ser._internal.repr.backend import PoolingWindow
 
 
+@pytest.fixture(autouse=True)
+def _configure_runtime_test_double(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORT_DISABLE_TELEMETRY", "1")
+
+
 def _make_fake_ort(
     *,
     hidden_size: int = 1024,

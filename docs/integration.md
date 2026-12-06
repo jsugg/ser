@@ -46,11 +46,15 @@ local file at the path in `SER_MEDIUM_ONNX_PATH`, or by default at
 size and SHA-256 against the head's pin and refuses a missing or mismatched graph. `ser doctor --json`
 reports `medium-onnx runtime dependencies: available.` once ONNX Runtime is installed.
 
-Some ONNX Runtime builds enable built-in usage telemetry by default and can contact the runtime
-vendor's telemetry collector shortly after import. SER releases after 1.5.0 set
-`ORT_DISABLE_TELEMETRY=1` before SER first imports the runtime in each process, when the variable
-is unset. SER preserves values you set. If your application imports ONNX Runtime before SER does,
-set `ORT_DISABLE_TELEMETRY=1` before that import.
+Linux ONNX Runtime wheels from 1.29.0 enable built-in usage telemetry by default. The locked
+1.24.2 and 1.23.2 wheels are unaffected. When enabled, the runtime creates a device ID and a
+queue database under the user's cache directory and can contact the runtime vendor's telemetry
+collector shortly after import. In releases after 1.5.0, SER sets `ORT_DISABLE_TELEMETRY=1` in
+the process environment before its first runtime import if the variable is unset. Child
+processes the host starts inherit that setting. SER preserves explicit values, including an
+empty value, which leaves telemetry enabled on affected builds. If the host has already
+imported the runtime with the variable unset, SER warns once. Set the variable to `1` before
+the host imports the runtime to disable telemetry in that case.
 
 ## Getting the medium ONNX graph
 

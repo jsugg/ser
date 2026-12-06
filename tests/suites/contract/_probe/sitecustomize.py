@@ -171,9 +171,12 @@ if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_arg
     import threading
     from typing import Any
 
-    import onnxruntime
+    from ser._internal.runtime.onnx_runtime import import_onnxruntime
 
-    class ObservedSession(onnxruntime.InferenceSession):
+    onnxruntime = import_onnxruntime()
+    _session_type: Any = onnxruntime.InferenceSession
+
+    class ObservedSession(_session_type):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             sys.audit("ser.contract.onnx_session")
