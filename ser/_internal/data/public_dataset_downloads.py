@@ -41,13 +41,16 @@ from ser._internal.data.public_dataset_label_inference import (
 from ser._internal.data.public_dataset_label_inference import (
     infer_coraa_ser_label as _infer_coraa_ser_label,
 )
-from ser._internal.data.public_dataset_label_inference import (
+from ser._internal.data.public_dataset_label_inference import (  # noqa: F401
     infer_escorpus_pe_label as _infer_escorpus_pe_label,
 )
 from ser._internal.data.public_dataset_label_inference import (
     infer_label_from_path_tokens as _infer_label_from_path_tokens,
 )
 from ser._internal.data.public_dataset_label_inference import infer_mesd_label as _infer_mesd_label
+from ser._internal.data.public_dataset_label_inference import (
+    parse_escorpus_pe_vad,
+)
 from ser._internal.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -537,7 +540,7 @@ def prepare_emodb_2_from_zenodo(*, dataset_root: Path) -> AutoDownloadArtifacts:
 
 
 def prepare_escorpus_pe_from_zenodo(*, dataset_root: Path) -> AutoDownloadArtifacts:
-    """Downloads ESCorpus-PE and infers weak categorical labels from VAD filename codes."""
+    """Downloads ESCorpus-PE and indexes filenames containing VAD ratings."""
     return zenodo_download_helpers.prepare_escorpus_pe_from_zenodo(
         dataset_root=dataset_root,
         record_id=ESCORPUS_PE_ZENODO_RECORD_ID,
@@ -547,7 +550,7 @@ def prepare_escorpus_pe_from_zenodo(*, dataset_root: Path) -> AutoDownloadArtifa
         download_zenodo_archive=_download_zenodo_archive,
         ensure_extracted_archive=_ensure_extracted_archive,
         generate_labels_from_audio_tree=_generate_labels_from_audio_tree,
-        infer_escorpus_pe_label=_infer_escorpus_pe_label,
+        resolve_manifest_label=lambda path: "" if parse_escorpus_pe_vad(path) is not None else None,
         write_source_manifest=_write_source_manifest,
     )
 

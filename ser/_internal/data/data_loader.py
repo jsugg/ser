@@ -24,7 +24,10 @@ from ser._internal.data.dataset_prepare import (
 )
 from ser._internal.data.dataset_registry import load_dataset_registry
 from ser._internal.data.label_ontology import resolve_label_ontology
-from ser._internal.data.manifest import Utterance
+from ser._internal.data.manifest import (
+    Utterance,
+    partition_auxiliary_only_utterances,
+)
 from ser._internal.data.manifest_jsonl import load_manifest_jsonl
 from ser._internal.data.recipe import load_dataset_recipe
 from ser._internal.data.test_only_datasets import (
@@ -63,8 +66,14 @@ def _load_utterances_for_settings(
     settings: AppConfig,
     *,
     allow_prepare: bool = True,
+    include_auxiliary_only: bool = False,
 ) -> list[Utterance] | None:
-    """Loads utterances using one explicit settings snapshot."""
+    """Loads utterances using one explicit settings snapshot.
+
+    Auxiliary-only rows (no primary label, exact ``vad``/``binary_affect`` target) are dropped
+    unless ``include_auxiliary_only`` is set; then only rows assigned to ``train`` (manifest split
+    unset or ``train``, or the recipe ledger's ``train`` split) are appended after primary rows.
+    """
     ontology = resolve_label_ontology(settings)
     dataset_recipe = getattr(settings.dataset, "recipe", None)
     strict_dataset_audit = bool(getattr(settings.dataset, "strict_audit", False))
@@ -118,6 +127,15 @@ def _load_utterances_for_settings(
                     f"Regenerate the manifest with: "
                     f"ser data download --dataset {utterance.corpus} --skip-download"
                 )
+        primary_rows, auxiliary_rows = partition_auxiliary_only_utterances(utterances)
+        eligible_auxiliary = {
+            row.sample_id: row
+            for row in auxiliary_rows
+            if include_auxiliary_only
+            and row.split in {None, "train"}
+            and row.native_split in {None, "train"}
+        }
+        admitted_auxiliary = [replace(row, split="train") for row in eligible_auxiliary.values()]
         if isinstance(dataset_recipe, str):
             recipe = load_dataset_recipe(dataset_recipe)
             report = audit_dataset_recipe(
@@ -136,13 +154,21 @@ def _load_utterances_for_settings(
                     ),
                 )
             by_sample_id = {utterance.sample_id: utterance for utterance in utterances}
-            utterances = [
+            primary_rows = [
                 replace(by_sample_id[entry.sample_id], split=entry.split)
                 for entry in report.ledger
                 if "primary_emotion" in entry.tasks
                 and entry.split in {"train", "dev", "test"}
                 and by_sample_id[entry.sample_id].label is not None
             ]
+            admitted_auxiliary = [
+                replace(eligible_auxiliary[entry.sample_id], split="train")
+                for entry in report.ledger
+                if entry.split == "train"
+                and {"vad", "binary_affect"} & set(entry.tasks)
+                and entry.sample_id in eligible_auxiliary
+            ]
+            utterances = primary_rows
             logger.info(
                 "Dataset audit passed (recipe=%s@%s recipe_digest=%s ledger_digest=%s counters=%s).",
                 report.recipe_id,
@@ -154,11 +180,20 @@ def _load_utterances_for_settings(
             if not utterances:
                 logger.warning("Dataset recipe produced zero primary-emotion training rows.")
                 return None
+        else:
+            utterances = primary_rows
         labels = [utterance.label for utterance in utterances if utterance.label is not None]
         if len(set(labels)) < 2:
             logger.warning("At least two emotion classes are required to train the model.")
             return None
-        return utterances
+        if auxiliary_rows:
+            logger.info(
+                "AUX_ONLY_ROWS loaded=%d train_eligible=%d included=%s",
+                len(auxiliary_rows),
+                len(admitted_auxiliary),
+                include_auxiliary_only,
+            )
+        return [*utterances, *admitted_auxiliary] if include_auxiliary_only else utterances
 
     def _load_manifest_paths(
         manifest_paths: list[Path],
@@ -255,11 +290,13 @@ def load_utterances(
     *,
     settings: AppConfig | None = None,
     allow_prepare: bool = True,
+    include_auxiliary_only: bool = False,
 ) -> list[Utterance] | None:
     """Loads manifest utterances when configured, otherwise defaults to RAVDESS discovery."""
     return _load_utterances_for_settings(
         _resolve_boundary_settings(settings),
         allow_prepare=allow_prepare,
+        include_auxiliary_only=include_auxiliary_only,
     )
 
 
