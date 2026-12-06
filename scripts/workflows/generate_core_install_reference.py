@@ -132,20 +132,20 @@ def build(out: Path, *, feature_version: int = CURRENT_FEATURE_VERSION) -> None:
         pitch = f0 * (1 + 0.03 * np.sin(2 * np.pi * vibrato * t))
         phase = 2 * np.pi * np.cumsum(pitch) / rate
         signal = sum((0.6 / k) * np.sin(k * phase) for k in range(1, 9) if k * f0 < rate / 2)
-        return 0.3 * signal * np.clip(np.minimum(t, seconds - t) / 0.02, 0.0, 1.0)
+        return np.asarray(0.3 * signal * np.clip(np.minimum(t, seconds - t) / 0.02, 0.0, 1.0))
 
     def pink(rate: int, seconds: float) -> np.ndarray:
         white = rng.normal(size=int(rate * seconds))
         spectrum = np.fft.rfft(white) / np.sqrt(np.maximum(np.arange(white.size // 2 + 1), 1))
         signal = np.fft.irfft(spectrum, white.size)
-        return 0.1 * signal / np.abs(signal).max()
+        return np.asarray(0.1 * signal / np.abs(signal).max())
 
     flags = FeatureFlags()
     extractor = HandcraftedBackend(feature_flags=flags, feature_version=feature_version)
     dtype = np.float64 if feature_version == PORTABLE_FEATURE_VERSION else np.float32
     with threadpool_limits(limits=1):
         labels = ("angry", "calm", "happy", "sad")
-        train = []
+        train: list[np.ndarray] = []
         for index in range(64):
             kind = index % 4
             if kind == 0:

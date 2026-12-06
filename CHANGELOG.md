@@ -7,6 +7,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `make fmt`, `make lint`, and `make type` include `scripts/`.
+
 ## [1.5.0] - 2026-12-06
 
 ### Added

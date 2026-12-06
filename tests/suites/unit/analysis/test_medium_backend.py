@@ -885,6 +885,7 @@ def test_data_only_medium_scores_with_offline_encoder(
 
     monkeypatch.setattr(medium, "_require_medium_dependencies", lambda: None)
     monkeypatch.setattr(medium, "load_verified_encoder", offline)
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
     from contextlib import nullcontext
 
     monkeypatch.setattr(hf_xlsr, "maybe_resolve_torch_runtime", lambda **kwargs: None)
