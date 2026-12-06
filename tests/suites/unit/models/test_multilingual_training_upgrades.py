@@ -690,18 +690,25 @@ def test_torch_head_config_and_env_reject_invalid_values_with_exit_code_2(
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1"),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "-3"),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1.5"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "²"),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "9" * 4301),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1000000000"),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", ""),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "-1"),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "not-a-float"),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "nan"),
+        ("SER_TORCH_HEAD_DISTILL_TEMP", "0"),
         ("SER_TORCH_HEAD_DISTILL_TEMP", "-5"),
         ("SER_TORCH_HEAD_DISTILL_TEMP", "1e-50"),
         ("SER_TORCH_HEAD_DISTILL_ALPHA", "-1"),
+        ("SER_TORCH_HEAD_DISTILL_ALPHA", "1.5"),
     ):
         monkeypatch.setenv(env_name, bad_val)
         with pytest.raises(TorchHeadConfigError) as exc_info:
             _build_torch_head_config(SimpleNamespace())
-        assert classify_training_exception(exc_info.value).exit_code == 2
+        disp = classify_training_exception(exc_info.value)
+        assert disp.exit_code == 2 and disp.include_traceback is False
+        assert env_name in disp.message
         monkeypatch.delenv(env_name, raising=False)
 
     # Pre-existing settings accepted by main (including 1.0 dropout and 1.0 label_smoothing) stay accepted.
@@ -791,8 +798,8 @@ def test_production_logit_adjustment_wiring_matches_reference_loss(
     p_tau = np.asarray(with_tau.pipeline.predict_proba(x_bin), dtype=np.float64)
     assert np.max(np.abs(p_base - p_tau)) > 1e-3
 
-    # 2) Multiclass production trainer wiring: spy on _multiclass_loss_per_sample to verify the
-    # exact adjusted logits and scalar CE loss match the independent NumPy reference.
+    # 2) Multiclass production trainer wiring: capture RAW head logits before adjustment and
+    # assert _multiclass_loss_per_sample receives raw_logits + tau * log(priors_from_y_mc).
     x_mc = np.vstack(
         [
             rng.normal(-1.5, 0.8, (24, 6)),
@@ -802,8 +809,16 @@ def test_production_logit_adjustment_wiring_matches_reference_loss(
     ).astype(np.float32)
     y_mc = ["neutral"] * 24 + ["happy"] * 12 + ["angry"] * 6
     tau, ls = 1.0, 0.05
+    captured_raw: list[np.ndarray] = []
     captured_losses: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    orig_linear_forward = torch.nn.Linear.forward
     orig_mc = trainer_mod._multiclass_loss_per_sample
+
+    def _spy_linear(self: torch.nn.Linear, inp: torch.Tensor) -> torch.Tensor:
+        out = orig_linear_forward(self, inp)
+        if self.out_features == 3:
+            captured_raw.append(out.detach().cpu().numpy().astype(np.float64))
+        return out
 
     def _spy_mc(*, F: object, logits: object, targets: object, label_smoothing: float) -> object:
         out = orig_mc(F=F, logits=logits, targets=targets, label_smoothing=label_smoothing)
@@ -818,6 +833,7 @@ def test_production_logit_adjustment_wiring_matches_reference_loss(
         )
         return out
 
+    monkeypatch.setattr(torch.nn.Linear, "forward", _spy_linear)
     monkeypatch.setattr(trainer_mod, "_multiclass_loss_per_sample", _spy_mc)
     train_torch_mlp_head(
         x_train=x_mc,
@@ -831,9 +847,13 @@ def test_production_logit_adjustment_wiring_matches_reference_loss(
             seed=11,
         ),
     )
-    assert len(captured_losses) == 1
+    assert len(captured_raw) == 1 and len(captured_losses) == 1
     adj_np, tgt_np, actual_loss = captured_losses[0]
-    shifted = adj_np - adj_np.max(axis=1, keepdims=True)
+    # Sorted classes are ['angry', 'happy', 'neutral'] -> counts [6, 12, 24] out of 42.
+    expected_log_priors = np.log(np.asarray([6.0, 12.0, 24.0], dtype=np.float64) / 42.0)
+    expected_adj = captured_raw[0] + tau * expected_log_priors[None, :]
+    assert np.allclose(adj_np, expected_adj, rtol=1e-5, atol=1e-6)
+    shifted = expected_adj - expected_adj.max(axis=1, keepdims=True)
     probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
     q = np.full_like(probs, ls / 3.0)
     q[np.arange(len(tgt_np)), tgt_np] += 1.0 - ls

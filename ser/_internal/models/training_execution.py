@@ -135,7 +135,13 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
-def _parse_wave2_float_env(name: str, default: float) -> float:
+def _parse_wave2_float_env(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
     """Strictly parses an opt-in Wave 2 float env var; unset uses default, blank/invalid raises."""
     import math
 
@@ -153,6 +159,10 @@ def _parse_wave2_float_env(name: str, default: float) -> float:
         raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.") from err
     if not math.isfinite(value):
         raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.")
+    if (min_value is not None and value < min_value) or (
+        max_value is not None and value > max_value
+    ):
+        raise TorchHeadConfigError(f"{name} must be in [{min_value}, {max_value}], got {value!r}.")
     return value
 
 
@@ -174,9 +184,14 @@ def _parse_wave2_optional_int_env(
             f"{name} must be an integer in [{min_value}, {max_value}] when set, got empty value."
         )
     digits = stripped[1:] if stripped.startswith(("+", "-")) else stripped
-    if not digits.isdigit():
+    if not digits or not digits.isascii() or not digits.isdecimal():
         raise TorchHeadConfigError(f"{name} must be an integer, got {raw!r}.")
-    value = int(stripped, 10)
+    try:
+        value = int(stripped, 10)
+    except ValueError as err:
+        raise TorchHeadConfigError(
+            f"{name} must be an integer in [{min_value}, {max_value}], got invalid integer."
+        ) from err
     if not (min_value <= value <= max_value):
         raise TorchHeadConfigError(
             f"{name} must be an integer in [{min_value}, {max_value}], got {value!r}."
@@ -185,7 +200,13 @@ def _parse_wave2_optional_int_env(
 
 
 def _build_torch_head_config(settings: object) -> Any:
-    from ser._internal.heads.torch_trainer import MAX_ENSEMBLE_SEEDS, TorchHeadTrainConfig
+    from ser._internal.heads.torch_trainer import (
+        MAX_DISTILL_TEMPERATURE,
+        MAX_ENSEMBLE_SEEDS,
+        MAX_LOGIT_ADJUST_TAU,
+        MIN_DISTILL_TEMPERATURE,
+        TorchHeadTrainConfig,
+    )
 
     nn_cfg = getattr(settings, "nn", None)
     hidden = getattr(nn_cfg, "hidden_layer_sizes", (300,))
@@ -203,14 +224,29 @@ def _build_torch_head_config(settings: object) -> Any:
         label_smoothing=_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
         noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
         mixup_alpha=_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
-        logit_adjust_tau=_parse_wave2_float_env("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", 0.0),
+        logit_adjust_tau=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_LOGIT_ADJUST_TAU",
+            0.0,
+            min_value=0.0,
+            max_value=MAX_LOGIT_ADJUST_TAU,
+        ),
         ensemble_seeds=_parse_wave2_optional_int_env(
             "SER_TORCH_HEAD_ENSEMBLE_SEEDS",
             min_value=2,
             max_value=MAX_ENSEMBLE_SEEDS,
         ),
-        distill_temperature=_parse_wave2_float_env("SER_TORCH_HEAD_DISTILL_TEMP", 2.0),
-        distill_alpha=_parse_wave2_float_env("SER_TORCH_HEAD_DISTILL_ALPHA", 0.5),
+        distill_temperature=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_DISTILL_TEMP",
+            2.0,
+            min_value=MIN_DISTILL_TEMPERATURE,
+            max_value=MAX_DISTILL_TEMPERATURE,
+        ),
+        distill_alpha=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_DISTILL_ALPHA",
+            0.5,
+            min_value=0.0,
+            max_value=1.0,
+        ),
         seed=seed,
     )
     cfg.validate()
