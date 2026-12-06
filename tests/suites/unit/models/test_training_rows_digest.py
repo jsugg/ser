@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -394,7 +394,7 @@ def test_early_stopping_inventory_keeps_the_seeded_weights(
     real_split = sklearn_mlp.train_test_split
 
     def record_split(x: np.ndarray, *args: Any, **kwargs: Any) -> list[Any]:
-        result = real_split(x, *args, **kwargs)
+        result = cast(list[Any], real_split(x, *args, **kwargs))
         held[:] = [ids[int(index)] for index in result[1][:, 0]]
         return result
 

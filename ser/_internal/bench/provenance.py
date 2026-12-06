@@ -142,7 +142,7 @@ def read_training_inventory(data: bytes) -> tuple[TrainingInventoryEntry, ...]:
     for line in data.split(b"\n")[:-1]:
         try:
             entry = canonical_json.loads_strict(line)
-            schema = (
+            schema: SchemaId = (
                 SCHEMA_STAGED_TRAINING_INVENTORY
                 if isinstance(entry, dict) and "schema" in entry
                 else SCHEMA_TRAINING_INVENTORY
