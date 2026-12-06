@@ -23,8 +23,11 @@ one line per observation, ``KIND PID ...``:
 
 With ``SER_CONTRACT_DENY_WRITES=1`` every file write is also refused with
 ``EACCES``, as on a read-only file system. The probe file is opened before the
-audit hook is installed, so the probe's own writes are not counted. Without
-``SER_CONTRACT_PROBE_LOG`` this module does nothing.
+audit hook is installed, so the probe's own writes are not counted.
+``SER_CONTRACT_SPAWN_GRAPH`` marks the first opening of that graph in the worker
+and records subsequent Python audit events for child process creation. Native
+process creation without a Python audit event is outside this probe's view.
+Without ``SER_CONTRACT_PROBE_LOG`` this module does nothing.
 """
 
 from __future__ import annotations
@@ -44,6 +47,17 @@ _COUNTED_CLASS = os.environ.get("SER_CONTRACT_COUNT_CLASS", "")
 _COUNTED_PAYLOAD = os.environ.get("SER_CONTRACT_COUNT_PAYLOAD", "")
 _DENY_WRITES = os.environ.get("SER_CONTRACT_DENY_WRITES") == "1"
 _ONNX_OBSERVATION = os.environ.get("SER_CONTRACT_ONNX", "")
+_ONNX_GRAPH = os.fsencode(os.environ.get("SER_CONTRACT_SPAWN_GRAPH", ""))
+_PROCESS_EVENTS = frozenset(
+    {
+        "os.fork",
+        "os.forkpty",
+        "os.posix_spawn",
+        "os.system",
+        "subprocess.Popen",
+        "_posixsubprocess.fork_exec",
+    }
+)
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _WRITE_EVENTS = frozenset(
     {"os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.truncate", "os.link", "os.symlink"}
@@ -70,6 +84,8 @@ def _install(probe_path: str) -> None:
             raise PermissionError(errno.EACCES, "denied by the contract probe", target)
 
     measured: list[bool] = []
+    watch_graph = bool(_ONNX_GRAPH and "--multiprocessing-fork" in sys.orig_argv)
+    graph_started = False
 
     def report_measurement() -> None:
         current = getattr(getattr(sys.modules["coverage"], "Coverage", None), "current", None)
@@ -81,10 +97,21 @@ def _install(probe_path: str) -> None:
             sink.write(f"MEASURED {pid} {host} {data_file!r}\n")
 
     def audit(event: str, args: tuple[object, ...]) -> None:
+        nonlocal graph_started
         if not measured and "coverage" in sys.modules:
             report_measurement()
+        if graph_started and event in _PROCESS_EVENTS:
+            sink.write(f"AUDIT {pid} ser.contract.graph_child {event}\n")
         if event == "open":
             path, mode, flags = args
+            if (
+                watch_graph
+                and not graph_started
+                and isinstance(path, (str, bytes))
+                and os.fsencode(path) == _ONNX_GRAPH
+            ):
+                graph_started = True
+                sink.write(f"AUDIT {pid} ser.contract.graph_start\n")
             if isinstance(path, int):
                 try:
                     if not stat.S_ISREG(os.fstat(path).st_mode):

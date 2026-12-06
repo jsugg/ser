@@ -169,6 +169,25 @@ def test_failed_pair_lists_check(tmp_path: Path, case: str, reason: str) -> None
     assert result.returncode == 1 and reason in result.stderr
 
 
+def test_summarize_preserves_both_rss_peaks(tmp_path: Path) -> None:
+    path, _, u8 = _write_pair(tmp_path)
+    u8["schema"] = "ser.perf.release/v2"
+    u8["memory_metric"] = "rss_per_address_space"
+    u8["libraries"]["onnxruntime"] = "1.24.2"
+    for measurement in u8["measurements"]:
+        measurement["peak_rss_per_address_space_bytes"] = 500_000_000
+        measurement["address_space_dedup_samples"] = 1
+        measurement["address_space_checks_unavailable"] = 0
+        measurement["peak_rss_bytes"] = 1_200_000_000
+    (path / "u8.json").write_text(json.dumps(u8))
+
+    result = _run(path, "--json")
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert summary["peak_rss_per_address_space_mib"] == 500_000_000 / 1024**2
+    assert summary["peak_rss_mib"] == 1_200_000_000 / 1024**2
+
+
 def test_missing_file_is_a_failure(tmp_path: Path) -> None:
     (tmp_path / "u7.json").write_text("{}")
     result = _run(tmp_path)

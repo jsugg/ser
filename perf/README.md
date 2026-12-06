@@ -43,7 +43,13 @@ measure that artifact. Consumers should compare the verdict's model digest to th
 `--worker-nice` and `--worker-start-timeout SECONDS` override the defaults of nice 5 and 60 s.
 U7 takes the maximum p95 real-time factor across the fixed 2, 5, 10 and 30 s clips, pooling
 repeats per length. It requires at most 0.5 and a slowest first result of at most 20 s.
-U8 compares the largest whole-run sampled tree RSS against 1,000,000,000 bytes.
+U8 compares the largest sampled process-tree RSS against 1,000,000,000 bytes.
+A pre-exec child that shares its parent's address space is counted once. A child with its
+own address space, or one the kernel cannot compare, is counted in full. The U8 v2 verdict
+includes both RSS peaks, the number of samples with deduplication, and the number of
+unavailable address-space comparisons. The 20 ms sampler wait and worst-run rule are
+unchanged.
+
 When the model declares a proven-language set, every call passes its first member as the
 language hint; otherwise calls pass none. A call returning `ok` or `low_confidence` counts as a
 completed analysis: the whole computation ran and produced scores, and only the verdict was
