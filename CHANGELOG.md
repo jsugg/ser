@@ -30,6 +30,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `make fmt`, `make lint`, and `make type` include `scripts/`.
+- Training now rejects an explicit `train`/`dev`/`test` manifest when the same speaker (resolved
+  per corpus) appears in more than one partition (raising `Explicit manifest split leaks speaker
+  '<id>' across '<partA>' and '<partB>'`); previously such manifests were accepted. Fix the
+  manifest's split assignments so each speaker belongs to a single partition before retrying.
+- Prepared manifests whose rows carry stale policy or licence fields that conflict with the
+  current dataset catalog (for example, older `escorpus-pe` manifests) are now rejected during
+  manifest loading/preflight with the exact `ser data download --dataset <corpus> --skip-download`
+  rebuild command; previously they failed later during model persistence.
 
 ### Fixed
 
