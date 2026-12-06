@@ -135,8 +135,6 @@ def _load(schema_id: SchemaId) -> _Schema:
     errors = _form_errors(schema, "")
     if errors:
         raise ValueError(f"{schema_id}: schema outside the supported subset: {errors}")
-    if schema.get("$id") == schema_id:
-        return {**schema, "$id": schema_uri(schema_id)}
     if schema.get("$id") != schema_uri(schema_id):
         raise ValueError(f"{schema_id}: $id does not match")
     return schema

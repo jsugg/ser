@@ -259,6 +259,10 @@ def _execute(
         out.write(render_audit(outcome.audit))
         if outcome.report_sha256 is None:
             return 2
+        out.write(
+            f"model_inventory_rows={outcome.model_inventory_rows} "
+            f"comparator_inventory_rows={outcome.comparator_inventory_rows}\n"
+        )
         out.write(f"report_sha256={outcome.report_sha256}\n")
         return 0
     if arguments.command == "replay":

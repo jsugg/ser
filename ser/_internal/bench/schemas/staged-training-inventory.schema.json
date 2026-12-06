@@ -1,5 +1,5 @@
 {
-  "$id": "ser.bench.training-inventory/v2",
+  "$id": "https://github.com/jsugg/ser/schemas/ser.bench.training-inventory/v2",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {

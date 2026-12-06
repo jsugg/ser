@@ -68,6 +68,14 @@ def test_a_model_trained_on_bundle_rows_with_a_matching_inventory_is_verified(
     assert assess_provenance(card, bundle).result_flags("synth-beta") == ()
 
 
+def test_an_empty_bound_inventory_is_unknown(tmp_path: Path, written: synth.WrittenBundle) -> None:
+    card = _card(tmp_path / "m", [], _digest([]))
+    assessment = assess_provenance(card, load_bundle(written.root))
+    assert assessment.level == "unknown"
+    assert assessment.reason == "no rows recorded"
+    assert assessment.qualifier is None
+
+
 def test_the_inventory_digest_is_the_one_training_records(written: synth.WrittenBundle) -> None:
     entries = _rows(written, "train")
     ids = [e["sample_id"] for e in entries]

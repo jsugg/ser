@@ -94,7 +94,7 @@ def make_model_card(
             )
         entries = read_training_inventory(inventory_data)
         inventory_ref = {"path": inventory_rel, "sha256": digest}
-        level = "verified"
+        level = "verified" if entries else "unknown"
 
     labels = list(manifest.identity.labels)
     labels_hash = hashlib.sha256(
@@ -117,13 +117,13 @@ def make_model_card(
                 {"name": stage, "source_collections": [], "all_rows_known": staged}
                 for stage in stages
             ]
-            if inventory_ref
+            if entries
             else []
         ),
         "named": sorted({record.name for record in manifest.provenance.datasets}),
         "calibrator_sha256": None,
     }
-    if inventory_ref is not None and not staged:
+    if entries and not staged:
         provenance["qualifier"] = CALIBRATION_ROWS_NOT_RECORDED
     model_slug = (
         re.sub(r"[^a-z0-9]+", "-", manifest.identity.model_id.lower()).strip("-") or "model"

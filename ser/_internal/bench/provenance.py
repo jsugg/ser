@@ -271,9 +271,9 @@ def effective_level(card: LoadedModelCard, bundle: LoadedBundle) -> ProvenanceLe
     """V2 requires artifact binding, a usable identity per row and no test row overlap."""
     unidentified, overlap = _staged_counts(card, bundle)
     provenance = card.card["provenance"]
-    if unidentified:
-        return "unknown"
     entries = card.inventory
+    if entries == () or unidentified:
+        return "unknown"
     if (
         provenance["level"] == "verified"
         and entries is not None
@@ -607,6 +607,11 @@ def assess_provenance(
         if dataset_card is not None and evidence.get(t) == frozenset({dataset_card["revision"]}):
             shares = frozenset(share["dataset"] for share in dataset_card["may_share"])
         overlap_unverified |= test_datasets & shares
+    reason = None
+    if card.inventory == ():
+        reason = "no rows recorded"
+    elif unidentified_count:
+        reason = f"{unidentified_count} inventory row(s) lack a usable identity"
     return ProvenanceAssessment(
         level=level,
         test_overlap=frozenset(test_overlap),
@@ -614,16 +619,10 @@ def assess_provenance(
         overlap_unverified=frozenset(overlap_unverified),
         qualifier=(
             CALIBRATION_ROWS_NOT_RECORDED
-            if card.inventory is not None
-            and not staged
-            and all(e["stage"] == "fit" for e in entries)
+            if entries and not staged and all(e["stage"] == "fit" for e in entries)
             else None
         ),
-        reason=(
-            f"{unidentified_count} inventory row(s) lack a usable identity"
-            if unidentified_count
-            else None
-        ),
+        reason=reason,
         test_overlap_rows=overlap_count,
     )
 

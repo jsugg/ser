@@ -380,25 +380,62 @@ def test_cli_refuses_invalid_fast_inventory_before_training_preflight(
     assert VARIABLE in caplog.text
 
 
+def _record_validation_indices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, ...]]:
+    from sklearn.neural_network import _multilayer_perceptron as sklearn_mlp
+
+    held: list[tuple[int, ...]] = []
+    real_split = sklearn_mlp.train_test_split
+
+    def record_split(x: np.ndarray, *args: Any, **kwargs: Any) -> list[Any]:
+        result = cast(list[Any], real_split(x, *args, **kwargs))
+        held.append(tuple(map(int, result[1][:, 0])))
+        return result
+
+    # MLPClassifier._fit_stochastic uses this module's train_test_split after _initialize
+    # advances _random_state. Column zero gives the original row index in X_val.
+    monkeypatch.setattr(sklearn_mlp, "train_test_split", record_split)
+    return held
+
+
+@pytest.mark.parametrize("n_rows", [40, 67])
+@pytest.mark.parametrize("seed", [0, 17])
+@pytest.mark.parametrize("n_classes", [2, 3, 4])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_inventory_matches_estimator_validation_split(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    n_rows: int,
+    seed: int,
+    n_classes: int,
+    weighted: bool,
+) -> None:
+    from ser._internal.models.training_inventory import capture_early_stopping
+
+    monkeypatch.setenv(VARIABLE, str(tmp_path / "rows.jsonl"))
+    held = _record_validation_indices(monkeypatch)
+    vectors = np.random.default_rng(3).normal(size=(n_rows, 6))
+    vectors[:, 0] = np.arange(n_rows)
+    labels = [f"class-{index % n_classes}" for index in range(n_rows)]
+    model = MLPClassifier(
+        hidden_layer_sizes=(3,), max_iter=1, random_state=seed, early_stopping=True
+    )
+    weights = np.linspace(0.5, 1.5, n_rows) if weighted else None
+    with capture_early_stopping(model), pytest.warns(ConvergenceWarning):
+        model.fit(vectors, labels, sample_weight=weights)
+
+    assert len(held) == 1
+    assert vars(model)["_inventory_validation_indices"] == held[0]
+
+
 def test_early_stopping_inventory_keeps_the_seeded_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sklearn.neural_network import _multilayer_perceptron as sklearn_mlp
-
     vectors = np.random.default_rng(15).normal(size=(40, 193))
     vectors[:, 0] = np.arange(len(vectors))
     labels = ["calm", "sad"] * 20
     ids = [f"ravdess:{index}.wav" for index in range(len(vectors))]
     samples = _fit_rows(ids)
-    held: list[str] = []
-    real_split = sklearn_mlp.train_test_split
-
-    def record_split(x: np.ndarray, *args: Any, **kwargs: Any) -> list[Any]:
-        result = cast(list[Any], real_split(x, *args, **kwargs))
-        held[:] = [ids[int(index)] for index in result[1][:, 0]]
-        return result
-
-    monkeypatch.setattr(sklearn_mlp, "train_test_split", record_split)
+    held = _record_validation_indices(monkeypatch)
     monkeypatch.setenv("SER_MODEL_CREATED_AT", "2026-12-01T00:00:00+00:00")
     inventory = tmp_path / "rows.jsonl"
 
@@ -424,8 +461,8 @@ def test_early_stopping_inventory_keeps_the_seeded_weights(
 
     monkeypatch.delenv(VARIABLE, raising=False)
     without_inventory = train_and_export(tmp_path / "without.ser")
-    assert len(held) == 4
-    expected = set(held)
+    assert len(held[0]) == 4
+    expected = {ids[index] for index in held[0]}
     monkeypatch.setenv(VARIABLE, str(inventory))
     with_inventory = verify_artifact(train_and_export(tmp_path / "with.ser"))
     provenance = with_inventory.manifest["provenance"]

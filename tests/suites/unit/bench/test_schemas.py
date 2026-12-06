@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from importlib import resources
 from pathlib import Path
 from typing import get_args
 
@@ -38,7 +39,10 @@ def test_each_schema_loads_with_its_id_and_has_both_examples(schema_id: SchemaId
     schema = load_schema(schema_id)
     assert schema_uri(schema_id) == f"https://github.com/jsugg/ser/schemas/{schema_id}"
     assert schema["$id"] == schema_uri(schema_id)
-    name = SCHEMA_FILES[schema_id].removesuffix(".schema.json")
+    schema_file = SCHEMA_FILES[schema_id]
+    raw = resources.files("ser._internal.bench").joinpath("schemas", schema_file).read_bytes()
+    assert json.loads(raw)["$id"] == schema_uri(schema_id)
+    name = schema_file.removesuffix(".schema.json")
     assert any(p.name.startswith(f"{name}.valid") for p in VALID)
     assert any(p.name.startswith(f"{name}.invalid") for p in INVALID)
 

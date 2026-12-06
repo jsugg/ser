@@ -90,13 +90,28 @@ Training writes a JSON Lines inventory with one record per utterance and stage. 
 the inventory's SHA-256. Stages include fitting, early stopping and calibration when used.
 
 Pass that inventory to `ser bench make-card --inventory`. At benchmark time, the run checks the digest
-and verifies the inventory when every row has a bundle sample ID or a normalized audio hash, and no
-row matches a test row by ID or hash. Outside rows can be verified using hashes from the same audio
-normalization used by the bundle's split ledger. The report includes the number of overlapping inventory
-rows and gives a reason when a row lacks a usable identity.
+and verifies a nonempty inventory when every row has a bundle sample ID or a normalized audio hash,
+and no row matches a test row by ID or hash. Outside rows can be verified using hashes from the same
+audio normalization used by the bundle's split ledger. The report includes the number of overlapping
+inventory rows and gives a reason when the inventory is empty or a row lacks a usable identity.
 
 Older fit-only inventories retain their previous verdict. Cards generated from them and benchmark reports
 carry the qualifier `calibration_rows_not_recorded`.
+
+## Run archives
+
+`ser bench run` copies the full inventories to `inputs/model-inventory.jsonl` and
+`inputs/comparator-inventory.jsonl` for replay when those inventories are supplied. The archive
+contains training row sample IDs and audio hashes, including rows from outside the bundle. Treat
+the archive of a model trained on private data as private. The run's output gives the archived
+row count for each inventory.
+
+Audio hashes detect exact copies after the ledger's normalization. Trimming, padding or re-encoding
+a clip can change the normalized samples and evade the hash check. `verified` means the check
+found no identified overlap.
+
+Hashing 3.5-second 48 kHz stereo clips averaged 18 ms per clip in one measurement, about 30 minutes
+per 100,000 clips. Training recomputes the hashes each time it exports an inventory.
 
 ## Output
 
