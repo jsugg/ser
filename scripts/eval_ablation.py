@@ -16,6 +16,7 @@ from ser._internal.bench.ablation import (
     Breakdown,
     ScoringPlan,
     compare_arms,
+    format_confusion_diagnostics_markdown,
     metric_label,
     parse_clip,
     parse_scoring_plan,
@@ -118,6 +119,8 @@ def _markdown(report: AblationReport, diagnostics: Sequence[str]) -> str:
     lines.extend(_breakdown("Baseline", report.baseline))
     for name, arm in report.arms.items():
         lines.extend(_breakdown(name, arm.breakdown))
+    lines.append(format_confusion_diagnostics_markdown(report))
+    lines.append("")
     return "\n".join(lines)
 
 
