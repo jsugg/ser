@@ -1,1 +1,0 @@
-- Benchmark provenance now checks fit, early-stopping and calibration rows for test overlap and can verify training on outside audio using the bundle's hash format. Reports identify older inventories that omitted calibration rows.

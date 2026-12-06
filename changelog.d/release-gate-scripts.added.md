@@ -1,1 +1,0 @@
-- Versioned, parameterised release-gate scripts (`scripts/release/setup_reference_host.sh` and `scripts/release/run_release_gate.sh`) with strict error checking (`set -euo pipefail`), `--dry-run` planning, UTC blocked-window and duration-cap refusal, pre-start clean-host checks, and verified SHA-256 evidence manifests.
