@@ -17,6 +17,7 @@ import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from typing import Final, Literal
@@ -31,8 +32,10 @@ from ser.api import (
     AnalysisModelUnavailableError,
     AnalysisUsageError,
     LanguageHint,
+    ModelManifest,
     ProfileName,
     UtteranceAnalyzer,
+    UtteranceRecord,
 )
 
 SER_LABELS: Final[tuple[str, ...]] = (
@@ -59,6 +62,11 @@ DEFAULT_SEED: Final[int] = 0
 DEFAULT_BOOTSTRAP_SAMPLES: Final[int] = 2000
 _MAX_WORKER_START_TIMEOUT_S: Final = 86_400.0
 STATUS_SCHEMA: Final[str] = "ser.bench.own-recordings/v1"
+REPORT_SCHEMA: Final[str] = "ser.own-recordings.report/v1"
+SWEEP_FLOORS: Final[tuple[float, ...]] = (0.5, 0.6, 0.7, 0.8, 0.9)
+MIN_READINGS_FOR_CALIBRATION: Final[int] = 50
+_STATUS_READ_LIMIT: Final = 4096
+_REPORT_READ_LIMIT: Final = 1 << 20
 
 # Visible mapping from SER's 8 labels to the two coarse axes.
 # Labels not mapped to a pole (None) are excluded from that axis's agreement check.
@@ -112,6 +120,15 @@ Benchmark status export (--status-output):
   Invalid sheet rows and unreadable recordings are counted apart; neither enters a statistic.
   A previous export is removed before evaluation; a failed run leaves no new export.
   Use --model and --expected-sha256 to match the benchmark candidate artifact.
+
+Calibration report (--calibration, --json-output):
+  Adds the model's digest, label set, reading policy and recorded calibration.
+  ECE uses 10 equal-width confidence bins over scored readings, as the benchmark does.
+  The confidence-floor sweep (0.5 to 0.9 and the model's own floor) uses every model
+  reading, including those the model's floor or language set withheld, and gives the
+  readings kept with their accuracy and UAR.
+  Under 50 readings the figures are indicative only; with none, "not enough data".
+  --json-output replaces only an earlier JSON report; a failed run leaves none.
 """
 
 
@@ -136,6 +153,38 @@ class ScoredPair:
     true_pleasantness: str | None
 
 
+@dataclass(frozen=True)
+class Reading:
+    """The model's top label and confidence before its reading policy, without identifiers."""
+
+    true_label: str
+    pred_label: str
+    confidence: float
+    accepted: bool
+
+
+@dataclass(frozen=True)
+class CalibrationBin:
+    """One of the 10 equal-width confidence bins; ``bin`` runs from 1 to 10."""
+
+    bin: int
+    count: int
+    accuracy: Fraction | None
+    confidence: Fraction | None
+
+
+@dataclass(frozen=True)
+class FloorResult:
+    """Readings a confidence floor keeps, and how often the kept ones are right."""
+
+    floor: float
+    model_floor: bool
+    kept: int
+    share: float | None
+    accuracy: float | None
+    uar: float | None
+
+
 @dataclass
 class LanguageAccumulator:
     """Aggregate evaluation state for one language."""
@@ -145,12 +194,15 @@ class LanguageAccumulator:
     no_reading_rows: int = 0
     no_reading_statuses: Counter[str] | None = None
     scored: list[ScoredPair] | None = None
+    readings: list[Reading] | None = None
 
     def __post_init__(self) -> None:
         if self.no_reading_statuses is None:
             self.no_reading_statuses = Counter()
         if self.scored is None:
             self.scored = []
+        if self.readings is None:
+            self.readings = []
 
 
 def _parse_language(raw: str) -> LanguageHint | None:
@@ -327,6 +379,286 @@ def _format_coarse_axis(
     )
 
 
+def _raw_prediction(record: UtteranceRecord) -> tuple[str, float] | None:
+    """The top label and confidence before the model's reading policy, if the model scored."""
+    withheld = record.get("unaccepted_model_output")
+    if withheld is not None:
+        scores = withheld["scores"]
+        return min(scores, key=lambda name: (-scores[name], name)), withheld["confidence"]
+    label = record.get("top_label")
+    confidence = record.get("confidence")
+    if record["status"] != "ok" or label is None or confidence is None:
+        return None
+    return label, confidence
+
+
+def _calibration(readings: Sequence[Reading]) -> tuple[Fraction | None, tuple[CalibrationBin, ...]]:
+    """ECE and bins exactly as ``ser._internal.bench.scoring.compute_metrics`` computes them.
+
+    A confidence ``c`` goes to bin ``min(10, floor(10 * c) + 1)``, with ``c`` read from its
+    ``repr`` as the benchmark archive stores it, so 0.6 falls in bin 7.
+    """
+    count: Counter[int] = Counter()
+    correct: Counter[int] = Counter()
+    confidence_sum: dict[int, Fraction] = {}
+    for reading in readings:
+        confidence = Fraction(repr(reading.confidence))
+        index = min(10, math.floor(10 * confidence) + 1)
+        count[index] += 1
+        correct[index] += reading.pred_label == reading.true_label
+        confidence_sum[index] = confidence_sum.get(index, Fraction(0)) + confidence
+    bins = []
+    error = Fraction(0)
+    for index in range(1, 11):
+        if not count[index]:
+            bins.append(CalibrationBin(index, 0, None, None))
+            continue
+        error += abs(correct[index] - confidence_sum[index])
+        bins.append(
+            CalibrationBin(
+                index,
+                count[index],
+                Fraction(correct[index], count[index]),
+                confidence_sum[index] / count[index],
+            )
+        )
+    return (error / len(readings) if readings else None), tuple(bins)
+
+
+def _floors(model_floor: float | None) -> tuple[tuple[float, bool], ...]:
+    """Sweep floors in ascending order, each marked when it is the model's declared floor."""
+    floors = set(SWEEP_FLOORS)
+    if model_floor is not None:
+        floors.add(model_floor)
+    return tuple((floor, floor == model_floor) for floor in sorted(floors))
+
+
+def _floor_sweep(
+    readings: Sequence[Reading], floors: Sequence[tuple[float, bool]]
+) -> list[FloorResult]:
+    """Keeps readings whose confidence is at least the floor, as the model's policy does."""
+    results = []
+    for floor, model_floor in floors:
+        kept = [reading for reading in readings if reading.confidence >= floor]
+        pairs = [ScoredPair(r.true_label, r.pred_label, None, None) for r in kept]
+        results.append(
+            FloorResult(
+                floor=floor,
+                model_floor=model_floor,
+                kept=len(kept),
+                share=len(kept) / len(readings) if readings else None,
+                accuracy=(
+                    sum(pair.true_label == pair.pred_label for pair in pairs) / len(pairs)
+                    if pairs
+                    else None
+                ),
+                uar=_compute_uar(pairs) if pairs else None,
+            )
+        )
+    return results
+
+
+def _optional_float(value: Fraction | None) -> float | None:
+    return None if value is None else float(value)
+
+
+def _format_measure(value: float | None) -> str:
+    return "not enough data" if value is None else _format_rate(value)
+
+
+def _small_sample_notice(count: int) -> list[str]:
+    if 0 < count < MIN_READINGS_FOR_CALIBRATION:
+        return [f"  Notice: fewer than {MIN_READINGS_FOR_CALIBRATION} readings; indicative only"]
+    return []
+
+
+def _format_calibration(
+    readings: Sequence[Reading], *, floors: Sequence[tuple[float, bool]]
+) -> list[str]:
+    """Formats ECE over scored readings and the floor sweep over every model reading."""
+    scored = [reading for reading in readings if reading.accepted]
+    ece, bins = _calibration(scored)
+    lines = []
+    if ece is None:
+        lines.append("  Calibration over 0 scored readings: not enough data")
+    else:
+        lines.append(f"  Calibration over {len(scored)} scored readings")
+        lines.extend(_small_sample_notice(len(scored)))
+        lines.append(f"  ECE (10 equal-width bins): {float(ece):.3f}")
+        for item in bins:
+            upper = "1.0]" if item.bin == 10 else f"{item.bin / 10:.1f})"
+            line = f"    [{(item.bin - 1) / 10:.1f}, {upper}: {item.count} readings"
+            if item.accuracy is not None and item.confidence is not None:
+                line += (
+                    f", accuracy {_format_rate(float(item.accuracy))},"
+                    f" mean confidence {_format_rate(float(item.confidence))}"
+                )
+            lines.append(line)
+    heading = (
+        f"  Confidence-floor sweep over {len(readings)} model readings,"
+        " before the model's policy withholds any"
+    )
+    if not readings:
+        return [*lines, heading + ": not enough data"]
+    lines.append(heading)
+    lines.extend(_small_sample_notice(len(readings)))
+    for result in _floor_sweep(readings, floors):
+        tag = " (model's floor)" if result.model_floor else ""
+        lines.append(
+            f"    floor {result.floor:g}{tag}: kept {result.kept}/{len(readings)}"
+            f" ({_format_measure(result.share)}), accuracy {_format_measure(result.accuracy)},"
+            f" UAR {_format_measure(result.uar)}"
+        )
+    return lines
+
+
+def _model_identity(manifest: ModelManifest, *, ser_version: str | None) -> dict[str, object]:
+    """The loaded model's identity, reading policy and recorded calibration as plain values."""
+    identity = manifest.identity
+    calibration = manifest.calibration
+    return {
+        "profile": identity.profile,
+        "model_id": identity.model_id,
+        "model_sha256": identity.model_sha256,
+        "label_set_id": identity.label_set_id,
+        "labels": list(identity.labels),
+        "baseline": manifest.baseline,
+        "ser_version": ser_version,
+        "confidence_floor": manifest.confidence_floor,
+        "proven_language_set_id": manifest.proven_language_set_id,
+        "proven_languages": (
+            None if manifest.proven_languages is None else list(manifest.proven_languages)
+        ),
+        "calibration": (
+            None
+            if calibration is None
+            else {
+                "method": calibration.method,
+                "temperature": calibration.temperature,
+                "fitted_on": calibration.fitted_on,
+                "n_samples": calibration.n_samples,
+                "pre_ece": calibration.pre_ece,
+                "post_ece": calibration.post_ece,
+            }
+        ),
+    }
+
+
+def _format_identity(identity: Mapping[str, object]) -> list[str]:
+    floor = identity["confidence_floor"]
+    languages = identity["proven_languages"]
+    calibration = identity["calibration"]
+    return [
+        f"Model SHA-256: {identity['model_sha256']}",
+        f"Label set: {identity['label_set_id']}",
+        f"SER version: {identity['ser_version'] or 'unknown'}",
+        f"Confidence floor: {'none declared' if floor is None else floor}",
+        (
+            f"Proven languages: {', '.join(map(str, languages))}"
+            f" (set {identity['proven_language_set_id']})"
+            if isinstance(languages, list)
+            else "Proven languages: none declared"
+        ),
+        (
+            "Calibration: " + ", ".join(f"{key}={value}" for key, value in calibration.items())
+            if isinstance(calibration, dict)
+            else "Calibration: none recorded"
+        ),
+    ]
+
+
+def _calibration_json(
+    readings: Sequence[Reading], floors: Sequence[tuple[float, bool]]
+) -> dict[str, object]:
+    scored = [reading for reading in readings if reading.accepted]
+    ece, bins = _calibration(scored)
+    return {
+        "calibration": {
+            "readings": len(scored),
+            "indicative_only": len(scored) < MIN_READINGS_FOR_CALIBRATION,
+            "ece": _optional_float(ece),
+            "bins": [
+                {
+                    "lower": (item.bin - 1) / 10,
+                    "upper": item.bin / 10,
+                    "count": item.count,
+                    "accuracy": _optional_float(item.accuracy),
+                    "mean_confidence": _optional_float(item.confidence),
+                }
+                for item in bins
+            ],
+        },
+        "floor_sweep": {
+            "readings": len(readings),
+            "indicative_only": len(readings) < MIN_READINGS_FOR_CALIBRATION,
+            "floors": [
+                {
+                    "floor": result.floor,
+                    "model_floor": result.model_floor,
+                    "kept": result.kept,
+                    "share": result.share,
+                    "accuracy": result.accuracy,
+                    "uar": result.uar,
+                }
+                for result in _floor_sweep(readings, floors)
+            ],
+        },
+    }
+
+
+def _all_readings(accumulators: Mapping[LanguageHint, LanguageAccumulator]) -> list[Reading]:
+    return [
+        reading
+        for language in SUPPORTED_LANGUAGES
+        if language in accumulators
+        for reading in accumulators[language].readings or ()
+    ]
+
+
+def _format_json_report(
+    *,
+    profile: ProfileName,
+    identity: Mapping[str, object],
+    floors: Sequence[tuple[float, bool]],
+    invalid_sheet_rows: int,
+    unreadable_recordings: int,
+    accumulators: Mapping[LanguageHint, LanguageAccumulator],
+) -> str:
+    """Serialises aggregate figures only: no row, path, or recording identifier."""
+    languages = []
+    for language in SUPPORTED_LANGUAGES:
+        acc = accumulators.get(language)
+        if acc is None:
+            continue
+        scored = acc.scored or []
+        languages.append(
+            {
+                "language": language,
+                "rows": acc.total_rows,
+                "scored": len(scored),
+                "unsure": acc.unsure_rows,
+                "no_reading": acc.no_reading_rows,
+                "agreement": (
+                    sum(pair.true_label == pair.pred_label for pair in scored) / len(scored)
+                    if scored
+                    else None
+                ),
+                "uar": _compute_uar(scored) if scored else None,
+                **_calibration_json(acc.readings or [], floors),
+            }
+        )
+    report = {
+        "schema": REPORT_SCHEMA,
+        "profile": profile,
+        "model": dict(identity),
+        "invalid_sheet_rows": invalid_sheet_rows,
+        "unreadable_recordings": unreadable_recordings,
+        "languages": languages,
+        "overall": _calibration_json(_all_readings(accumulators), floors),
+    }
+    return json.dumps(report, indent=2) + "\n"
+
+
 def _format_report(
     *,
     profile: ProfileName,
@@ -336,8 +668,10 @@ def _format_report(
     accumulators: Mapping[LanguageHint, LanguageAccumulator],
     seed: int,
     bootstrap_samples: int,
+    identity: Mapping[str, object] | None = None,
+    floors: Sequence[tuple[float, bool]] = (),
 ) -> str:
-    """Formats the privacy-safe evaluation report."""
+    """Formats the privacy-safe evaluation report; ``identity`` adds the calibration report."""
     lines = [
         "Own-Recordings Evaluation Report",
         f"Profile: {profile}",
@@ -345,6 +679,8 @@ def _format_report(
         f"Invalid sheet rows: {invalid_sheet_rows}",
         f"Unreadable recordings: {unreadable_recordings}",
     ]
+    if identity is not None:
+        lines.extend(_format_identity(identity))
     languages_present: list[LanguageHint] = [
         lang for lang in SUPPORTED_LANGUAGES if lang in accumulators
     ]
@@ -408,7 +744,12 @@ def _format_report(
             )
         )
         lines.extend(_format_confusion_table(scored))
+        if identity is not None:
+            lines.extend(_format_calibration(acc.readings or [], floors=floors))
 
+    if identity is not None:
+        lines.extend(["", "All languages"])
+        lines.extend(_format_calibration(_all_readings(accumulators), floors=floors))
     return "\n".join(lines) + "\n"
 
 
@@ -432,12 +773,12 @@ def _format_status(
     return json.dumps({"schema": STATUS_SCHEMA, "profile": profile, "languages": languages}) + "\n"
 
 
-def _status_temp_prefix(path: Path) -> str:
+def _temp_prefix(path: Path, kind: str) -> str:
     destination = sha256(os.fsencode(path.name)).hexdigest()
-    return f".own-recordings-status.{destination}."
+    return f".own-recordings-{kind}.{destination}."
 
 
-def _clear_status(path: Path | None) -> bool:
+def _clear_export(path: Path | None, *, kind: str, schema: str, read_limit: int) -> bool:
     if path is None:
         return True
     try:
@@ -451,28 +792,36 @@ def _clear_status(path: Path | None) -> bool:
             if not path.is_file():
                 return False
             with path.open("rb") as handle:
-                # A kit export has at most three short entries. Do not read or delete an input file.
-                previous = json.loads(handle.read(4096))
-            if not isinstance(previous, dict) or previous.get("schema") != STATUS_SCHEMA:
+                # Kit exports are small. Do not read or delete an input file.
+                previous = json.loads(handle.read(read_limit))
+            if not isinstance(previous, dict) or previous.get("schema") != schema:
                 return False
             path.unlink()
         except (OSError, ValueError):
             return False
     try:
-        for staged in path.parent.glob(f"{_status_temp_prefix(path)}{'[0-9a-f]' * 32}.tmp"):
+        for staged in path.parent.glob(f"{_temp_prefix(path, kind)}{'[0-9a-f]' * 32}.tmp"):
             staged.unlink(missing_ok=True)
     except OSError:
         return False
     return True
 
 
-def _write_status(path: Path, status: str) -> None:
+def _clear_status(path: Path | None) -> bool:
+    return _clear_export(path, kind="status", schema=STATUS_SCHEMA, read_limit=_STATUS_READ_LIMIT)
+
+
+def _clear_json_report(path: Path | None) -> bool:
+    return _clear_export(path, kind="report", schema=REPORT_SCHEMA, read_limit=_REPORT_READ_LIMIT)
+
+
+def _write_export(path: Path, text: str, *, kind: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(f"{_status_temp_prefix(path)}{uuid4().hex}.tmp")
+    staged = path.with_name(f"{_temp_prefix(path, kind)}{uuid4().hex}.tmp")
     descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(status)
+            handle.write(text)
         os.replace(staged, path)
     finally:
         staged.unlink(missing_ok=True)
@@ -484,6 +833,11 @@ def _build_status_parser() -> argparse.ArgumentParser:
         "--status-output",
         type=Path,
         help="Optional JSON path for the benchmark's --own-recordings input.",
+    )
+    parser.add_argument(
+        "--json-output",
+        type=Path,
+        help="Optional path for an aggregate JSON report with the calibration figures.",
     )
     return parser
 
@@ -581,6 +935,11 @@ def _build_parser(status_parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         default=None,
         help="Optional path to write the aggregate report (also printed to stdout).",
     )
+    parser.add_argument(
+        "--calibration",
+        action="store_true",
+        help="Add model identity, calibration (ECE) and a confidence-floor sweep to the report.",
+    )
     return parser
 
 
@@ -600,10 +959,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             status_args, _ = status_parser.parse_known_args(argv)
             if not _clear_status(status_args.status_output):
                 _error_exit("could not clear the benchmark status file.")
+            if not _clear_json_report(status_args.json_output):
+                _error_exit("could not clear the JSON report file.")
         raise
 
-    if not _clear_status(args.status_output):
+    status_cleared = _clear_status(args.status_output)
+    json_report_cleared = _clear_json_report(args.json_output)
+    if not status_cleared:
         return _error_exit("could not clear the benchmark status file.")
+    if not json_report_cleared:
+        return _error_exit("could not clear the JSON report file.")
     if args.audio_dir is None:
         return _error_exit("--audio-dir is required.")
     if args.status_output is not None and args.output is not None:
@@ -613,6 +978,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _error_exit("could not resolve the output destinations.")
         if same_destination:
             return _error_exit("--output and --status-output must be different.")
+    if args.json_output is not None:
+        others = [path for path in (args.output, args.status_output) if path is not None]
+        try:
+            shared = any(args.json_output.resolve() == path.resolve() for path in others)
+        except (OSError, RuntimeError):
+            return _error_exit("could not resolve the output destinations.")
+        if shared:
+            return _error_exit("--json-output must differ from --output and --status-output.")
     if args.bootstrap_samples < 1:
         return _error_exit("bootstrap-samples must be at least 1.")
 
@@ -656,6 +1029,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     accumulators: dict[LanguageHint, LanguageAccumulator] = {}
     read_any = False
     unreadable_recordings = 0
+    ser_version: str | None = None
+    identity: dict[str, object] | None = None
+    floors: tuple[tuple[float, bool], ...] = ()
     with analyzer:
         model_id = analyzer.model_manifest.identity.model_id
         for row in rows:
@@ -667,6 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             audio_path = args.audio_dir / row.recording
             record = analyzer.analyze(audio_path, language=row.language)
             status = record["status"]
+            ser_version = ser_version or record.get("ser_version")
             if status == "unreadable":
                 unreadable_recordings += 1
                 continue
@@ -677,6 +1054,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or record["audio"]["duration_s"] is not None
             ):
                 read_any = True
+            raw = _raw_prediction(record)
+            if raw is not None:
+                assert acc.readings is not None
+                acc.readings.append(Reading(row.label, *raw, accepted=status == "ok"))
             top_label = record["top_label"]
             if status != "ok" or top_label is None:
                 acc.no_reading_rows += 1
@@ -692,6 +1073,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     true_pleasantness=row.pleasantness,
                 )
             )
+        if args.calibration or args.json_output is not None:
+            manifest = analyzer.model_manifest
+            identity = _model_identity(manifest, ser_version=ser_version)
+            floors = _floors(manifest.confidence_floor)
 
     if not read_any:
         return _error_exit(
@@ -706,6 +1091,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         accumulators=accumulators,
         seed=args.seed,
         bootstrap_samples=args.bootstrap_samples,
+        identity=identity if args.calibration else None,
+        floors=floors,
     )
 
     if args.output is not None:
@@ -723,11 +1110,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout = None
         return _error_exit("could not write the report to stdout.")
 
+    if args.json_output is not None and identity is not None:
+        try:
+            _write_export(
+                args.json_output,
+                _format_json_report(
+                    profile=profile,
+                    identity=identity,
+                    floors=floors,
+                    invalid_sheet_rows=invalid_sheet_rows,
+                    unreadable_recordings=unreadable_recordings,
+                    accumulators=accumulators,
+                ),
+                kind="report",
+            )
+        except OSError:
+            return _error_exit("could not write the JSON report.")
+
     if args.status_output is not None:
         try:
-            _write_status(
+            _write_export(
                 args.status_output,
                 _format_status(accumulators, languages_in_sheet, profile=profile),
+                kind="status",
             )
         except OSError:
             return _error_exit("could not write the benchmark status file.")

@@ -536,6 +536,16 @@ python policy.py declared.ser a.wav
 Use [`ser bench eval-policy`](benchmark-harness.md#evaluating-a-reading-policy) to measure
 coverage and selective accuracy on labelled clips before deploying a policy.
 
+To check the confidence on your own audio, label some of your recordings in a copy of
+`scripts/own_recordings_template.csv` and run `scripts/own_recordings_eval.py` with
+`--calibration` (its `--help` explains the sheet). Per language and overall, the report adds the
+model's digest, reading policy and recorded calibration; the expected calibration error over the
+scored readings, in the benchmark's 10 equal-width bins with the count in each; and, for floors
+0.5 to 0.9 and the model's own, how many readings would be kept and their accuracy and UAR. The
+sweep uses the scores of readings the model withheld too, so it shows what a different floor would
+give. Figures from fewer than 50 readings are marked indicative only. `--json-output PATH` writes
+the same aggregate figures as JSON. Neither output names a file or recording.
+
 `ser models set-policy` prints the SHA-256 of the input and of the copy as `input_sha256` and
 `output_sha256`; then `policy.py` prints the same four lines as above. The copy has the same weights
 payload, byte for byte, and gives the same scores for the same audio. Its other manifest fields are kept
