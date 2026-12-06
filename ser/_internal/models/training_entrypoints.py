@@ -20,6 +20,7 @@ import ser._internal.models.medium_feature_dataset as _medium_feature_dataset
 import ser._internal.models.medium_noise_controls as _medium_noise_controls
 import ser._internal.models.medium_training_preparation as _medium_training_preparation
 import ser._internal.models.profile_runtime as _profile_runtime
+import ser._internal.models.training_execution as _training_execution
 import ser._internal.models.training_orchestration as _training_orchestration
 import ser._internal.models.training_readiness as _training_readiness
 import ser._internal.models.training_reporting as _training_reporting
@@ -32,6 +33,13 @@ from ser._internal.utils.logger import get_logger
 from ser.config import AppConfig
 
 logger = get_logger(__name__)
+
+
+def _auxiliary_only_loader_kwargs() -> dict[str, bool]:
+    """Requests auxiliary-only rows only when opted in; default loader calls stay as before."""
+    return (
+        {"include_auxiliary_only": True} if _training_execution.torch_aux_training_active() else {}
+    )
 
 
 def train_model(*, settings: AppConfig) -> None:
@@ -136,6 +144,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
+            **_auxiliary_only_loader_kwargs(),
         ),
     )
     if (
@@ -231,6 +240,7 @@ def train_accurate_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
+            **_auxiliary_only_loader_kwargs(),
         ),
     )
     if (
@@ -311,6 +321,7 @@ def train_accurate_research_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
+            **_auxiliary_only_loader_kwargs(),
         ),
     )
     if (

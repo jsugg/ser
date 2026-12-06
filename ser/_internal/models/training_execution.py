@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, cast
+from typing import Any, Final, Literal, Protocol, TypeVar, cast
 
 import numpy as np
 from sklearn.neural_network import MLPClassifier
@@ -21,6 +22,7 @@ from ser._internal.models.training_orchestration import build_training_robustnes
 from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_types import (
     AccurateTrainingPreparation,
+    AuxiliaryOnlyFeatures,
     MediumTrainingPreparation,
     MediumTrainingSettingsLike,
     PersistedArtifactsLike,
@@ -108,6 +110,11 @@ def execute_profile_training(
 
 type SampleWeightingMode = Literal["unweighted", "hierarchical"]
 type HeadTrainerMode = Literal["sklearn", "torch"]
+type TorchAuxTaskName = Literal["vad", "binary_affect"]
+
+TORCH_HEAD_AUX_TASKS_ENV: Final[str] = "SER_TORCH_HEAD_AUX_TASKS"
+_AUX_ONLY_PRIMARY_PLACEHOLDER: Final[str] = ""
+_TORCH_AUX_TASK_ORDER: Final[tuple[TorchAuxTaskName, ...]] = ("vad", "binary_affect")
 
 
 def resolve_sample_weighting_mode() -> SampleWeightingMode:
@@ -124,6 +131,315 @@ def resolve_head_trainer_mode() -> HeadTrainerMode:
     if raw == "torch":
         return "torch"
     return "sklearn"
+
+
+def resolve_torch_head_aux_tasks() -> tuple[TorchAuxTaskName, ...]:
+    """Reads ``SER_TORCH_HEAD_AUX_TASKS``; unset disables, blank/unknown entries raise.
+
+    Returns the requested subset of ``vad,binary_affect`` in canonical order.
+    """
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
+    raw = os.getenv(TORCH_HEAD_AUX_TASKS_ENV)
+    if raw is None:
+        return ()
+    allowed = ",".join(_TORCH_AUX_TASK_ORDER)
+    tokens = [token.strip().lower() for token in raw.split(",")]
+    if not raw.strip() or any(not token for token in tokens):
+        raise TorchHeadConfigError(
+            f"{TORCH_HEAD_AUX_TASKS_ENV} must be a comma-separated subset of {allowed!r} "
+            f"when set, got {raw!r}."
+        )
+    unknown = sorted({token for token in tokens if token not in _TORCH_AUX_TASK_ORDER})
+    if unknown:
+        raise TorchHeadConfigError(
+            f"{TORCH_HEAD_AUX_TASKS_ENV} contains unknown task(s) {unknown!r}; "
+            f"expected a comma-separated subset of {allowed!r}."
+        )
+    requested = set(tokens)
+    return tuple(task for task in _TORCH_AUX_TASK_ORDER if task in requested)
+
+
+def torch_aux_training_active() -> bool:
+    """True when ``SER_HEAD_TRAINER=torch`` and ``SER_TORCH_HEAD_AUX_TASKS`` selects any task."""
+    return resolve_head_trainer_mode() == "torch" and bool(resolve_torch_head_aux_tasks())
+
+
+def build_torch_aux_targets(
+    *,
+    fit_meta: Sequence[object] | None,
+    train_utterances: Sequence[object] | None,
+    aux_tasks: Sequence[TorchAuxTaskName],
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Builds per-window auxiliary targets/masks aligned row-for-row to ``fit_meta``.
+
+    ``fit_meta`` must be the post-holdout fit rows so early-stop rows never carry aux targets.
+    ``vad`` -> float32 ``(n, 3)`` ``[valence, arousal, dominance]``; ``binary_affect`` -> float32
+    ``(n,)`` with ``neutral`` -> 0.0 and any other non-blank value -> 1.0. Masks flag rows whose
+    utterance carries the target.
+    """
+    from ser._internal.data.manifest import VadTarget
+
+    if not aux_tasks or not fit_meta:
+        return {}, {}
+    utterance_by_sample: dict[str, object] = {}
+    for utterance in train_utterances or ():
+        sample_id = getattr(utterance, "sample_id", None)
+        if isinstance(sample_id, str) and sample_id:
+            utterance_by_sample[sample_id] = utterance
+
+    n_rows = len(fit_meta)
+    vad_values = np.zeros((n_rows, 3), dtype=np.float32)
+    vad_mask = np.zeros(n_rows, dtype=np.bool_)
+    affect_values = np.zeros(n_rows, dtype=np.float32)
+    affect_mask = np.zeros(n_rows, dtype=np.bool_)
+    for row, meta in enumerate(fit_meta):
+        sample_id = getattr(meta, "sample_id", None)
+        if not isinstance(sample_id, str):
+            continue
+        utterance = utterance_by_sample.get(sample_id)
+        if utterance is None:
+            continue
+        vad = getattr(utterance, "vad", None)
+        if "vad" in aux_tasks and isinstance(vad, VadTarget):
+            try:
+                vad.validate()
+            except ValueError as err:
+                raise ValueError(
+                    f"Utterance {sample_id!r} has an invalid VAD target: {err}"
+                ) from err
+            vad_values[row] = (vad.valence, vad.arousal, vad.dominance)
+            vad_mask[row] = True
+        affect = getattr(utterance, "binary_affect", None)
+        if "binary_affect" in aux_tasks and isinstance(affect, str) and affect.strip():
+            affect_values[row] = 0.0 if affect.strip().lower() == "neutral" else 1.0
+            affect_mask[row] = True
+
+    targets: dict[str, np.ndarray] = {}
+    masks: dict[str, np.ndarray] = {}
+    if "vad" in aux_tasks:
+        targets["vad"], masks["vad"] = vad_values, vad_mask
+    if "binary_affect" in aux_tasks:
+        targets["binary_affect"], masks["binary_affect"] = affect_values, affect_mask
+    return targets, masks
+
+
+def _speaker_group(utterance: object) -> str | None:
+    """Corpus-scoped speaker (or sample id) grouping shared with the early-stop holdout carve."""
+    from ser._internal.data.manifest import Utterance
+    from ser._internal.models.dataset_splitting import resolve_corpus_scoped_speaker_id
+
+    if isinstance(utterance, Utterance):
+        resolved = resolve_corpus_scoped_speaker_id(utterance)
+        if resolved is not None and resolved.strip():
+            return resolved.strip()
+    speaker = getattr(utterance, "speaker_id", None)
+    if isinstance(speaker, str) and speaker.strip():
+        return speaker.strip()
+    sample_id = getattr(utterance, "sample_id", None)
+    return sample_id if isinstance(sample_id, str) and sample_id else None
+
+
+@dataclass(frozen=True)
+class _TorchFitRows:
+    """Torch fit matrix after appending auxiliary-only rows behind a primary-loss mask."""
+
+    x: np.ndarray
+    y: list[str]
+    sample_weight: np.ndarray | None
+    primary_mask: np.ndarray | None
+    aux_targets: dict[str, np.ndarray]
+    aux_masks: dict[str, np.ndarray]
+    report_fields: dict[str, object]
+
+
+def _append_auxiliary_only_rows(
+    *,
+    x_fit: np.ndarray,
+    y_fit: Sequence[str],
+    fit_meta: Sequence[object] | None,
+    sample_weight: np.ndarray | None,
+    aux_tasks: Sequence[TorchAuxTaskName],
+    aux_targets: Mapping[str, np.ndarray],
+    aux_masks: Mapping[str, np.ndarray],
+    auxiliary_only: AuxiliaryOnlyFeatures | None,
+    non_fit_utterances: Sequence[object],
+) -> _TorchFitRows:
+    """Appends train-only auxiliary rows after the early-stop holdout carve.
+
+    Primary rows keep their order, labels and weights; appended rows get a ``primary_mask`` of
+    ``False``, a zero primary sample weight and an empty placeholder label, so they reach only
+    their auxiliary heads and the shared trunk. Rows sharing a speaker with any non-fit utterance
+    (test, dev/calibration, early-stop holdout) or carrying none of the requested targets are
+    dropped, as are windows whose sample id collides with a primary row.
+    """
+    base = _TorchFitRows(
+        x=x_fit,
+        y=list(y_fit),
+        sample_weight=sample_weight,
+        primary_mask=None,
+        aux_targets=dict(aux_targets),
+        aux_masks=dict(aux_masks),
+        report_fields={},
+    )
+    if not aux_tasks or auxiliary_only is None:
+        return base
+    blocked_groups = {
+        group for group in (_speaker_group(item) for item in non_fit_utterances) if group
+    }
+    primary_ids = {
+        sid
+        for sid in (getattr(meta, "sample_id", None) for meta in fit_meta or ())
+        if isinstance(sid, str)
+    } | {
+        sid
+        for sid in (getattr(item, "sample_id", None) for item in non_fit_utterances)
+        if isinstance(sid, str)
+    }
+    utterance_by_id: dict[str, object] = {}
+    for utterance in auxiliary_only.utterances:
+        sample_id = getattr(utterance, "sample_id", None)
+        if isinstance(sample_id, str) and sample_id:
+            utterance_by_id[sample_id] = utterance
+    if len(auxiliary_only.meta) != int(auxiliary_only.x.shape[0]):
+        raise ValueError("Auxiliary-only features and metadata row counts differ.")
+
+    speaker_overlap: set[str] = set()
+    candidate_rows: list[int] = []
+    for row, meta in enumerate(auxiliary_only.meta):
+        sample_id = getattr(meta, "sample_id", None)
+        utterance = utterance_by_id.get(sample_id) if isinstance(sample_id, str) else None
+        if utterance is None or sample_id in primary_ids:
+            continue
+        if _speaker_group(utterance) in blocked_groups:
+            speaker_overlap.add(cast(str, sample_id))
+            continue
+        candidate_rows.append(row)
+    candidate_meta = [auxiliary_only.meta[row] for row in candidate_rows]
+    extra_targets, extra_masks = build_torch_aux_targets(
+        fit_meta=candidate_meta,
+        train_utterances=list(utterance_by_id.values()),
+        aux_tasks=aux_tasks,
+    )
+    has_target = np.zeros(len(candidate_rows), dtype=np.bool_)
+    for mask in extra_masks.values():
+        has_target |= mask
+    kept = [index for index, keep in enumerate(has_target) if keep]
+    no_target_ids = {
+        cast(str, getattr(candidate_meta[index], "sample_id", ""))
+        for index, keep in enumerate(has_target)
+        if not keep
+    }
+
+    sources: dict[str, dict[str, object]] = {}
+    kept_ids: set[str] = set()
+    for index in kept:
+        meta = candidate_meta[index]
+        sample_id = cast(str, getattr(meta, "sample_id", ""))
+        utterance = utterance_by_id[sample_id]
+        corpus = str(getattr(utterance, "corpus", "") or getattr(meta, "corpus", "unknown"))
+        entry = sources.setdefault(
+            corpus,
+            {
+                "utterances": 0,
+                "windows": 0,
+                "dataset_license_id": getattr(utterance, "dataset_license_id", None),
+                "dataset_policy_id": getattr(utterance, "dataset_policy_id", None),
+            },
+        )
+        entry["windows"] = cast(int, entry["windows"]) + 1
+        if sample_id not in kept_ids:
+            kept_ids.add(sample_id)
+            entry["utterances"] = cast(int, entry["utterances"]) + 1
+
+    report_fields: dict[str, object] = {
+        "aux_only_windows": len(kept),
+        "aux_only_sources": {corpus: sources[corpus] for corpus in sorted(sources)},
+        "aux_only_excluded_utterances": {
+            "speaker_overlap": len(speaker_overlap),
+            "no_requested_target": len(no_target_ids - kept_ids),
+            "encoding_failed": len(auxiliary_only.skipped_sample_ids),
+        },
+    }
+    if not kept:
+        return _TorchFitRows(
+            x=base.x,
+            y=base.y,
+            sample_weight=base.sample_weight,
+            primary_mask=None,
+            aux_targets=base.aux_targets,
+            aux_masks=base.aux_masks,
+            report_fields=report_fields,
+        )
+
+    source_rows = [candidate_rows[index] for index in kept]
+    x_aux = np.asarray(auxiliary_only.x, dtype=x_fit.dtype)[source_rows]
+    n_primary = int(x_fit.shape[0])
+    n_aux = len(kept)
+    merged_targets: dict[str, np.ndarray] = {}
+    merged_masks: dict[str, np.ndarray] = {}
+    for task in aux_tasks:
+        extra_t = extra_targets[task][kept]
+        extra_m = extra_masks[task][kept]
+        primary_t = aux_targets.get(task)
+        primary_m = aux_masks.get(task)
+        if primary_t is None or primary_m is None:
+            primary_t = np.zeros((n_primary, *extra_t.shape[1:]), dtype=np.float32)
+            primary_m = np.zeros(n_primary, dtype=np.bool_)
+        merged_targets[task] = np.concatenate([primary_t, extra_t]).astype(np.float32, copy=False)
+        merged_masks[task] = np.concatenate([primary_m, extra_m]).astype(np.bool_, copy=False)
+    return _TorchFitRows(
+        x=np.concatenate([x_fit, x_aux], axis=0),
+        y=[*base.y, *([_AUX_ONLY_PRIMARY_PLACEHOLDER] * n_aux)],
+        sample_weight=(
+            np.concatenate([sample_weight, np.zeros(n_aux, dtype=sample_weight.dtype)])
+            if sample_weight is not None
+            else None
+        ),
+        primary_mask=np.concatenate(
+            [np.ones(n_primary, dtype=np.bool_), np.zeros(n_aux, dtype=np.bool_)]
+        ),
+        aux_targets=merged_targets,
+        aux_masks=merged_masks,
+        report_fields=report_fields,
+    )
+
+
+def _non_fit_utterances(
+    *,
+    utterances: Sequence[object],
+    test_utterances: Sequence[object],
+    fit_meta: Sequence[object] | None,
+    calibration_examples: Sequence[tuple[object, object, np.ndarray]] = (),
+) -> list[object]:
+    """Every primary utterance outside the fitted rows (test, dev, holdout, calibration)."""
+    fit_ids = {
+        sid
+        for sid in (getattr(meta, "sample_id", None) for meta in fit_meta or ())
+        if isinstance(sid, str)
+    }
+    rows: list[object] = [
+        item for item in utterances if getattr(item, "sample_id", None) not in fit_ids
+    ]
+    rows.extend(test_utterances)
+    rows.extend(sample for sample, _, _ in calibration_examples)
+    return rows
+
+
+def _torch_aux_fields(
+    aux_tasks: Sequence[TorchAuxTaskName],
+    aux_masks: Mapping[str, np.ndarray],
+) -> dict[str, object]:
+    """Returns opt-in auxiliary-task report fields; empty when ``SER_TORCH_HEAD_AUX_TASKS`` unset."""
+    if not aux_tasks:
+        return {}
+    return {
+        "aux_tasks": list(aux_tasks),
+        "aux_target_windows": {
+            task: int(np.count_nonzero(aux_masks[task])) if task in aux_masks else 0
+            for task in aux_tasks
+        },
+    }
 
 
 def _float_env(name: str, default: float) -> float:
@@ -312,8 +628,9 @@ def _torch_head_report_controls(
     holdout_windows: int,
     fit_dtype: str | None = None,
     compact: bool = False,
+    aux_fields: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Builds Torch head controls for reports; preserves exact main keys when opt-in controls are off."""
+    """Builds Torch head controls for reports; preserves exact main keys when opt-ins are off."""
     if compact:
         controls: dict[str, object] = {
             "trainer": "torch",
@@ -343,18 +660,23 @@ def _torch_head_report_controls(
             controls["early_stop_holdout_windows"] = holdout_windows
         controls.update(_torch_wave2_fields(torch_cfg))
     controls.update(_torch_ema_warmup_fields(torch_cfg))
+    if aux_fields:
+        controls.update(aux_fields)
     return controls
 
 
-def _torch_wave2_provenance(torch_cfg: Any | None) -> dict[str, object]:
-    """Returns opt-in Torch head training provenance block only when controls are active."""
-    fields: dict[str, object] = {}
-    if _has_wave2_torch_options(torch_cfg):
-        fields.update(_torch_wave2_fields(torch_cfg))
-    fields.update(_torch_ema_warmup_fields(torch_cfg))
-    if not fields:
-        return {}
-    return {"torch_head_training": fields}
+def _torch_wave2_provenance(
+    torch_cfg: Any | None,
+    aux_fields: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Returns the ``torch_head_training`` provenance block only when opt-in controls are active."""
+    block: dict[str, object] = (
+        _torch_wave2_fields(torch_cfg) if _has_wave2_torch_options(torch_cfg) else {}
+    )
+    block.update(_torch_ema_warmup_fields(torch_cfg))
+    if aux_fields:
+        block.update(aux_fields)
+    return {"torch_head_training": block} if block else {}
 
 
 def _compute_hierarchical_weights(
@@ -486,6 +808,9 @@ def execute_default_profile_training(
     x_dev: np.ndarray | None = None,
     y_dev: Sequence[str] | None = None,
     dev_sample_ids: Sequence[str] | None = None,
+    auxiliary_targets: Mapping[str, np.ndarray] | None = None,
+    auxiliary_masks: Mapping[str, np.ndarray] | None = None,
+    primary_mask: np.ndarray | None = None,
 ) -> ProfileTrainingExecution[_ModelT, _PersistedArtifactsT]:
     """Runs default fit/predict-string profile-training execution."""
 
@@ -505,12 +830,17 @@ def execute_default_profile_training(
                 x_dev=x_dev,
                 y_dev=y_dev,
                 dev_sample_ids=dev_sample_ids,
+                auxiliary_targets=auxiliary_targets,
+                auxiliary_masks=auxiliary_masks,
+                primary_mask=primary_mask,
             )
             model.steps[:] = result.pipeline.steps
             vars(model)["_inventory_holdout_ids"] = (
                 tuple(dev_sample_ids or ()) if result.best_dev_uar is not None else ()
             )
             return model
+        if primary_mask is not None:
+            raise RuntimeError("Auxiliary-only rows require the Torch head trainer.")
         fit_callable = getattr(cast(_PredictableModel, model), "fit", None)
         if not callable(fit_callable):
             raise RuntimeError("Training model does not expose callable fit(...).")
@@ -687,6 +1017,7 @@ def run_medium_profile_training(
     weighting_mode = resolve_sample_weighting_mode()
     trainer_mode = resolve_head_trainer_mode()
     torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    aux_tasks = resolve_torch_head_aux_tasks() if trainer_mode == "torch" else ()
     x_fit: np.ndarray = prepared.x_train.astype(np.float32, copy=False)
     y_fit: Sequence[str] = prepared.y_train
     fit_meta: Sequence[object] | None = prepared.train_meta
@@ -700,10 +1031,33 @@ def run_medium_profile_training(
             train_meta=prepared.train_meta,
             train_utterances=prepared.train_utterances,
         )
+    aux_targets, aux_masks = build_torch_aux_targets(
+        fit_meta=fit_meta,
+        train_utterances=prepared.train_utterances,
+        aux_tasks=aux_tasks,
+    )
     w_fit = (
         _compute_hierarchical_weights(fit_meta, y_fit) if weighting_mode == "hierarchical" else None
     )
     effective_weighting = "hierarchical" if w_fit is not None else "unweighted"
+    fit_primary_windows = int(x_fit.shape[0])
+    fit_rows = _append_auxiliary_only_rows(
+        x_fit=x_fit,
+        y_fit=y_fit,
+        fit_meta=fit_meta,
+        sample_weight=w_fit,
+        aux_tasks=aux_tasks,
+        aux_targets=aux_targets,
+        aux_masks=aux_masks,
+        auxiliary_only=prepared.auxiliary_only,
+        non_fit_utterances=_non_fit_utterances(
+            utterances=utterances,
+            test_utterances=prepared.test_utterances,
+            fit_meta=fit_meta,
+            calibration_examples=calibration_examples,
+        ),
+    )
+    aux_fields = {**_torch_aux_fields(aux_tasks, fit_rows.aux_masks), **fit_rows.report_fields}
     classifier_controls: dict[str, object] = {}
 
     def create_validated_classifier() -> _ModelT:
@@ -715,9 +1069,10 @@ def run_medium_profile_training(
                 _torch_head_report_controls(
                     torch_cfg,
                     effective_weighting=effective_weighting,
-                    fit_windows=int(x_fit.shape[0]),
+                    fit_windows=fit_primary_windows,
                     holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
                     fit_dtype="float32",
+                    aux_fields=aux_fields,
                 )
             )
             return model
@@ -761,23 +1116,26 @@ def run_medium_profile_training(
         **(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
-        **_torch_wave2_provenance(torch_cfg),
+        **_torch_wave2_provenance(torch_cfg, aux_fields),
     }
     execution = execute_default_profile_training(
         create_classifier=create_validated_classifier,
-        x_train=x_fit,
-        y_train=y_fit,
+        x_train=fit_rows.x,
+        y_train=fit_rows.y,
         x_test=prepared.x_test,
         y_test=prepared.y_test,
         test_meta=prepared.test_meta,
         min_support=min_support,
         evaluate_predictions=evaluate_predictions,
         attach_grouped_metrics=attach_grouped_metrics,
-        sample_weight=w_fit,
+        sample_weight=fit_rows.sample_weight,
         torch_head_config=torch_cfg,
         x_dev=x_val,
         y_dev=y_val,
         dev_sample_ids=val_sample_ids,
+        auxiliary_targets=fit_rows.aux_targets or None,
+        auxiliary_masks=fit_rows.aux_masks or None,
+        primary_mask=fit_rows.primary_mask,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
@@ -879,6 +1237,7 @@ def run_accurate_profile_training(
     weighting_mode = resolve_sample_weighting_mode()
     trainer_mode = resolve_head_trainer_mode()
     torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    aux_tasks = resolve_torch_head_aux_tasks() if trainer_mode == "torch" else ()
     x_fit: np.ndarray = prepared.x_train
     y_fit: Sequence[str] = prepared.y_train
     fit_meta: Sequence[object] | None = prepared.train_meta
@@ -892,10 +1251,33 @@ def run_accurate_profile_training(
             train_meta=prepared.train_meta,
             train_utterances=prepared.train_utterances,
         )
+    aux_targets, aux_masks = build_torch_aux_targets(
+        fit_meta=fit_meta,
+        train_utterances=prepared.train_utterances,
+        aux_tasks=aux_tasks,
+    )
     w_fit = (
         _compute_hierarchical_weights(fit_meta, y_fit) if weighting_mode == "hierarchical" else None
     )
     effective_weighting = "hierarchical" if w_fit is not None else "unweighted"
+    fit_primary_windows = int(x_fit.shape[0])
+    fit_rows = _append_auxiliary_only_rows(
+        x_fit=x_fit,
+        y_fit=y_fit,
+        fit_meta=fit_meta,
+        sample_weight=w_fit,
+        aux_tasks=aux_tasks,
+        aux_targets=aux_targets,
+        aux_masks=aux_masks,
+        auxiliary_only=prepared.auxiliary_only,
+        non_fit_utterances=_non_fit_utterances(
+            utterances=utterances,
+            test_utterances=prepared.test_utterances,
+            fit_meta=fit_meta,
+            calibration_examples=prepared.calibration_examples,
+        ),
+    )
+    aux_fields = {**_torch_aux_fields(aux_tasks, fit_rows.aux_masks), **fit_rows.report_fields}
     provenance = build_provenance_metadata(
         settings=settings,
         backend_id=backend_id,
@@ -907,7 +1289,7 @@ def run_accurate_profile_training(
         **(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
-        **_torch_wave2_provenance(torch_cfg),
+        **_torch_wave2_provenance(torch_cfg, aux_fields),
     }
     accurate_classifier_controls: dict[str, object] = {}
     if effective_weighting != "unweighted":
@@ -917,26 +1299,30 @@ def run_accurate_profile_training(
             _torch_head_report_controls(
                 torch_cfg,
                 effective_weighting=effective_weighting,
-                fit_windows=int(x_fit.shape[0]),
+                fit_windows=fit_primary_windows,
                 holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
                 compact=True,
+                aux_fields=aux_fields,
             )
         )
     execution = execute_default_profile_training(
         create_classifier=create_classifier,
-        x_train=x_fit,
-        y_train=y_fit,
+        x_train=fit_rows.x,
+        y_train=fit_rows.y,
         x_test=prepared.x_test,
         y_test=prepared.y_test,
         test_meta=prepared.test_meta,
         min_support=min_support,
         evaluate_predictions=evaluate_predictions,
         attach_grouped_metrics=attach_grouped_metrics,
-        sample_weight=w_fit,
+        sample_weight=fit_rows.sample_weight,
         torch_head_config=torch_cfg,
         x_dev=x_val,
         y_dev=y_val,
         dev_sample_ids=val_sample_ids,
+        auxiliary_targets=fit_rows.aux_targets or None,
+        auxiliary_masks=fit_rows.aux_masks or None,
+        primary_mask=fit_rows.primary_mask,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),

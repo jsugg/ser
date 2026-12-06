@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ser._internal.data.adapters.csv_manifest_builder import build_csv_labeled_manifest_jsonl
+from ser._internal.data.adapters.csv_manifest_builder import (
+    CsvAuxiliaryTargetResolver,
+    CsvAuxiliaryTargets,
+    build_csv_labeled_manifest_jsonl,
+)
 from ser._internal.data.catalog.public_datasets import (
     ASVP_ESD_CORPUS_ID,
     ASVP_ESD_DATASET_LICENSE_ID,
@@ -57,6 +61,11 @@ from ser._internal.data.catalog.public_datasets import (
 )
 from ser._internal.data.manifest import Utterance
 from ser._internal.data.ontology import LabelOntology
+from ser._internal.data.public_dataset_label_inference import (
+    coraa_ser_binary_affect,
+    has_escorpus_pe_vad_suffix,
+    parse_escorpus_pe_vad,
+)
 
 __all__ = [
     "ASVP_ESD_CORPUS_ID",
@@ -106,7 +115,38 @@ __all__ = [
     "build_oreau_french_esd_manifest_jsonl",
     "build_pavoque_manifest_jsonl",
     "build_spanish_meacorpus_2023_manifest_jsonl",
+    "coraa_ser_auxiliary_targets",
+    "escorpus_pe_auxiliary_targets",
 ]
+
+
+def escorpus_pe_auxiliary_targets(file_name: str, _raw_label: str) -> CsvAuxiliaryTargets:
+    """Uses the exact filename-encoded VAD ratings; the CSV emotion is a heuristic proxy then.
+
+    Rows with a VAD suffix are VAD-only (no categorical label); a suffix with out-of-range
+    ratings yields no target and the row is dropped. Rows without a suffix keep the legacy CSV
+    label path unchanged.
+    """
+    path = Path(file_name.replace("\\", "/"))
+    if not has_escorpus_pe_vad_suffix(path):
+        return CsvAuxiliaryTargets()
+    vad = parse_escorpus_pe_vad(path)
+    if vad is None:
+        return CsvAuxiliaryTargets(primary_label_allowed=False)
+    return CsvAuxiliaryTargets(
+        vad=vad,
+        primary_label_allowed=False,
+        source=f"{ESCORPUS_PE_CORPUS_ID}:filename_vad",
+    )
+
+
+def coraa_ser_auxiliary_targets(_file_name: str, raw_label: str) -> CsvAuxiliaryTargets:
+    """Maps the CORAA-SER source label to binary affect only."""
+    return CsvAuxiliaryTargets(
+        binary_affect=coraa_ser_binary_affect(raw_label),
+        primary_label_allowed=False,
+        source=f"{CORAA_SER_CORPUS_ID}:source_label",
+    )
 
 
 def _build_manifest_jsonl(
@@ -119,6 +159,7 @@ def _build_manifest_jsonl(
     max_failed_file_ratio: float,
     output_path: Path,
     spec: CsvManifestSpec,
+    resolve_auxiliary_targets: CsvAuxiliaryTargetResolver | None = None,
 ) -> list[Utterance] | None:
     return build_csv_labeled_manifest_jsonl(
         dataset_root=dataset_root,
@@ -129,6 +170,7 @@ def _build_manifest_jsonl(
         max_failed_file_ratio=max_failed_file_ratio,
         output_path=output_path,
         spec=spec,
+        resolve_auxiliary_targets=resolve_auxiliary_targets,
     )
 
 
@@ -177,6 +219,7 @@ def build_escorpus_pe_manifest_jsonl(
         max_failed_file_ratio=max_failed_file_ratio,
         output_path=output_path,
         spec=ESCORPUS_PE_MANIFEST_SPEC,
+        resolve_auxiliary_targets=escorpus_pe_auxiliary_targets,
     )
 
 
@@ -369,6 +412,7 @@ def build_coraa_ser_manifest_jsonl(
         max_failed_file_ratio=max_failed_file_ratio,
         output_path=output_path,
         spec=CORAA_SER_MANIFEST_SPEC,
+        resolve_auxiliary_targets=coraa_ser_auxiliary_targets,
     )
 
 
