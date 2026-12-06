@@ -26,7 +26,12 @@ from ser._internal.models.profile_training_preparation import (
     build_medium_feature_dataset as _build_prepared_medium_feature_dataset,
 )
 from ser._internal.models.training_orchestration import handle_sample_encoding_failure
-from ser._internal.pool import mean_std_pool, temporal_pooling_windows
+from ser._internal.pool import (
+    POOLING_STRATEGIES,
+    mean_std_pool,
+    resolve_pooling_strategy,
+    temporal_pooling_windows,
+)
 from ser._internal.repr import EncodedSequence, PoolingWindow, XLSRBackend
 from ser.config import AppConfig
 
@@ -113,16 +118,27 @@ def pool_medium_sequence(
         [EncodedSequence, float, float],
         Sequence[PoolingWindow],
     ] = _build_pooling_windows,
-    pool_features: Callable[
-        [EncodedSequence, Sequence[PoolingWindow]],
-        np.ndarray,
-    ] = mean_std_pool,
+    pool_features: (
+        Callable[
+            [EncodedSequence, Sequence[PoolingWindow]],
+            np.ndarray,
+        ]
+        | None
+    ) = None,
+    pooling_strategy: str | None = None,
 ) -> PooledFeatures:
     """Returns one clip's pooled medium windows, encoding only on a pooled-cache miss."""
     from ser._internal.models.training_orchestration import (  # noqa: TID251
         record_cache_activity,
     )
 
+    resolved_pool_features = (
+        pool_features
+        if pool_features is not None
+        else POOLING_STRATEGIES[
+            pooling_strategy if pooling_strategy is not None else resolve_pooling_strategy()
+        ][0]
+    )
     runtime = settings.medium_runtime
 
     def _compute() -> PooledFeatures:
@@ -139,7 +155,7 @@ def pool_medium_sequence(
             runtime.pool_window_stride_seconds,
         )
         return PooledFeatures(
-            features=np.asarray(pool_features(encoded, windows), dtype=np.float64),
+            features=np.asarray(resolved_pool_features(encoded, windows), dtype=np.float64),
             window_start_seconds=np.array([window.start_seconds for window in windows]),
             window_end_seconds=np.array([window.end_seconds for window in windows]),
             sequence_end_seconds=float(encoded.frame_end_seconds[-1]),
@@ -158,7 +174,7 @@ def pool_medium_sequence(
         start_seconds=start_seconds,
         duration_seconds=duration_seconds,
         audio_form=MEDIUM_AUDIO_FORM,
-        pooling=medium_pooling_id(build_pooling_windows, pool_features),
+        pooling=medium_pooling_id(build_pooling_windows, resolved_pool_features),
         compute=_compute,
     )
     record_cache_activity(cache_hit=cache_hit, recomputed=False)
@@ -185,13 +201,24 @@ def build_medium_feature_dataset(
         [EncodedSequence, float, float],
         Sequence[PoolingWindow],
     ] = _build_pooling_windows,
-    pool_features: Callable[
-        [EncodedSequence, Sequence[PoolingWindow]],
-        np.ndarray,
-    ] = mean_std_pool,
+    pool_features: (
+        Callable[
+            [EncodedSequence, Sequence[PoolingWindow]],
+            np.ndarray,
+        ]
+        | None
+    ) = None,
+    pooling_strategy: str | None = None,
     encode_sequence: Callable[..., EncodedSequence] = encode_medium_sequence,
 ) -> tuple[np.ndarray, list[str], list[_MetaT], MediumNoiseControlStats]:
     """Builds a medium-profile pooled feature matrix from utterance inputs."""
+    resolved_pool_features = (
+        pool_features
+        if pool_features is not None
+        else POOLING_STRATEGIES[
+            pooling_strategy if pooling_strategy is not None else resolve_pooling_strategy()
+        ][0]
+    )
     runtime_config = settings.medium_runtime
 
     def _encode_utterance(utterance: _UtteranceT) -> EncodedSequence:
@@ -214,7 +241,7 @@ def build_medium_feature_dataset(
             model_id=model_id,
             settings=settings,
             build_pooling_windows=build_pooling_windows,
-            pool_features=pool_features,
+            pool_features=resolved_pool_features,
         ).features
 
     return _build_prepared_medium_feature_dataset(
@@ -224,7 +251,7 @@ def build_medium_feature_dataset(
         window_size_seconds=runtime_config.pool_window_size_seconds,
         window_stride_seconds=runtime_config.pool_window_stride_seconds,
         build_pooling_windows=build_pooling_windows,
-        pool_features=pool_features,
+        pool_features=resolved_pool_features,
         apply_noise_controls=apply_noise_controls,
         merge_noise_stats=merge_noise_stats,
         initial_noise_stats=MediumNoiseControlStats(),

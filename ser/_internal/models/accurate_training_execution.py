@@ -33,6 +33,7 @@ from ser._internal.models.training_types import (
     PersistedArtifactsLike,
     TrainingEvaluation,
 )
+from ser._internal.pool import resolve_pooling_strategy
 from ser.config import AppConfig
 
 _ModelT = TypeVar("_ModelT")
@@ -153,6 +154,7 @@ def build_prepared_accurate_training_runner(
     ) -> None:
         if profile_id == "accurate":
             model_created_at()
+        pooling_strategy = resolve_pooling_strategy() if profile_id == "accurate" else "mean_std"
         calibration: Calibration | None = None
 
         def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
@@ -182,6 +184,7 @@ def build_prepared_accurate_training_runner(
                 split_digest=current_split_digest(settings),
                 calibration_examples=prepared.calibration_examples,
                 torch_head_training=tht_block,
+                pooling_strategy=pooling_strategy,
             )
             return path
 
@@ -199,7 +202,7 @@ def build_prepared_accurate_training_runner(
             profile_label=profile_label,
             backend_id=backend_id,
             profile_id=profile_id,
-            pooling_strategy="mean_std",
+            pooling_strategy=pooling_strategy,
             frame_size_seconds=frame_size_seconds,
             frame_stride_seconds=frame_stride_seconds,
             create_classifier=create_classifier,

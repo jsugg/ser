@@ -30,7 +30,12 @@ from ..features.feature_extractor import (  # noqa: TID251
     _extract_feature_for_settings,
     fast_training_vectors,
 )
-from ..pool import mean_std_pool, temporal_pooling_windows  # noqa: TID251
+from ..pool import (  # noqa: TID251
+    pool_encoded_sequence,
+    pooled_feature_multiplier,
+    resolve_pooling_strategy,
+    temporal_pooling_windows,
+)
 from ..repr import FeatureBackend  # noqa: TID251
 from ..utils.audio_utils import read_audio_file  # noqa: TID251
 from ..utils.feature_version import PORTABLE_FEATURE_VERSION  # noqa: TID251
@@ -405,6 +410,7 @@ def _run_selected_backend_smoke_unbounded(
             else settings.accurate_research_runtime
         )
     )
+    pooling_strategy = resolve_pooling_strategy()
     cache = EmbeddingCache(probe_cache_dir / "embeddings")
     pooled_rows: list[NDArray[np.float64]] = []
     cache_round_trip = True
@@ -451,7 +457,10 @@ def _run_selected_backend_smoke_unbounded(
             window_size_seconds=runtime_config.pool_window_size_seconds,
             window_stride_seconds=runtime_config.pool_window_stride_seconds,
         )
-        pooled = np.asarray(mean_std_pool(encoded, windows), dtype=np.float64)
+        pooled = np.asarray(
+            pool_encoded_sequence(encoded, windows, strategy=pooling_strategy),
+            dtype=np.float64,
+        )
         if pooled.ndim != 2 or pooled.shape[0] <= 0 or not np.all(np.isfinite(pooled)):
             raise ValueError("Backend smoke pooled feature output is non-finite or shape-invalid.")
         pooled_rows.append(pooled)
@@ -476,7 +485,9 @@ def _run_selected_backend_smoke_unbounded(
     feature_dim = int(pooled_rows[0].shape[1])
     if any(int(block.shape[1]) != feature_dim for block in pooled_rows):
         raise ValueError("Backend smoke feature dimensionality is inconsistent.")
-    expected_classifier_dim = int(backend_object.feature_dim) * 2
+    expected_classifier_dim = int(backend_object.feature_dim) * pooled_feature_multiplier(
+        pooling_strategy
+    )
     if feature_dim != expected_classifier_dim:
         raise ValueError(
             "Backend smoke feature dimension violates classifier contract: "
@@ -1352,8 +1363,10 @@ def publish_prepared_features(
 
     resolved_windowing_policy = dict(windowing_policy)
     layer_policy = resolve_layer_selection_policy()
-    if backend_id in {MEDIUM_BACKEND_ID, ACCURATE_BACKEND_ID} and layer_policy.needs_hidden_states:
-        resolved_windowing_policy["encoder_layer_policy"] = layer_policy.policy_id
+    if backend_id in {MEDIUM_BACKEND_ID, ACCURATE_BACKEND_ID}:
+        if layer_policy.needs_hidden_states:
+            resolved_windowing_policy["encoder_layer_policy"] = layer_policy.policy_id
+        resolved_windowing_policy.setdefault("pooling_strategy", resolve_pooling_strategy())
     plan = build_prepared_plan(
         settings=settings,
         readiness=readiness,
@@ -1437,6 +1450,13 @@ def validate_operation_plan(
             raise PreparedPlanError(
                 f"Prepared plan was built with encoder_layer_policy={plan_policy!r}, "
                 f"but active SER_ENCODER_LAYER_POLICY is {active_policy!r}."
+            )
+        plan_pooling = str(plan.windowing_policy.get("pooling_strategy", "mean_std"))
+        active_pooling = resolve_pooling_strategy()
+        if plan_pooling != active_pooling:
+            raise PreparedPlanError(
+                f"Prepared plan was built with pooling_strategy={plan_pooling!r}, "
+                f"but active SER_POOLING_STRATEGY is {active_pooling!r}."
             )
     return plan
 

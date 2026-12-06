@@ -17,6 +17,7 @@ from ser._internal.analysis.audio_input import DecodedAudio, canonicalize
 from ser._internal.analysis.backend import BackendLoadRequest
 from ser._internal.analysis.errors import AnalysisModelNotConformingError, _MediumOnnxRefused
 from ser._internal.analysis.medium_head import DEFAULT_MEDIUM_MAX_CHUNK_S, load_medium_head
+from ser._internal.pool import pooled_feature_multiplier
 from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
 from ser._internal.repr.onnx_xlsr import (
     ONNX_MAX_CHUNK_SECONDS,
@@ -219,7 +220,9 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
             # Warm the scorer's SciPy import while the worker is still small.
             import_numerical("scipy.special")
         onnx_encoder = _load_onnx_encoder(request)
-        if head.expected_feature_size != onnx_encoder.feature_dim * 2:
+        if head.expected_feature_size != onnx_encoder.feature_dim * pooled_feature_multiplier(
+            head.pooling_strategy
+        ):
             onnx_encoder.close()
             raise ValueError("Medium head input width does not match encoder pooled dimension.")
         return _OnnxMediumBackend(encoder=onnx_encoder, head=head, worker=worker)
@@ -242,7 +245,7 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
                 max_chunk_seconds=head.max_chunk_seconds,
             )
         encoder.prepare_runtime()
-        pooled_dim = encoder.feature_dim * 2
+        pooled_dim = encoder.feature_dim * pooled_feature_multiplier(head.pooling_strategy)
     if head.expected_feature_size is not None and head.expected_feature_size != pooled_dim:
         raise AnalysisModelNotConformingError(
             "Medium head input width does not match encoder pooled dimension."

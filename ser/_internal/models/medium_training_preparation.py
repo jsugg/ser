@@ -84,7 +84,12 @@ from ser._internal.models.training_types import (
     PersistedArtifactsLike,
     TrainingEvaluation,
 )
-from ser._internal.pool import mean_std_pool, temporal_pooling_windows
+from ser._internal.pool import (
+    POOLING_STRATEGIES,
+    pool_encoded_sequence,
+    resolve_pooling_strategy,
+    temporal_pooling_windows,
+)
 from ser._internal.repr import EncodedSequence, XLSRBackend
 from ser.config import AppConfig, ProfileRuntimeConfig
 from ser.runtime.contracts import TrainingAudioForm
@@ -154,6 +159,8 @@ def _pool_dev_example(
     model_id: str,
     settings: AppConfig,
     logger: logging.Logger,
+    *,
+    pooling_strategy: str = "mean_std",
 ) -> _CalibrationExample:
     if isinstance(cache, PooledFeatureCache):
         pooled = pool_medium_sequence(
@@ -164,6 +171,7 @@ def _pool_dev_example(
             cache=cache,
             model_id=model_id,
             settings=settings,
+            pool_features=POOLING_STRATEGIES[pooling_strategy][0],
         )
         spans = _clamp_window_spans(
             list(
@@ -187,11 +195,17 @@ def _pool_dev_example(
         backend_id=backend.backend_id,
         logger=logger,
     )
-    return pool_calibration_example(sample, encoded, settings.medium_runtime)
+    return pool_calibration_example(
+        sample, encoded, settings.medium_runtime, pooling_strategy=pooling_strategy
+    )
 
 
 def pool_calibration_example(
-    sample: Utterance, encoded: EncodedSequence, runtime: ProfileRuntimeConfig
+    sample: Utterance,
+    encoded: EncodedSequence,
+    runtime: ProfileRuntimeConfig,
+    *,
+    pooling_strategy: str = "mean_std",
 ) -> _CalibrationExample:
     windows = temporal_pooling_windows(
         encoded,
@@ -202,7 +216,11 @@ def pool_calibration_example(
         [(window.start_seconds, window.end_seconds) for window in windows],
         float(encoded.frame_end_seconds[-1]),
     )
-    return sample, spans, mean_std_pool(encoded, windows)[: len(spans)]
+    return (
+        sample,
+        spans,
+        pool_encoded_sequence(encoded, windows, strategy=pooling_strategy)[: len(spans)],
+    )
 
 
 def prepared_dev_examples(
@@ -348,6 +366,7 @@ def persist_encoder_model(
     calibration_examples: Sequence[_CalibrationExample] = (),
     encoder_runtime: EncoderRuntime | None = None,
     torch_head_training: dict[str, object] | None = None,
+    pooling_strategy: str | None = None,
 ) -> tuple[Path, Calibration | None]:
     created_at = model_created_at()
     path = encoder_analysis_file(settings.models, profile)
@@ -374,16 +393,23 @@ def persist_encoder_model(
             if isinstance(raw_plan_policy, str) and raw_plan_policy != "last"
             else None
         )
+        raw_plan_pooling = active_plan.windowing_policy.get("pooling_strategy")
+        resolved_pooling_strategy = (
+            str(raw_plan_pooling)
+            if isinstance(raw_plan_pooling, str)
+            else (pooling_strategy or resolve_pooling_strategy())
+        )
     else:
         layer_policy = resolve_layer_selection_policy()
         export_layer_policy = layer_policy.policy_id if layer_policy.needs_hidden_states else None
+        resolved_pooling_strategy = pooling_strategy or resolve_pooling_strategy()
     data = encode_model(
         model,
         model_id=encoder_model_id,
         encoder_model_id=encoder_model_id,
         profile=profile,
         feature_version=1,
-        pooling_strategy="mean_std",
+        pooling_strategy=resolved_pooling_strategy,
         frame_size_seconds=runtime.pool_window_size_seconds,
         frame_stride_seconds=runtime.pool_window_stride_seconds,
         training_audio=TrainingAudioForm(16000, 1, True),
@@ -487,6 +513,7 @@ def run_medium_profile_training_from_prepared(
             calibration_examples=examples,
             encoder_runtime=encoder_runtime_for(onnx_encoder) if onnx_encoder else None,
             torch_head_training=tht_block,
+            pooling_strategy=pooling_strategy,
         )
         return path
 
@@ -712,7 +739,15 @@ def train_medium_profile_model(
             )
             backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)
             calibration_examples = [
-                _pool_dev_example(sample, backend, cache, resolved_model_id, settings, logger)
+                _pool_dev_example(
+                    sample,
+                    backend,
+                    cache,
+                    resolved_model_id,
+                    settings,
+                    logger,
+                    pooling_strategy=pooling_strategy,
+                )
                 for sample in dev
             ]
             rows = sum(len(spans) for _, spans, _ in calibration_examples)

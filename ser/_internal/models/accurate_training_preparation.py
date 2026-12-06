@@ -50,6 +50,7 @@ from ser._internal.models.training_types import (
     AccurateTrainingPreparation,
     EncoderCalibrationExample,
 )
+from ser._internal.pool import resolve_pooling_strategy
 from ser._internal.repr import Emotion2VecBackend, WhisperBackend
 from ser.config import AppConfig
 
@@ -106,6 +107,7 @@ def train_accurate_whisper_profile_model(
     state = current_training_state()
     prepare_only = state.operation.mode is TrainingMode.PREPARE_ONLY
     calibration_enabled = encoder_calibration_enabled("accurate")
+    pooling_strategy = resolve_pooling_strategy()
 
     def get_backend(model_id: str, device: str, dtype: str) -> WhisperBackend:
         return cast(
@@ -238,6 +240,7 @@ def train_accurate_whisper_profile_model(
                             logger=logger,
                         ),
                         settings.accurate_runtime,
+                        pooling_strategy=pooling_strategy,
                     )
                     for sample in dev
                 )
@@ -287,7 +290,7 @@ def train_accurate_whisper_profile_model(
             windowing_policy={
                 "pool_window_size_seconds": settings.accurate_runtime.pool_window_size_seconds,
                 "pool_window_stride_seconds": settings.accurate_runtime.pool_window_stride_seconds,
-                "pooling_strategy": "mean_std",
+                "pooling_strategy": pooling_strategy,
             },
             noise_statistics={},
         )

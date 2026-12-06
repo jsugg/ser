@@ -20,7 +20,7 @@ from ser._internal.analysis.backend import (
 )
 from ser._internal.analysis.errors import _BackendExtraRequired
 from ser._internal.models.artifact_safe import load_classifier_payload
-from ser._internal.pool import mean_std_pool, temporal_pooling_windows
+from ser._internal.pool import pool_encoded_sequence, temporal_pooling_windows
 from ser._internal.repr.backend import EncodedSequence
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
@@ -52,6 +52,7 @@ class EncoderHead:
     window_stride_seconds: float
     max_chunk_seconds: float
     layer_policy: str = "last"
+    pooling_strategy: str = "mean_std"
 
 
 def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: float) -> EncoderHead:
@@ -82,6 +83,7 @@ def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: fl
         spec.frame_stride_seconds,
         max_chunk_seconds,
         layer_policy=spec.layer_policy,
+        pooling_strategy=spec.pooling_strategy,
     )
 
 
@@ -157,7 +159,7 @@ class EncoderBackend:
             window_size_seconds=self._head.window_size_seconds,
             window_stride_seconds=self._head.window_stride_seconds,
         )
-        vectors = mean_std_pool(encoded, windows)
+        vectors = pool_encoded_sequence(encoded, windows, strategy=self._head.pooling_strategy)
         expected_dim = self._head.expected_feature_size
         if expected_dim is not None and int(vectors.shape[1]) != expected_dim:
             raise ValueError("Encoder pooled feature dimension does not match head input width.")
