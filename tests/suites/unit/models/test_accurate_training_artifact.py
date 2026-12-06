@@ -322,6 +322,8 @@ def test_accurate_dev_calibration(
     settings = _settings_stub(tmp_path)
     settings = replace(settings, runtime_flags=RuntimeFlags(accurate_profile=True))
     monkeypatch.delenv("SER_ACCURATE_CALIBRATE", raising=False)
+    inventory = tmp_path / "training-inventory.jsonl"
+    monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(inventory))
 
     samples = _utterances_from_samples(
         [(f"{i}.wav", "happy" if i % 2 else "sad") for i in range(18)]
@@ -394,6 +396,14 @@ def test_accurate_dev_calibration(
     manifest = UtteranceAnalyzer.inspect_model(profile="accurate", model_path=path)
     report = json.loads(settings.models.training_report_file.read_text())
     assert report["train_samples"] == 3 * len(train)
+    rows = {
+        tuple(json.loads(line)[key] for key in ("stage", "sample_id"))
+        for line in inventory.read_bytes().splitlines()
+    }
+    assert rows == (
+        {("fit", item.sample_id) for item in train}
+        | ({("calibrate", item.sample_id) for item in dev} if calibrate else set())
+    )
     if replay:
         assert not encodes
     if calibrate:

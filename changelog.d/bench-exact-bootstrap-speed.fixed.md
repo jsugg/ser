@@ -1,0 +1,1 @@
+- Speed up the benchmark harness's exact bootstrap on large test sets without changing reported metrics or confidence intervals.

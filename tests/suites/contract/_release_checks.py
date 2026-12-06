@@ -1,17 +1,21 @@
 """The release checks that run outside the suite's own analysers, through command lines.
 
 U1 runs ``scripts/workflows/check_core_install.sh`` for Python 3.12, plain and with
-``--reference``. U7 p95 and U8 run ``perf.run --release-check u7`` and ``u8`` on the
-model the release record names, and accept the verdict only if it validates against
-``perf/release.schema.json``, passed on a clean host, measured the record's digest and
-came from this checkout's HEAD with a clean tree.
+``--reference``; for a medium record, U1 medium also runs
+``scripts/workflows/check_medium_onnx_install.sh`` for Python 3.12. U7 p95 and U8 run
+``perf.run --release-check u7`` and ``u8`` on the model the release record names, and
+accept the verdict only if it validates against ``perf/release.schema.json``, passed on a
+clean host, measured the record's digest and came from this checkout's HEAD with a clean
+tree.
 
 The release record is a JSON file outside the repository, conforming to
 ``release_record.schema.json``; the release target passes its path in
 ``SER_RELEASE_RECORD`` and the directory for the verdicts and logs in
 ``SER_RELEASE_ARTEFACTS``. Outside the release target every check skips. Inside it a
-missing, unreadable or invalid record, or a model file with another digest, fails U7 p95
-and U8 with one line; U1 does not read the record.
+missing, unreadable or invalid record, or a model file with another digest, fails U1
+medium, U7 p95 and U8 with one line each; U1 does not read the record. U1 medium passes
+only on the completion record the script writes with the nonce it was given, never on
+its exit status alone, and no check script inherits ``BASH_ENV`` or ``ENV``.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -27,6 +32,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 import pytest
+from tests.suites.contract._onnx_graph import OnnxGraph
 from tests.suites.contract._release_gate import in_release_gate
 from tests.suites.unit.analysis._json_schema_subset import validate
 
@@ -39,13 +45,9 @@ CORE_INSTALL_PYTHON = "3.12"
 CORE_INSTALL_TIMEOUT_S = 1800
 HARNESS_TIMEOUT_S = 3600
 ONNX_PATH_ENV = "SER_MEDIUM_ONNX_PATH"
-
-
-@dataclass(frozen=True)
-class OnnxGraph:
-    path: Path
-    sha256: str
-    size_bytes: int
+MEDIUM_INSTALL_RESULT_ENV = "MEDIUM_ONNX_INSTALL_RESULT"
+MEDIUM_INSTALL_NONCE_ENV = "MEDIUM_ONNX_INSTALL_NONCE"
+MEDIUM_INSTALL_SCHEMA = "ser.medium-onnx-install/v1"
 
 
 @dataclass(frozen=True)
@@ -137,8 +139,16 @@ def _artefacts() -> Path:
     return directory
 
 
+# Bash and POSIX shell startup files would run before a check script's own first line.
+_SHELL_STARTUP = ("BASH_ENV", "ENV")
+
+
 def _environment() -> dict[str, str]:
-    return {key: value for key, value in os.environ.items() if not key.startswith("SER_CONTRACT_")}
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("SER_CONTRACT_") and key not in _SHELL_STARTUP
+    }
 
 
 def _last_line(text: str) -> str:
@@ -174,6 +184,110 @@ def check_core_install(config: pytest.Config) -> None:
                 f"check_core_install.sh {' '.join((*options, CORE_INSTALL_PYTHON))} exited "
                 f"{result.returncode}: {_last_line(result.stderr or result.stdout)}"
             )
+
+
+def check_medium_onnx_install(config: pytest.Config) -> None:
+    """U1 medium: for a medium release record, the built wheel, installed with only the
+    ``medium-onnx`` extra, loads a medium ONNX model and analyses inline and in a worker
+    without importing PyTorch or Transformers."""
+    _skip_outside_the_release_target(config, "the clean medium-onnx install of the built wheel")
+    record = release_record()
+    if record.profile != "medium":
+        print(
+            f"U1 medium: check_medium_onnx_install.sh not needed, the record names {record.profile}"
+        )
+        return
+    artefacts = _artefacts()
+    script = ROOT / "scripts" / "workflows" / "check_medium_onnx_install.sh"
+    completion = artefacts / "u1-medium-onnx-install.json"
+    completion.unlink(missing_ok=True)
+    nonce = secrets.token_hex(16)
+    started = time.monotonic()
+    result = subprocess.run(
+        [str(script), CORE_INSTALL_PYTHON],
+        cwd=ROOT,
+        env={
+            **_environment(),
+            MEDIUM_INSTALL_RESULT_ENV: str(completion),
+            MEDIUM_INSTALL_NONCE_ENV: nonce,
+        },
+        capture_output=True,
+        text=True,
+        timeout=CORE_INSTALL_TIMEOUT_S,
+    )
+    (artefacts / "u1-medium-onnx-install.log").write_text(
+        result.stdout + result.stderr, encoding="utf-8"
+    )
+    print(
+        f"U1 check_medium_onnx_install.sh exited {result.returncode} "
+        f"in {time.monotonic() - started:.0f} s"
+    )
+    if result.returncode != 0:
+        _fail(
+            f"check_medium_onnx_install.sh {CORE_INSTALL_PYTHON} exited {result.returncode}: "
+            f"{_last_line(result.stderr or result.stdout)}"
+        )
+    try:
+        text = completion.read_text(encoding="utf-8")
+    except OSError:
+        _fail(
+            f"check_medium_onnx_install.sh {CORE_INSTALL_PYTHON} exited 0 but wrote no"
+            " completion record"
+        )
+    check_medium_onnx_install_record(text, nonce)
+
+
+def _scored_call(call: object) -> bool:
+    if not isinstance(call, dict) or call.get("status") != "ok":
+        return False
+    labels, top = call.get("labels"), call.get("top_label")
+    return (
+        isinstance(labels, dict)
+        and bool(labels)
+        and all(isinstance(value, float) and 0.0 <= value <= 1.0 for value in labels.values())
+        and isinstance(top, str)
+        and top in labels
+    )
+
+
+def check_medium_onnx_install_record(text: str, nonce: str) -> None:
+    """Fails unless ``text`` is this run's completion record of a passing medium check:
+    the fresh nonce, two scored calls inline and two in a worker, and an audit that
+    followed the probe and an analysis worker and found nothing."""
+    try:
+        record = json.loads(text)
+    except ValueError:
+        _fail("the medium-onnx completion record is not JSON")
+    if not isinstance(record, dict) or record.get("schema") != MEDIUM_INSTALL_SCHEMA:
+        _fail(f"the medium-onnx completion record is not a {MEDIUM_INSTALL_SCHEMA} record")
+    if record.get("nonce") != nonce:
+        _fail("the medium-onnx completion record carries the nonce of another run")
+    analyses = record.get("analyses")
+    if not isinstance(analyses, dict) or sorted(analyses) != ["inline", "worker"]:
+        _fail("the medium-onnx completion record lacks the inline and worker analyses")
+    for isolation, calls in analyses.items():
+        if not isinstance(calls, list) or len(calls) != 2:
+            _fail(f"the medium-onnx {isolation} analysis did not record two calls")
+        for call in calls:
+            if not _scored_call(call):
+                _fail(f"a medium-onnx {isolation} call is not a scored ok record: {call}")
+    audit = record.get("audit")
+    processes = audit.get("processes") if isinstance(audit, dict) else None
+    problems = audit.get("problems") if isinstance(audit, dict) else None
+    if not isinstance(processes, list) or not isinstance(problems, list):
+        _fail("the medium-onnx completion record lacks the audit summary")
+    roles = {process.get("role") for process in processes if isinstance(process, dict)}
+    for role in ("probe", "analysis-worker"):
+        if role not in roles:
+            _fail(
+                f"the medium-onnx import audit audited no {role} process ({len(processes)} audited)"
+            )
+    if problems:
+        _fail(f"the medium-onnx import audit found: {'; '.join(map(str, problems))}")
+    print(
+        f"U1 medium: completion record verified, {len(processes)} audited processes,"
+        " inline and worker analyses ok"
+    )
 
 
 def _git(*args: str) -> str:

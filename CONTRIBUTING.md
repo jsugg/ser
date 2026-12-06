@@ -74,6 +74,39 @@ byte-for-byte from the shared source and pinned by a digest test; re-vendor it, 
   changes) and audits each push to `main`. It is a separate required status check on the `main`
   ruleset, alongside `required-ci`, so metadata-only events re-evaluate it without new commits.
 
+## Changelog
+Do not edit `CHANGELOG.md` for a change; add a fragment file to `changelog.d/` instead, so parallel
+pull requests do not conflict. Format and commands: [changelog.d/README.md](changelog.d/README.md).
+
+- `changelog.d/<slug>.<category>.md`, slug of lowercase letters, digits and single hyphens,
+  category `added`, `changed`, `fixed` or `removed`, holding only `- ` bullets (and indented wrap
+  lines) that say what changed for a user; fenced code blocks are rejected.
+- The pre-push stage (and so CI `code-quality`) runs `python scripts/assemble_changelog.py --check`.
+- CI `code-quality` fails a pull request that changes `ser/` unless it adds or modifies a fragment
+  or adds or modifies `CHANGELOG.md` (deleting either does not count); the test jobs do not wait
+  on it and still report. To opt out, end one of the pull request's commit messages with a line
+  that is exactly `skip-changelog` (lowercase, no surrounding spaces, the last non-blank line). A
+  commit line rather than a label or the PR body because a push re-runs CI while label and body
+  edits do not.
+- These checks catch a forgotten entry and accidental loss or corruption of changelog text; they
+  are not a defence against someone who deliberately crafts input to get past them. Review is the
+  control for that.
+- `skip-changelog` is legitimate only for changes with no user-visible effect (tests only, CI
+  only, an internal refactor with identical behaviour); a reviewer may refuse it and ask for a
+  fragment.
+- Releases run `python scripts/assemble_changelog.py --release X.Y.Z --date YYYY-MM-DD`, which
+  moves the unreleased entries and the fragments under the new version and deletes the fragments.
+  It starts only when `CHANGELOG.md` and every file in `changelog.d/` are committed, and refuses
+  a version that already has a section. It writes the new changelog to a temporary file, deletes
+  the fragments, then replaces `CHANGELOG.md`, so an interrupted run leaves the old changelog;
+  `git restore changelog.d` brings back any deleted fragment, and the release can be rerun. The
+  temporary file is `.CHANGELOG.md.release-tmp` beside the changelog; a run killed before cleanup
+  can leave it, and the next `--release` removes it and says so.
+- A change under `ser/` that only changes a file's mode needs no entry: the guard counts content
+  changes only. This is intended.
+- Git settings that hide working-tree changes from `git status` (such as `core.ignoreStat`,
+  assume-unchanged or skip-worktree) are outside what the release precondition can see.
+
 ## Boundary Commands (When Required)
 Run the boundary lane whenever your change touches `ser/api.py`, `ser/_internal/api/*`, `ser/__main__.py`, or boundary contract tests:
 
@@ -92,7 +125,7 @@ It runs on pull requests, pushes to `main`, and a weekly scheduled sweep every M
 
 Quality and validation lanes:
 - `changes`: classifies pull requests so docs-only PRs can skip heavy jobs while `push` to `main` still runs the full pipeline.
-- `code-quality`: runs pre-push stage hooks (ruff/black/isort/mypy/pyright), with formatter hooks in check-only mode.
+- `code-quality`: runs pre-push stage hooks (ruff/black/isort/mypy/pyright), with formatter hooks in check-only mode, and requires a changelog entry for pull requests that change `ser/` (see [Changelog](#changelog)).
 - `resolve`: validates lock/extras resolution for Python 3.12 and 3.13.
 - `tests`: runs pytest matrix on Python 3.12 and 3.13.
 - `coverage`: enforces the branch coverage threshold and uploads XML/HTML reports.

@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from zipfile import BadZipFile
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,9 +51,17 @@ class PooledFeatureCache(EmbeddingCache):
     """
 
     def __init__(
-        self, cache_dir: Path, *, encoder_identity: Mapping[str, str] | None = None
+        self,
+        cache_dir: Path,
+        *,
+        encoder_identity: Mapping[str, str] | None = None,
+        read_only: bool = False,
     ) -> None:
-        super().__init__(cache_dir)
+        if read_only:
+            self._cache_dir = cache_dir
+        else:
+            super().__init__(cache_dir)
+        self.read_only = read_only
         self.encoder_identity = dict(sorted((encoder_identity or {}).items()))
 
     def get_or_compute_pooled(
@@ -73,7 +82,7 @@ class PooledFeatureCache(EmbeddingCache):
         source_path = Path(audio_path).expanduser()
         if not source_path.exists():
             raise FileNotFoundError(f"Audio file not found for embedding cache: {audio_path}")
-        frame_key = self._cache_key(
+        path = self._pooled_entry_path(
             source_path=source_path,
             backend_id=backend_id,
             model_id=model_id,
@@ -82,23 +91,16 @@ class PooledFeatureCache(EmbeddingCache):
             start_seconds=start_seconds,
             duration_seconds=duration_seconds,
             audio_form=audio_form,
+            pooling=pooling,
         )
-        binding = {
-            "frame_key": frame_key,
-            "pooling": pooling,
-            "window": [float(frame_size_seconds).hex(), float(frame_stride_seconds).hex()],
-            "segment": [_exact(start_seconds), _exact(duration_seconds)],
-            "canonical_audio_revision": CANONICAL_AUDIO_REVISION,
-            "encoder": self.encoder_identity,
-        }
-        key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
-        path = (
-            self._cache_dir
-            / "pooled"
-            / backend_id
-            / model_id.replace("/", "__").replace(" ", "_")
-            / f"{key}.npz"
-        )
+        if self.read_only:
+            try:
+                pooled = _read(path)
+            except (BadZipFile, KeyError, ValueError) as error:
+                raise ValueError(f"Pooled feature cache entry is invalid: {path}") from error
+            if pooled.backend_id != backend_id:
+                raise ValueError(f"Pooled feature cache backend mismatch: {path}")
+            return pooled, True
         if path.exists():
             try:
                 pooled = _read(path)
@@ -116,6 +118,46 @@ class PooledFeatureCache(EmbeddingCache):
             )
         _write(path, pooled)
         return pooled, False
+
+    def _pooled_entry_path(
+        self,
+        *,
+        source_path: Path,
+        backend_id: str,
+        model_id: str,
+        frame_size_seconds: float,
+        frame_stride_seconds: float,
+        start_seconds: float | None,
+        duration_seconds: float | None,
+        audio_form: str | None,
+        pooling: str,
+    ) -> Path:
+        frame_key = self._cache_key(
+            source_path=source_path,
+            backend_id=backend_id,
+            model_id=model_id,
+            frame_size_seconds=frame_size_seconds,
+            frame_stride_seconds=frame_stride_seconds,
+            start_seconds=start_seconds,
+            duration_seconds=duration_seconds,
+            audio_form=audio_form,
+        )
+        binding: dict[str, object] = {
+            "frame_key": frame_key,
+            "pooling": pooling,
+            "window": [float(frame_size_seconds).hex(), float(frame_stride_seconds).hex()],
+            "segment": [_exact(start_seconds), _exact(duration_seconds)],
+            "canonical_audio_revision": CANONICAL_AUDIO_REVISION,
+            "encoder": self.encoder_identity,
+        }
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        return (
+            self._cache_dir
+            / "pooled"
+            / backend_id
+            / model_id.replace("/", "__").replace(" ", "_")
+            / f"{key}.npz"
+        )
 
 
 def _exact(value: float | None) -> str | None:

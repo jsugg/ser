@@ -17,6 +17,7 @@ from ser._internal.data.test_only_datasets import (
     test_only_marker,
     train_on_test_only_datasets,
 )
+from ser._internal.models.training_inventory import capture_early_stopping
 from ser._internal.models.training_orchestration import build_training_robustness_provenance
 from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_types import (
@@ -801,24 +802,28 @@ def execute_default_profile_training(
                 primary_mask=primary_mask,
             )
             model.steps[:] = result.pipeline.steps
+            vars(model)["_inventory_holdout_ids"] = (
+                tuple(dev_sample_ids or ()) if result.best_dev_uar is not None else ()
+            )
             return model
         if primary_mask is not None:
             raise RuntimeError("Auxiliary-only rows require the Torch head trainer.")
         fit_callable = getattr(cast(_PredictableModel, model), "fit", None)
         if not callable(fit_callable):
             raise RuntimeError("Training model does not expose callable fit(...).")
-        if sample_weight is not None:
-            if isinstance(model, Pipeline) and model.steps:
-                step_name = model.steps[-1][0]
-                fit_result = fit_callable(
-                    train_x,
-                    train_y,
-                    **{f"{step_name}__sample_weight": sample_weight},
-                )
+        with capture_early_stopping(model):
+            if sample_weight is not None:
+                if isinstance(model, Pipeline) and model.steps:
+                    step_name = model.steps[-1][0]
+                    fit_result = fit_callable(
+                        train_x,
+                        train_y,
+                        **{f"{step_name}__sample_weight": sample_weight},
+                    )
+                else:
+                    fit_result = fit_callable(train_x, train_y, sample_weight=sample_weight)
             else:
-                fit_result = fit_callable(train_x, train_y, sample_weight=sample_weight)
-        else:
-            fit_result = fit_callable(train_x, train_y)
+                fit_result = fit_callable(train_x, train_y)
         return cast(object | None, fit_result)
 
     def _predict_model(
