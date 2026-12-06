@@ -16,6 +16,7 @@ import random
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
@@ -123,11 +124,14 @@ Benchmark status export (--status-output):
 
 Calibration report (--calibration, --json-output):
   Adds the model's digest, label set, reading policy and recorded calibration.
-  ECE uses 10 equal-width confidence bins over scored readings, as the benchmark does.
+  ECE over scored readings uses the benchmark's ten bins and bin-edge rule, applied to the
+  confidence the library reports; the benchmark renormalises probabilities over the scored
+  labels first, so its figure can differ.
   The confidence-floor sweep (0.5 to 0.9 and the model's own floor) uses every model
   reading, including those the model's floor or language set withheld, and gives the
   readings kept with their accuracy and UAR.
-  Under 50 readings the figures are indicative only; with none, "not enough data".
+  Under 50 readings, or under 50 kept at a floor, the figures are indicative only;
+  with none, "not enough data".
   --json-output replaces only an earlier JSON report; a failed run leaves none.
 """
 
@@ -183,6 +187,7 @@ class FloorResult:
     share: float | None
     accuracy: float | None
     uar: float | None
+    indicative_only: bool
 
 
 @dataclass
@@ -393,10 +398,11 @@ def _raw_prediction(record: UtteranceRecord) -> tuple[str, float] | None:
 
 
 def _calibration(readings: Sequence[Reading]) -> tuple[Fraction | None, tuple[CalibrationBin, ...]]:
-    """ECE and bins exactly as ``ser._internal.bench.scoring.compute_metrics`` computes them.
+    """ECE and bins over the confidence the library reports.
 
-    A confidence ``c`` goes to bin ``min(10, floor(10 * c) + 1)``, with ``c`` read from its
-    ``repr`` as the benchmark archive stores it, so 0.6 falls in bin 7.
+    Same ten bins and same bin-edge rule as the benchmark: ``c`` is read from its ``repr`` and
+    goes to bin ``min(10, floor(10 * c) + 1)``, so 0.6 falls in bin 7. The benchmark
+    renormalises probabilities over the scored labels first, so its figure can differ.
     """
     count: Counter[int] = Counter()
     correct: Counter[int] = Counter()
@@ -453,6 +459,7 @@ def _floor_sweep(
                     else None
                 ),
                 uar=_compute_uar(pairs) if pairs else None,
+                indicative_only=0 < len(kept) < MIN_READINGS_FOR_CALIBRATION,
             )
         )
     return results
@@ -472,8 +479,15 @@ def _small_sample_notice(count: int) -> list[str]:
     return []
 
 
+def _owner_labels_present(readings: Sequence[Reading], model_labels: Sequence[str]) -> int:
+    return len({reading.true_label for reading in readings} & set(model_labels))
+
+
 def _format_calibration(
-    readings: Sequence[Reading], *, floors: Sequence[tuple[float, bool]]
+    readings: Sequence[Reading],
+    *,
+    floors: Sequence[tuple[float, bool]],
+    model_labels: Sequence[str],
 ) -> list[str]:
     """Formats ECE over scored readings and the floor sweep over every model reading."""
     scored = [reading for reading in readings if reading.accepted]
@@ -504,10 +518,23 @@ def _format_calibration(
     lines.extend(_small_sample_notice(len(readings)))
     for result in _floor_sweep(readings, floors):
         tag = " (model's floor)" if result.model_floor else ""
-        lines.append(
+        line = (
             f"    floor {result.floor:g}{tag}: kept {result.kept}/{len(readings)}"
             f" ({_format_measure(result.share)}), accuracy {_format_measure(result.accuracy)},"
             f" UAR {_format_measure(result.uar)}"
+        )
+        if result.indicative_only:
+            line += f" (indicative only: {result.kept} kept)"
+        lines.append(line)
+    present = _owner_labels_present(readings, model_labels)
+    if present < len(model_labels):
+        lines.extend(
+            [
+                f"  Labels: the sheet covers {present} of the model's {len(model_labels)} labels."
+                f" Confidence is the reported top score over all {len(model_labels)};",
+                "  ECE divides by scored readings, the share kept by all model readings, and UAR"
+                " averages recall over the sheet's labels among the kept readings.",
+            ]
         )
     return lines
 
@@ -568,11 +595,17 @@ def _format_identity(identity: Mapping[str, object]) -> list[str]:
 
 
 def _calibration_json(
-    readings: Sequence[Reading], floors: Sequence[tuple[float, bool]]
+    readings: Sequence[Reading],
+    floors: Sequence[tuple[float, bool]],
+    model_labels: Sequence[str],
 ) -> dict[str, object]:
     scored = [reading for reading in readings if reading.accepted]
     ece, bins = _calibration(scored)
     return {
+        "labels": {
+            "model": len(model_labels),
+            "sheet_present": _owner_labels_present(readings, model_labels),
+        },
         "calibration": {
             "readings": len(scored),
             "indicative_only": len(scored) < MIN_READINGS_FOR_CALIBRATION,
@@ -599,11 +632,17 @@ def _calibration_json(
                     "share": result.share,
                     "accuracy": result.accuracy,
                     "uar": result.uar,
+                    "indicative_only": result.indicative_only,
                 }
                 for result in _floor_sweep(readings, floors)
             ],
         },
     }
+
+
+def _model_labels(identity: Mapping[str, object]) -> list[str]:
+    labels = identity["labels"]
+    return [str(label) for label in labels] if isinstance(labels, list) else []
 
 
 def _all_readings(accumulators: Mapping[LanguageHint, LanguageAccumulator]) -> list[Reading]:
@@ -625,6 +664,7 @@ def _format_json_report(
     accumulators: Mapping[LanguageHint, LanguageAccumulator],
 ) -> str:
     """Serialises aggregate figures only: no row, path, or recording identifier."""
+    model_labels = _model_labels(identity)
     languages = []
     for language in SUPPORTED_LANGUAGES:
         acc = accumulators.get(language)
@@ -644,7 +684,7 @@ def _format_json_report(
                     else None
                 ),
                 "uar": _compute_uar(scored) if scored else None,
-                **_calibration_json(acc.readings or [], floors),
+                **_calibration_json(acc.readings or [], floors, model_labels),
             }
         )
     report = {
@@ -654,7 +694,7 @@ def _format_json_report(
         "invalid_sheet_rows": invalid_sheet_rows,
         "unreadable_recordings": unreadable_recordings,
         "languages": languages,
-        "overall": _calibration_json(_all_readings(accumulators), floors),
+        "overall": _calibration_json(_all_readings(accumulators), floors, model_labels),
     }
     return json.dumps(report, indent=2) + "\n"
 
@@ -745,11 +785,19 @@ def _format_report(
         )
         lines.extend(_format_confusion_table(scored))
         if identity is not None:
-            lines.extend(_format_calibration(acc.readings or [], floors=floors))
+            lines.extend(
+                _format_calibration(
+                    acc.readings or [], floors=floors, model_labels=_model_labels(identity)
+                )
+            )
 
     if identity is not None:
         lines.extend(["", "All languages"])
-        lines.extend(_format_calibration(_all_readings(accumulators), floors=floors))
+        lines.extend(
+            _format_calibration(
+                _all_readings(accumulators), floors=floors, model_labels=_model_labels(identity)
+            )
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -815,16 +863,45 @@ def _clear_json_report(path: Path | None) -> bool:
     return _clear_export(path, kind="report", schema=REPORT_SCHEMA, read_limit=_REPORT_READ_LIMIT)
 
 
-def _write_export(path: Path, text: str, *, kind: str) -> None:
+def _stage_export(path: Path, text: str, *, kind: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = path.with_name(f"{_temp_prefix(path, kind)}{uuid4().hex}.tmp")
     descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
-        os.replace(staged, path)
-    finally:
+    except BaseException:
         staged.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def _publish_exports(exports: Sequence[tuple[Path, str, str]]) -> str | None:
+    """Stages every export before publishing any; returns the kind that failed, if one did.
+
+    On failure no export published by this call remains.
+    """
+    staged: list[tuple[Path, Path, str]] = []
+    published: list[Path] = []
+    failed: str | None = None
+    try:
+        for path, text, kind in exports:
+            failed = kind
+            staged.append((_stage_export(path, text, kind=kind), path, kind))
+        for temp, path, kind in staged:
+            failed = kind
+            os.replace(temp, path)
+            published.append(path)
+        return None
+    except OSError:
+        for path in published:
+            with suppress(OSError):
+                path.unlink()
+        return failed
+    finally:
+        for temp, _, _ in staged:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
 
 
 def _build_status_parser() -> argparse.ArgumentParser:
@@ -1110,33 +1187,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout = None
         return _error_exit("could not write the report to stdout.")
 
+    exports: list[tuple[Path, str, str]] = []
     if args.json_output is not None and identity is not None:
-        try:
-            _write_export(
-                args.json_output,
-                _format_json_report(
-                    profile=profile,
-                    identity=identity,
-                    floors=floors,
-                    invalid_sheet_rows=invalid_sheet_rows,
-                    unreadable_recordings=unreadable_recordings,
-                    accumulators=accumulators,
-                ),
-                kind="report",
-            )
-        except OSError:
-            return _error_exit("could not write the JSON report.")
-
+        report_json = _format_json_report(
+            profile=profile,
+            identity=identity,
+            floors=floors,
+            invalid_sheet_rows=invalid_sheet_rows,
+            unreadable_recordings=unreadable_recordings,
+            accumulators=accumulators,
+        )
+        exports.append((args.json_output, report_json, "report"))
     if args.status_output is not None:
-        try:
-            _write_export(
-                args.status_output,
-                _format_status(accumulators, languages_in_sheet, profile=profile),
-                kind="status",
-            )
-        except OSError:
-            return _error_exit("could not write the benchmark status file.")
-
+        status_json = _format_status(accumulators, languages_in_sheet, profile=profile)
+        exports.append((args.status_output, status_json, "status"))
+    failed = _publish_exports(exports)
+    if failed == "report":
+        return _error_exit("could not write the JSON report.")
+    if failed == "status":
+        return _error_exit("could not write the benchmark status file.")
     return 0
 
 

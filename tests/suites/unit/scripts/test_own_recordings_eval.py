@@ -12,6 +12,7 @@ import random
 import stat
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -1033,7 +1034,34 @@ def policy_eval(eval_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Mod
     return eval_module
 
 
-def test_calibration_matches_benchmark_scoring(eval_module: ModuleType) -> None:
+def _score_both(
+    eval_module: ModuleType, truth: str, probabilities: dict[str, float]
+) -> tuple[scoring.RowScore, object]:
+    vector = {label: probabilities.get(label, 0.0) for label in LABELS}
+    observed: PredictionRow = {
+        "dataset": "fixture",
+        "sample_id": "row",
+        "outcome": "returned",
+        "status": "ok",
+        "error": None,
+        "probabilities": {label: repr(p) for label, p in vector.items()},
+    }
+    prediction = min(vector, key=lambda name: (-vector[name], name))
+    return (
+        scoring.score_row(truth, observed, LABELS, LABELS),
+        eval_module.Reading(truth, prediction, vector[prediction], accepted=True),
+    )
+
+
+def test_calibration_equals_benchmark_when_no_renormalisation_moves_a_confidence(
+    eval_module: ModuleType,
+) -> None:
+    """Thousandths summing to exactly 1 over all model labels, every label scored.
+
+    The benchmark divides each top probability by the sum over the scored labels. With the
+    scored set equal to the model's labels and decimal texts that sum to exactly 1, that
+    divisor is 1, so its confidence equals the reported one and the two bases coincide.
+    """
     rng = random.Random(3)
     readings = []
     bench_rows = []
@@ -1047,20 +1075,9 @@ def test_calibration_matches_benchmark_scoring(eval_module: ModuleType) -> None:
             values = [top] + [0] * (len(LABELS) - 1)
             values[1] = 1000 - top
         probabilities = {label: value / 1000 for label, value in zip(LABELS, values, strict=True)}
-        truth = rng.choice(LABELS)
-        observed: PredictionRow = {
-            "dataset": "fixture",
-            "sample_id": "row",
-            "outcome": "returned",
-            "status": "ok",
-            "error": None,
-            "probabilities": {label: repr(p) for label, p in probabilities.items()},
-        }
-        bench_rows.append(scoring.score_row(truth, observed, LABELS, LABELS))
-        prediction = min(probabilities, key=lambda name: (-probabilities[name], name))
-        readings.append(
-            eval_module.Reading(truth, prediction, probabilities[prediction], accepted=True)
-        )
+        bench_row, reading = _score_both(eval_module, rng.choice(LABELS), probabilities)
+        bench_rows.append(bench_row)
+        readings.append(reading)
 
     metrics = scoring.compute_metrics(scoring.tally(bench_rows, LABELS), LABELS)
     assert metrics is not None
@@ -1072,6 +1089,39 @@ def test_calibration_matches_benchmark_scoring(eval_module: ModuleType) -> None:
     empty_ece, empty_bins = eval_module._calibration([])
     assert empty_ece is None
     assert [b.count for b in empty_bins] == [0] * 10
+
+
+def test_calibration_differs_from_benchmark_when_renormalisation_crosses_a_bin_edge(
+    eval_module: ModuleType,
+) -> None:
+    """A reported 0.5 whose scores sum to just over 1 drops into bin 5 in the benchmark."""
+    rows = [
+        _score_both(
+            eval_module,
+            "angry",
+            {"angry": 0.5, "calm": 0.49999999999999994, "disgust": 0.00000000000000011},
+        )
+    ]
+    for index in range(1, len(LABELS)):
+        rows.append(
+            _score_both(
+                eval_module,
+                LABELS[index],
+                {
+                    LABELS[(index + 1) % len(LABELS)]: 0.49,
+                    LABELS[(index + 2) % len(LABELS)]: 0.48,
+                    LABELS[(index + 3) % len(LABELS)]: 0.03,
+                },
+            )
+        )
+    metrics = scoring.compute_metrics(scoring.tally([row for row, _ in rows], LABELS), LABELS)
+    assert metrics is not None
+    ece, bins = eval_module._calibration([reading for _, reading in rows])
+    assert ece == Fraction(393, 800)
+    assert float(ece) == 0.49125
+    assert metrics.ece is not None and round(float(metrics.ece), 5) == 0.36625
+    assert [b.count for b in bins][4:6] == [7, 1]
+    assert [b.count for b in metrics.bins][4:6] == [8, 0]
 
 
 def test_default_report_is_unchanged_without_new_options(
@@ -1127,21 +1177,26 @@ def test_calibration_report_scores_raw_readings_and_model_floor(
         "    [0.9, 1.0]: 0 readings",
         "  Confidence-floor sweep over 4 model readings, before the model's policy withholds any",
         "  Notice: fewer than 50 readings; indicative only",
-        "    floor 0.5: kept 4/4 (100.0%), accuracy 75.0%, UAR 83.3%",
-        "    floor 0.55 (model's floor): kept 3/4 (75.0%), accuracy 66.7%, UAR 75.0%",
-        "    floor 0.6: kept 3/4 (75.0%), accuracy 66.7%, UAR 75.0%",
-        "    floor 0.7: kept 1/4 (25.0%), accuracy 100.0%, UAR 100.0%",
-        "    floor 0.8: kept 1/4 (25.0%), accuracy 100.0%, UAR 100.0%",
+        "    floor 0.5: kept 4/4 (100.0%), accuracy 75.0%, UAR 83.3% (indicative only: 4 kept)",
+        "    floor 0.55 (model's floor): kept 3/4 (75.0%), accuracy 66.7%, UAR 75.0%"
+        " (indicative only: 3 kept)",
+        "    floor 0.6: kept 3/4 (75.0%), accuracy 66.7%, UAR 75.0% (indicative only: 3 kept)",
+        "    floor 0.7: kept 1/4 (25.0%), accuracy 100.0%, UAR 100.0% (indicative only: 1 kept)",
+        "    floor 0.8: kept 1/4 (25.0%), accuracy 100.0%, UAR 100.0% (indicative only: 1 kept)",
         "    floor 0.9: kept 0/4 (0.0%), accuracy not enough data, UAR not enough data",
+        "  Labels: the sheet covers 3 of the model's 8 labels. Confidence is the reported top"
+        " score over all 8;",
+        "  ECE divides by scored readings, the share kept by all model readings, and UAR"
+        " averages recall over the sheet's labels among the kept readings.",
     ]
     es_calibration = es.split("  Calibration over ", 1)[1].splitlines()
     assert es_calibration[0] == "0 scored readings: not enough data"
     assert es_calibration[1:4] == [
         "  Confidence-floor sweep over 1 model readings, before the model's policy withholds any",
         "  Notice: fewer than 50 readings; indicative only",
-        "    floor 0.5: kept 1/1 (100.0%), accuracy 100.0%, UAR 100.0%",
+        "    floor 0.5: kept 1/1 (100.0%), accuracy 100.0%, UAR 100.0% (indicative only: 1 kept)",
     ]
-    assert "ECE" not in es
+    assert "ECE (10" not in es
     assert overall.splitlines()[:3] == [
         "  Calibration over 3 scored readings",
         "  Notice: fewer than 50 readings; indicative only",
@@ -1184,10 +1239,39 @@ def test_calibration_notice_below_fifty_readings(
     eval_module: ModuleType, count: int, notice: bool
 ) -> None:
     readings = [eval_module.Reading("calm", "calm", 0.75, accepted=True)] * count
-    lines = eval_module._format_calibration(readings, floors=eval_module._floors(None))
+    lines = eval_module._format_calibration(
+        readings, floors=eval_module._floors(None), model_labels=LABELS
+    )
     assert lines[0] == f"  Calibration over {count} scored readings"
     assert ("  Notice: fewer than 50 readings; indicative only" in lines) is notice
     assert "  ECE (10 equal-width bins): 0.250" in lines
+
+
+def test_floor_keeping_fewer_than_fifty_marks_its_figures_indicative(
+    eval_module: ModuleType,
+) -> None:
+    readings = [eval_module.Reading("calm", "calm", 0.95, accepted=True)] + [
+        eval_module.Reading("calm", "sad", 0.75, accepted=True)
+    ] * 49
+    floors = eval_module._floors(None)
+    lines = eval_module._format_calibration(readings, floors=floors, model_labels=["calm"])
+    assert "  Notice: fewer than 50 readings; indicative only" not in lines
+    assert "    floor 0.5: kept 50/50 (100.0%), accuracy 2.0%, UAR 2.0%" in lines
+    assert (
+        "    floor 0.9: kept 1/50 (2.0%), accuracy 100.0%, UAR 100.0% (indicative only: 1 kept)"
+        in lines
+    )
+    assert not any(line.startswith("  Labels:") for line in lines)
+    sweep = eval_module._calibration_json(readings, floors, ["calm"])["floor_sweep"]
+    assert sweep["indicative_only"] is False
+    assert [(f["kept"], f["indicative_only"]) for f in sweep["floors"]] == [
+        (50, False),
+        (50, False),
+        (50, False),
+        (1, True),
+        (1, True),
+    ]
+    assert sweep["floors"][-1]["share"] == 0.02
 
 
 def test_json_report_is_aggregate_and_serialises_calibration(
@@ -1253,6 +1337,7 @@ def test_json_report_is_aggregate_and_serialises_calibration(
         "share": 0.75,
         "accuracy": pytest.approx(2 / 3),
         "uar": 0.75,
+        "indicative_only": True,
     }
     assert sweep["floors"][-1] == {
         "floor": 0.9,
@@ -1261,7 +1346,9 @@ def test_json_report_is_aggregate_and_serialises_calibration(
         "share": 0.0,
         "accuracy": None,
         "uar": None,
+        "indicative_only": False,
     }
+    assert en["labels"] == {"model": 8, "sheet_present": 3}
     assert (es["scored"], es["agreement"], es["uar"]) == (0, None, None)
     assert (es["calibration"]["readings"], es["calibration"]["ece"]) == (0, None)
     assert es["floor_sweep"]["readings"] == 1
@@ -1329,13 +1416,13 @@ def test_failed_rerun_removes_previous_json_report(
     assert not json_path.exists()
 
 
-@pytest.mark.parametrize("fail_replace", [False, True])
-def test_json_report_is_atomically_published(
+@pytest.mark.parametrize("fail", [None, "report", "status"])
+def test_exports_are_published_together_or_not_at_all(
     tmp_path: Path,
     policy_eval: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    fail_replace: bool,
+    fail: str | None,
 ) -> None:
     csv_path = _write_labels(tmp_path, POLICY_ROWS)
     json_path = tmp_path / "LEAK_MARKER_REPORT.json"
@@ -1354,23 +1441,31 @@ def test_json_report_is_atomically_published(
     staged: list[Path] = []
 
     def inspect_replace(src: Path, dst: Path) -> None:
-        if dst == json_path:
-            staged.append(src)
-            assert src.parent == dst.parent
-            assert src.name.startswith(".own-recordings-report.")
-            assert "LEAK_MARKER" not in src.name
+        staged.append(src)
+        kind = "report" if dst == json_path else "status"
+        assert src.parent == dst.parent
+        assert src.name.startswith(f".own-recordings-{kind}.")
+        assert "LEAK_MARKER" not in src.name
+        assert len(list(tmp_path.glob(".own-recordings-*.tmp"))) == 2 - len(staged) + 1
+        if kind == "report":
             assert json.loads(src.read_bytes())["schema"] == "ser.own-recordings.report/v1"
-            if fail_replace:
-                raise OSError("LEAK_MARKER_REPORT")
+        if kind == fail:
+            raise OSError("LEAK_MARKER_EXPORT")
         replace(src, dst)
 
     monkeypatch.setattr(os, "replace", inspect_replace)
-    assert policy_eval.main(args) == int(fail_replace)
-    assert len(staged) == 1 and not staged[0].exists()
-    assert json_path.exists() is not fail_replace
-    assert status_path.exists() is not fail_replace
-    assert capsys.readouterr().err == (
-        "error: could not write the JSON report.\n" if fail_replace else ""
+    assert policy_eval.main(args) == int(fail is not None)
+    assert len(staged) == (1 if fail == "report" else 2)
+    assert not list(tmp_path.glob(".own-recordings-*.tmp"))
+    assert json_path.exists() is (fail is None)
+    assert status_path.exists() is (fail is None)
+    assert (
+        capsys.readouterr().err
+        == {
+            None: "",
+            "report": "error: could not write the JSON report.\n",
+            "status": "error: could not write the benchmark status file.\n",
+        }[fail]
     )
 
 
