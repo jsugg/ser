@@ -26,6 +26,7 @@ from ser.config import AppConfig
 from ser.profiles import resolve_profile_name
 
 from ..data import EmbeddingCache, Utterance  # noqa: TID251
+from ..data.manifest import partition_auxiliary_only_utterances  # noqa: TID251
 from ..features.feature_extractor import (  # noqa: TID251
     _extract_feature_for_settings,
     fast_training_vectors,
@@ -97,6 +98,7 @@ class TrainingRunState:
     operation: TrainingOperation
     readiness: ReadinessReport | None = None
     utterances: tuple[Utterance, ...] = ()
+    auxiliary_only_utterances: tuple[Utterance, ...] = ()
     quarantine_records: list[QuarantineRecord] = field(default_factory=list)
     checked_backend: FeatureBackend | None = None
     checked_backend_id: str | None = None
@@ -577,9 +579,20 @@ def ensure_entrypoint_readiness(
     if cache_state and state.readiness is not None:
         return state.readiness, state.utterances
     smoke_runner = run_selected_backend_smoke
+    auxiliary_only: list[Utterance] = []
+
+    def _load_primary_utterances() -> list[Utterance] | None:
+        # Readiness, splitting and quarantine only ever see rows with a primary target.
+        loaded = load_utterances()
+        if loaded is None:
+            return None
+        primary, auxiliary = partition_auxiliary_only_utterances(loaded)
+        auxiliary_only[:] = auxiliary
+        return primary
+
     report, utterances = run_training_readiness(
         settings=settings,
-        load_utterances=load_utterances,
+        load_utterances=_load_primary_utterances,
         smoke_runner=smoke_runner,
         repair=state.operation.repair,
         persist_quarantine_ledger=state.operation.mode is not TrainingMode.DRY_RUN,
@@ -612,6 +625,7 @@ def ensure_entrypoint_readiness(
     if cache_state:
         state.readiness = report
     state.utterances = utterances
+    state.auxiliary_only_utterances = tuple(auxiliary_only)
     state.quarantine_records = list(report.quarantine)
     state.cache_hits = 0
     state.cache_misses = 0

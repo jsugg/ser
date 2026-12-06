@@ -32,6 +32,7 @@ from ser._internal.models.artifact_safe import (
     training_inventory_bytes,
     verify_artifact,
 )
+from ser._internal.models.auxiliary_only_preparation import prepare_auxiliary_only_features
 from ser._internal.models.dataset_splitting import (
     MediumSplitMetadata,
     medium_split_metadata_from_mapping,
@@ -781,6 +782,31 @@ def train_medium_profile_model(
             },
         )
         return
+    aux_cache: list[EmbeddingCache] = []
+
+    def _auxiliary_features(rows: list[Utterance]) -> tuple[np.ndarray, Sequence[object]]:
+        if not aux_cache:
+            aux_cache.append(
+                medium_embedding_cache(
+                    settings.tmp_folder / embedding_cache_name, dtype=resolved_dtype
+                )
+            )
+        features, _labels, window_meta, _stats = build_feature_dataset(
+            utterances=rows,
+            backend=get_backend(resolved_model_id, resolved_device, resolved_dtype),
+            cache=aux_cache[0],
+            model_id=resolved_model_id,
+        )
+        return features, window_meta
+
+    auxiliary_only = prepare_auxiliary_only_features(
+        plan_active=plan is not None,
+        ensure_consents=lambda rows: ensure_dataset_consents_for_training(utterances=rows),
+        build_features=_auxiliary_features,
+        logger=logger,
+    )
+    if auxiliary_only is not None:
+        canonical_prepared = replace(canonical_prepared, auxiliary_only=auxiliary_only)
     _ = run_medium_profile_training_from_prepared(
         prepared=canonical_prepared,
         utterances=utterances,

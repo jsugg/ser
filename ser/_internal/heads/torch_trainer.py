@@ -275,12 +275,18 @@ def train_torch_mlp_head(
     auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None = None,
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None = None,
     teacher_logits: NDArray[np.floating[Any]] | None = None,
+    primary_mask: NDArray[np.bool_] | None = None,
 ) -> TorchHeadTrainResult:
     """Trains a PyTorch ReLU MLP head and exports it as a ``.ser``-compatible sklearn Pipeline.
 
     When ``config.ensemble_seeds > 1``, trains an ensemble of ``ensemble_seeds`` heads with
     distinct deterministic seeds, averages their teacher logits on ``x_train``, and distills
     the ensemble into a single ``.ser``-compatible student head (zero inference overhead).
+
+    ``primary_mask`` (row-aligned to ``x_train``) marks rows with a primary label. Rows where it
+    is ``False`` are auxiliary-only: their ``y_train`` entry is ignored, they never contribute to
+    primary cross-entropy, class priors, or the class set, and each must carry at least one
+    auxiliary target so it only trains its auxiliary heads and the shared trunk.
     """
     cfg = config or TorchHeadTrainConfig()
     cfg.validate()
@@ -292,12 +298,26 @@ def train_torch_mlp_head(
     y_tr_str = [str(label) for label in y_train]
     if len(y_tr_str) != x_tr_raw.shape[0]:
         raise ValueError("x_train and y_train lengths must match.")
+    primary_rows = _validate_primary_mask(
+        primary_mask,
+        n_rows=int(x_tr_raw.shape[0]),
+        auxiliary_targets=auxiliary_targets,
+        auxiliary_masks=auxiliary_masks,
+    )
 
-    classes = tuple(sorted(set(y_tr_str)))
+    classes = tuple(
+        sorted({label for label, keep in zip(y_tr_str, primary_rows, strict=True) if keep})
+    )
     if len(classes) < 2:
         raise ValueError("At least two classes are required to train a classifier head.")
     class_to_idx = {label: idx for idx, label in enumerate(classes)}
-    y_tr_idx = np.asarray([class_to_idx[label] for label in y_tr_str], dtype=np.int64)
+    y_tr_idx = np.asarray(
+        [
+            class_to_idx[label] if keep else 0
+            for label, keep in zip(y_tr_str, primary_rows, strict=True)
+        ],
+        dtype=np.int64,
+    )
 
     scaler = StandardScaler()
     x_tr_scaled = np.asarray(scaler.fit_transform(x_tr_raw), dtype=np.float32)
@@ -344,6 +364,7 @@ def train_torch_mlp_head(
                 dev_sample_ids=dev_sample_ids,
                 auxiliary_targets=auxiliary_targets,
                 auxiliary_masks=auxiliary_masks,
+                primary_mask=primary_mask,
             )
             member_logits.append(_predict_pipeline_logits(member.pipeline, x_tr_scaled))
         avg_teacher = np.mean(np.stack(member_logits, axis=0), axis=0).astype(np.float32)
@@ -375,6 +396,7 @@ def train_torch_mlp_head(
             auxiliary_targets=auxiliary_targets,
             auxiliary_masks=auxiliary_masks,
             teacher_logits=avg_teacher,
+            primary_mask=primary_mask,
         )
 
     rng = np.random.default_rng(cfg.seed)
@@ -399,7 +421,38 @@ def train_torch_mlp_head(
             teacher_logits=(
                 np.asarray(teacher_logits, dtype=np.float32) if teacher_logits is not None else None
             ),
+            primary_mask=primary_rows if primary_mask is not None else None,
         )
+
+
+def _validate_primary_mask(
+    primary_mask: NDArray[np.bool_] | None,
+    *,
+    n_rows: int,
+    auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None,
+    auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None,
+) -> NDArray[np.bool_]:
+    """Returns the row-aligned primary mask; every masked-out row must carry an aux target."""
+    if primary_mask is None:
+        return np.ones(n_rows, dtype=np.bool_)
+    mask = np.asarray(primary_mask)
+    if mask.dtype != np.bool_ or mask.shape != (n_rows,):
+        raise ValueError("primary_mask must be a boolean vector aligned to x_train rows.")
+    if not bool(np.any(mask)):
+        raise ValueError("primary_mask must keep at least one primary-labelled row.")
+    covered = np.zeros(n_rows, dtype=np.bool_)
+    for task, aux_mask in (auxiliary_masks or {}).items():
+        if auxiliary_targets is None or task not in auxiliary_targets:
+            continue
+        task_mask = np.asarray(aux_mask, dtype=np.bool_)
+        task_targets = np.asarray(auxiliary_targets[task])
+        if task_mask.shape == (n_rows,) and task_targets.shape[:1] == (n_rows,):
+            covered |= task_mask
+    if bool(np.any(~mask & ~covered)):
+        raise ValueError(
+            "Auxiliary-only rows (primary_mask=False) must carry at least one auxiliary target."
+        )
+    return mask
 
 
 def _train_torch_mlp_head_scoped(
@@ -421,6 +474,7 @@ def _train_torch_mlp_head_scoped(
     auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None,
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None,
     teacher_logits: NDArray[np.float32] | None = None,
+    primary_mask: NDArray[np.bool_] | None = None,
 ) -> TorchHeadTrainResult:
 
     # Build shared trunk + primary head (binary uses 1 output logit for sklearn parity).
@@ -460,6 +514,9 @@ def _train_torch_mlp_head_scoped(
             active_aux.append(task_name)
         if active_aux:
             multitask_loss = MaskedUncertaintyWeightedLoss(["primary_emotion", *active_aux])
+    primary_mask_t = torch.from_numpy(primary_mask) if primary_mask is not None else None
+    if primary_mask_t is not None and multitask_loss is None:
+        raise ValueError("Auxiliary-only rows require at least one active auxiliary head.")
 
     params: list[Any] = list(trunk.parameters()) + list(primary_head.parameters())
     if len(aux_heads) > 0:
@@ -473,13 +530,14 @@ def _train_torch_mlp_head_scoped(
     x_tr_t = torch.from_numpy(x_tr_scaled)
     y_tr_t = torch.from_numpy(y_tr_idx)
     teacher_t = torch.from_numpy(teacher_logits) if teacher_logits is not None else None
+    y_primary_idx = y_tr_idx[primary_mask] if primary_mask is not None else y_tr_idx
     log_priors_t = (
-        torch.from_numpy(_compute_log_class_priors(y_tr_idx, len(classes)))
+        torch.from_numpy(_compute_log_class_priors(y_primary_idx, len(classes)))
         if cfg.logit_adjust_tau > 0.0 and len(classes) > 2
         else None
     )
     binary_prior_offset = (
-        cfg.logit_adjust_tau * _compute_binary_log_prior_odds(y_tr_idx)
+        cfg.logit_adjust_tau * _compute_binary_log_prior_odds(y_primary_idx)
         if cfg.logit_adjust_tau > 0.0 and len(classes) == 2
         else 0.0
     )
@@ -624,7 +682,11 @@ def _train_torch_mlp_head_scoped(
             if multitask_loss is not None:
                 task_losses: dict[str, Any] = {"primary_emotion": per_sample}
                 task_masks: dict[str, Any] = {
-                    "primary_emotion": torch.ones(xb.shape[0], dtype=torch.bool)
+                    "primary_emotion": (
+                        primary_mask_t[idx_t]
+                        if primary_mask_t is not None
+                        else torch.ones(xb.shape[0], dtype=torch.bool)
+                    )
                 }
                 for task_name, head_module in aux_heads.items():
                     pred_aux = head_module(features)

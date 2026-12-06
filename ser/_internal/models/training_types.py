@@ -23,6 +23,20 @@ type EncoderCalibrationExample[SampleT] = tuple[
 
 
 @dataclass(frozen=True)
+class AuxiliaryOnlyFeatures:
+    """Pooled train-only windows for rows without a primary label (auxiliary targets only).
+
+    ``meta`` is row-aligned to ``x``; ``utterances`` carry the ``vad``/``binary_affect`` targets.
+    These rows never enter dev/test/calibration/early-stopping, priors, or primary weights.
+    """
+
+    x: NDArray[np.floating]
+    meta: tuple[object, ...]
+    utterances: tuple[object, ...]
+    skipped_sample_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class TrainingEvaluation:
     """Deterministic evaluation payload for one train/test prediction pass."""
 
@@ -129,6 +143,7 @@ class MediumTrainingPreparation(Generic[_UtteranceT, _SplitMetaT, _MetaT, _Noise
     test_meta: list[_MetaT]
     train_noise_stats: _NoiseStatsT
     test_noise_stats: _NoiseStatsT
+    auxiliary_only: AuxiliaryOnlyFeatures | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +163,7 @@ class AccurateTrainingPreparation(Generic[_UtteranceT, _SplitMetaT, _MetaT]):
     y_test: list[str]
     test_meta: list[_MetaT]
     calibration_examples: tuple[EncoderCalibrationExample[_UtteranceT], ...] = ()
+    auxiliary_only: AuxiliaryOnlyFeatures | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +179,7 @@ class ProfileTrainingExecution(Generic[_ModelT, _PersistedArtifactsT]):
 
 __all__ = [
     "AccurateTrainingPreparation",
+    "AuxiliaryOnlyFeatures",
     "MediumTrainingPreparation",
     "MediumTrainingSettingsLike",
     "PersistedArtifactsLike",

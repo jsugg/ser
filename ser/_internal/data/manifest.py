@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -353,3 +353,21 @@ class Utterance:
         }
         record.update((key, value) for key, value in optional_fields.items() if value is not None)
         return record
+
+
+def is_auxiliary_only_utterance(utterance: Utterance) -> bool:
+    """True for rows with no primary emotion label but an exact ``vad``/``binary_affect`` target."""
+    return utterance.label is None and (
+        utterance.vad is not None or utterance.binary_affect is not None
+    )
+
+
+def partition_auxiliary_only_utterances(
+    utterances: Sequence[Utterance],
+) -> tuple[list[Utterance], list[Utterance]]:
+    """Splits rows into ``(primary_or_other, auxiliary_only)`` preserving input order."""
+    primary: list[Utterance] = []
+    auxiliary: list[Utterance] = []
+    for utterance in utterances:
+        (auxiliary if is_auxiliary_only_utterance(utterance) else primary).append(utterance)
+    return primary, auxiliary

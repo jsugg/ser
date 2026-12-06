@@ -20,6 +20,7 @@ import ser._internal.models.medium_feature_dataset as _medium_feature_dataset
 import ser._internal.models.medium_noise_controls as _medium_noise_controls
 import ser._internal.models.medium_training_preparation as _medium_training_preparation
 import ser._internal.models.profile_runtime as _profile_runtime
+import ser._internal.models.training_execution as _training_execution
 import ser._internal.models.training_orchestration as _training_orchestration
 import ser._internal.models.training_readiness as _training_readiness
 import ser._internal.models.training_reporting as _training_reporting
@@ -136,6 +137,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
+            include_auxiliary_only=_training_execution.torch_aux_training_active(),
         ),
     )
     if (
@@ -231,6 +233,7 @@ def train_accurate_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
+            include_auxiliary_only=_training_execution.torch_aux_training_active(),
         ),
     )
     if (
@@ -311,6 +314,7 @@ def train_accurate_research_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
+            include_auxiliary_only=_training_execution.torch_aux_training_active(),
         ),
     )
     if (
