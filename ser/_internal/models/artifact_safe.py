@@ -889,12 +889,24 @@ def encode_model(
     ):
         raise _invalid("classifier classes")
     labels = list(map(str, classes))
+    if profile is None:
+        profile = "fast" if encoder_model_id is None else "medium"
+    use_float32_weights = profile in _ENCODER_BACKENDS and pooling_strategy != "mean_std"
+
+    def _layer_array(array: object) -> object:
+        if use_float32_weights and isinstance(array, np.ndarray) and array.dtype == np.float64:
+            return array.astype(np.float32, copy=False)
+        return array
+
     payload = _encode_json(
         {
             "activation": model.activation,
             "output": model.out_activation_,
             "layers": [
-                {"coefs": _array_json(coefs), "bias": _array_json(bias)}
+                {
+                    "coefs": _array_json(_layer_array(coefs)),
+                    "bias": _array_json(_layer_array(bias)),
+                }
                 for coefs, bias in zip(model.coefs_, model.intercepts_, strict=True)
             ],
             "mean": _array_json(scaler.mean_) if scaler is not None and scaler.with_mean else None,
@@ -909,8 +921,6 @@ def encode_model(
         "pooling_strategy": pooling_strategy,
         "training_audio": asdict(training_audio) if training_audio is not None else None,
     }
-    if profile is None:
-        profile = "fast" if encoder_model_id is None else "medium"
     if encoder_runtime is not None:
         if profile != "medium":
             raise _invalid("encoder runtime profile")

@@ -161,14 +161,12 @@ def _export_to_sklearn_pipeline(
     lb.fit(classes_arr)
     clf_any = cast(Any, clf)
     clf_any._label_binarizer = lb
-    n_features_in = int(linear_layers[0][0].shape[0])
-    clf_any.n_features_in_ = n_features_in
+    clf_any.n_features_in_ = int(linear_layers[0][0].shape[0])
     clf_any.n_outputs_ = int(linear_layers[-1][1].shape[0])
     clf_any.n_layers_ = len(linear_layers) + 1
     clf_any.out_activation_ = "logistic" if len(classes) == 2 else "softmax"
-    weight_dtype: type[np.floating[Any]] = np.float32 if n_features_in > 2048 else np.float64
-    clf_any.coefs_ = [np.asarray(w, dtype=weight_dtype) for w, _ in linear_layers]
-    clf_any.intercepts_ = [np.asarray(b, dtype=weight_dtype) for _, b in linear_layers]
+    clf_any.coefs_ = [np.asarray(w, dtype=np.float64) for w, _ in linear_layers]
+    clf_any.intercepts_ = [np.asarray(b, dtype=np.float64) for _, b in linear_layers]
     clf_any.n_iter_ = 1
     clf_any.t_ = 1
     clf_any.loss_ = 0.0

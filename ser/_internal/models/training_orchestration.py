@@ -337,6 +337,17 @@ def _profile_smoke_runtime(
     raise ValueError(f"Profile {profile!r} does not use a sequence backend.")
 
 
+def resolve_pooling_strategy_for_profile(profile: str) -> str:
+    """Returns the active pooling strategy for one training profile.
+
+    ``SER_POOLING_STRATEGY`` is scoped to ``medium`` and ``accurate``; ``accurate-research``
+    always uses ``"mean_std"``.
+    """
+    if profile in {"medium", "accurate"}:
+        return resolve_pooling_strategy()
+    return "mean_std"
+
+
 def _run_selected_backend_smoke_unbounded(
     *,
     settings: AppConfig,
@@ -410,7 +421,7 @@ def _run_selected_backend_smoke_unbounded(
             else settings.accurate_research_runtime
         )
     )
-    pooling_strategy = resolve_pooling_strategy()
+    pooling_strategy = resolve_pooling_strategy_for_profile(profile)
     cache = EmbeddingCache(probe_cache_dir / "embeddings")
     pooled_rows: list[NDArray[np.float64]] = []
     cache_round_trip = True
@@ -1476,6 +1487,7 @@ __all__ = [
     "read_prepared_feature_payload",
     "record_cache_activity",
     "record_dropped_windows",
+    "resolve_pooling_strategy_for_profile",
     "reuse_checked_backend",
     "run_selected_backend_smoke",
     "serialize_metadata",

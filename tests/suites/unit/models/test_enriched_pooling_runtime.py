@@ -9,6 +9,8 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ser._internal.analysis.encoder_backend import (
@@ -28,6 +30,10 @@ from ser._internal.models.artifact_safe import (
 )
 from ser._internal.models.medium_feature_dataset import medium_pooling_id, pool_medium_sequence
 from ser._internal.models.medium_noise_controls import apply_medium_noise_controls
+from ser._internal.models.training_orchestration import (
+    _run_selected_backend_smoke_unbounded,
+    resolve_pooling_strategy_for_profile,
+)
 from ser._internal.pool import mean_std_pool, mean_std_q10_q90_pool
 from ser._internal.repr.backend import EncodedSequence
 from ser._internal.runtime.accurate_execution import run_accurate_inference_once
@@ -58,7 +64,9 @@ def _synthetic_pipeline(
     )
 
 
-def _encoded_sequence(n_frames: int = 20, feature_dim: int = 8) -> EncodedSequence:
+def _encoded_sequence(
+    n_frames: int = 20, feature_dim: int = 8, *, backend_id: str = "hf_xlsr"
+) -> EncodedSequence:
     rng = np.random.default_rng(13)
     starts = np.arange(n_frames, dtype=np.float64) * 0.1
     ends = starts + 0.1
@@ -67,25 +75,73 @@ def _encoded_sequence(n_frames: int = 20, feature_dim: int = 8) -> EncodedSequen
         embeddings=embeddings,
         frame_start_seconds=starts,
         frame_end_seconds=ends,
-        backend_id="hf_xlsr",
+        backend_id=backend_id,
     )
 
 
-def test_torch_export_uses_float32_above_2048_and_float64_at_or_below_2048() -> None:
-    pipe_default = _synthetic_pipeline(2048, hidden_dim=32)
-    clf_default = pipe_default.named_steps["classifier"]
-    assert all(w.dtype == np.float64 for w in clf_default.coefs_)
-    assert all(b.dtype == np.float64 for b in clf_default.intercepts_)
+def _sklearn_fitted_pipeline(
+    input_dim: int,
+    hidden_dim: int = 300,
+    classes: tuple[str, ...] = ("angry", "happy", "neutral", "sad"),
+) -> Pipeline:
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((len(classes) * 2, input_dim)).astype(np.float64)
+    y = np.asarray(list(classes) * 2, dtype=np.str_)
+    pipeline = Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            (
+                "classifier",
+                MLPClassifier(hidden_layer_sizes=(hidden_dim,), max_iter=1, random_state=7),
+            ),
+        ]
+    )
+    pipeline.fit(x, y)
+    return pipeline
 
-    pipe_wide = _synthetic_pipeline(4096, hidden_dim=300)
-    clf_wide = pipe_wide.named_steps["classifier"]
-    assert all(w.dtype == np.float32 for w in clf_wide.coefs_)
-    assert all(b.dtype == np.float32 for b in clf_wide.intercepts_)
+
+def test_default_mean_std_2560_accurate_stays_float64_for_torch_and_sklearn() -> None:
+    model_id = default_profile_model_id("accurate")
+    torch_pipe = _synthetic_pipeline(2560, hidden_dim=32)
+    clf = torch_pipe.named_steps["classifier"]
+    assert all(w.dtype == np.float64 for w in clf.coefs_)
+    assert all(b.dtype == np.float64 for b in clf.intercepts_)
+
+    raw_first = encode_model(
+        torch_pipe,
+        model_id=model_id,
+        encoder_model_id=model_id,
+        profile="accurate",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        training_audio=TrainingAudioForm(16000, 1, True),
+        created_at="2026-01-01T00:00:00Z",
+    )
+    raw_second = encode_model(
+        torch_pipe,
+        model_id=model_id,
+        encoder_model_id=model_id,
+        profile="accurate",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        training_audio=TrainingAudioForm(16000, 1, True),
+        created_at="2026-01-01T00:00:00Z",
+    )
+    assert raw_first == raw_second
+    verified = verify_artifact(raw_first)
+    assert all(w.dtype == np.float64 and b.dtype == np.float64 for w, b in verified._weights.layers)
 
 
-def test_encode_and_verify_4096_to_300_enriched_pooling_artifact_under_8mib() -> None:
+@pytest.mark.parametrize("builder", [_synthetic_pipeline, _sklearn_fitted_pipeline])
+def test_encode_and_verify_4096_to_300_enriched_pooling_artifact_under_8mib(
+    builder: Any,
+) -> None:
     model_id = default_profile_model_id("medium")
-    pipeline = _synthetic_pipeline(4096, hidden_dim=300)
+    pipeline = builder(4096, hidden_dim=300)
 
     raw = encode_model(
         pipeline,
@@ -106,6 +162,7 @@ def test_encode_and_verify_4096_to_300_enriched_pooling_artifact_under_8mib() ->
     assert verified.encoder_spec.pooling_strategy == "mean_std_q10_q90"
     assert verified.encoder_spec.expected_feature_dim == 4096
     assert verified.manifest["required"] == []
+    assert all(w.dtype == np.float32 and b.dtype == np.float32 for w, b in verified._weights.layers)
 
     probs = verified.classifier.predict_proba(np.zeros((2, 4096), dtype=np.float64))
     assert probs.shape == (2, 4)
@@ -376,3 +433,57 @@ def test_runtime_execution_dispatches_model_pooling_strategy() -> None:
     assert seen_widths == [4 * feature_dim, 4 * feature_dim]
     assert len(medium_result.frames) > 0
     assert len(accurate_result.frames) > 0
+
+
+def test_accurate_research_readiness_and_training_agree_on_mean_std(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SER_POOLING_STRATEGY", "mean_std_q10_q90")
+    assert resolve_pooling_strategy_for_profile("medium") == "mean_std_q10_q90"
+    assert resolve_pooling_strategy_for_profile("accurate") == "mean_std_q10_q90"
+    assert resolve_pooling_strategy_for_profile("accurate-research") == "mean_std"
+
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"RIFF-synthetic-audio")
+    encoded = _encoded_sequence(n_frames=20, feature_dim=8, backend_id="emotion2vec")
+
+    class _StubResearchBackend:
+        backend_id = "emotion2vec"
+        feature_dim = 8
+
+        def encode_sequence(self, audio: np.ndarray, sample_rate: int) -> EncodedSequence:
+            del audio, sample_rate
+            return encoded
+
+    monkeypatch.setattr(
+        "ser._internal.models.training_orchestration.resolve_profile_name",
+        lambda _settings: "accurate-research",
+    )
+    monkeypatch.setattr(
+        "ser._internal.models.training_orchestration._profile_smoke_runtime",
+        lambda _settings: (
+            "emotion2vec",
+            "iic/emotion2vec_plus_large",
+            "cpu",
+            "float32",
+            _StubResearchBackend(),
+        ),
+    )
+    monkeypatch.setattr(
+        "ser._internal.models.training_orchestration.read_audio_file",
+        lambda *_args, **_kwargs: (np.zeros(16_000, dtype=np.float32), 16_000),
+    )
+
+    sample = SimpleNamespace(
+        audio_path=audio_file,
+        start_seconds=None,
+        duration_seconds=None,
+    )
+    smoke = _run_selected_backend_smoke_unbounded(
+        settings=reload_settings(),
+        samples=cast(Any, (sample,)),
+        probe_cache_dir=tmp_path / "probe",
+    )
+    assert smoke.feature_dim == 16
+    assert smoke.cache_round_trip is True

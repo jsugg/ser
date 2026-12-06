@@ -25,6 +25,7 @@ from ser._internal.models.medium_training_preparation import persist_encoder_mod
 from ser._internal.models.training_execution import run_accurate_profile_training
 from ser._internal.models.training_orchestration import (
     current_split_digest,
+    resolve_pooling_strategy_for_profile,
     training_meta_sample_ids,
 )
 from ser._internal.models.training_reporting import build_grouped_evaluation_controls
@@ -33,7 +34,6 @@ from ser._internal.models.training_types import (
     PersistedArtifactsLike,
     TrainingEvaluation,
 )
-from ser._internal.pool import resolve_pooling_strategy
 from ser.config import AppConfig
 
 _ModelT = TypeVar("_ModelT")
@@ -154,7 +154,7 @@ def build_prepared_accurate_training_runner(
     ) -> None:
         if profile_id == "accurate":
             model_created_at()
-        pooling_strategy = resolve_pooling_strategy() if profile_id == "accurate" else "mean_std"
+        pooling_strategy = resolve_pooling_strategy_for_profile(profile_id)
         calibration: Calibration | None = None
 
         def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
