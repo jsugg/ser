@@ -66,21 +66,25 @@ support `--dry-run` to print the resolved plan without executing anything, and e
      --model-dir /path/to/release-model-bundle \
      --evidence-dir /path/to/release-evidence \
      --expected-version X.Y.Z \
-     --window-end 2026-12-06T05:57:00Z \
+     --window-end <YYYY-MM-DDTHH:MM:SSZ> \
      --max-duration-minutes 60 \
      --avoid 02:55-03:10 \
      --avoid 05:58-06:05
    ```
-   Pass `--quiet-marker <path>` if the host uses a quiet-window marker file (it is written before
-   start and cleared to `0 0` on exit, including on failure), `--max-load` / `--max-other-cpu` to
-   tune pre-start clean-host thresholds, and `--lock-cmd` / `--wrapper` / `--post-check-cmd` when
-   the host requires an exclusive lock, resource wrapper, or post-run health check.
+   Pass `--quiet-marker <path>` if the host uses a quiet-window marker file (written before start
+   and cleared to `0 0` on exit, failure, or `SIGINT`/`SIGTERM` after the gate process group has
+   exited), `--max-load` / `--max-other-cpu` to tune pre-start clean-host thresholds, and
+   `--lock-cmd` / `--wrapper` (each a single executable path without inline arguments; callers
+   using a quiet-aware lock must arrange any lock-specific exemption in their wrapper or
+   environment) or `--post-check-cmd` (run inside the lock before release) when needed.
+   `--now-utc` / `SER_RELEASE_NOW_UTC` is accepted only together with `--dry-run`.
 
    The script refuses to start if the run window crosses any `--avoid` window, exceeds
    `--max-duration-minutes`, or if the host does not settle within the clean-host thresholds. It
-   delegates the gate itself to `UV_OFFLINE=1 make test-release-gate RELEASE_RECORD=...`, copies
-   the resulting verdicts, logs, and release record into `--evidence-dir`, writes and verifies
-   `SHA256SUMS`, and prints one final `RELEASE_GATE_OK ...` line on success.
+   delegates the gate itself to `UV_OFFLINE=1 make test-release-gate RELEASE_RECORD=...`, verifies
+   the gate's own recorded exit status, copies the resulting verdicts, logs, and release record
+   into `--evidence-dir`, clears the quiet marker, writes and verifies `SHA256SUMS`, and prints
+   one final `RELEASE_GATE_OK ...` line on success.
 
 ## Tagging a version (current release process)
 

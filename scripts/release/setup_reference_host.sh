@@ -2,6 +2,11 @@
 # Prepare a reference host checkout and release model bundle for the SER release gate.
 # Every input is supplied via CLI flags or SER_RELEASE_* environment variables.
 # Any failing step exits non-zero, prints "FAILED <step>", and never prints SETUP_OK.
+#
+# Error-handling convention:
+# Bash disables `set -e` inside any function invoked on the left of `||`, `&&`, or `if`.
+# Never rely on `set -e` inside helper functions; every command whose failure matters checks
+# its own exit status explicitly with `|| return $?` or `|| fail_step`.
 set -euo pipefail
 
 usage() {
@@ -18,7 +23,7 @@ Options (or corresponding environment variables):
   --release-record PATH            Release record JSON path (SER_RELEASE_RECORD, default: <model-dir>/record.json)
   --python-version VER             Python version for check_core_install.sh (SER_RELEASE_PYTHON_VERSION, default: 3.12)
   --nice N                         Nice increment for heavy steps, 0 to disable (SER_RELEASE_NICE, default: 10)
-  --wrapper CMD                    Optional resource-cap wrapper command prefix (SER_RELEASE_WRAPPER)
+  --wrapper CMD                    Optional single-executable resource-cap wrapper prefix (SER_RELEASE_WRAPPER)
   --log-file PATH                  Optional log file path to capture stdout/stderr (SER_RELEASE_LOG_FILE)
   --wait-for-bundle-seconds N      Wait up to N seconds for bundle files (SER_RELEASE_WAIT_BUNDLE_SECONDS, default: 0)
   --rewrite-record                 Rewrite model_path (and onnx_graph.path) in release record to --model-dir
@@ -43,6 +48,7 @@ dry_run="false"
 
 current_step="argument_validation"
 failed_reported="false"
+active_child_pid=""
 
 fail_step() {
   local step="$1"
@@ -57,13 +63,47 @@ fail_step() {
   exit "$rc"
 }
 
+terminate_active_child() {
+  if [[ -n "${active_child_pid:-}" ]]; then
+    kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$active_child_pid" 2>/dev/null && [[ "$waited" -lt 50 ]]; do
+      python3 -c 'import time; time.sleep(0.1)' 2>/dev/null || sleep 1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$active_child_pid" 2>/dev/null; then
+      kill -KILL -- "-${active_child_pid}" 2>/dev/null || kill -KILL "$active_child_pid" 2>/dev/null || true
+    fi
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+}
+
+on_signal() {
+  local sig_name="$1"
+  local exit_code="$2"
+  trap '' INT TERM HUP
+  terminate_active_child
+  failed_reported="true"
+  printf 'FAILED interrupted (step=%s signal=%s rc=%d)\n' "$current_step" "$sig_name" "$exit_code" >&2
+  exit "$exit_code"
+}
+
 on_exit() {
   local rc=$?
+  terminate_active_child
   if [[ "$rc" -ne 0 && "$failed_reported" != "true" ]]; then
     printf 'FAILED %s (rc=%d)\n' "$current_step" "$rc" >&2
   fi
 }
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
 trap on_exit EXIT
+
+resolve_abs_path() {
+  python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1" || return $?
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -171,7 +211,7 @@ steps:
   8. uv_sync_offline (UV_OFFLINE=1 uv sync --locked --extra dev --compile-bytecode)
   9. core_install_offline (UV_OFFLINE=1 scripts/workflows/check_core_install.sh ${python_version})
   10. core_install_reference_offline (UV_OFFLINE=1 scripts/workflows/check_core_install.sh --reference ${python_version})
-  11. check_release_record (UV_OFFLINE=1 SER_RELEASE_RECORD=${release_record})
+  11. check_release_record (UV_OFFLINE=1 SER_RELEASE_RECORD=${release_record}, wrapped/niced)
   12. show_model (UV_OFFLINE=1 ser models show <model_path>)
   13. check_version (UV_OFFLINE=1 import ser)
   14. verify_clean_after (git status --porcelain empty)
@@ -180,8 +220,12 @@ EOF
   exit 0
 fi
 
+repo_dir="$(resolve_abs_path "$repo_dir")" || fail_step "argument_validation" "$?" "cannot resolve --repo-dir"
+model_dir="$(resolve_abs_path "$model_dir")" || fail_step "argument_validation" "$?" "cannot resolve --model-dir"
+release_record="$(resolve_abs_path "$release_record")" || fail_step "argument_validation" "$?" "cannot resolve --release-record"
 if [[ -n "$log_file" ]]; then
-  mkdir -p "$(dirname "$log_file")"
+  log_file="$(resolve_abs_path "$log_file")" || fail_step "argument_validation" "$?" "cannot resolve --log-file"
+  mkdir -p "$(dirname "$log_file")" || fail_step "argument_validation" "$?" "cannot create log directory"
   exec >"$log_file" 2>&1
 fi
 
@@ -189,10 +233,24 @@ fi
 [[ -d "$model_dir" ]] || fail_step "argument_validation" 2 "model directory does not exist: $model_dir"
 
 if [[ -n "$wrapper_cmd" ]]; then
-  command -v "$wrapper_cmd" >/dev/null 2>&1 || [[ -x "$wrapper_cmd" ]] || fail_step "argument_validation" 2 "wrapper command is not executable: $wrapper_cmd"
+  command -v "$wrapper_cmd" >/dev/null 2>&1 || [[ -x "$wrapper_cmd" ]] || fail_step "argument_validation" 2 "wrapper command is not an executable: $wrapper_cmd"
 fi
 
-run_step() {
+run_external_step() {
+  local step="$1"
+  shift
+  current_step="$step"
+  local rc=0
+  python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" &
+  active_child_pid=$!
+  wait "$active_child_pid" || rc=$?
+  active_child_pid=""
+  if [[ "$rc" -ne 0 ]]; then
+    fail_step "$step" "$rc"
+  fi
+}
+
+run_fn_step() {
   local step="$1"
   shift
   current_step="$step"
@@ -214,7 +272,7 @@ run_wrapped_step() {
     cmd+=(nice -n "$nice_level")
   fi
   cmd+=("$@")
-  run_step "$step" "${cmd[@]}"
+  run_external_step "$step" "${cmd[@]}"
 }
 
 run_offline_wrapped_step() {
@@ -228,7 +286,7 @@ run_offline_wrapped_step() {
     cmd+=(nice -n "$nice_level")
   fi
   cmd+=("$@")
-  run_step "$step" "${cmd[@]}"
+  run_external_step "$step" "${cmd[@]}"
 }
 
 printf 'setup start utc=%s\n' "$(date -u +%FT%TZ)"
@@ -237,14 +295,17 @@ if [[ "$wait_bundle_seconds" -gt 0 ]]; then
   current_step="wait_for_bundle"
   waited=0
   while [[ ! -s "$release_record" && "$waited" -lt "$wait_bundle_seconds" ]]; do
-    sleep 5
+    sleep 5 &
+    active_child_pid=$!
+    wait "$active_child_pid"
+    active_child_pid=""
     waited=$((waited + 5))
   done
   [[ -s "$release_record" ]] || fail_step "wait_for_bundle" 2 "release record not ready after ${wait_bundle_seconds}s: $release_record"
 fi
 
 verify_record_fn() {
-  python3 - "$model_dir" "$release_record" "$rewrite_record" <<'PY'
+  python3 - "$model_dir" "$release_record" "$rewrite_record" <<'PY' || return $?
 import hashlib
 import json
 import pathlib
@@ -342,31 +403,31 @@ model_path="$(verify_record_fn)" || fail_step "verify_record" "$?"
 
 verify_checksums_fn() {
   (
-    cd "$model_dir"
+    cd "$model_dir" || exit 1
     if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum -c SHA256SUMS
+      sha256sum -c SHA256SUMS || exit $?
     else
-      shasum -a 256 -c SHA256SUMS
+      shasum -a 256 -c SHA256SUMS || exit $?
     fi
-  )
+  ) || return $?
 }
-run_step "verify_checksums" verify_checksums_fn
+run_fn_step "verify_checksums" verify_checksums_fn
 
 if [[ "$skip_fetch" == "false" ]]; then
-  run_step "git_fetch" git -C "$repo_dir" fetch -q origin
+  run_external_step "git_fetch" git -C "$repo_dir" fetch -q origin
 fi
 
-run_step "git_checkout" git -C "$repo_dir" checkout -q --detach "$ref"
+run_external_step "git_checkout" git -C "$repo_dir" checkout -q --detach "$ref"
 
 current_step="verify_clean_tree"
-dirty_before="$(git -C "$repo_dir" status --porcelain)"
+dirty_before="$(git -C "$repo_dir" status --porcelain)" || fail_step "verify_clean_tree" "$?"
 if [[ -n "$dirty_before" ]]; then
   fail_step "verify_clean_tree" 2 "checkout is not clean before setup"
 fi
-head_sha="$(git -C "$repo_dir" rev-parse HEAD)"
+head_sha="$(git -C "$repo_dir" rev-parse HEAD)" || fail_step "verify_clean_tree" "$?"
 printf 'checkout head=%s\n' "$head_sha"
 
-cd "$repo_dir"
+cd "$repo_dir" || fail_step "git_checkout" "$?" "cannot enter $repo_dir"
 
 run_wrapped_step "uv_sync_online" uv sync --locked --extra dev --compile-bytecode
 run_wrapped_step "core_install_online" scripts/workflows/check_core_install.sh "$python_version"
@@ -376,7 +437,7 @@ run_offline_wrapped_step "uv_sync_offline" uv sync --locked --extra dev --compil
 run_offline_wrapped_step "core_install_offline" scripts/workflows/check_core_install.sh "$python_version"
 run_offline_wrapped_step "core_install_reference_offline" scripts/workflows/check_core_install.sh --reference "$python_version"
 
-run_step "check_release_record" env SER_RELEASE_RECORD="$release_record" UV_OFFLINE=1 \
+SER_RELEASE_RECORD="$release_record" run_offline_wrapped_step "check_release_record" \
   uv run --frozen --extra dev python -c \
   'from tests.suites.contract._release_checks import release_record; print(release_record())'
 
@@ -385,7 +446,7 @@ run_offline_wrapped_step "check_version" uv run --frozen --extra dev python -c \
   'import ser; print("version", ser.__version__)'
 
 current_step="verify_clean_after"
-dirty_after="$(git -C "$repo_dir" status --porcelain)"
+dirty_after="$(git -C "$repo_dir" status --porcelain)" || fail_step "verify_clean_after" "$?"
 if [[ -n "$dirty_after" ]]; then
   fail_step "verify_clean_after" 2 "checkout became dirty during setup"
 fi
