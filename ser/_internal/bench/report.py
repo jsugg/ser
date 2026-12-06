@@ -7,9 +7,10 @@ same bytes, so a replay of a run's ``inputs/`` and ``predictions/`` reproduces i
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache, cmp_to_key
 from math import lcm
 from typing import Final, Literal, cast
 
@@ -104,9 +105,30 @@ DECLARED_PROVENANCE_IS_A_MODEL_FLAG: Final = False
 candidate ineligible; off until the lead decides otherwise."""
 _METRICS: Final = ("uar", "macro_f1", "ece")
 _BINS: Final = range(1, 11)
+_ECE_SCALE: Final = 1 << 48
 
-type _Values = tuple[tuple[Fraction | None, ...], ...]
-"""Per metric of ``_METRICS``, its value on each bootstrap resample."""
+type _Ratio = tuple[int, int]
+type _Samples = tuple[_Ratio | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Calibration:
+    """Integer bounds at _ECE_SCALE and exact ratios with their common scale factored out."""
+
+    lower: NDArray[np.int64]
+    upper: NDArray[np.int64]
+    defined: bool
+    exact: Callable[[int], _Ratio | None]
+    scale: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Values:
+    """Each metric's values across the paired resamples."""
+
+    uar: _Samples
+    macro_f1: _Samples
+    ece: _Calibration | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,35 +209,85 @@ def _weights(dataset: str, n_units: int) -> NDArray[np.int64] | None:
     return counts.reshape(len(indices), n_units).astype(np.int64)
 
 
-def _confidence_sums(
-    unit_tallies: Sequence[Tally], weights: NDArray[np.int64], denominator: int
-) -> list[Sequence[int]]:
-    """Per bin, each resample's confidence sum times ``denominator``, an exact integer.
-
-    Real archives give every row its own denominator (``p / Σ_K q``), so the common one is
-    large; only the units with confidence in a bin enter that bin's sum."""
-    sums: list[Sequence[int]] = []
+def _calibration(
+    units: Sequence[Tally], weights: NDArray[np.int64], n_valid: NDArray[np.int64]
+) -> _Calibration:
+    """Bound each draw's ECE and keep its exact integer gap available on demand."""
+    bins: list[list[tuple[int, int, int]]] = []
     for m in _BINS:
-        numerators = [int(t.bin_confidence.get(m, Fraction(0)) * denominator) for t in unit_tallies]
-        units = [s for s, n in enumerate(numerators) if n]
-        if not units:
-            sums.append([0] * len(weights))
-            continue
-        largest = max(numerators[s] for s in units)
-        selected = weights[:, units]
-        if largest * len(unit_tallies) < 2**62:
-            sums.append(
-                (selected @ np.array([numerators[s] for s in units], dtype=np.int64)).tolist()
-            )
-        else:
-            column = np.array([numerators[s] for s in units], dtype=object)
-            sums.append(list(selected.astype(object) @ column))
-    return sums
+        terms = []
+        for i, unit in enumerate(units):
+            confidence = unit.bin_confidence.get(m)
+            den = 1 if confidence is None else confidence.denominator
+            num = unit.bin_correct.get(m, 0) * den
+            if confidence is not None:
+                num -= confidence.numerator
+            if num:
+                terms.append((i, num, den))
+        bins.append(terms)
+    denominators = [lcm(*(d for _, _, d in terms)) for terms in bins]
+    common = lcm(*denominators)
+
+    # The sum of absolute bin gaps is at most the row count. A rounded bin
+    # contributes less than one additional unit of error per copy in the draw.
+    max_rows = len(units) * max(unit.n_valid for unit in units)
+    limit = min(_ECE_SCALE, 1 << max(0, 60 - max_rows.bit_length()))
+    scale = common if common <= limit else limit
+    rounded = np.zeros((len(units), len(bins) + 1), dtype=np.int64)
+    for j, terms in enumerate(bins):
+        for i, num, den in terms:
+            value, remainder = divmod(num * scale, den)
+            rounded[i, j] = value
+            rounded[i, -1] += bool(remainder)
+    sums = weights @ rounded
+    gaps = np.abs(sums[:, :-1]).sum(axis=1)
+    divisor = np.maximum(n_valid, 1)
+    defined = bool(np.all(n_valid > 0))
+
+    if scale == common:
+        scaled = [
+            divmod(int(gap) * _ECE_SCALE, int(n) * scale)
+            for gap, n in zip(gaps, divisor, strict=True)
+        ]
+        lower = np.array([q for q, _ in scaled], dtype=np.int64)
+        upper = np.array([q + bool(r) for q, r in scaled], dtype=np.int64)
+
+        def exact_small(index: int) -> _Ratio | None:
+            n = int(n_valid[index])
+            return (int(gaps[index]), n) if n else None
+
+        return _Calibration(lower, upper, defined, exact_small, common)
+
+    error = sums[:, -1]
+    stride = _ECE_SCALE // scale
+    lower = (np.maximum(gaps - error, 0) // divisor) * stride
+    upper = np.minimum(((gaps + error + divisor - 1) // divisor) * stride, _ECE_SCALE)
+
+    @cache
+    def exact_bins() -> list[tuple[list[tuple[int, int]], int]]:
+        return [
+            ([(i, num * (den // d)) for i, num, d in terms], common // den)
+            for terms, den in zip(bins, denominators, strict=True)
+            if terms
+        ]
+
+    @cache
+    def exact(index: int) -> _Ratio | None:
+        n = int(n_valid[index])
+        if not n:
+            return None
+        draw = weights[index].tolist()
+        gap = sum(
+            abs(sum(num * draw[i] for i, num in terms if draw[i])) * multiplier
+            for terms, multiplier in exact_bins()
+        )
+        return gap, n
+
+    return _Calibration(lower, upper, defined, exact, common)
 
 
-def _rates(confusion: Sequence[Sequence[int]]) -> tuple[Fraction, Fraction] | None:
-    """UAR and macro-F1 of 8.1 from a confusion matrix (``no_prediction`` last), each as
-    one exact fraction; labels without a row are left out, as ``compute_metrics`` does."""
+def _rates(confusion: Sequence[Sequence[int]]) -> tuple[_Ratio | None, _Ratio | None]:
+    """Exact UAR and macro-F1 as integer ratios, excluding labels without support."""
     recalls: list[tuple[int, int]] = []
     f1s: list[tuple[int, int]] = []
     for i, counts in enumerate(confusion):
@@ -225,12 +297,12 @@ def _rates(confusion: Sequence[Sequence[int]]) -> tuple[Fraction, Fraction] | No
             recalls.append((counts[i], support))
             f1s.append((2 * counts[i], support + predicted))
     if not recalls:
-        return None
+        return None, None
     k = len(recalls)
     recall_base = lcm(*(d for _, d in recalls))
     f1_base = lcm(*(d for _, d in f1s))
-    uar = Fraction(sum(n * (recall_base // d) for n, d in recalls), recall_base * k)
-    macro_f1 = Fraction(sum(n * (f1_base // d) for n, d in f1s), f1_base * k)
+    uar = (sum(n * (recall_base // d) for n, d in recalls), recall_base * k)
+    macro_f1 = (sum(n * (f1_base // d) for n, d in f1s), f1_base * k)
     return uar, macro_f1
 
 
@@ -241,48 +313,30 @@ def _resampled(
     *,
     calibration: bool,
 ) -> _Values:
-    """Protocol 8.3: each resample's units summed once, then UAR, macro-F1 and, with
-    ``calibration``, ECE of the sum (``None`` for ECE otherwise).
-
-    Counts are summed as integer matrices. ECE is ``Σ_m |correct_m − Σc_m| / N'`` with
-    each bin's confidence sum an integer over one common denominator, so it stays exact.
-    """
+    """Protocol 8.3: sum each resample's units and retain the exact metric ratios."""
     columns = (*scored, NO_PREDICTION)
     pairs = [(a, b) for a in scored for b in columns]
     counts = np.array(
-        [
-            [t.confusion.get(p, 0) for p in pairs]
-            + [t.bin_correct.get(m, 0) for m in _BINS]
-            + [t.n_valid]
-            for t in unit_tallies
-        ],
+        [[t.confusion.get(p, 0) for p in pairs] + [t.n_valid] for t in unit_tallies],
         dtype=np.int64,
     )
     summed = weights @ counts
-    denominator = lcm(*(c.denominator for t in unit_tallies for c in t.bin_confidence.values()))
-    confidence = _confidence_sums(unit_tallies, weights, denominator) if calibration else []
-    size = len(pairs)
+    ece = _calibration(unit_tallies, weights, summed[:, -1].copy()) if calibration else None
     width = len(columns)
-    memo: dict[bytes, tuple[Fraction | None, Fraction | None, Fraction | None]] = {}
-    values = []
-    for b, (draw, row) in enumerate(zip(weights, summed, strict=True)):
-        key = draw.tobytes()
+    memo: dict[bytes, tuple[_Ratio | None, _Ratio | None]] = {}
+    recalls = []
+    f1s = []
+    for row in summed:
+        key = row[:-1].tobytes()
         if key not in memo:
             confusion = [
                 [int(c) for c in row[i * width : (i + 1) * width]] for i in range(len(scored))
             ]
-            rates = _rates(confusion)
-            n_valid = int(row[-1])
-            ece = None
-            if rates is not None and calibration and n_valid:
-                gap = sum(
-                    abs(int(row[size + i]) * denominator - confidence[i][b])
-                    for i in range(len(_BINS))
-                )
-                ece = Fraction(gap, n_valid * denominator)
-            memo[key] = (None, None, None) if rates is None else (*rates, ece)
-        values.append(memo[key])
-    return tuple(tuple(v[i] for v in values) for i in range(len(_METRICS)))
+            memo[key] = _rates(confusion)
+        uar, macro_f1 = memo[key]
+        recalls.append(uar)
+        f1s.append(macro_f1)
+    return _Values(tuple(recalls), tuple(f1s), ece)
 
 
 def _score(
@@ -348,7 +402,11 @@ def uar_resamples(
     result = _observed(state, archive, labels, scored, calibration=False)
     if result.metrics is None:
         return None, None
-    return result.metrics.uar, None if result.values is None else result.values[0]
+    if result.values is None:
+        return result.metrics.uar, None
+    return result.metrics.uar, tuple(
+        None if ratio is None else Fraction(*ratio) for ratio in result.values.uar
+    )
 
 
 def _majority(bundle: LoadedBundle, dataset: _Dataset, role: DatasetRole) -> tuple[_Scored, bool]:
@@ -402,6 +460,91 @@ def mean_per_resample(columns: Sequence[Sequence[Fraction | None]]) -> tuple[Fra
     return tuple(means)
 
 
+def _compare_ratios(a: _Ratio, b: _Ratio) -> int:
+    left, right = a[0] * b[1], b[0] * a[1]
+    return (left > right) - (left < right)
+
+
+def _ratio_interval(
+    count: int, at_rank: Callable[[int], _Ratio], scale: int = 1
+) -> tuple[Fraction, Fraction]:
+    def percentile(q: Fraction) -> Fraction:
+        width = q.denominator
+        index, offset = divmod(q.numerator * (count - 1), width)
+        num, den = at_rank(index)
+        if not offset:
+            return Fraction(num, den * scale)
+        high_num, high_den = at_rank(index + 1)
+        return Fraction(
+            num * high_den * (width - offset) + high_num * den * offset,
+            width * den * high_den * scale,
+        )
+
+    return percentile(DESCRIPTIVE_LEVELS[0]), percentile(DESCRIPTIVE_LEVELS[1])
+
+
+def _sample_interval(samples: _Samples) -> tuple[Fraction, Fraction] | None:
+    if not samples or None in samples:
+        return None
+    counts = Counter(cast(tuple[_Ratio, ...], samples))
+    ordered = [
+        ratio
+        for ratio in sorted(counts, key=cmp_to_key(_compare_ratios))
+        for _ in range(counts[ratio])
+    ]
+    return _ratio_interval(len(ordered), ordered.__getitem__)
+
+
+def _mean_ratios(ratios: Sequence[_Ratio], multipliers: Sequence[int]) -> _Ratio:
+    denominator = lcm(*(d for _, d in ratios))
+    numerator = sum(
+        n * (denominator // d) * factor for (n, d), factor in zip(ratios, multipliers, strict=True)
+    )
+    return numerator, denominator * len(ratios)
+
+
+def _calibration_interval(columns: Sequence[_Calibration]) -> tuple[Fraction, Fraction] | None:
+    if not columns or not len(columns[0].lower) or any(not c.defined for c in columns):
+        return None
+    # The sum of the bounds orders the paired dataset means on a common scale.
+    dtype = np.int64 if len(columns) * _ECE_SCALE < 2**63 else object
+    lower = np.sum([c.lower for c in columns], axis=0, dtype=dtype)
+    upper = np.sum([c.upper for c in columns], axis=0, dtype=dtype)
+    ordered_lower, ordered_upper = np.sort(lower), np.sort(upper)
+    scale = lcm(*(column.scale for column in columns))
+    multipliers = [scale // column.scale for column in columns]
+
+    @cache
+    def exact(index: int) -> _Ratio:
+        ratios = [column.exact(index) for column in columns]
+        return _mean_ratios(cast(list[_Ratio], ratios), multipliers)
+
+    def at_rank(rank: int) -> _Ratio:
+        # The kth ordered bounds enclose the kth exact value. Only draws
+        # overlapping that range can occupy the requested rank.
+        below = upper < ordered_lower[rank]
+        candidates = np.flatnonzero(~below & (lower <= ordered_upper[rank]))
+        ordered = sorted((exact(int(i)) for i in candidates), key=cmp_to_key(_compare_ratios))
+        return ordered[rank - int(np.count_nonzero(below))]
+
+    return _ratio_interval(len(lower), at_rank, scale)
+
+
+def _metric_interval(columns: Sequence[_Values], name: str) -> tuple[Fraction, Fraction] | None:
+    if name == "ece":
+        calibrations = [column.ece for column in columns if column.ece is not None]
+        return _calibration_interval(calibrations) if len(calibrations) == len(columns) else None
+    samples = [column.uar if name == "uar" else column.macro_f1 for column in columns]
+    if len(samples) == 1:
+        return _sample_interval(samples[0])
+    multipliers = [1] * len(samples)
+    means = tuple(
+        None if None in draw else _mean_ratios(cast(tuple[_Ratio, ...], draw), multipliers)
+        for draw in zip(*samples, strict=True)
+    )
+    return _sample_interval(means)
+
+
 def _bounds(bounds: tuple[Fraction, Fraction]) -> Interval:
     return {
         "lower": canonical_json.format_decimal(bounds[0]),
@@ -414,11 +557,11 @@ def _intervals(scored: _Scored) -> tuple[Intervals, bool]:
     result: dict[str, Interval | None] = {}
     undefined = False
     metrics = scored.metrics
-    for i, name in enumerate(_METRICS):
+    for name in _METRICS:
         point = None if metrics is None else getattr(metrics, name)
         bounds = None
         if point is not None and scored.values is not None:
-            bounds = percentile_interval(scored.values[i])
+            bounds = _metric_interval([scored.values], name)
             undefined |= bounds is None
         result[name] = None if bounds is None else _bounds(bounds)
     return Intervals(uar=result["uar"], macro_f1=result["macro_f1"], ece=result["ece"]), undefined
@@ -532,14 +675,14 @@ def _language_result(scored: Sequence[_Scored], block: Sequence[LanguageFlag]) -
     flags: set[LanguageFlag] = set(block)
     points: dict[str, Fraction | None] = {}
     intervals: dict[str, Interval | None] = {}
-    for i, name in enumerate(_METRICS):
+    for name in _METRICS:
         point = mean_or_none([None if m is None else getattr(m, name) for m in metrics])
         points[name] = point
         bounds = None
         if point is not None and not block:
-            columns = [s.values[i] for s in scored if s.values is not None]
+            columns = [s.values for s in scored if s.values is not None]
             if len(columns) == len(scored):
-                bounds = percentile_interval(mean_per_resample(columns))
+                bounds = _metric_interval(columns, name)
             if bounds is None:
                 flags.add("ci_undefined")
         intervals[name] = None if bounds is None else _bounds(bounds)
