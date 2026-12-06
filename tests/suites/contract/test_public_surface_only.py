@@ -5,6 +5,9 @@ Only model fixtures import it. The reused unit-suite assertion helpers follow th
 public import rule.
 The release record verifier reads the project's graph registry and verifies the
 head before starting the release checks. Its schema test supplies fixture pins.
+The subprocess observation probe routes its optional ONNX Runtime import through
+``ser._internal.runtime.onnx_runtime.import_onnxruntime`` so runtime telemetry
+stays disabled in observed child processes.
 
 Every import is resolved before it is checked: ``from ser import _internal`` names
 ``ser._internal``, and a relative import is resolved against its package.
@@ -85,6 +88,15 @@ def _allowed(path: Path, name: str, function: str | None) -> bool:
             return name in {
                 "ser._internal.repr.onnx_xlsr",
                 "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+            }
+        if (
+            path.name == "sitecustomize.py"
+            and path.parent.name == "_probe"
+            and function == "_install_onnx_observation"
+        ):
+            return name in {
+                "ser._internal.runtime.onnx_runtime",
+                "ser._internal.runtime.onnx_runtime.import_onnxruntime",
             }
         dunder = [a for a in attributes if a.startswith("__") and a.endswith("__")]
         private = [a for a in attributes if a.startswith("_") and a not in dunder]
