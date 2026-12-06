@@ -847,6 +847,19 @@ def test_calibration_orders_overlapping_bounds_exactly() -> None:
     assert report_module._metric_interval([values], "ece") == interval(expected)
 
 
+def test_calibration_refuses_row_counts_its_integer_bounds_cannot_hold() -> None:
+    labels = ("angry", "happy")
+    unit = tally([RowScore("angry", "angry", Fraction(1, 2), Fraction(0))], labels)
+    rows = 1 << 61
+    huge = replace(unit, n_valid=rows)
+    weights = np.ones((1, 1), dtype=np.int64)
+    n_valid = np.array([rows], dtype=np.int64)
+    with pytest.raises(OverflowError, match="2\\*\\*61"):
+        report_module._calibration([huge], weights, n_valid)
+    below = replace(unit, n_valid=rows - 1)
+    assert report_module._calibration([below], weights, n_valid - 1) is not None
+
+
 @pytest.mark.parametrize("denominator", [11, 10**30 + 7])
 def test_resampling_does_not_construct_fractions(denominator: int) -> None:
     labels = ("angry", "happy")

@@ -106,6 +106,7 @@ candidate ineligible; off until the lead decides otherwise."""
 _METRICS: Final = ("uar", "macro_f1", "ece")
 _BINS: Final = range(1, 11)
 _ECE_SCALE: Final = 1 << 48
+_MAX_RESAMPLE_ROWS: Final = 1 << 61
 
 type _Ratio = tuple[int, int]
 type _Samples = tuple[_Ratio | None, ...]
@@ -231,6 +232,11 @@ def _calibration(
     # The sum of absolute bin gaps is at most the row count. A rounded bin
     # contributes less than one additional unit of error per copy in the draw.
     max_rows = len(units) * max(unit.n_valid for unit in units)
+    if max_rows >= _MAX_RESAMPLE_ROWS:
+        raise OverflowError(
+            "Calibration resampling keeps its bounds in 64-bit integers and supports fewer "
+            f"than 2**61 valid rows per resample; got up to {max_rows}."
+        )
     limit = min(_ECE_SCALE, 1 << max(0, 60 - max_rows.bit_length()))
     scale = common if common <= limit else limit
     rounded = np.zeros((len(units), len(bins) + 1), dtype=np.int64)
