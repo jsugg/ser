@@ -87,8 +87,9 @@ def _parameter_snapshot(parameter: Any) -> JsonObject:
 def _signature(member: Any) -> JsonObject:
     """Returns a stable callable signature snapshot."""
     parameters = [_parameter_snapshot(parameter) for parameter in member.parameters]
+    serialized_parameters: list[JsonValue] = list(parameters)
     return {
-        "parameters": parameters,
+        "parameters": serialized_parameters,
         "returns": _text(member.returns),
         "signature": _format_signature(parameters, _text(member.returns)),
     }

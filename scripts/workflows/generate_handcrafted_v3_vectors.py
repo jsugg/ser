@@ -61,6 +61,7 @@ def build(versions: dict[str, str], oracle_path: Path | None) -> bytes:
     with threadpool_limits(limits=1):
         for key, rate, seed, pcm in signals():
             digest = pcm_sha256(pcm)
+            expected: np.ndarray | None = None
             if oracle is not None:
                 candidate = oracle.get(key, {}).get(CANDIDATE)
                 if candidate is None:
@@ -76,7 +77,7 @@ def build(versions: dict[str, str], oracle_path: Path | None) -> bytes:
             )
             if vector.shape != (193,):
                 sys.exit(f"Expected 193 production features for {key}.")
-            if oracle is not None:
+            if expected is not None:
                 difference = float(np.abs(vector - expected).max())
                 if difference > ORACLE_TOLERANCE:
                     sys.exit(

@@ -27,6 +27,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checked at analysis load time, and refused for the pinned last-layer-only medium ONNX Int8
   runtime.
 
+### Changed
+
+- `make fmt`, `make lint`, and `make type` include `scripts/`.
+
 ### Fixed
 
 - Corrected catalog metadata for `escorpus-pe` (`research_only` / `custom-research-only`) and
