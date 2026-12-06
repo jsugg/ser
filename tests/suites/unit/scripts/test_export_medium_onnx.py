@@ -1869,6 +1869,19 @@ def _build_tiny_wav2vec2_like_encoder(torch_mod: Any, *, stable_layer_norm: bool
     return model.eval()
 
 
+def _patch_legacy_torch_onnx_export(monkeypatch: pytest.MonkeyPatch, torch_mod: Any) -> None:
+    """Adapts PyTorch <2.5 ``torch.onnx.export`` while requiring explicit ``dynamo=False``."""
+    if "dynamo" in inspect.signature(torch_mod.onnx.export).parameters:
+        return
+    real_onnx_export = torch_mod.onnx.export
+
+    def _legacy_onnx_export(*args: Any, dynamo: bool, **kwargs: Any) -> Any:
+        assert dynamo is False
+        return real_onnx_export(*args, **kwargs)
+
+    monkeypatch.setattr(torch_mod.onnx, "export", _legacy_onnx_export)
+
+
 @pytest.mark.parametrize("stable_layer_norm", [True, False], ids=["stable-ln", "post-ln"])
 @pytest.mark.parametrize("policy_text", _PARITY_POLICIES)
 def test_real_torch_onnx_export_matches_untruncated_reference(
@@ -1908,14 +1921,7 @@ def test_real_torch_onnx_export_matches_untruncated_reference(
         exporter, "load_verified_encoder", lambda *_a, **_k: verified, raising=False
     )
     monkeypatch.setattr(exporter, "DUMMY_TRACE_SAMPLES", _PARITY_TRACE_SAMPLES, raising=False)
-    if "dynamo" not in inspect.signature(torch_mod.onnx.export).parameters:
-        real_onnx_export = torch_mod.onnx.export
-
-        def _legacy_onnx_export(*args: Any, dynamo: bool = False, **kwargs: Any) -> Any:
-            assert dynamo is False
-            return real_onnx_export(*args, **kwargs)
-
-        monkeypatch.setattr(torch_mod.onnx, "export", _legacy_onnx_export)
+    _patch_legacy_torch_onnx_export(monkeypatch, torch_mod)
 
     fp32_path = tmp_path / "tiny-fp32.onnx"
     exporter._load_and_export_fp32_onnx(  # type: ignore[attr-defined]
@@ -1936,3 +1942,82 @@ def test_real_torch_onnx_export_matches_untruncated_reference(
     (ort_out,) = session.run(None, {"input_values": waveform.numpy()})
     assert ort_out.shape == (1, *reference.shape)
     assert np.allclose(ort_out[0], reference, atol=1e-4, rtol=1e-4)
+
+
+def test_real_torch_public_export_medium_onnx_quantizes_validates_and_publishes(
+    exporter: _ExporterModule,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxruntime.quantization")
+    pytest.importorskip("transformers")
+
+    policy_text = "1:3"
+    policy = parse_layer_selection_policy(policy_text)
+    model = _build_tiny_wav2vec2_like_encoder(torch_mod, stable_layer_norm=True)
+    assert len(model.encoder.layers) == _PARITY_NUM_LAYERS
+
+    generator = torch_mod.Generator().manual_seed(7)
+    waveform = torch_mod.randn(1, _PARITY_RUN_SAMPLES, generator=generator)
+    with torch_mod.no_grad():
+        reference_outputs = model(input_values=waveform, output_hidden_states=True)
+    reference = extract_selected_hidden_state(
+        outputs=reference_outputs,
+        policy=policy,
+        normalize=lambda tensor: np.ascontiguousarray(
+            cast(Any, tensor).detach().cpu().numpy()[0], dtype=np.float32
+        ),
+    )
+
+    verified = SimpleNamespace(
+        model=model,
+        model_id=DEFAULT_REPO,
+        revision=DEFAULT_REVISION,
+        file_digests=PINNED_DIGESTS,
+    )
+    monkeypatch.setattr(
+        exporter, "load_verified_encoder", lambda *_a, **_k: verified, raising=False
+    )
+    monkeypatch.setattr(exporter, "DUMMY_TRACE_SAMPLES", _PARITY_TRACE_SAMPLES, raising=False)
+    monkeypatch.setattr(exporter, "XLSR_HIDDEN_SIZE", _PARITY_HIDDEN_SIZE, raising=False)
+    monkeypatch.setattr(exporter, "MAX_CHUNK_SAMPLES", _PARITY_RUN_SAMPLES, raising=False)
+    _patch_legacy_torch_onnx_export(monkeypatch, torch_mod)
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    record = exporter.export_medium_onnx(cache_dir, out_dir, layer_policy=policy_text)
+
+    assert len(model.encoder.layers) == max(policy.indices)
+    assert record["layer_policy"] == policy.policy_id
+
+    published_onnx = out_dir / exporter.ONNX_FILENAME
+    published_record = out_dir / exporter.RECORD_FILENAME
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        exporter.RECORD_FILENAME,
+        exporter.ONNX_FILENAME,
+    ]
+    assert json.loads(published_record.read_text(encoding="utf-8")) == record
+    assert record["onnx_sha256"] == hashlib.sha256(published_onnx.read_bytes()).hexdigest()
+
+    session = ort.InferenceSession(str(published_onnx), providers=["CPUExecutionProvider"])
+    (ort_out,) = session.run(None, {"input_values": waveform.numpy()})
+    assert ort_out.dtype == np.float32
+    assert ort_out.shape == (1, *reference.shape)
+    assert np.all(np.isfinite(ort_out))
+    mean_abs_err = float(np.mean(np.abs(ort_out[0] - reference)))
+    assert mean_abs_err < 2e-2
+    flat_ort = ort_out[0].reshape(-1)
+    flat_ref = reference.reshape(-1)
+    cosine_sim = float(
+        np.dot(flat_ort, flat_ref) / (np.linalg.norm(flat_ort) * np.linalg.norm(flat_ref))
+    )
+    assert cosine_sim > 0.999
+    last_reference = np.ascontiguousarray(
+        cast(Any, reference_outputs.last_hidden_state).detach().cpu().numpy()[0], dtype=np.float32
+    )
+    assert mean_abs_err < float(np.mean(np.abs(ort_out[0] - last_reference))) / 5.0
