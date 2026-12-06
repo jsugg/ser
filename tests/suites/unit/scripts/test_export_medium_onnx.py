@@ -22,6 +22,11 @@ from numpy.typing import NDArray
 
 from ser._internal.repr import hf_xlsr
 from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256, VerifiedEncoder
+from ser._internal.repr.layer_selection import (
+    extract_selected_hidden_state,
+    parse_layer_selection_policy,
+)
+from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "export_medium_onnx.py"
@@ -52,6 +57,7 @@ class _ExporterModule(Protocol):
         out_dir: Path,
         *,
         force: bool = False,
+        layer_policy: str = "last",
     ) -> dict[str, object]: ...
 
     def main(self, argv: Sequence[str] | None = None) -> int: ...
@@ -89,6 +95,70 @@ class _FakeExportHarness:
         )
     )
     output_override: Callable[[NDArray[np.float32]], NDArray[np.float32]] | None = None
+    encoder_factory: Callable[[], object] | None = None
+    traced_outputs: list[object] = field(default_factory=list)
+    encoders: list[object] = field(default_factory=list)
+
+
+class _IdentityLayerNorm:
+    """Stands in for torch.nn.Identity in the fake torch stack."""
+
+    def __call__(self, value: object) -> object:
+        return value
+
+
+class _SyntheticLayer:
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+    def __call__(self, value: NDArray[np.float32]) -> NDArray[np.float32]:
+        return (value * 1.5 + float(self.index + 1)).astype(np.float32)
+
+
+class _ScaleLayerNorm:
+    def __call__(self, value: NDArray[np.float32]) -> NDArray[np.float32]:
+        return (value * 0.5 - 7.0).astype(np.float32)
+
+
+class _SyntheticStableLayerNormEncoder:
+    """Tiny encoder mirroring HF stable-layer-norm hidden_states semantics."""
+
+    def __init__(self, num_layers: int = 6) -> None:
+        self.config = SimpleNamespace(
+            hidden_size=4,
+            conv_kernel=(10, 3, 3, 3, 3, 2, 2),
+            conv_stride=(5, 2, 2, 2, 2, 2, 2),
+            do_stable_layer_norm=True,
+        )
+        self.encoder = SimpleNamespace(
+            layers=[_SyntheticLayer(i) for i in range(num_layers)],
+            layer_norm=_ScaleLayerNorm(),
+        )
+        self.calls: list[dict[str, object]] = []
+
+    def to(self, *args: object, **kwargs: object) -> _SyntheticStableLayerNormEncoder:
+        del args, kwargs
+        return self
+
+    def eval(self) -> _SyntheticStableLayerNormEncoder:
+        return self
+
+    def __call__(
+        self, *, input_values: NDArray[np.float32], output_hidden_states: bool = False
+    ) -> SimpleNamespace:
+        self.calls.append({"output_hidden_states": output_hidden_states})
+        hidden = np.stack([input_values, input_values * -2.0], axis=-1)[:, :8, :]
+        hidden = np.repeat(hidden, 2, axis=-1).astype(np.float32)
+        states: list[NDArray[np.float32]] = []
+        for layer in self.encoder.layers:
+            states.append(hidden)
+            hidden = layer(hidden)
+        hidden = self.encoder.layer_norm(hidden)
+        states.append(hidden)
+        return SimpleNamespace(
+            last_hidden_state=hidden,
+            hidden_states=tuple(states) if output_hidden_states else None,
+        )
 
 
 def _clean_model_proto(*, domain: str = "") -> SimpleNamespace:
@@ -176,7 +246,7 @@ def _install_fake_stack(
     ) -> None:
         assert callable(model)
         (dummy_input,) = args
-        _ = model(dummy_input)
+        harness.traced_outputs.append(model(dummy_input))
         target = Path(f)
         target.write_bytes(b"fake-fp32-onnx-bytes")
         harness.export_calls.append({"path": target, **kwargs})
@@ -184,7 +254,9 @@ def _install_fake_stack(
     fake_torch = ModuleType("torch")
     fake_torch.__version__ = "2.10.0-fake"  # type: ignore[attr-defined]
     fake_torch.float32 = "float32"  # type: ignore[attr-defined]
-    fake_torch.nn = SimpleNamespace(Module=_FakeModuleBase)  # type: ignore[attr-defined]
+    fake_torch.nn = SimpleNamespace(  # type: ignore[attr-defined]
+        Module=_FakeModuleBase, Identity=_IdentityLayerNorm
+    )
     fake_torch.no_grad = _NoGrad  # type: ignore[attr-defined]
     fake_torch.linspace = fake_linspace  # type: ignore[attr-defined]
     fake_torch.onnx = SimpleNamespace(export=fake_onnx_export)  # type: ignore[attr-defined]
@@ -333,7 +405,11 @@ def _install_fake_stack(
                 "local_files_only": local_files_only,
             }
         )
-        encoder = _FakeEncoder()
+        if harness.encoder_factory is not None:
+            encoder = harness.encoder_factory()
+            harness.encoders.append(encoder)  # strong ref only for opt-in synthetic encoders
+        else:
+            encoder = _FakeEncoder()
         encoder_refs.append(weakref.ref(encoder))
         return VerifiedEncoder(
             feature_extractor=cast(Any, lambda *args, **kwargs: {}),
@@ -1011,6 +1087,183 @@ def test_validate_export_record_rejects_malformed_fields(
         exporter.validate_export_record(broken)
 
 
+def _expected_layer_mean(policy_text: str, num_layers: int) -> NDArray[np.float32]:
+    """Reference result: runtime-side selection over the untruncated synthetic encoder."""
+    encoder = _SyntheticStableLayerNormEncoder(num_layers)
+    dummy = np.linspace(-1.0, 1.0, 2 * CANONICAL_SAMPLE_RATE, dtype=np.float32).reshape(1, -1)
+    outputs = encoder(input_values=dummy, output_hidden_states=True)
+    return extract_selected_hidden_state(
+        outputs=outputs,
+        policy=parse_layer_selection_policy(policy_text),
+        normalize=lambda tensor: np.asarray(tensor, dtype=np.float32),
+    )
+
+
+def _export_with_synthetic_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    *,
+    layer_policy: str,
+    num_layers: int = 6,
+) -> tuple[_FakeExportHarness, dict[str, object], Path]:
+    harness = _FakeExportHarness(
+        encoder_factory=lambda: _SyntheticStableLayerNormEncoder(num_layers)
+    )
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+    record = exporter.export_medium_onnx(cache_dir, out_dir, layer_policy=layer_policy)
+    return harness, record, out_dir
+
+
+@pytest.mark.parametrize(
+    ("policy_text", "expected_depth"),
+    [
+        ("1,3", 3),
+        ("3", 3),
+        ("1:4", 3),
+        ("layers:2,5", 5),
+        ("mean_all", None),
+        ("-2,3", None),
+        ("0,2", None),
+        ("6", None),
+        ("1,6", None),
+    ],
+)
+def test_layer_policy_averages_selected_layers_and_truncates_unused_upper_layers(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    policy_text: str,
+    expected_depth: int | None,
+) -> None:
+    harness, _, _ = _export_with_synthetic_encoder(
+        monkeypatch, exporter, tmp_path, layer_policy=policy_text
+    )
+
+    (encoder,) = harness.encoders
+    synthetic = cast(_SyntheticStableLayerNormEncoder, encoder)
+    assert synthetic.calls == [{"output_hidden_states": True}]
+    if expected_depth is None:
+        assert len(synthetic.encoder.layers) == 6
+        assert isinstance(synthetic.encoder.layer_norm, _ScaleLayerNorm)
+    else:
+        assert len(synthetic.encoder.layers) == expected_depth
+        assert isinstance(synthetic.encoder.layer_norm, _IdentityLayerNorm)
+
+    (traced,) = harness.traced_outputs
+    np.testing.assert_allclose(
+        np.asarray(traced, dtype=np.float32),
+        _expected_layer_mean(policy_text, 6),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_default_layer_policy_keeps_last_hidden_state_path_and_record_byte_identical(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    records: list[bytes] = []
+    for name, extra in (("default", []), ("explicit", ["--layer-policy", "last"])):
+        harness = _FakeExportHarness(
+            encoder_factory=lambda: _SyntheticStableLayerNormEncoder(6),
+        )
+        _install_fake_stack(monkeypatch, exporter, harness)
+        cache_dir = tmp_path / f"cache-{name}"
+        cache_dir.mkdir()
+        out_dir = tmp_path / f"out-{name}"
+
+        code = exporter.main(["--cache-dir", str(cache_dir), "--out", str(out_dir), *extra])
+
+        assert code == 0
+        (encoder,) = harness.encoders
+        synthetic = cast(_SyntheticStableLayerNormEncoder, encoder)
+        assert synthetic.calls == [{"output_hidden_states": False}]
+        assert len(synthetic.encoder.layers) == 6
+        assert isinstance(synthetic.encoder.layer_norm, _ScaleLayerNorm)
+        (traced,) = harness.traced_outputs
+        np.testing.assert_array_equal(
+            np.asarray(traced, dtype=np.float32),
+            _SyntheticStableLayerNormEncoder(6)(
+                input_values=np.linspace(
+                    -1.0, 1.0, 2 * CANONICAL_SAMPLE_RATE, dtype=np.float32
+                ).reshape(1, -1)
+            ).last_hidden_state,
+        )
+        records.append((out_dir / "export-record.json").read_bytes())
+
+    assert records[0] == records[1]
+    assert "layer_policy" not in json.loads(records[0])
+
+
+def test_non_default_layer_policy_is_recorded_canonically_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    _, record, out_dir = _export_with_synthetic_encoder(
+        monkeypatch, exporter, tmp_path, layer_policy="1:4"
+    )
+
+    assert record["layer_policy"] == "layers:1,2,3"
+    on_disk = json.loads((out_dir / "export-record.json").read_text(encoding="utf-8"))
+    assert on_disk == record
+    exporter.validate_export_record(on_disk)
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "expected_match"),
+    [
+        ("last", "must be omitted"),
+        ("", "must be omitted"),
+        ("1,3", "canonical"),
+        ("not-a-layer", "Invalid export record layer_policy"),
+        (7, "expected string"),
+    ],
+)
+def test_validate_export_record_rejects_invalid_layer_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    bad_value: object,
+    expected_match: str,
+) -> None:
+    _, record, _ = _export_with_synthetic_encoder(
+        monkeypatch, exporter, tmp_path, layer_policy="1,3"
+    )
+    broken = json.loads(json.dumps(record))
+    broken["layer_policy"] = bad_value
+
+    with pytest.raises(exporter.ExportError, match=expected_match):
+        exporter.validate_export_record(broken)
+
+
+def test_invalid_layer_policy_fails_before_loading_encoder_or_touching_out(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    code = exporter.main(
+        ["--cache-dir", str(cache_dir), "--out", str(out_dir), "--layer-policy", "5:2"]
+    )
+
+    assert code == 1
+    assert "--layer-policy" in capsys.readouterr().err
+    assert harness.loader_calls == []
+    assert not out_dir.exists()
+
+
 def test_cli_help_runs_via_subprocess_in_core_dev_env() -> None:
     completed = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), "--help"],
@@ -1022,6 +1275,7 @@ def test_cli_help_runs_via_subprocess_in_core_dev_env() -> None:
     assert "--cache-dir" in completed.stdout
     assert "--out" in completed.stdout
     assert "--force" in completed.stdout
+    assert "--layer-policy" in completed.stdout
 
 
 def test_refuses_custom_operator_domains_and_unpinned_source_digests(
