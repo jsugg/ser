@@ -92,6 +92,7 @@ def test_a_run_of_a_bound_model_is_verified_and_its_replay_agrees(tmp_path: Path
     _run(request)
     report = json.loads((request.out / "report.json").read_bytes())
     assert report["model"]["provenance"] == "verified"
+    assert report["model"]["provenance_qualifier"] == "calibration_rows_not_recorded"
     assert _header_model(request.out)["training_rows_sha256"] == digest
     replay_run(request.bundle, request.out, tmp_path / "replayed")
     replayed = _runs.tree(tmp_path / "replayed")

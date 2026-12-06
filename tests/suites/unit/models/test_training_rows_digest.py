@@ -19,6 +19,7 @@ from ser._internal.data import Utterance, data_loader
 from ser._internal.models import artifact_persistence, fast_training, training_entrypoints
 from ser._internal.models.artifact_safe import (
     ReadingPolicy,
+    _frame,
     declare_reading_policy,
     encode_model,
     training_inventory_bytes,
@@ -107,7 +108,15 @@ def test_with_the_variable_training_writes_its_inventory_and_records_its_digest(
     manifest = _persist(path)
 
     written = inventory.read_bytes()
-    assert written == _expected_inventory(IDS)
+    assert [json.loads(line) for line in written.splitlines()] == [
+        {
+            "schema": "ser.bench.training-inventory/v2",
+            "stage": "fit",
+            "sample_id": sample_id,
+            "audio_sha256": None,
+        }
+        for sample_id in sorted(set(IDS))
+    ]
     assert b"\r" not in written
     digest = hashlib.sha256(written).hexdigest()
     provenance = manifest["provenance"]
@@ -369,3 +378,60 @@ def test_cli_refuses_invalid_fast_inventory_before_training_preflight(
 
     assert error.value.code == 2
     assert VARIABLE in caplog.text
+
+
+def test_early_stopping_inventory_keeps_the_seeded_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sklearn.neural_network import _multilayer_perceptron as sklearn_mlp
+
+    vectors = np.random.default_rng(15).normal(size=(40, 193))
+    vectors[:, 0] = np.arange(len(vectors))
+    labels = ["calm", "sad"] * 20
+    ids = [f"ravdess:{index}.wav" for index in range(len(vectors))]
+    samples = _fit_rows(ids)
+    held: list[str] = []
+    real_split = sklearn_mlp.train_test_split
+
+    def record_split(x: np.ndarray, *args: Any, **kwargs: Any) -> list[Any]:
+        result = real_split(x, *args, **kwargs)
+        held[:] = [ids[int(index)] for index in result[1][:, 0]]
+        return result
+
+    monkeypatch.setattr(sklearn_mlp, "train_test_split", record_split)
+    monkeypatch.setenv("SER_MODEL_CREATED_AT", "2026-12-01T00:00:00+00:00")
+    inventory = tmp_path / "rows.jsonl"
+
+    def train_and_export(path: Path) -> bytes:
+        model = MLPClassifier(
+            hidden_layer_sizes=(3,), max_iter=5, random_state=0, early_stopping=True
+        )
+        with pytest.warns(ConvergenceWarning):
+            fast_training._fit_fast_classifier(
+                model, vectors, labels, ids, logger=logging.getLogger(__name__)
+            )
+        fast_training.persist_fast_model(
+            model,
+            path=path,
+            model_revision="revision",
+            feature_version=2,
+            feature_flags=FeatureFlags(),
+            fit_utterances=samples,
+            train_windows=ids,
+            split_ledger_digest="d" * 64,
+        )
+        return path.read_bytes()
+
+    monkeypatch.delenv(VARIABLE, raising=False)
+    without_inventory = train_and_export(tmp_path / "without.ser")
+    assert len(held) == 4
+    expected = set(held)
+    monkeypatch.setenv(VARIABLE, str(inventory))
+    with_inventory = verify_artifact(train_and_export(tmp_path / "with.ser"))
+    provenance = with_inventory.manifest["provenance"]
+    assert isinstance(provenance, dict)
+    assert provenance.pop("training_rows_sha256") == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    assert _frame(with_inventory.manifest, with_inventory.payload) == without_inventory
+    records = [json.loads(line) for line in inventory.read_bytes().splitlines()]
+    assert {row["sample_id"] for row in records if row["stage"] == "early_stop"} == expected
+    assert {row["sample_id"] for row in records if row["stage"] == "fit"} == set(ids)

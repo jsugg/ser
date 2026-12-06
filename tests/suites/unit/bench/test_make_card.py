@@ -206,7 +206,10 @@ def test_matching_inventory_is_marked_verified(
     assert loaded.card["provenance"]["level"] == "verified"
     bundle = load_bundle(written.root)
     assert effective_level(loaded, bundle) == "verified"
-    assert assess_provenance(loaded, bundle).level == "verified"
+    assessment = assess_provenance(loaded, bundle)
+    assert assessment.level == "verified"
+    assert loaded.card["provenance"]["qualifier"] == "calibration_rows_not_recorded"
+    assert assessment.qualifier == "calibration_rows_not_recorded"
 
 
 @pytest.mark.parametrize("with_inventory", [False, True])
@@ -256,3 +259,86 @@ def test_a_card_names_the_training_datasets_so_a_fitted_test_only_dataset_overla
     assessed = assess_provenance(loaded, load_bundle(written.root))
     assert "synth-gamma" in assessed.test_overlap
     assert ("synth-alpha" in assessed.test_overlap) is not with_inventory
+
+
+@pytest.mark.parametrize("identity", ["sample_id", "audio_sha256", "outside", "unidentified"])
+def test_encoder_inventory_checks_calibration_against_benchmark_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str
+) -> None:
+    import numpy as np
+    from sklearn.neural_network import MLPClassifier
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.data import Utterance
+    from ser._internal.models.artifact_safe import verify_artifact
+    from ser._internal.models.medium_training_preparation import persist_encoder_model
+    from ser.config import AppConfig, ModelsConfig
+
+    written = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
+    bundle = load_bundle(written.root)
+    train, test = (
+        synth.first_in([row for row in written.rows if row.dataset == "synth-alpha"], split)
+        for split in ("train", "test")
+    )
+    training_audio = tmp_path / "train.wav"
+    training_audio.write_bytes(train.audio)
+    calibration_audio = tmp_path / "dev.wav"
+    if identity == "outside":
+        calibration_audio.write_bytes(synth.wav_bytes([synth.noise(317)]))
+    elif identity != "unidentified":
+        calibration_audio.write_bytes(test.audio)
+    fit = Utterance(
+        1,
+        "outside:fit.wav" if identity == "outside" else train.sample_id,
+        "ravdess",
+        training_audio,
+        "happy",
+    )
+    dev = Utterance(
+        1,
+        test.sample_id if identity == "sample_id" else "outside:dev.wav",
+        "ravdess",
+        calibration_audio,
+        "sad",
+    )
+    settings = AppConfig(
+        emotions={"01": "happy", "02": "sad"},
+        models=ModelsConfig(folder=tmp_path, model_cache_dir=tmp_path / "cache"),
+    )
+    inventory = tmp_path / "rows.jsonl"
+    model = MLPClassifier(hidden_layer_sizes=(3,), solver="lbfgs", random_state=0)
+    vectors = np.random.default_rng(0).normal(size=(6, 16))
+    model.fit(vectors, ["happy", "sad", "sad", "happy", "happy", "sad"])
+
+    monkeypatch.setenv("SER_TRAINING_INVENTORY_FILE", str(inventory))
+    model_path, calibration = persist_encoder_model(
+        model,
+        settings=settings,
+        encoder_model_id=default_profile_model_id("medium"),
+        train_windows=[fit.sample_id],
+        fitted_count=1,
+        train_utterances=[fit],
+        split_digest="a" * 64,
+        profile="medium",
+        calibration_examples=[(dev, ((0.0, 1.0),), vectors[:1])],
+    )
+    assert calibration is not None
+    out = tmp_path / "card.json"
+    assert _call("make-card", "--model", model_path, "--out", out, "--inventory", inventory)[0] == 0
+    loaded = load_model_card(out)
+    artifact = verify_artifact(model_path.read_bytes())
+    loaded = replace(loaded, artifact_training_rows_sha256=artifact.training_rows_sha256)
+    assessment = assess_provenance(loaded, bundle)
+    if identity in ("sample_id", "audio_sha256"):
+        assert assessment.level == "unknown"
+        assert assessment.test_overlap == frozenset({"synth-alpha"})
+        assert assessment.test_overlap_rows == 1
+    elif identity == "outside":
+        assert assessment.level == "verified"
+        assert assessment.test_overlap == frozenset()
+        assert assessment.test_overlap_rows == 0
+    else:
+        assert assessment.level == "unknown"
+        assert assessment.reason == "1 inventory row(s) lack a usable identity"
+    assert loaded.inventory is not None
+    assert {entry["stage"] for entry in loaded.inventory} == {"fit", "calibrate"}
