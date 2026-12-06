@@ -16,6 +16,7 @@ from ser._internal.bench.ablation import (
     Breakdown,
     ScoringPlan,
     compare_arms,
+    format_confusion_diagnostics_markdown,
     metric_label,
     parse_clip,
     parse_scoring_plan,
@@ -87,7 +88,12 @@ def _breakdown(name: str, scores: Breakdown) -> list[str]:
     return lines
 
 
-def _markdown(report: AblationReport, diagnostics: Sequence[str]) -> str:
+def _markdown(
+    report: AblationReport,
+    diagnostics: Sequence[str],
+    *,
+    corpus_aliases: dict[str, str] | None = None,
+) -> str:
     winner = "Baseline stands." if report.winner is None else f"Promote {_cell(report.winner)}."
     lines = [
         "# Ablation comparison on dev-select",
@@ -118,6 +124,8 @@ def _markdown(report: AblationReport, diagnostics: Sequence[str]) -> str:
     lines.extend(_breakdown("Baseline", report.baseline))
     for name, arm in report.arms.items():
         lines.extend(_breakdown(name, arm.breakdown))
+    lines.append(format_confusion_diagnostics_markdown(report, corpus_aliases=corpus_aliases))
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -149,7 +157,8 @@ def _compare(args: argparse.Namespace) -> None:
             notice = f"Optional diagnostic {_cell(role.name)} ({_cell(role.corpus)}) is absent."
             logging.getLogger(__name__).warning("%s", notice)
             diagnostics.append(notice)
-    markdown = _markdown(report, diagnostics)
+    corpus_aliases = {role.corpus: role.name for role in plan.diagnostics}
+    markdown = _markdown(report, diagnostics, corpus_aliases=corpus_aliases)
     json_report = dumps_document(
         asdict(report) | {"done_sha256": done_sha256, "plan": asdict(plan)}
     )

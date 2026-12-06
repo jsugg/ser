@@ -25,6 +25,7 @@ from ser._internal.analysis.medium import _clamp_window_spans
 from ser._internal.analysis.pipeline import validated_scores
 from ser._internal.bench.ablation import (
     OUTER_SEEDS,
+    CorpusBreakdown,
     DevClip,
     Prediction,
     compare_arms,
@@ -506,6 +507,15 @@ def run_arms(
             _LOG.info("%s seed=%d completed", arm, seed)
 
 
+def _final_corpus_payload(scores: CorpusBreakdown) -> dict[str, object]:
+    payload = asdict(scores)
+    payload["top_confusions"] = [
+        {"label": pair.label, "predicted": pair.predicted, "mean_clips": pair.mean_clips}
+        for pair in scores.top_confusions
+    ]
+    return payload
+
+
 def run_final(
     test_manifest: Path,
     load_test: Callable[[], Sequence[SourceClip]],
@@ -641,7 +651,10 @@ def run_final(
                         "arm": arm,
                         "report_sha256": report_sha256,
                         "seeds": OUTER_SEEDS,
-                        "corpora": {corpus: asdict(scores) for corpus, scores in results.items()},
+                        "corpora": {
+                            corpus: _final_corpus_payload(scores)
+                            for corpus, scores in results.items()
+                        },
                     }
                 ),
             )

@@ -13,6 +13,7 @@ and ``onnx``), never in the checked ``ser[medium-onnx]`` venv. It writes
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -27,9 +28,15 @@ def main(argv: list[str]) -> int:
     from tests.suites.contract._model_files import write_medium_model
     from tests.suites.contract._onnx_graph import write_medium_graph
 
+    from ser._internal.config.schema import default_profile_model_id
+
     out.mkdir(parents=True, exist_ok=True)
     graph = write_medium_graph(out / "encoder.onnx")
     head = write_medium_model(out / "head.ser", graph)
+    repo, _, revision = default_profile_model_id("medium").partition("@")
+    (out / "pin.json").write_text(
+        json.dumps([repo, revision, graph.sha256, graph.size_bytes]), encoding="utf-8"
+    )
     print(f"stand-in graph {graph.sha256} ({graph.size_bytes} bytes)")
     print(f"stand-in head {head.sha256}")
     assert hashlib.sha256(head.path.read_bytes()).hexdigest() == head.sha256

@@ -1137,6 +1137,11 @@
             "bases": [],
             "kind": "class",
             "members": {
+              "layer_policy": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": "'last'"
+              },
               "onnx_sha256": {
                 "annotation": "str",
                 "kind": "attribute",
@@ -3154,6 +3159,11 @@
             "bases": [],
             "kind": "class",
             "members": {
+              "layer_policy": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": "'last'"
+              },
               "onnx_sha256": {
                 "annotation": "str",
                 "kind": "attribute",

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from tests.suites.unit.analysis import _onnx_stand_in as stand_in
@@ -45,10 +45,11 @@ QUANTIZATION = {
 
 @pytest.fixture(autouse=True)
 def _stand_in_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        onnx_xlsr.PINNED_ONNX_GRAPHS,
-        (REPO_ID, REVISION),
-        replace(PROJECT_PIN, sha256=hashlib.sha256(GRAPH).hexdigest(), size_bytes=len(GRAPH)),
+    pin = replace(PROJECT_PIN, sha256=hashlib.sha256(GRAPH).hexdigest(), size_bytes=len(GRAPH))
+    monkeypatch.setattr(
+        onnx_xlsr,
+        "PINNED_ONNX_GRAPHS",
+        MappingProxyType({**onnx_xlsr.PINNED_ONNX_GRAPHS, (REPO_ID, REVISION): pin}),
     )
 
 
@@ -213,7 +214,7 @@ def test_int8_selection_binds_selectors_cache_and_settings_digest(tmp_path: Path
 def test_the_medium_backend_factory_loads_the_verified_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(sys.modules, "onnxruntime", stand_in.fake_onnxruntime())
+    stand_in.check_onnxruntime_import(monkeypatch)
     monkeypatch.setattr(stand_in.FakeInferenceSession, "created", [])
     settings = _settings(tmp_path, _encoder(tmp_path))
 

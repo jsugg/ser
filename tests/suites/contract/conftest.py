@@ -33,7 +33,7 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -56,6 +56,7 @@ from tests.suites.contract._safe_model import (
 )
 from tests.suites.contract._support import (
     MODEL_MARKER,
+    PROBE_DIR,
     SPAWN_WAIT_S,
     CallerDeserialisations,
     PendingLoad,
@@ -82,6 +83,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.path.is_relative_to(_CONTRACT_DIR):
             item.add_marker(pytest.mark.contract)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _disable_onnxruntime_telemetry() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("ORT_DISABLE_TELEMETRY", "1")
+        yield
 
 
 @dataclass(frozen=True)
@@ -142,10 +150,23 @@ class Served:
         return self._pending[name]
 
 
+APPROVAL_ENV = "SER_CONTRACT_ONNX_PIN"
+
+
+def _with_probe_dir(python_path: str | None) -> str:
+    """``PYTHONPATH`` that starts with the probe directory, whose ``sitecustomize`` approves the pin."""
+    if python_path and str(PROBE_DIR) in python_path.split(os.pathsep):
+        return python_path
+    return os.pathsep.join([str(PROBE_DIR), *filter(None, [python_path])])
+
+
 @dataclass(frozen=True)
 class ContractModel:
     artifact: SafeModel
     graph: OnnxGraph | None = None
+    # Set for the suite's generated graph, which no release pins: the approval for its processes.
+    approval: str = ""
+    _approve_in_process: Callable[[], AbstractContextManager[str]] | None = None
 
     @property
     def profile(self) -> Literal["fast", "medium"]:
@@ -159,26 +180,53 @@ class ContractModel:
         return replace(settings, models=replace(settings.models, medium_onnx_path=self.graph.path))
 
     def environment(self, env: dict[str, str]) -> dict[str, str]:
-        return env if self.graph is None else {**env, ONNX_PATH_ENV: str(self.graph.path)}
+        if self.graph is None:
+            return env
+        merged = {**env, ONNX_PATH_ENV: str(self.graph.path)}
+        if self.approval:
+            merged[APPROVAL_ENV] = self.approval
+            merged["PYTHONPATH"] = _with_probe_dir(env.get("PYTHONPATH"))
+        return merged
+
+    @contextmanager
+    def approved(self) -> Iterator[None]:
+        """Approves a generated graph strictly for the duration of this block."""
+        if not self.approval or self._approve_in_process is None:
+            yield
+            return
+        with self._approve_in_process(), pytest.MonkeyPatch.context() as patch:
+            patch.setenv(APPROVAL_ENV, self.approval)
+            patch.setenv("PYTHONPATH", _with_probe_dir(os.environ.get("PYTHONPATH")))
+            yield
 
     def load(self, config: AnalysisConfig | None = None) -> UtteranceAnalyzer:
-        return UtteranceAnalyzer.load(
-            profile=self.profile,
-            model_path=self.artifact.path,
-            expected_sha256=self.artifact.sha256,
-            config=config,
-            settings=self.settings,
-        )
+        with self.approved():
+            return UtteranceAnalyzer.load(
+                profile=self.profile,
+                model_path=self.artifact.path,
+                expected_sha256=self.artifact.sha256,
+                config=config,
+                settings=self.settings,
+            )
 
 
 @pytest.fixture(scope="package")
 def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
-    from tests.suites.contract._model_files import write_medium_model
+    from tests.suites.contract._model_files import (
+        approved_graph,
+        graph_approval,
+        write_medium_model,
+    )
     from tests.suites.contract._onnx_graph import write_medium_graph
 
     directory = tmp_path_factory.mktemp(MODEL_MARKER + "-medium")
     pin = write_medium_graph(directory / "encoder.onnx")
-    return ContractModel(write_medium_model(directory / "head.ser", pin), pin)
+    return ContractModel(
+        write_medium_model(directory / "head.ser", pin),
+        pin,
+        graph_approval(pin),
+        partial(approved_graph, pin),
+    )
 
 
 @pytest.fixture(scope="package")
@@ -229,7 +277,12 @@ def variant_model_writer(
         assert graph is not None
 
         def medium(path: Path, known: bool, policy: FixturePolicy) -> ContractModel:
-            return ContractModel(write_medium_model(path, graph, known=known, policy=policy), graph)
+            return ContractModel(
+                write_medium_model(path, graph, known=known, policy=policy),
+                graph,
+                generated.approval,
+                generated._approve_in_process,
+            )
 
         return medium
 
@@ -282,8 +335,14 @@ def medium_served(
     artifact = medium_model.artifact
 
     def start(config: AnalysisConfig, observation: str = "count") -> PendingLoad:
-        with observed_spawns(
-            watch, quiet_dir, payload_sha256=artifact.payload_sha256, onnx_observation=observation
+        with (
+            medium_model.approved(),
+            observed_spawns(
+                watch,
+                quiet_dir,
+                payload_sha256=artifact.payload_sha256,
+                onnx_observation=observation,
+            ),
         ):
             return start_load(
                 artifact.path,

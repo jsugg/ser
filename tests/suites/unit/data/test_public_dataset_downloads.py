@@ -139,6 +139,27 @@ def test_infer_escorpus_pe_label_maps_vad_triplets() -> None:
     assert downloads._infer_escorpus_pe_label(Path("Audio7_36-03-03-03.wav")) == "neutral"
 
 
+def test_prepare_escorpus_indexes_vad_filenames_without_weak_labels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    audio = tmp_path / "raw" / "escorpus-pe"
+    audio.mkdir(parents=True)
+    (audio / "Audio7_36-05-05-04.wav").touch()
+    (audio / "legacy_angry_take.wav").touch()
+    monkeypatch.setattr(downloads, "_download_zenodo_archive", lambda **_: tmp_path / "source.zip")
+    monkeypatch.setattr(downloads, "_ensure_extracted_archive", lambda **_: None)
+
+    artifacts = downloads.prepare_escorpus_pe_from_zenodo(dataset_root=tmp_path)
+
+    assert artifacts.files_seen == 2
+    assert artifacts.labels_written == 1
+    assert artifacts.labels_csv_path is not None
+    with artifacts.labels_csv_path.open(newline="", encoding="utf-8") as handle:
+        assert list(csv.DictReader(handle)) == [
+            {"FileName": "raw/escorpus-pe/Audio7_36-05-05-04.wav", "emotion": ""}
+        ]
+
+
 def test_generate_labels_from_audio_tree_supports_flac_extensions(
     tmp_path: Path,
 ) -> None:
@@ -575,6 +596,11 @@ def test_infer_coraa_ser_label_from_filename_patterns() -> None:
         downloads._infer_coraa_ser_label(Path("abc_non-neutral-male_1.wav")) == "non_neutral_male"
     )
     assert downloads._infer_coraa_ser_label(Path("abc_neutral_1.wav")) == "neutral"
+    assert downloads._infer_coraa_ser_label(Path("bfamcv01_segment168_non-neutral-male.wav")) == (
+        "non_neutral_male"
+    )
+    assert downloads._infer_coraa_ser_label(Path("abc_non_neutral.wav")) is None
+    assert downloads._infer_coraa_ser_label(Path("abc_neutral_other.wav")) is None
 
 
 def test_generate_labels_from_metadata_csv_requires_existing_audio(

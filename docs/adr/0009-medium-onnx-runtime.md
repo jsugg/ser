@@ -116,6 +116,25 @@ Fit a new head on embeddings from the verified Int8 graph with the same 10 s
 chunking and refit any calibration using its dev embeddings. A conversion or
 policy edit cannot mark FP32 weights as having been fitted on ONNX embeddings.
 
+### Amendment: policy-aware pinned graphs
+
+`PinnedOnnxGraph` carries a `layer_policy` (default `last`). Graphs exported
+with a non-default `--layer-policy` are pinned per `(repo, revision, policy)`
+and looked up with `pinned_onnx_graph`; the `last` pins and `.ser` models are
+unchanged. The policy lives in the graph, so the digest selects it.
+
+`export-record.json` is checked against the pin for the active
+`SER_ENCODER_LAYER_POLICY`. A `last` record must not carry `layer_policy`;
+any other policy must record exactly the pinned value, and a policy with no
+pinned graph is refused. A `.ser` head may combine `encoder_runtime` with a
+non-`last` `encoder_layer_policy`; both stay required extensions. At load, the
+head's recorded policy decides which pinned graph is required. An explicit
+`SER_ENCODER_LAYER_POLICY` that differs from the head's is refused; one that
+agrees, or none, changes nothing and never admits an unpinned graph. A head
+whose policy has no pinned graph, or whose digest or size differs from that
+pin, is refused, and the loader verifies the graph against the pin, not the
+head's record.
+
 ## Implementation plan
 
 1. Add `scripts/export_medium_onnx.py --cache-dir DIR --out DIR`. Use the

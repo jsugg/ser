@@ -27,7 +27,10 @@ audit hook is installed, so the probe's own writes are not counted.
 ``SER_CONTRACT_SPAWN_GRAPH`` marks the first opening of that graph in the worker
 and records subsequent Python audit events for child process creation. Native
 process creation without a Python audit event is outside this probe's view.
-Without ``SER_CONTRACT_PROBE_LOG`` this module does nothing.
+``SER_CONTRACT_ONNX_PIN`` (``[repo, revision, sha256, size]``) approves the suite's generated
+graph as the default pin once ``ser._internal.repr.onnx_xlsr`` is imported, in any process that
+starts with this directory on ``PYTHONPATH``. Without it and ``SER_CONTRACT_PROBE_LOG`` this
+module does nothing.
 """
 
 from __future__ import annotations
@@ -167,13 +170,17 @@ def _install(probe_path: str) -> None:
 if _PROBE_LOG:
     _install(_PROBE_LOG)
 
-if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_argv:
+
+def _install_onnx_observation() -> None:
     import threading
     from typing import Any
 
-    import onnxruntime
+    from ser._internal.runtime.onnx_runtime import import_onnxruntime
 
-    class ObservedSession(onnxruntime.InferenceSession):
+    onnxruntime: Any = import_onnxruntime()
+    _session_type: Any = onnxruntime.InferenceSession
+
+    class ObservedSession(_session_type):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             sys.audit("ser.contract.onnx_session")
@@ -185,3 +192,50 @@ if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_arg
             return super().run(output_names, input_feed, *args, **kwargs)
 
     onnxruntime.InferenceSession = ObservedSession
+
+
+if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_argv:
+    _install_onnx_observation()
+
+_ONNX_PIN = os.environ.get("SER_CONTRACT_ONNX_PIN", "")
+if _ONNX_PIN:
+    import dataclasses
+    import importlib.abc
+    import importlib.util
+    from collections.abc import Sequence
+    from importlib.machinery import ModuleSpec
+    from types import MappingProxyType, ModuleType
+
+    _PIN_MODULE = "ser._internal.repr.onnx_xlsr"
+
+    class _ApproveGeneratedGraph(importlib.abc.MetaPathFinder):
+        """Rebinds the read-only pin table right after the module that owns it executes."""
+
+        def find_spec(
+            self,
+            fullname: str,
+            path: Sequence[str] | None,
+            target: ModuleType | None = None,
+        ) -> ModuleSpec | None:
+            if fullname != _PIN_MODULE:
+                return None
+            sys.meta_path.remove(self)
+            spec = importlib.util.find_spec(fullname)
+            if spec is None or spec.loader is None:
+                return spec
+            loader = spec.loader
+            execute = loader.exec_module
+
+            def approve(module: ModuleType) -> None:
+                execute(module)
+                repo, revision, sha256, size = json.loads(_ONNX_PIN)
+                table = vars(module)["PINNED_ONNX_GRAPHS"]
+                key = (repo, revision)
+                vars(module)["PINNED_ONNX_GRAPHS"] = MappingProxyType(
+                    {**table, key: dataclasses.replace(table[key], sha256=sha256, size_bytes=size)}
+                )
+
+            loader.exec_module = approve  # type: ignore[method-assign]
+            return spec
+
+    sys.meta_path.insert(0, _ApproveGeneratedGraph())

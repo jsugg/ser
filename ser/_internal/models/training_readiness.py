@@ -37,6 +37,7 @@ from ..data.application.registry_snapshot import (  # noqa: TID251
     collect_dataset_registry_snapshot,
 )
 from ..data.manifest import Utterance  # noqa: TID251
+from ..data.pooled_feature_cache import pooled_cache_enabled  # noqa: TID251
 from ..utils.audio_utils import (  # noqa: TID251
     CANONICAL_SAMPLE_RATE,
     AudioDecodeError,
@@ -1459,6 +1460,7 @@ def _media_findings(
     *,
     allowed_roots: Sequence[Path],
     fast_clip_sizes: dict[str, tuple[int, int]] | None,
+    clip_durations_seconds: dict[str, float] | None = None,
 ) -> list[ReadinessFinding]:
     findings: list[ReadinessFinding] = []
     seen_ids: set[str] = set()
@@ -1669,10 +1671,18 @@ def _media_findings(
                     corpus=item.corpus,
                 )
             )
-        elif fast_clip_sizes is not None:
-            fast_clip_sizes[item.sample_id] = _fast_clip_size(
-                item, frames=info.frames, rate=info.samplerate, channels=info.channels
-            )
+        else:
+            if fast_clip_sizes is not None:
+                fast_clip_sizes[item.sample_id] = _fast_clip_size(
+                    item, frames=info.frames, rate=info.samplerate, channels=info.channels
+                )
+            if clip_durations_seconds is not None:
+                effective_duration = (
+                    float(item.duration_seconds)
+                    if item.duration_seconds is not None
+                    else max(0.0, media_duration - float(item.start_seconds or 0.0))
+                )
+                clip_durations_seconds[item.sample_id] = effective_duration
         if item.normalized_audio_sha256:
             content_hash = item.normalized_audio_sha256
         else:
@@ -1849,6 +1859,147 @@ def _available_memory_bytes() -> int | None:
 
 
 _MIB = 1024 * 1024
+_MEDIUM_ENCODER_HIDDEN_DIM = 1024
+_MEDIUM_POOLED_FALLBACK_CLIP_DURATION_SECONDS = 6.0
+_MEDIUM_POOLED_DISK_HEADROOM_BYTES = 512 * _MIB
+_MEDIUM_POOLED_MEMORY_BASE_BYTES = 2 * 1024 * _MIB
+
+
+def _medium_pooled_feature_width() -> int:
+    """Returns pooled feature width for the active medium pooling strategy."""
+    from ..pool.stats_pool import (  # noqa: TID251
+        pooled_feature_multiplier,
+        resolve_pooling_strategy,
+    )
+
+    try:
+        multiplier = pooled_feature_multiplier(resolve_pooling_strategy())
+    except ValueError:
+        multiplier = 2
+    return _MEDIUM_ENCODER_HIDDEN_DIM * multiplier
+
+
+def _medium_clip_window_count(
+    duration_seconds: float,
+    *,
+    window_size_seconds: float,
+    window_stride_seconds: float,
+) -> int:
+    """Estimates the pooled window count produced by temporal_pooling_windows."""
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0.0:
+        return 1
+    if (
+        not math.isfinite(window_size_seconds)
+        or window_size_seconds <= 0.0
+        or not math.isfinite(window_stride_seconds)
+        or window_stride_seconds <= 0.0
+    ):
+        return 1
+    if duration_seconds <= window_size_seconds + 1e-9:
+        return 1
+    return 1 + math.ceil(
+        max(0.0, (duration_seconds - window_size_seconds) / window_stride_seconds - 1e-9)
+    )
+
+
+def _medium_pooled_window_totals(
+    settings: AppConfig,
+    sample_count: int,
+    clip_durations: Sequence[float | None] | None,
+) -> tuple[int, int, int]:
+    """Returns (total_raw_windows, total_kept_windows, max_raw_windows) for pooled medium clips.
+
+    Cache entries retain all raw pooled windows before noise-control capping; training matrices
+    retain at most ``settings.medium_training.max_windows_per_clip`` rows per clip when > 0.
+    """
+    if sample_count <= 0:
+        return 0, 0, 0
+    runtime = settings.medium_runtime
+    window_size = runtime.pool_window_size_seconds
+    window_stride = runtime.pool_window_stride_seconds
+    cap = settings.medium_training.max_windows_per_clip
+    fallback_windows = _medium_clip_window_count(
+        _MEDIUM_POOLED_FALLBACK_CLIP_DURATION_SECONDS,
+        window_size_seconds=window_size,
+        window_stride_seconds=window_stride,
+    )
+    if clip_durations is None:
+        kept_per_clip = min(fallback_windows, cap) if cap > 0 else fallback_windows
+        return sample_count * fallback_windows, sample_count * kept_per_clip, fallback_windows
+
+    total_raw = 0
+    total_kept = 0
+    max_raw = 0
+    seen = 0
+    for duration in clip_durations:
+        if seen >= sample_count:
+            break
+        seen += 1
+        if duration is None or not math.isfinite(duration) or duration <= 0.0:
+            raw = fallback_windows
+        else:
+            raw = _medium_clip_window_count(
+                duration,
+                window_size_seconds=window_size,
+                window_stride_seconds=window_stride,
+            )
+        kept = min(raw, cap) if cap > 0 else raw
+        total_raw += raw
+        total_kept += kept
+        if raw > max_raw:
+            max_raw = raw
+    missing = sample_count - seen
+    if missing > 0:
+        kept_fallback = min(fallback_windows, cap) if cap > 0 else fallback_windows
+        total_raw += missing * fallback_windows
+        total_kept += missing * kept_fallback
+        if fallback_windows > max_raw:
+            max_raw = fallback_windows
+    return total_raw, total_kept, max_raw
+
+
+def _medium_pooled_disk_bytes(
+    settings: AppConfig,
+    sample_count: int,
+    *,
+    clip_durations: Sequence[float | None] | None = None,
+) -> int:
+    """Conservative unmultiplied disk estimate for medium training with pooled cache.
+
+    Cache entries retain all raw pooled windows before noise-control capping, while the
+    prepared training archive retains post-cap windows.
+    """
+    row_bytes = _medium_pooled_feature_width() * 8
+    total_raw, total_kept, _ = _medium_pooled_window_totals(settings, sample_count, clip_durations)
+    # Pooled cache .npz entries (uncompressed upper bound + timestamps + zip header per clip).
+    cache_bytes = total_raw * (row_bytes + 16) + sample_count * 4096
+    # Prepared feature archive and per-row metadata after post-pooling row cap.
+    prepared_bytes = total_kept * (row_bytes + 512)
+    return _MEDIUM_POOLED_DISK_HEADROOM_BYTES + cache_bytes + prepared_bytes
+
+
+def _medium_pooled_memory_bytes(
+    settings: AppConfig,
+    sample_count: int,
+    *,
+    clip_durations: Sequence[float | None] | None = None,
+) -> int:
+    """Conservative memory estimate for medium training with pooled cache.
+
+    Budgets simultaneous per-clip blocks and the stacked float64 feature matrix (2x kept
+    matrix bytes) plus the largest single un-capped clip, row metadata, encoder/runtime
+    base, and 25% headroom.
+    """
+    row_bytes = _medium_pooled_feature_width() * 8
+    _, total_kept, max_raw = _medium_pooled_window_totals(settings, sample_count, clip_durations)
+    # np.vstack holds per-clip blocks and the stacked matrix simultaneously.
+    matrix_bytes = 2 * total_kept * row_bytes
+    single_clip_peak_bytes = max_raw * row_bytes
+    metadata_bytes = total_kept * 256 + sample_count * 1024
+    estimated = (
+        _MEDIUM_POOLED_MEMORY_BASE_BYTES + matrix_bytes + single_clip_peak_bytes + metadata_bytes
+    )
+    return estimated + (estimated + 3) // 4
 
 
 def _fast_training_memory_bytes(
@@ -1882,6 +2033,7 @@ def _resource_findings(
     *,
     fast_clips: Sequence[tuple[int, int]],
     class_count: int,
+    medium_clip_durations: Sequence[float | None] | None = None,
 ) -> list[ReadinessFinding]:
     findings: list[ReadinessFinding] = []
     required_paths = {
@@ -1903,11 +2055,17 @@ def _resource_findings(
                     blocking=True,
                 )
             )
+    profile = resolve_profile_name(settings)
+    use_medium_pooled_cache = profile == "medium" and pooled_cache_enabled()
     existing_tmp_parent = settings.tmp_folder
     while not existing_tmp_parent.exists() and existing_tmp_parent != existing_tmp_parent.parent:
         existing_tmp_parent = existing_tmp_parent.parent
     free_bytes = shutil.disk_usage(existing_tmp_parent).free
-    estimated_bytes = max(128 * 1024 * 1024, sample_count * 4 * 1024 * 1024)
+    estimated_bytes = (
+        _medium_pooled_disk_bytes(settings, sample_count, clip_durations=medium_clip_durations)
+        if use_medium_pooled_cache
+        else max(128 * _MIB, sample_count * 4 * _MIB)
+    )
     if free_bytes < estimated_bytes * 2:
         findings.append(
             ReadinessFinding(
@@ -1937,13 +2095,15 @@ def _resource_findings(
             )
         )
     available_memory = _available_memory_bytes()
-    profile = resolve_profile_name(settings)
     # Retain the conservative estimate for profiles with unmeasured embedding backends.
-    required_memory = (
-        _fast_training_memory_bytes(settings, fast_clips, class_count=class_count)
-        if profile == "fast"
-        else max(512 * _MIB, sample_count * 2 * _MIB)
-    )
+    if profile == "fast":
+        required_memory = _fast_training_memory_bytes(settings, fast_clips, class_count=class_count)
+    elif use_medium_pooled_cache:
+        required_memory = _medium_pooled_memory_bytes(
+            settings, sample_count, clip_durations=medium_clip_durations
+        )
+    else:
+        required_memory = max(512 * _MIB, sample_count * 2 * _MIB)
     if available_memory is None:
         findings.append(
             ReadinessFinding(
@@ -2409,6 +2569,9 @@ def run_training_readiness(
 
         effective_utterances = resolved_utterances
         fast_clip_sizes: dict[str, tuple[int, int]] | None = {} if profile == "fast" else None
+        medium_clip_durations_by_id: dict[str, float] | None = (
+            {} if profile == "medium" and pooled_cache_enabled() else None
+        )
         if resolved_utterances:
             phase_started_at = time.perf_counter()
             logger.info(
@@ -2427,7 +2590,10 @@ def run_training_readiness(
                 time.perf_counter() - roots_started_at,
             )
             media_findings = _media_findings(
-                resolved_utterances, allowed_roots=allowed_roots, fast_clip_sizes=fast_clip_sizes
+                resolved_utterances,
+                allowed_roots=allowed_roots,
+                fast_clip_sizes=fast_clip_sizes,
+                clip_durations_seconds=medium_clip_durations_by_id,
             )
             contained, quarantine_records, effective_utterances = (
                 _contain_readiness_sample_failures(
@@ -2485,6 +2651,14 @@ def run_training_readiness(
             if fast_clip_sizes is not None
             else []
         )
+        medium_clip_durations = (
+            [
+                medium_clip_durations_by_id.get(item.sample_id, item.duration_seconds)
+                for item in effective_utterances
+            ]
+            if medium_clip_durations_by_id is not None
+            else None
+        )
         resource_findings = _resource_findings(
             settings,
             len(effective_utterances),
@@ -2492,6 +2666,7 @@ def run_training_readiness(
             class_count=len(
                 {item.label for item in effective_utterances if item.label is not None}
             ),
+            medium_clip_durations=medium_clip_durations,
         )
         findings.extend(resource_findings)
         resource_status = _readiness_status(resource_findings)

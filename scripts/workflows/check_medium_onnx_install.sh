@@ -16,6 +16,27 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
 
+export ORT_DISABLE_TELEMETRY=1
+probe_prefix=(env)
+if command -v unshare >/dev/null && unshare -rn true 2>/dev/null; then
+  probe_prefix=(unshare -rn)
+fi
+calls=connect,sendto,sendmsg,sendmmsg
+trace_options=(-f -qq -s 0 -e "trace=$calls" -e "inject=$calls:error=ENETUNREACH")
+trace_log="$work_dir/network.log"
+if command -v strace >/dev/null &&
+  "${probe_prefix[@]}" strace "${trace_options[@]}" -o /dev/null true 2>/dev/null; then
+  probe_prefix+=(strace "${trace_options[@]}" -o "$trace_log")
+fi
+if [[ ${#probe_prefix[@]} -gt 1 ]]; then
+  probe_prefix+=(env -u ORT_DISABLE_TELEMETRY)
+elif [[ ${CI:-} == true ]]; then
+  echo "No usable network sandbox for the medium-onnx install check. Enable strace or unshare -rn." >&2
+  exit 1
+else
+  echo "NOT ENFORCED: no usable network sandbox. Running analysis with telemetry disabled."
+fi
+
 if ! python="$(uv python find --system --no-python-downloads "$python_request")"; then
   printf 'Python %s is not installed; this check does not download interpreters.\n' "$python_request" >&2
   exit 1
@@ -57,12 +78,74 @@ echo "import _install_import_audit; _install_import_audit.start(allowed=('onnxru
   > "$site_packages/_install_import_audit.pth"
 import_log="$work_dir/venv/install-import-audit.log"
 
+# Analysis enforces PINNED_ONNX_GRAPHS; lazily approve the generated stand-in graph in every
+# interpreter of this temporary check venv without modifying ser/ or eagerly importing ser.
+cp "$work_dir/stand-in/pin.json" "$site_packages/_stand_in_onnx_pin.json"
+cat > "$site_packages/_stand_in_onnx_pin.py" <<'PY'
+from __future__ import annotations
+
+import dataclasses
+import importlib.abc
+import importlib.util
+import json
+import sys
+from collections.abc import Sequence
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+from types import MappingProxyType, ModuleType
+
+_PIN_MODULE = "ser._internal.repr.onnx_xlsr"
+_PIN_FILE = Path(__file__).with_suffix(".json")
+
+
+class _ApproveStandInGraph(importlib.abc.MetaPathFinder):
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname != _PIN_MODULE:
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(fullname)
+        if spec is None or spec.loader is None:
+            return spec
+        loader = spec.loader
+        execute = loader.exec_module
+
+        def approve(module: ModuleType) -> None:
+            execute(module)
+            repo, revision, sha256, size = json.loads(_PIN_FILE.read_text(encoding="utf-8"))
+            table = vars(module)["PINNED_ONNX_GRAPHS"]
+            key = (repo, revision)
+            vars(module)["PINNED_ONNX_GRAPHS"] = MappingProxyType(
+                {**table, key: dataclasses.replace(table[key], sha256=sha256, size_bytes=size)}
+            )
+
+        loader.exec_module = approve
+        return spec
+
+
+def install() -> None:
+    if not any(isinstance(finder, _ApproveStandInGraph) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _ApproveStandInGraph())
+PY
+echo "import _stand_in_onnx_pin; _stand_in_onnx_pin.install()" \
+  > "$site_packages/_stand_in_onnx_pin.pth"
+
 export HOME="$work_dir/home"
 export SER_DATA_DIR="$work_dir/data"
 export SER_CACHE_DIR="$work_dir/cache"
 export DATASET_FOLDER="$work_dir/dataset"
 export SER_MEDIUM_ONNX_PATH="$work_dir/stand-in/encoder.onnx"
-mkdir -p "$HOME"
+export XDG_CACHE_HOME="$work_dir/xdg/cache"
+export XDG_DATA_HOME="$work_dir/xdg/data"
+export XDG_STATE_HOME="$work_dir/xdg/state"
+export XDG_CONFIG_HOME="$work_dir/xdg/config"
+export XDG_RUNTIME_DIR="$work_dir/xdg/runtime"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
 
 cat > "$work_dir/probe.py" <<'PY'
 import hashlib
@@ -70,8 +153,10 @@ import importlib.metadata as md
 import importlib.util
 import json
 import math
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from _install_import_audit import FORBIDDEN
@@ -96,17 +181,12 @@ def main() -> None:
     assert "onnxruntime" not in sys.modules, "import ser.api imported onnxruntime"
     print("import ser.api: onnxruntime not imported")
 
-    import onnxruntime
-
-    providers = onnxruntime.get_available_providers()
-    assert "CPUExecutionProvider" in providers, providers
-    print(f"onnxruntime providers: {', '.join(providers)}")
-
     doctor = subprocess.run(
         [str(Path(sys.executable).with_name("ser")), "doctor", "--json"],
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "ORT_DISABLE_TELEMETRY": "1"},
     )
     assert doctor.returncode in (0, 2), (doctor.returncode, doctor.stdout, doctor.stderr)
     assert "Traceback" not in doctor.stderr, doctor.stderr
@@ -128,11 +208,15 @@ def main() -> None:
     head = stand_in / "head.ser"
     head_sha256 = hashlib.sha256(head.read_bytes()).hexdigest()
 
+    check_default = "ORT_DISABLE_TELEMETRY" not in os.environ
     analyses: dict[str, list[dict[str, object]]] = {}
+    # The worker starts before the parent imports the runtime and sets its own default.
     for config in (
-        AnalysisConfig(isolation="inline", timeout_floor_s=120),
         AnalysisConfig(isolation="worker", timeout_floor_s=120, worker_start_timeout_s=120),
+        AnalysisConfig(isolation="inline", timeout_floor_s=120),
     ):
+        if check_default:
+            assert "ORT_DISABLE_TELEMETRY" not in os.environ
         with UtteranceAnalyzer.load(
             profile="medium", model_path=head, expected_sha256=head_sha256, config=config
         ) as analyzer:
@@ -152,11 +236,17 @@ def main() -> None:
                 analyses.setdefault(config.isolation, []).append(
                     {key: record[key] for key in ("status", "top_label", "confidence", "labels")}
                 )
+            if check_default:
+                # A background delivery attempt can lag the first runtime import.
+                time.sleep(15)
         print(
             f"medium {config.isolation} analysis: ok on both calls,"
             f" top label calm ({labels['calm']:.3f})"
         )
 
+    providers = sys.modules["onnxruntime"].get_available_providers()
+    assert "CPUExecutionProvider" in providers, providers
+    print(f"onnxruntime providers: {', '.join(providers)}")
     loaded = sorted(FORBIDDEN.intersection(name.partition(".")[0] for name in sys.modules))
     assert not loaded, f"heavy modules imported: {loaded}"
     Path("analyses.json").write_text(json.dumps(analyses), encoding="utf-8")
@@ -167,7 +257,7 @@ if __name__ == "__main__":
 PY
 
 set +e
-INSTALL_AUDIT_ROLE=probe "$venv_python" -I probe.py \
+INSTALL_AUDIT_ROLE=probe "${probe_prefix[@]}" "$venv_python" -I probe.py \
   "$work_dir/stand-in"
 probe_status=$?
 # -S keeps the checker itself out of the audit.
@@ -182,6 +272,17 @@ fi
 if [[ $probe_status -ne 0 || $audit_status -ne 0 ]]; then
   echo "medium-onnx install check failed." >&2
   exit 1
+fi
+if [[ -f "$trace_log" ]] && grep -Eq '(connect|sendto|sendmsg|sendmmsg)\(' "$trace_log"; then
+  echo "Post-install connection attempt during medium-onnx probe." >&2
+  exit 1
+fi
+if [[ -n "$(find "$HOME" "$work_dir/xdg" -type d -name .onnxruntime -print -quit)" ]]; then
+  echo "ONNX Runtime created a telemetry directory during the install probe." >&2
+  exit 1
+fi
+if [[ -f "$trace_log" ]]; then
+  echo "No post-install connection attempts traced."
 fi
 echo "heavy modules other than onnxruntime imported by any audited process: none"
 if [[ -n ${MEDIUM_ONNX_INSTALL_RESULT:-} ]]; then

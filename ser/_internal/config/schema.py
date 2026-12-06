@@ -595,6 +595,7 @@ class MediumOnnxEncoder:
     source_sha256: tuple[tuple[str, str], ...]
     opset_version: int
     quantization_options: tuple[tuple[str, object], ...]
+    layer_policy: str = "last"
 
 
 @dataclass(frozen=True)

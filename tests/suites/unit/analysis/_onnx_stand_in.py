@@ -2,20 +2,76 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.abc
 import importlib.machinery
+import importlib.util
+import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoadRequest
 
+if TYPE_CHECKING:
+    import pytest
+
 HIDDEN_SIZE = 1024
 FORBIDDEN = ("torch", "transformers")
+PIN_ENV = "SER_TEST_ONNX_STAND_IN_PIN"
+TELEMETRY_ENV = "ORT_DISABLE_TELEMETRY"
+
+
+def pin_stand_in_graph(monkeypatch: pytest.MonkeyPatch, graph: bytes) -> None:
+    """Approves a stand-in graph as the default pin here and, via the env, in spawned workers."""
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.repr import onnx_xlsr
+
+    repo_id, _, revision = default_profile_model_id("medium").rpartition("@")
+    digest = hashlib.sha256(graph).hexdigest()
+    monkeypatch.setattr(
+        onnx_xlsr,
+        "PINNED_ONNX_GRAPHS",
+        MappingProxyType(
+            {
+                **onnx_xlsr.PINNED_ONNX_GRAPHS,
+                (repo_id, revision): replace(
+                    onnx_xlsr.PINNED_ONNX_GRAPHS[(repo_id, revision)],
+                    sha256=digest,
+                    size_bytes=len(graph),
+                ),
+            }
+        ),
+    )
+    monkeypatch.setenv(PIN_ENV, json.dumps([digest, len(graph)]))
+
+
+def _approve_stand_in_graph() -> None:
+    """Worker side of ``pin_stand_in_graph``; runs only in a throwaway spawned process."""
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.repr import onnx_xlsr
+
+    approved = os.environ.get(PIN_ENV)
+    if approved is None:
+        return
+    digest, size = json.loads(approved)
+    repo_id, _, revision = default_profile_model_id("medium").rpartition("@")
+    key = (repo_id, revision)
+    pin = replace(onnx_xlsr.PINNED_ONNX_GRAPHS[key], sha256=digest, size_bytes=size)
+    # Throwaway worker process: rebind the read-only table instead of mutating it.
+    onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(  # type: ignore[misc]
+        {**onnx_xlsr.PINNED_ONNX_GRAPHS, key: pin}
+    )
 
 
 class FakeSessionOptions:
@@ -76,6 +132,44 @@ def fake_onnxruntime() -> ModuleType:
     return module
 
 
+class TelemetryImportProbe(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def __init__(self, expected: str = "1") -> None:
+        self.expected = expected
+
+    def find_spec(
+        self, fullname: str, path: object = None, target: object = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if fullname == "onnxruntime":
+            return importlib.util.spec_from_loader(fullname, self)
+        return None
+
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType:
+        return fake_onnxruntime()
+
+    def exec_module(self, module: ModuleType) -> None:
+        assert os.environ.get(TELEMETRY_ENV) == self.expected, "ONNX Runtime read the wrong flag"
+
+
+def check_onnxruntime_import(patch: pytest.MonkeyPatch, *, configured: str | None = None) -> None:
+    patch.setenv(TELEMETRY_ENV, "0" if configured is None else configured)
+    if configured is None:
+        patch.delenv(TELEMETRY_ENV)
+    patch.setitem(sys.modules, "onnxruntime", fake_onnxruntime())
+    patch.delitem(sys.modules, "onnxruntime")
+    expected = "1" if configured is None else configured
+    patch.setattr(sys, "meta_path", [TelemetryImportProbe(expected), *sys.meta_path])
+
+
+def load_with_checked_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
+    os.environ.pop(TELEMETRY_ENV, None)
+    assert "onnxruntime" not in sys.modules
+    sys.meta_path.insert(0, TelemetryImportProbe())
+    from ser._internal.analysis.medium import load_medium
+
+    _approve_stand_in_graph()
+    return load_medium(request)
+
+
 class ImportBlocker(importlib.abc.MetaPathFinder):
     """Refuses ``torch`` and ``transformers`` however they are imported."""
 
@@ -95,9 +189,11 @@ def load_with_fake_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     """Worker loader: a fresh process with a fake ORT and torch/transformers blocked."""
     assert not loaded_forbidden()
     sys.meta_path.insert(0, ImportBlocker())
+    os.environ.setdefault(TELEMETRY_ENV, "1")
     sys.modules["onnxruntime"] = fake_onnxruntime()
     from ser._internal.analysis.medium import load_medium
 
+    _approve_stand_in_graph()
     backend = load_medium(request)
     (session,) = FakeInferenceSession.created
     options = session.sess_options
@@ -115,6 +211,7 @@ def load_without_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     sys.modules["onnxruntime"] = None  # type: ignore[assignment]
     from ser._internal.analysis.medium import load_medium
 
+    _approve_stand_in_graph()
     return load_medium(request)
 
 
@@ -178,7 +275,9 @@ def load_with_stalled_session(request: BackendLoadRequest) -> AnalysisBackend:
 
     module = fake_onnxruntime()
     module.InferenceSession = StalledSession  # type: ignore[attr-defined]
+    os.environ.setdefault(TELEMETRY_ENV, "1")
     sys.modules["onnxruntime"] = module
     from ser._internal.analysis.medium import load_medium
 
+    _approve_stand_in_graph()
     return load_medium(request)

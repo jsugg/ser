@@ -15,12 +15,7 @@ from sklearn.preprocessing import StandardScaler
 from ser._internal.data.embedding_cache import EmbeddingCache
 from ser._internal.data.pooled_feature_cache import POOLING_ID, PooledFeatureCache, PooledFeatures
 from ser._internal.heads.torch_trainer import TorchHeadTrainConfig, train_torch_mlp_head
-from ser._internal.models.artifact_safe import (
-    EncoderRuntime,
-    InvalidModelDataError,
-    encode_model,
-    verify_artifact,
-)
+from ser._internal.models.artifact_safe import EncoderRuntime, encode_model, verify_artifact
 from ser._internal.models.medium_training_preparation import medium_embedding_cache
 from ser._internal.models.training_execution import (
     execute_default_profile_training,
@@ -229,7 +224,7 @@ def test_embedding_and_pooled_caches_bind_encoder_layer_policy(
     assert np.allclose(val_b.features, 3.0)
 
 
-def test_safe_artifact_records_layer_policy_and_rejects_onnx_non_last() -> None:
+def test_safe_artifact_records_layer_policy_with_and_without_onnx_runtime() -> None:
     rng = np.random.default_rng(1)
     x = rng.normal(size=(20, 4)).astype(np.float32)
     y = ["angry"] * 10 + ["happy"] * 10
@@ -258,31 +253,34 @@ def test_safe_artifact_records_layer_policy_and_rejects_onnx_non_last() -> None:
     assert verified.encoder_spec is not None
     assert verified.encoder_spec.layer_policy == "layers:12,13"
 
-    with pytest.raises(InvalidModelDataError, match="onnx runtime"):
-        encode_model(
-            pipe,
-            model_id=pinned,
-            encoder_model_id=pinned,
-            profile="medium",
-            feature_version=1,
-            pooling_strategy="mean_std",
-            frame_size_seconds=1.0,
-            frame_stride_seconds=1.0,
-            datasets=(),
-            split_ledger_digest="0" * 64,
-            ser_version="1.5.0",
-            created_at="2026-12-05T00:00:00Z",
-            encoder_runtime=EncoderRuntime(
-                onnx_sha256="a" * 64,
-                onnx_size_bytes=123,
-                source_sha256={
-                    "config.json": "b" * 64,
-                    "model.safetensors": "c" * 64,
-                    "preprocessor_config.json": "d" * 64,
-                },
-            ),
-            encoder_layer_policy="layers:12,13",
-        )
+    onnx_raw = encode_model(
+        pipe,
+        model_id=pinned,
+        encoder_model_id=pinned,
+        profile="medium",
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        datasets=(),
+        split_ledger_digest="0" * 64,
+        ser_version="1.5.0",
+        created_at="2026-12-05T00:00:00Z",
+        encoder_runtime=EncoderRuntime(
+            onnx_sha256="a" * 64,
+            onnx_size_bytes=123,
+            source_sha256={
+                "config.json": "b" * 64,
+                "model.safetensors": "c" * 64,
+                "preprocessor_config.json": "d" * 64,
+            },
+        ),
+        encoder_layer_policy="layers:12,13",
+    )
+    onnx_verified = verify_artifact(onnx_raw)
+    assert onnx_verified.encoder_runtime is not None
+    assert onnx_verified.encoder_spec is not None
+    assert onnx_verified.encoder_spec.layer_policy == "layers:12,13"
 
 
 def test_torch_head_reproducible_from_seed() -> None:

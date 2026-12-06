@@ -25,6 +25,7 @@ from ser._internal.models.medium_training_preparation import persist_encoder_mod
 from ser._internal.models.training_execution import run_accurate_profile_training
 from ser._internal.models.training_orchestration import (
     current_split_digest,
+    resolve_pooling_strategy_for_profile,
     training_meta_sample_ids,
 )
 from ser._internal.models.training_reporting import build_grouped_evaluation_controls
@@ -153,6 +154,7 @@ def build_prepared_accurate_training_runner(
     ) -> None:
         if profile_id == "accurate":
             model_created_at()
+        pooling_strategy = resolve_pooling_strategy_for_profile(profile_id)
         calibration: Calibration | None = None
 
         def persist_safe(model: _ModelT, _artifact: dict[str, object]) -> Path:
@@ -182,6 +184,7 @@ def build_prepared_accurate_training_runner(
                 split_digest=current_split_digest(settings),
                 calibration_examples=prepared.calibration_examples,
                 torch_head_training=tht_block,
+                pooling_strategy=pooling_strategy,
             )
             return path
 
@@ -199,7 +202,7 @@ def build_prepared_accurate_training_runner(
             profile_label=profile_label,
             backend_id=backend_id,
             profile_id=profile_id,
-            pooling_strategy="mean_std",
+            pooling_strategy=pooling_strategy,
             frame_size_seconds=frame_size_seconds,
             frame_stride_seconds=frame_stride_seconds,
             create_classifier=create_classifier,

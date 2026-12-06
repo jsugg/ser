@@ -55,13 +55,16 @@ class TorchHeadTrainConfig:
     distill_temperature: float = 2.0
     distill_alpha: float = 0.5
     seed: int = 42
+    ema_decay: float = 0.0
+    warmup_epochs: int = 0
 
     def validate(self) -> None:
-        """Validates opt-in Wave 2 logit-adjustment and distillation controls before fitting."""
+        """Validates opt-in Wave 2/4A controls before fitting."""
         for name, value in (
             ("logit_adjust_tau", self.logit_adjust_tau),
             ("distill_temperature", self.distill_temperature),
             ("distill_alpha", self.distill_alpha),
+            ("ema_decay (SER_TORCH_HEAD_EMA_DECAY)", self.ema_decay),
         ):
             if (
                 isinstance(value, bool)
@@ -83,6 +86,22 @@ class TorchHeadTrainConfig:
         if not (0.0 <= self.distill_alpha <= 1.0):
             raise TorchHeadConfigError(
                 f"distill_alpha must be in [0.0, 1.0], got {self.distill_alpha!r}."
+            )
+        if not (0.0 <= self.ema_decay < 1.0):
+            raise TorchHeadConfigError(
+                f"ema_decay (SER_TORCH_HEAD_EMA_DECAY) must be 0.0 (disabled) or in (0.0, 1.0), "
+                f"got {self.ema_decay!r}."
+            )
+        if (
+            isinstance(self.warmup_epochs, bool)
+            or not isinstance(self.warmup_epochs, int)
+            or self.warmup_epochs < 0
+            or (self.warmup_epochs > 0 and self.warmup_epochs >= self.max_epochs)
+        ):
+            raise TorchHeadConfigError(
+                f"warmup_epochs (SER_TORCH_HEAD_WARMUP_EPOCHS) must be an integer in "
+                f"[0, {max(0, self.max_epochs - 1)}], got {self.warmup_epochs!r} "
+                f"(max_epochs={self.max_epochs})."
             )
         if self.ensemble_seeds is not None and (
             isinstance(self.ensemble_seeds, bool)
@@ -275,12 +294,18 @@ def train_torch_mlp_head(
     auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None = None,
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None = None,
     teacher_logits: NDArray[np.floating[Any]] | None = None,
+    primary_mask: NDArray[np.bool_] | None = None,
 ) -> TorchHeadTrainResult:
     """Trains a PyTorch ReLU MLP head and exports it as a ``.ser``-compatible sklearn Pipeline.
 
     When ``config.ensemble_seeds > 1``, trains an ensemble of ``ensemble_seeds`` heads with
     distinct deterministic seeds, averages their teacher logits on ``x_train``, and distills
     the ensemble into a single ``.ser``-compatible student head (zero inference overhead).
+
+    ``primary_mask`` (row-aligned to ``x_train``) marks rows with a primary label. Rows where it
+    is ``False`` are auxiliary-only: their ``y_train`` entry is ignored, they never contribute to
+    primary cross-entropy, class priors, or the class set, and each must carry at least one
+    auxiliary target so it only trains its auxiliary heads and the shared trunk.
     """
     cfg = config or TorchHeadTrainConfig()
     cfg.validate()
@@ -292,15 +317,33 @@ def train_torch_mlp_head(
     y_tr_str = [str(label) for label in y_train]
     if len(y_tr_str) != x_tr_raw.shape[0]:
         raise ValueError("x_train and y_train lengths must match.")
+    primary_rows = _validate_primary_mask(
+        primary_mask,
+        n_rows=int(x_tr_raw.shape[0]),
+        auxiliary_targets=auxiliary_targets,
+        auxiliary_masks=auxiliary_masks,
+    )
 
-    classes = tuple(sorted(set(y_tr_str)))
+    classes = tuple(
+        sorted({label for label, keep in zip(y_tr_str, primary_rows, strict=True) if keep})
+    )
     if len(classes) < 2:
         raise ValueError("At least two classes are required to train a classifier head.")
     class_to_idx = {label: idx for idx, label in enumerate(classes)}
-    y_tr_idx = np.asarray([class_to_idx[label] for label in y_tr_str], dtype=np.int64)
+    y_tr_idx = np.asarray(
+        [
+            class_to_idx[label] if keep else 0
+            for label, keep in zip(y_tr_str, primary_rows, strict=True)
+        ],
+        dtype=np.int64,
+    )
 
     scaler = StandardScaler()
-    x_tr_scaled = np.asarray(scaler.fit_transform(x_tr_raw), dtype=np.float32)
+    if primary_mask is None:
+        x_tr_scaled = np.asarray(scaler.fit_transform(x_tr_raw), dtype=np.float32)
+    else:
+        scaler.fit(x_tr_raw[primary_rows])
+        x_tr_scaled = np.asarray(scaler.transform(x_tr_raw), dtype=np.float32)
 
     has_dev = x_dev is not None and y_dev is not None and len(y_dev) > 0
     x_dv_t: Any = None
@@ -332,6 +375,8 @@ def train_torch_mlp_head(
                 mixup_alpha=cfg.mixup_alpha,
                 logit_adjust_tau=cfg.logit_adjust_tau,
                 ensemble_seeds=None,
+                ema_decay=cfg.ema_decay,
+                warmup_epochs=cfg.warmup_epochs,
                 seed=cfg.seed + offset * 1009,
             )
             member = train_torch_mlp_head(
@@ -344,6 +389,7 @@ def train_torch_mlp_head(
                 dev_sample_ids=dev_sample_ids,
                 auxiliary_targets=auxiliary_targets,
                 auxiliary_masks=auxiliary_masks,
+                primary_mask=primary_mask,
             )
             member_logits.append(_predict_pipeline_logits(member.pipeline, x_tr_scaled))
         avg_teacher = np.mean(np.stack(member_logits, axis=0), axis=0).astype(np.float32)
@@ -362,6 +408,8 @@ def train_torch_mlp_head(
             ensemble_seeds=None,
             distill_temperature=cfg.distill_temperature,
             distill_alpha=cfg.distill_alpha,
+            ema_decay=cfg.ema_decay,
+            warmup_epochs=cfg.warmup_epochs,
             seed=cfg.seed + 99991,
         )
         return train_torch_mlp_head(
@@ -375,6 +423,7 @@ def train_torch_mlp_head(
             auxiliary_targets=auxiliary_targets,
             auxiliary_masks=auxiliary_masks,
             teacher_logits=avg_teacher,
+            primary_mask=primary_mask,
         )
 
     rng = np.random.default_rng(cfg.seed)
@@ -399,7 +448,38 @@ def train_torch_mlp_head(
             teacher_logits=(
                 np.asarray(teacher_logits, dtype=np.float32) if teacher_logits is not None else None
             ),
+            primary_mask=primary_rows if primary_mask is not None else None,
         )
+
+
+def _validate_primary_mask(
+    primary_mask: NDArray[np.bool_] | None,
+    *,
+    n_rows: int,
+    auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None,
+    auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None,
+) -> NDArray[np.bool_]:
+    """Returns the row-aligned primary mask; every masked-out row must carry an aux target."""
+    if primary_mask is None:
+        return np.ones(n_rows, dtype=np.bool_)
+    mask = np.asarray(primary_mask)
+    if mask.dtype != np.bool_ or mask.shape != (n_rows,):
+        raise ValueError("primary_mask must be a boolean vector aligned to x_train rows.")
+    if not bool(np.any(mask)):
+        raise ValueError("primary_mask must keep at least one primary-labelled row.")
+    covered = np.zeros(n_rows, dtype=np.bool_)
+    for task, aux_mask in (auxiliary_masks or {}).items():
+        if auxiliary_targets is None or task not in auxiliary_targets:
+            continue
+        task_mask = np.asarray(aux_mask, dtype=np.bool_)
+        task_targets = np.asarray(auxiliary_targets[task])
+        if task_mask.shape == (n_rows,) and task_targets.shape[:1] == (n_rows,):
+            covered |= task_mask
+    if bool(np.any(~mask & ~covered)):
+        raise ValueError(
+            "Auxiliary-only rows (primary_mask=False) must carry at least one auxiliary target."
+        )
+    return mask
 
 
 def _train_torch_mlp_head_scoped(
@@ -421,6 +501,7 @@ def _train_torch_mlp_head_scoped(
     auxiliary_targets: Mapping[str, NDArray[np.floating[Any]]] | None,
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None,
     teacher_logits: NDArray[np.float32] | None = None,
+    primary_mask: NDArray[np.bool_] | None = None,
 ) -> TorchHeadTrainResult:
 
     # Build shared trunk + primary head (binary uses 1 output logit for sklearn parity).
@@ -460,26 +541,37 @@ def _train_torch_mlp_head_scoped(
             active_aux.append(task_name)
         if active_aux:
             multitask_loss = MaskedUncertaintyWeightedLoss(["primary_emotion", *active_aux])
+    primary_mask_t = torch.from_numpy(primary_mask) if primary_mask is not None else None
+    if primary_mask_t is not None and multitask_loss is None:
+        raise ValueError("Auxiliary-only rows require at least one active auxiliary head.")
 
-    params: list[Any] = list(trunk.parameters()) + list(primary_head.parameters())
+    ema_params: list[Any] = list(trunk.parameters()) + list(primary_head.parameters())
+    ema_shadow: list[Any] | None = (
+        [param.detach().clone() for param in ema_params] if cfg.ema_decay > 0.0 else None
+    )
+
+    params: list[Any] = list(ema_params)
     if len(aux_heads) > 0:
         params += list(aux_heads.parameters())
     if multitask_loss is not None:
         params += list(multitask_loss.parameters())
 
     optimizer = torch.optim.AdamW(params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, cfg.max_epochs))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, cfg.max_epochs - cfg.warmup_epochs)
+    )
 
     x_tr_t = torch.from_numpy(x_tr_scaled)
     y_tr_t = torch.from_numpy(y_tr_idx)
     teacher_t = torch.from_numpy(teacher_logits) if teacher_logits is not None else None
+    y_primary_idx = y_tr_idx[primary_mask] if primary_mask is not None else y_tr_idx
     log_priors_t = (
-        torch.from_numpy(_compute_log_class_priors(y_tr_idx, len(classes)))
+        torch.from_numpy(_compute_log_class_priors(y_primary_idx, len(classes)))
         if cfg.logit_adjust_tau > 0.0 and len(classes) > 2
         else None
     )
     binary_prior_offset = (
-        cfg.logit_adjust_tau * _compute_binary_log_prior_odds(y_tr_idx)
+        cfg.logit_adjust_tau * _compute_binary_log_prior_odds(y_primary_idx)
         if cfg.logit_adjust_tau > 0.0 and len(classes) == 2
         else 0.0
     )
@@ -510,6 +602,22 @@ def _train_torch_mlp_head_scoped(
         )
         return layers
 
+    @contextmanager
+    def _apply_ema_weights() -> Iterator[None]:
+        if ema_shadow is None:
+            yield
+            return
+        live_backup = [param.detach().clone() for param in ema_params]
+        with torch.no_grad():
+            for param, shadow in zip(ema_params, ema_shadow, strict=True):
+                param.copy_(shadow)
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for param, backup in zip(ema_params, live_backup, strict=True):
+                    param.copy_(backup)
+
     best_weights = _snapshot_weights()
     best_dev_uar: float | None = None
     best_epoch = 0
@@ -518,6 +626,14 @@ def _train_torch_mlp_head_scoped(
 
     for epoch in range(1, cfg.max_epochs + 1):
         epochs_run = epoch
+        if cfg.warmup_epochs > 0:
+            if epoch <= cfg.warmup_epochs:
+                warmup_scale = float(epoch) / float(cfg.warmup_epochs + 1)
+                for group in optimizer.param_groups:
+                    group["lr"] = cfg.learning_rate * warmup_scale
+            elif epoch == cfg.warmup_epochs + 1:
+                for group in optimizer.param_groups:
+                    group["lr"] = cfg.learning_rate
         trunk.train()
         primary_head.train()
         aux_heads.train()
@@ -624,7 +740,11 @@ def _train_torch_mlp_head_scoped(
             if multitask_loss is not None:
                 task_losses: dict[str, Any] = {"primary_emotion": per_sample}
                 task_masks: dict[str, Any] = {
-                    "primary_emotion": torch.ones(xb.shape[0], dtype=torch.bool)
+                    "primary_emotion": (
+                        primary_mask_t[idx_t]
+                        if primary_mask_t is not None
+                        else torch.ones(xb.shape[0], dtype=torch.bool)
+                    )
                 }
                 for task_name, head_module in aux_heads.items():
                     pred_aux = head_module(features)
@@ -639,34 +759,45 @@ def _train_torch_mlp_head_scoped(
 
             loss.backward()
             optimizer.step()
+            if ema_shadow is not None:
+                decay = cfg.ema_decay
+                one_minus_decay = 1.0 - decay
+                with torch.no_grad():
+                    for shadow, param in zip(ema_shadow, ema_params, strict=True):
+                        shadow.mul_(decay).add_(param.detach(), alpha=one_minus_decay)
 
-        scheduler.step()
+        if epoch > cfg.warmup_epochs:
+            scheduler.step()
 
         if has_dev and x_dv_t is not None and y_dv_idx is not None:
-            trunk.eval()
-            primary_head.eval()
-            with torch.no_grad():
-                dev_logits = primary_head(trunk(x_dv_t))
-                if len(classes) == 2:
-                    pos = torch.sigmoid(dev_logits.squeeze(1)).cpu().numpy()
-                    dev_probs = np.column_stack((1.0 - pos, pos)).astype(np.float64)
+            with _apply_ema_weights():
+                trunk.eval()
+                primary_head.eval()
+                with torch.no_grad():
+                    dev_logits = primary_head(trunk(x_dv_t))
+                    if len(classes) == 2:
+                        pos = torch.sigmoid(dev_logits.squeeze(1)).cpu().numpy()
+                        dev_probs = np.column_stack((1.0 - pos, pos)).astype(np.float64)
+                    else:
+                        dev_probs = (
+                            torch.softmax(dev_logits, dim=1).cpu().numpy().astype(np.float64)
+                        )
+                dev_uar = _utterance_dev_uar(
+                    probs=dev_probs, y_true=y_dv_idx, sample_ids=dev_sample_ids
+                )
+                if best_dev_uar is None or dev_uar > best_dev_uar + 1e-5:
+                    best_dev_uar = dev_uar
+                    best_epoch = epoch
+                    best_weights = _snapshot_weights()
+                    stale_epochs = 0
                 else:
-                    dev_probs = torch.softmax(dev_logits, dim=1).cpu().numpy().astype(np.float64)
-            dev_uar = _utterance_dev_uar(
-                probs=dev_probs, y_true=y_dv_idx, sample_ids=dev_sample_ids
-            )
-            if best_dev_uar is None or dev_uar > best_dev_uar + 1e-5:
-                best_dev_uar = dev_uar
+                    stale_epochs += 1
+                    if stale_epochs >= cfg.patience:
+                        break
+        else:
+            with _apply_ema_weights():
                 best_epoch = epoch
                 best_weights = _snapshot_weights()
-                stale_epochs = 0
-            else:
-                stale_epochs += 1
-                if stale_epochs >= cfg.patience:
-                    break
-        else:
-            best_epoch = epoch
-            best_weights = _snapshot_weights()
 
     pipeline = _export_to_sklearn_pipeline(
         scaler=scaler,

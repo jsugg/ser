@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 
 from ser._internal.models.artifact_loading import ModelFeatureMismatchError
 from ser._internal.models.artifact_safe import SafeClassifier
-from ser._internal.pool import mean_std_pool, temporal_pooling_windows
+from ser._internal.pool import pool_encoded_sequence, temporal_pooling_windows
 from ser._internal.repr import EncodedSequence, PoolingWindow
 from ser._internal.runtime.postprocessing import (
     build_segment_postprocessing_config,
@@ -63,17 +63,19 @@ def run_medium_inference_once(
     """Run the pure medium execution pipeline once for an encoded sequence."""
 
     model = loaded_model.model
+    pooling_strategy = "mean_std"
     if isinstance(model, SafeClassifier) and model.encoder_spec is not None:
         runtime_config = replace(
             runtime_config,
             pool_window_size_seconds=model.encoder_spec.frame_size_seconds,
             pool_window_stride_seconds=model.encoder_spec.frame_stride_seconds,
         )
+        pooling_strategy = model.encoder_spec.pooling_strategy
     windows = pooling_windows_from_encoded_frames(
         encoded,
         runtime_config=runtime_config,
     )
-    feature_matrix = mean_std_pool(encoded, windows)
+    feature_matrix = pool_encoded_sequence(encoded, windows, strategy=pooling_strategy)
 
     expected_size = loaded_model.expected_feature_size
     if expected_size is not None and int(feature_matrix.shape[1]) != expected_size:
