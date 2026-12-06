@@ -167,7 +167,8 @@ def _install(probe_path: str) -> None:
 if _PROBE_LOG:
     _install(_PROBE_LOG)
 
-if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_argv:
+
+def _install_onnx_observation() -> None:
     import threading
     from typing import Any
 
@@ -188,3 +189,7 @@ if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_arg
             return super().run(output_names, input_feed, *args, **kwargs)
 
     onnxruntime.InferenceSession = ObservedSession
+
+
+if _PROBE_LOG and _ONNX_OBSERVATION and "--multiprocessing-fork" in sys.orig_argv:
+    _install_onnx_observation()
