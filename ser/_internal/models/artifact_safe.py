@@ -366,6 +366,7 @@ class EncoderSpec:
     frame_size_seconds: float
     frame_stride_seconds: float
     layer_policy: str = "last"
+    pooling_strategy: str = "mean_std"
 
 
 @dataclass(frozen=True)
@@ -602,17 +603,26 @@ def _frame_seconds(value: object, profile: str) -> float:
 
 
 def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
+    from ser._internal.pool.stats_pool import POOLING_STRATEGIES, pooled_feature_multiplier
+
     identifier = _text(features.get("model_id"), "encoder model id")
     if not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?@[0-9a-f]{40}", identifier, re.ASCII):
         raise _invalid("pinned encoder model id")
+    pooling_strategy = features.get("pooling_strategy")
     if (
         features.get("backend_id") != _ENCODER_BACKENDS[profile]
-        or features.get("pooling_strategy") != "mean_std"
+        or not isinstance(pooling_strategy, str)
+        or pooling_strategy not in POOLING_STRATEGIES
     ):
         raise _invalid(f"{profile} encoder or pooling strategy")
     dimension = _positive(features.get("expected_feature_dim"), "feature dimension")
-    if dimension % 2:
-        raise _invalid("mean/std pooled dimension")
+    multiplier = pooled_feature_multiplier(pooling_strategy)
+    if dimension % multiplier:
+        raise _invalid(
+            "mean/std pooled dimension"
+            if pooling_strategy == "mean_std"
+            else f"{pooling_strategy} pooled dimension"
+        )
     size = _frame_seconds(features.get("frame_size_seconds"), profile)
     stride = _frame_seconds(features.get("frame_stride_seconds"), profile)
     if stride > size:
@@ -622,7 +632,14 @@ def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
         layer_policy = "last"
     else:
         layer_policy = _text(raw_layer_policy, "encoder layer policy")
-    return EncoderSpec(identifier, dimension, size, stride, layer_policy=layer_policy)
+    return EncoderSpec(
+        identifier,
+        dimension,
+        size,
+        stride,
+        layer_policy=layer_policy,
+        pooling_strategy=pooling_strategy,
+    )
 
 
 def verify_artifact(data: bytes) -> VerifiedArtifact:
@@ -872,12 +889,24 @@ def encode_model(
     ):
         raise _invalid("classifier classes")
     labels = list(map(str, classes))
+    if profile is None:
+        profile = "fast" if encoder_model_id is None else "medium"
+    use_float32_weights = profile in _ENCODER_BACKENDS and pooling_strategy != "mean_std"
+
+    def _layer_array(array: object) -> object:
+        if use_float32_weights and isinstance(array, np.ndarray) and array.dtype == np.float64:
+            return array.astype(np.float32, copy=False)
+        return array
+
     payload = _encode_json(
         {
             "activation": model.activation,
             "output": model.out_activation_,
             "layers": [
-                {"coefs": _array_json(coefs), "bias": _array_json(bias)}
+                {
+                    "coefs": _array_json(_layer_array(coefs)),
+                    "bias": _array_json(_layer_array(bias)),
+                }
                 for coefs, bias in zip(model.coefs_, model.intercepts_, strict=True)
             ],
             "mean": _array_json(scaler.mean_) if scaler is not None and scaler.with_mean else None,
@@ -892,8 +921,6 @@ def encode_model(
         "pooling_strategy": pooling_strategy,
         "training_audio": asdict(training_audio) if training_audio is not None else None,
     }
-    if profile is None:
-        profile = "fast" if encoder_model_id is None else "medium"
     if encoder_runtime is not None:
         if profile != "medium":
             raise _invalid("encoder runtime profile")

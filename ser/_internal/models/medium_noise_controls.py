@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.pool import pooled_feature_multiplier
+
 
 @dataclass(frozen=True)
 class MediumNoiseControlStats:
@@ -38,6 +40,7 @@ def apply_medium_noise_controls(
     *,
     min_window_std: float,
     max_windows_per_clip: int,
+    pooling_strategy: str = "mean_std",
 ) -> tuple[NDArray[np.float64], MediumNoiseControlStats]:
     """Applies deterministic label-noise controls to pooled medium features."""
     if pooled_features.ndim != 2 or int(pooled_features.shape[1]) <= 0:
@@ -46,11 +49,18 @@ def apply_medium_noise_controls(
     if total_windows == 0:
         raise RuntimeError("Medium pooled feature matrix contains zero rows.")
     feature_width = int(pooled_features.shape[1])
-    if feature_width % 2 != 0:
-        raise RuntimeError("Medium pooled feature width must be even (mean+std concatenation).")
+    multiplier = pooled_feature_multiplier(pooling_strategy)
+    if feature_width % multiplier != 0:
+        if pooling_strategy == "mean_std":
+            raise RuntimeError("Medium pooled feature width must be even (mean+std concatenation).")
+        raise RuntimeError(
+            f"Medium pooled feature width ({feature_width}) must be divisible by "
+            f"{multiplier} for pooling strategy {pooling_strategy!r}."
+        )
 
-    std_components = pooled_features[:, feature_width // 2 :]
-    std_scores = np.linalg.norm(std_components, axis=1) / np.sqrt(feature_width / 2.0)
+    base_dim = feature_width // multiplier
+    std_components = pooled_features[:, base_dim : 2 * base_dim]
+    std_scores = np.linalg.norm(std_components, axis=1) / np.sqrt(float(base_dim))
 
     keep_mask = np.ones(total_windows, dtype=np.bool_)
     dropped_low_std_windows = 0
