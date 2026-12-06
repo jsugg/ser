@@ -7,6 +7,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-06
+
 ### Added
 
 - Dataset adapters, strategies, and catalog entries for `emouerj` (Brazilian Portuguese, Zenodo
@@ -30,6 +32,57 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   distillation into a single `.ser` student head (`SER_TORCH_HEAD_ENSEMBLE_SEEDS`,
   `SER_TORCH_HEAD_DISTILL_TEMP`, `SER_TORCH_HEAD_DISTILL_ALPHA`) for `SER_HEAD_TRAINER=torch`
   (defaults preserve single-seed cross-entropy).
+- Add per-arm, per-corpus confusion counts and rates (`count`, `rate`) to ablation `compare` JSON
+  output and render a compact `### Per-Class Recall & Top Confusions` section in the Markdown
+  comparison report so negative-class collapse is immediately visible.
+- Add a head ablation runner with deterministic development splits, separate calibration and selection clips, and benchmark scoring with paired group bootstrap. Each fit names one arm and seed and reads the current pooled cache. A complete comparison report authorizes one held-out evaluation of its winning arm.
+- Wire opt-in `SER_POOLING_STRATEGY=mean_std_q10_q90` through training, medium noise
+  filtering, pooled feature caching, prepared plans, `.ser` artifacts, and encoder analysis
+  inference, serializing enriched-pooling weights as `float32` while keeping the default
+  `mean_std` path byte-identical.
+- Add `mean_std_q10_q90` temporal pooling with the mean, standard deviation, and 10th and
+  90th percentiles per feature. The pooling strategy resolver reads `SER_POOLING_STRATEGY`
+  and defaults to `mean_std`.
+- The `medium-onnx` clean-install check (`scripts/workflows/check_medium_onnx_install.sh`) now
+  loads a small medium ONNX model through `UtteranceAnalyzer.load(profile="medium")`, analyses a
+  generated WAV inline and in a worker process, and fails if any audited process imports PyTorch,
+  Transformers or another heavy runtime besides ONNX Runtime. `make test-release-gate` runs it
+  for a medium release record, as the new pinned release check
+  `test_a_clean_medium_onnx_install_analyses_without_torch_for_a_medium_release`.
+- Opt-in `--layer-policy` for `scripts/export_medium_onnx.py` (default `last`, byte-identical
+  export and `export-record.json`). Non-default policies (for example `12:19`) export the mean of
+  the selected encoder hidden states using standard ONNX ops only, truncate the transformer layers
+  above the deepest selected one to shrink the graph, and record the canonical policy as
+  `layer_policy` in `export-record.json`.
+- The medium ONNX Int8 runtime can now train and score a non-default layer-policy graph (for
+  example `layers:12,13`) once a release pins one; no such graph is pinned yet. `export-record.json`
+  must record the pinned `layer_policy` (and must omit it for `last`), `.ser` heads may combine
+  `encoder_runtime` with `encoder_layer_policy`, and any explicit `SER_ENCODER_LAYER_POLICY` that
+  conflicts with the graph is refused. Existing `last` graphs and models are unchanged.
+- `scripts/own_recordings_eval.py --calibration` adds the model's digest, reading policy and
+  recorded calibration, expected calibration error in 10 equal-width bins over scored readings, and
+  a confidence-floor sweep (0.5 to 0.9 and the model's own floor) over every model reading, overall
+  and per language. The error uses the benchmark's ten bins and bin-edge rule on the confidence the
+  library reports; the benchmark renormalises probabilities over the scored labels first, so its
+  figure can differ. Figures from fewer than 50 readings, or fewer than 50 kept at a floor, are
+  marked indicative only. `--json-output` writes the same figures as aggregate JSON
+  (`ser.own-recordings.report/v1`); it and `--status-output` are published together or not at all.
+  Default output is unchanged.
+- Versioned, parameterised release-gate scripts (`scripts/release/setup_reference_host.sh` and `scripts/release/run_release_gate.sh`) with strict error checking (`set -euo pipefail`), `--dry-run` planning, UTC blocked-window and duration-cap refusal, pre-start clean-host checks, and verified SHA-256 evidence manifests.
+- Set `SER_TORCH_HEAD_AUX_TASKS` to `vad`, `binary_affect`, or both to supervise the
+  shared torch trunk in medium and accurate training. The `.ser` export keeps the
+  primary emotion head. Leaving the variable unset preserves the default training path.
+- ESCorpus-PE manifests store valence, arousal and dominance from filename ratings
+  scaled to `[-1, 1]`. CORAA-SER manifests store `neutral` or `non_neutral` from the
+  provider's labels. Regenerate existing manifests with
+  `ser data download --dataset <id> --skip-download`.
+- Auxiliary-only rows enter the fit set after the early-stopping holdout is carved.
+  Their targets feed the auxiliary heads, and the training report records fitted
+  auxiliary utterances and windows by corpus.
+- Add opt-in Exponential Moving Average (EMA) weight averaging (`SER_TORCH_HEAD_EMA_DECAY`)
+  and linear learning-rate warmup (`SER_TORCH_HEAD_WARMUP_EPOCHS`) to the PyTorch MLP head
+  trainer, keeping default training byte-identical when unset and exporting standard `.ser`
+  artifacts with zero inference overhead.
 
 ### Changed
 
@@ -43,11 +96,35 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   current dataset catalog (for example, older `escorpus-pe` manifests) are now rejected during
   manifest loading/preflight with the exact `ser data download --dataset <corpus> --skip-download`
   rebuild command; previously they failed later during model persistence.
+- Changelog entries go in `changelog.d/` as one file per change, so parallel pull requests no
+  longer conflict on `CHANGELOG.md`; `scripts/assemble_changelog.py` checks them, previews the
+  unreleased section and writes them into `CHANGELOG.md` at release.
+- Training from a manifest that omits a `dev` split or leaves rows unassigned now logs a single
+  warning per run across all profiles (`fast`, `medium`, `accurate`) reporting how many declared
+  `train` clips (and speaker groups, when grouped) were moved into `dev` and how to avoid it by
+  supplying an explicit `dev` split and assigning every manifest row. Benchmark harness
+  documentation also covers bundle training manifests, `NUMBA_CACHE_DIR` warm-up, and
+  selection-plan language entries.
 
 ### Fixed
 
 - Corrected catalog metadata for `escorpus-pe` (`research_only` / `custom-research-only`) and
   `asvp-esd` (multilingual summary noting no dedicated Spanish code).
+- Speed up the benchmark harness's exact bootstrap on large test sets without changing reported metrics or confidence intervals.
+- Benchmark provenance now checks fit, early-stopping and calibration rows for test overlap and can verify training on outside audio using the bundle's hash format. Reports identify older inventories that omitted calibration rows.
+- Analysis now refuses a medium ONNX model whose graph this library does not know. The graph the
+  model names must match the project's pinned digest and size for its encoder layer policy,
+  including the default `last` policy, and the graph is verified against that pin rather than the
+  model's own record, as ADR 0009 requires. `SER_ENCODER_LAYER_POLICY` can no longer admit an
+  unpinned graph. Training through `ser.api.train` follows the same rule: a caller-supplied graph
+  record is checked against the pin and the graph is verified against the pin's digest and size.
+  This is a deliberate tightening: heads trained on an unpinned custom graph are now refused and
+  must be retrained on a pinned graph (only graphs pinned by the installed release load; see
+  `docs/adr/0009-medium-onnx-runtime.md`). Models built on the pinned `last` graph are unaffected.
+- Disable ONNX Runtime's built-in usage telemetry by default before SER imports it. Preserve
+  explicit `ORT_DISABLE_TELEMETRY` values and warn if the host already imported the runtime with
+  the variable unset.
+- Medium training readiness now estimates disk and memory requirements from pooled window counts (derived from clip durations, pooling window size/stride, pooling strategy width, and post-pooling row caps) plus runtime and artifact headroom when `SER_MEDIUM_POOLED_CACHE` is enabled, instead of assuming uncached frame-level features. Default uncached estimates and all other profiles are unchanged.
 
 ## [1.5.0] - 2026-12-06
 
@@ -537,7 +614,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/jsugg/ser/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/jsugg/ser/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jsugg/ser/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jsugg/ser/compare/v1.2.0...v1.3.0
