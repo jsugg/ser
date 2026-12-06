@@ -31,6 +31,12 @@ from ser._internal.models.artifact_safe import (
     scaled_probabilities,
     verify_artifact,
 )
+from ser._internal.models.bias_calibration import (
+    class_bias_calibration_enabled,
+    fit_class_bias_offsets,
+    fold_bias_into_pipeline,
+    pipeline_logits,
+)
 from ser._internal.models.dataset_splitting import (
     MediumSplitMetadata,
     medium_split_metadata_from_mapping,
@@ -272,6 +278,39 @@ def _fit_dev_calibration(
     return fit_temperature(probabilities_at, targets)
 
 
+def _calibrate_dev_class_bias(model: object, examples: Sequence[_CalibrationExample]) -> object:
+    from sklearn.neural_network import MLPClassifier
+    from sklearn.pipeline import Pipeline
+
+    if not examples or not isinstance(model, Pipeline) or type(model) is not Pipeline:
+        return model
+    classifier = model.steps[1][1]
+    if not isinstance(classifier, MLPClassifier):
+        return model
+    labels = tuple(str(label) for label in classifier.classes_)
+    targets = np.asarray(
+        [labels.index(sample.require_label()) for sample, _, _ in examples], dtype=np.intp
+    )
+    frame_logits = pipeline_logits(model, np.concatenate([vectors for _, _, vectors in examples]))
+    boundaries = np.cumsum([len(spans) for _, spans, _ in examples[:-1]])
+    grouped_logits = np.split(frame_logits, boundaries)
+    utterance_logits: list[NDArray[np.float64]] = []
+    for (_, spans, _), values in zip(examples, grouped_logits, strict=True):
+        durations = np.asarray(
+            [max(float(end) - float(start), 0.0) for start, end in spans],
+            dtype=np.float64,
+        )
+        total_duration = float(np.sum(durations))
+        if total_duration > 0.0:
+            weights = durations / total_duration
+            utterance_logits.append(weights @ values)
+        else:
+            utterance_logits.append(np.mean(values, axis=0))
+    pooled_logits = np.asarray(utterance_logits, dtype=np.float64)
+    offsets = fit_class_bias_offsets(pooled_logits, targets, n_classes=len(labels))
+    return fold_bias_into_pipeline(model, offsets)
+
+
 def _partition_noise_stats(sample_ids: set[str]) -> MediumNoiseControlStats:
     """Aggregates exact per-sample medium noise stats for one canonical partition."""
     aggregate = MediumNoiseControlStats()
@@ -377,8 +416,12 @@ def persist_encoder_model(
     else:
         layer_policy = resolve_layer_selection_policy()
         export_layer_policy = layer_policy.policy_id if layer_policy.needs_hidden_states else None
+    model_to_encode = model
+    if calibration_examples and class_bias_calibration_enabled():
+        with threadpool_limits(limits=FIT_THREAD_LIMIT):
+            model_to_encode = _calibrate_dev_class_bias(model, calibration_examples)
     data = encode_model(
-        model,
+        model_to_encode,
         model_id=encoder_model_id,
         encoder_model_id=encoder_model_id,
         profile=profile,
