@@ -58,10 +58,17 @@ def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: fl
     spec = request.encoder_spec
     if request.artifact_format != "safe" or spec is None:
         raise ValueError("Encoder analysis requires a safe classifier with an encoder spec.")
-    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+    from ser._internal.repr.layer_selection import (
+        LAYER_POLICY_ENV,
+        resolve_layer_selection_policy,
+    )
 
     active_layer_policy = resolve_layer_selection_policy().policy_id
-    if active_layer_policy != spec.layer_policy:
+    # An ONNX head's policy is baked into its digest-verified graph, which the loader pins.
+    policy_is_baked_in = (
+        request.encoder_runtime is not None and not os.environ.get(LAYER_POLICY_ENV, "").strip()
+    )
+    if active_layer_policy != spec.layer_policy and not policy_is_baked_in:
         raise ValueError(
             f"Model was trained with encoder layer policy {spec.layer_policy!r}, "
             f"but runtime SER_ENCODER_LAYER_POLICY is {active_layer_policy!r}."

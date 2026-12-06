@@ -23,6 +23,7 @@ from ser._internal.repr.onnx_xlsr import (
     OnnxGraphDigestMismatch,
     OnnxXLSRBackend,
     load_verified_onnx_encoder,
+    pinned_onnx_graph,
 )
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
@@ -158,15 +159,42 @@ def _glibc_heap_trimmer() -> Callable[[], None] | None:
     return trim
 
 
-def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
-    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+def _require_onnx_layer_policy(request: BackendLoadRequest) -> None:
+    """Refuses graphs whose baked-in layer policy is not the one the model was trained with."""
+    from ser._internal.repr.layer_selection import (
+        LAYER_POLICY_ENV,
+        resolve_layer_selection_policy,
+    )
 
-    layer_policy = resolve_layer_selection_policy()
-    if layer_policy.needs_hidden_states:
+    spec = request.encoder_spec
+    runtime = request.encoder_runtime
+    assert spec is not None and runtime is not None
+    explicit = bool(os.environ.get(LAYER_POLICY_ENV, "").strip())
+    active = resolve_layer_selection_policy().policy_id
+    if explicit and active != spec.layer_policy:
         raise _MediumOnnxRefused(
-            f"SER_ENCODER_LAYER_POLICY={layer_policy.policy_id!r} is not supported with "
-            "encoder_runtime=onnx_int8; the pinned Int8 ONNX graph emits the last layer only."
+            f"SER_ENCODER_LAYER_POLICY={active!r} does not match the model's encoder layer "
+            f"policy {spec.layer_policy!r}."
         )
+    if spec.layer_policy == "last":
+        return
+    repo_id, _, revision = spec.model_id.rpartition("@")
+    pin = pinned_onnx_graph(repo_id, revision, layer_policy=spec.layer_policy)
+    if pin is None:
+        if not explicit:
+            raise _MediumOnnxRefused(
+                f"No pinned Int8 ONNX graph exists for encoder layer policy "
+                f"{spec.layer_policy!r}; set SER_ENCODER_LAYER_POLICY to confirm it."
+            )
+        return
+    if runtime.onnx_sha256 != pin.sha256:
+        raise _MediumOnnxRefused(
+            f"The model's ONNX graph is not the pinned Int8 graph for encoder layer policy "
+            f"{spec.layer_policy!r}."
+        )
+
+
+def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
     runtime = request.encoder_runtime
     assert runtime is not None
     if (
@@ -175,6 +203,7 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
         or request.encoder_spec is None
     ):
         raise _MediumOnnxRefused("The model declares an unsupported encoder runtime.")
+    _require_onnx_layer_policy(request)
     if request.onnx_path is None or request.onnx_threads is None:
         raise _MediumOnnxRefused("The medium ONNX encoder graph was not located.")
     if importlib.util.find_spec("onnxruntime") is None:

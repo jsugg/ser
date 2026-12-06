@@ -45,6 +45,7 @@ class PinnedOnnxGraph:
     size_bytes: int
     opset_version: int
     quantization_options: tuple[tuple[str, object], ...]
+    layer_policy: str = "last"
 
 
 # scripts/export_medium_onnx.py output for the ADR 0008 checkpoint; two independent exports
@@ -63,6 +64,24 @@ PINNED_ONNX_GRAPHS: Final[dict[tuple[str, str], PinnedOnnxGraph]] = {
         ),
     ),
 }
+
+
+# Approved graphs exported with a non-default ``--layer-policy``, keyed by
+# ``(repo_id, revision, layer_policy)``; the ``last`` graphs stay in ``PINNED_ONNX_GRAPHS``.
+PINNED_ONNX_LAYER_GRAPHS: Final[dict[tuple[str, str, str], PinnedOnnxGraph]] = {}
+
+
+def pinned_onnx_graph(
+    repo_id: str, revision: str, *, layer_policy: str = "last"
+) -> PinnedOnnxGraph | None:
+    """Returns the approved graph for one checkpoint and layer policy, if any."""
+    if layer_policy == "last":
+        graph = PINNED_ONNX_GRAPHS.get((repo_id, revision))
+    else:
+        graph = PINNED_ONNX_LAYER_GRAPHS.get((repo_id, revision, layer_policy))
+    if graph is None or graph.layer_policy != layer_policy:
+        return None
+    return graph
 
 
 class OnnxGraphDigestMismatch(RuntimeError):

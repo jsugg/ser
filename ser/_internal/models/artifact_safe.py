@@ -697,12 +697,6 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
             raise _invalid("encoder layer policy")
     elif encoder_spec is not None and encoder_spec.layer_policy != "last":
         raise _invalid("encoder layer policy")
-    if (
-        encoder_runtime is not None
-        and encoder_spec is not None
-        and encoder_spec.layer_policy != "last"
-    ):
-        raise _invalid("encoder layer policy for onnx runtime")
     training_audio = _audio(features.get("training_audio"))
     if profile == "accurate" and training_audio != TrainingAudioForm(16000, 1, True):
         raise _invalid("accurate training audio")
@@ -897,8 +891,6 @@ def encode_model(
     if encoder_runtime is not None:
         if profile != "medium":
             raise _invalid("encoder runtime profile")
-        if encoder_layer_policy is not None and encoder_layer_policy != "last":
-            raise _invalid("encoder layer policy for onnx runtime")
         extensions["encoder_runtime"] = asdict(encoder_runtime)
     if encoder_layer_policy is not None and encoder_layer_policy != "last":
         if profile == "fast":
