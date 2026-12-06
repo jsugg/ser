@@ -22,7 +22,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -323,10 +322,11 @@ def _has_skip_marker(message: str) -> bool:
 
 
 def _git(args: Sequence[str], cwd: Path | None = None) -> str:
-    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False)
     if completed.returncode != 0:
-        raise ChangelogError(f"git {' '.join(args)} failed: {completed.stderr.strip()}")
-    return completed.stdout
+        stderr = completed.stderr.decode("utf-8", "replace").strip()
+        raise ChangelogError(f"git {' '.join(args)} failed: {stderr}")
+    return completed.stdout.decode("utf-8", "replace")
 
 
 def _pull_request_changes(base: str, head: str) -> tuple[list[tuple[str, str]], list[str]]:
@@ -423,6 +423,8 @@ def _require_committed(
         ) from error
     tracked_paths = {toplevel / name for name in tracked.split("\0") if name}
     problems = status.rstrip().splitlines()
+    if changelog_path.resolve() not in tracked_paths:
+        problems.append(f"not tracked: {changelog_path.name}")
     problems += [
         f"not tracked: {fragment.path.name}"
         for fragment in fragments
@@ -436,8 +438,13 @@ def _require_committed(
         )
 
 
-def _write_temporary(path: Path, text: str) -> str:
-    descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+def _temporary_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.release-tmp")
+
+
+def _write_temporary(path: Path, text: str) -> Path:
+    temp_name = _temporary_path(path)
+    descriptor = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
             handle.write(text)
@@ -452,8 +459,13 @@ def _write_temporary(path: Path, text: str) -> str:
 
 
 def _run_release(changelog_path: Path, fragments_dir: Path, version: str, date: str) -> int:
-    if changelog_path.is_symlink():
-        raise ChangelogError(f"{changelog_path} is a symbolic link; --release needs a regular file")
+    for path in (changelog_path, fragments_dir):
+        if path.is_symlink():
+            raise ChangelogError(f"{path} is a symbolic link; --release needs the real path")
+    stale = _temporary_path(changelog_path)
+    if stale.exists() or stale.is_symlink():
+        stale.unlink()
+        print(f"changelog: removed stale {stale.name} left by an interrupted release.")
     _validate_release(version, date)
     fragments = load_fragments(fragments_dir)
     _require_committed(changelog_path, fragments_dir, fragments)

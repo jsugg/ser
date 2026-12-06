@@ -558,6 +558,83 @@ def test_release_refuses_a_symlinked_changelog(
     assert _tree(tmp_path) == before
 
 
+def _init_repo(root: Path) -> None:
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "ci-contracts@example.invalid")
+    _git(root, "config", "user.name", "CI Contracts")
+    _commit(root, "initial")
+
+
+def test_release_refuses_a_symlinked_fragments_directory(
+    assembler: _Assembler, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "entries").mkdir()
+    (tmp_path / "entries" / "part.added.md").write_text("- Part.\n", encoding="utf-8")
+    (tmp_path / "changelog.d").symlink_to("entries")
+    (tmp_path / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+    _init_repo(tmp_path)
+    before = _tree(tmp_path)
+
+    assert _release(assembler, "1.6.0", tmp_path) == 1
+    assert "symbolic link" in capsys.readouterr().err
+    assert _tree(tmp_path) == before
+
+
+def test_release_refuses_an_untracked_changelog_path(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write("tweak.changed.md", "- Changed thing.\n")
+    _release_repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("build/\n", encoding="utf-8")
+    _commit(tmp_path, "ignore build")
+    (tmp_path / "build").mkdir()
+    ignored = tmp_path / "build" / "CHANGELOG.md"
+    ignored.write_text(CHANGELOG, encoding="utf-8")
+    before = _tree(tmp_path)
+
+    status = assembler.main(
+        [
+            "--release",
+            "1.6.0",
+            "--date",
+            "2026-12-07",
+            "--changelog",
+            str(ignored),
+            "--fragments",
+            str(tmp_path / "changelog.d"),
+        ]
+    )
+
+    assert status == 1
+    assert "not tracked: CHANGELOG.md" in capsys.readouterr().err
+    assert _tree(tmp_path) == before
+
+
+def test_release_removes_a_stale_temporary_file_and_says_so(
+    assembler: _Assembler,
+    tmp_path: Path,
+    write: Callable[[str, str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write("tweak.changed.md", "- Changed thing.\n")
+    changelog_path = _release_repo(tmp_path)
+    stale = tmp_path / ".CHANGELOG.md.release-tmp"
+    stale.write_text("partial output of a killed release", encoding="utf-8")
+
+    assert _release(assembler, "1.6.0", tmp_path) == 0
+    assert "removed stale .CHANGELOG.md.release-tmp" in capsys.readouterr().out
+    assert not stale.exists()
+    assert "- Changed thing." in changelog_path.read_text(encoding="utf-8")
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        ".git",
+        "CHANGELOG.md",
+        "changelog.d",
+    ]
+
+
 def test_failed_temporary_write_leaves_everything_untouched(
     assembler: _Assembler,
     tmp_path: Path,
@@ -832,6 +909,28 @@ def test_guard_cli_honours_skip_line_in_a_commit(repo_root: Path, guard_repo: Pa
 
     assert completed.returncode == 0, completed.stderr
     assert "skip" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "message", ["refactor: x\n\nprefix\rskip-changelog\n", "refactor: x\n\nskip-changelog\r\n"]
+)
+def test_guard_cli_does_not_treat_carriage_return_as_a_line_break(
+    repo_root: Path, guard_repo: Path, message: str
+) -> None:
+    script = repo_root / "scripts" / "assemble_changelog.py"
+    base = _git(guard_repo, "rev-parse", "HEAD")
+    (guard_repo / "ser" / "api.py").write_text("x = 6\n", encoding="utf-8")
+    _git(guard_repo, "add", "-A")
+    _git(guard_repo, "commit", "-q", "--cleanup=verbatim", "-m", message)
+    head = _git(guard_repo, "rev-parse", "HEAD")
+    raw = subprocess.run(
+        ["git", "log", "-1", "--format=%B", head], cwd=guard_repo, capture_output=True, check=True
+    ).stdout
+    assert b"\r" in raw
+
+    completed = _guard(script, guard_repo, base, head)
+
+    assert completed.returncode == 1, completed.stdout
 
 
 def test_guard_cli_ignores_main_moving_ahead(repo_root: Path, guard_repo: Path) -> None:

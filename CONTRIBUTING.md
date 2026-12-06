@@ -99,7 +99,13 @@ pull requests do not conflict. Format and commands: [changelog.d/README.md](chan
   It starts only when `CHANGELOG.md` and every file in `changelog.d/` are committed, and refuses
   a version that already has a section. It writes the new changelog to a temporary file, deletes
   the fragments, then replaces `CHANGELOG.md`, so an interrupted run leaves the old changelog;
-  `git restore changelog.d` brings back any deleted fragment, and the release can be rerun.
+  `git restore changelog.d` brings back any deleted fragment, and the release can be rerun. The
+  temporary file is `.CHANGELOG.md.release-tmp` beside the changelog; a run killed before cleanup
+  can leave it, and the next `--release` removes it and says so.
+- A change under `ser/` that only changes a file's mode needs no entry: the guard counts content
+  changes only. This is intended.
+- Git settings that hide working-tree changes from `git status` (such as `core.ignoreStat`,
+  assume-unchanged or skip-worktree) are outside what the release precondition can see.
 
 ## Boundary Commands (When Required)
 Run the boundary lane whenever your change touches `ser/api.py`, `ser/_internal/api/*`, `ser/__main__.py`, or boundary contract tests:
