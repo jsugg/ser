@@ -7,10 +7,8 @@ from Zenodo 10694370 is granted and real recordings are held locally.
 from __future__ import annotations
 
 import csv
-import hashlib
 from pathlib import Path
 
-import numpy as np
 import soundfile as sf
 
 from ser._internal.data.catalog.public_datasets import (
@@ -20,6 +18,7 @@ from ser._internal.data.catalog.public_datasets import (
     EMOVOME_DATASET_REVISION,
     EMOVOME_SOURCE_URL,
 )
+from ser._internal.data.curation_ledger import normalized_audio_sha256
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, SplitName, Utterance
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology
@@ -60,13 +59,17 @@ _SPLIT_MAP: dict[str, SplitName] = {
 
 
 def _normalized_pcm_sha256(path: Path) -> str:
-    frames, rate = sf.read(path, dtype="float32", always_2d=True)
-    if not frames.size:
-        raise ValueError(f"EMOVOME audio is empty: {path}")
-    mono = frames.mean(axis=1, dtype=np.float32).astype("<f4", copy=False)
-    digest = hashlib.sha256(str(rate).encode("ascii"))
-    digest.update(mono.tobytes())
-    return digest.hexdigest()
+    with sf.SoundFile(path) as handle:
+        if handle.frames <= 0:
+            raise ValueError(f"EMOVOME audio is empty: {path}")
+    return normalized_audio_sha256(path)
+
+
+def _contained_audio(path: Path, *, trusted_root: Path) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_relative_to(trusted_root):
+        raise ValueError(f"EMOVOME audio path escapes trusted root {trusted_root}: {path}")
+    return resolved
 
 
 def _load_participant_speakers(root: Path) -> dict[str, str]:
@@ -108,11 +111,12 @@ def _resolve_emovome_audio(
     if not candidate.is_absolute():
         candidate = (audio_base / candidate).expanduser()
     if candidate.is_file():
-        return candidate
+        return _contained_audio(candidate, trusted_root=audio_base)
     if raw_audio in stem_index:
-        return stem_index[raw_audio]
+        return _contained_audio(stem_index[raw_audio], trusted_root=audio_base)
     stem = Path(raw_audio).stem
-    return stem_index.get(stem)
+    found = stem_index.get(stem)
+    return _contained_audio(found, trusted_root=audio_base) if found is not None else None
 
 
 def build_emovome_manifest_jsonl(
@@ -125,8 +129,8 @@ def build_emovome_manifest_jsonl(
     default_language: str = "es",
 ) -> list[Utterance]:
     """Builds a speaker-attributed Manifest v2 JSONL for EMOVOME."""
-    root = dataset_root.expanduser()
-    audio_base = audio_base_dir.expanduser() if audio_base_dir is not None else root
+    root = dataset_root.expanduser().resolve()
+    audio_base = audio_base_dir.expanduser().resolve() if audio_base_dir is not None else root
     csv_path = labels_csv_path.expanduser() if labels_csv_path is not None else root / "labels.csv"
     if not csv_path.is_file():
         raise ValueError(

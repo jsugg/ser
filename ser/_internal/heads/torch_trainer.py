@@ -121,7 +121,7 @@ def _export_to_sklearn_pipeline(
 
 @contextmanager
 def _scoped_torch_determinism(torch_mod: Any, *, seed: int) -> Iterator[None]:
-    """Scopes RNG state, deterministic mode, and thread count so caller state is restored."""
+    """Scopes CPU RNG state, deterministic mode, and thread count so caller state is restored."""
     prev_rng = torch_mod.random.get_rng_state()
     prev_threads = torch_mod.get_num_threads() if hasattr(torch_mod, "get_num_threads") else None
     prev_det = (
@@ -135,7 +135,12 @@ def _scoped_torch_determinism(torch_mod: Any, *, seed: int) -> Iterator[None]:
         else False
     )
     try:
-        torch_mod.manual_seed(seed)
+        # Seed only the CPU default generator so non-CPU accelerator RNGs are untouched.
+        default_gen = getattr(torch_mod, "default_generator", None)
+        if default_gen is not None and hasattr(default_gen, "manual_seed"):
+            default_gen.manual_seed(seed)
+        else:
+            torch_mod.manual_seed(seed)
         if hasattr(torch_mod, "use_deterministic_algorithms"):
             torch_mod.use_deterministic_algorithms(True, warn_only=True)
         if hasattr(torch_mod, "set_num_threads"):

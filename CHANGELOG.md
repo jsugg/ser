@@ -17,9 +17,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   training via `SER_SAMPLE_WEIGHTING=hierarchical` (defaults to `unweighted`, preserving
   byte-identical output when unset), recorded in the training report and provenance.
 - Opt-in PyTorch MLP head trainer (`SER_HEAD_TRAINER=torch`) with AdamW, cosine LR decay,
-  dropout, label smoothing, embedding-space noise/Mixup augmentation, utterance-level dev UAR
-  early stopping, and optional `MaskedUncertaintyWeightedLoss` auxiliary supervision, exporting
-  directly to the safe data-only `.ser` format without requiring PyTorch at inference time.
+  dropout, label smoothing, embedding-space noise/Mixup augmentation, grouped early stopping
+  (isolated from calibration `dev` rows), and low-level `MaskedUncertaintyWeightedLoss`
+  auxiliary-head support in `ser._internal.heads.torch_trainer` (not wired to production CLI
+  targets yet), exporting directly to the safe data-only `.ser` format without requiring
+  PyTorch at inference time.
 - Opt-in encoder hidden-layer selection (`SER_ENCODER_LAYER_POLICY`) for XLS-R and Whisper
   encoders, bound into frame and pooled embedding cache keys, recorded in the `.ser` manifest,
   checked at analysis load time, and refused for the pinned last-layer-only medium ONNX Int8

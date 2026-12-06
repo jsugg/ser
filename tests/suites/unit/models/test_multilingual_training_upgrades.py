@@ -389,3 +389,159 @@ def test_unweighted_default_produces_byte_identical_model(monkeypatch: pytest.Mo
         created_at="2026-12-05T00:00:00Z",
     )
     assert b_base == b_exec
+
+
+def test_encoder_binds_layer_policy_at_construction_and_ignores_later_env_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker regression: mutating SER_ENCODER_LAYER_POLICY after load must not change features."""
+    from ser._internal.repr.hf_xlsr import XLSRBackend
+
+    layers = [np.full((1, 4, 3), float(i + 1), dtype=np.float32) for i in range(4)]
+
+    class _FakeOutput:
+        def __init__(self) -> None:
+            self.last_hidden_state: object = layers[-1]
+            self.hidden_states: tuple[np.ndarray, ...] = tuple(layers)
+
+    class _FakeConfig:
+        hidden_size: int = 3
+
+    class _FakeModel:
+        config = _FakeConfig()
+
+        def eval(self) -> object:
+            return self
+
+        def __call__(self, **kwargs: object) -> _FakeOutput:
+            del kwargs
+            return _FakeOutput()
+
+    def _fake_fe(
+        audio: np.ndarray,
+        *,
+        sampling_rate: int,
+        return_tensors: str,
+        padding: bool,
+    ) -> dict[str, object]:
+        del audio, sampling_rate, return_tensors, padding
+        return {"input_values": np.zeros((1, 1600), dtype=np.float32)}
+
+    monkeypatch.delenv("SER_ENCODER_LAYER_POLICY", raising=False)
+    backend = XLSRBackend(
+        model_id="facebook/wav2vec2-xls-r-300m@" + ("1" * 40),
+        device="cpu",
+        dtype="float32",
+        feature_extractor=_fake_fe,
+        model=_FakeModel(),
+        layer_policy="last",
+    )
+    out_before = backend.encode_sequence(np.zeros(1600, dtype=np.float32), 16000)
+
+    # Mutate env to mean_all AFTER backend construction; bound policy must remain 'last' (4.0).
+    monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", "mean_all")
+    out_after = backend.encode_sequence(np.zeros(1600, dtype=np.float32), 16000)
+    assert np.allclose(out_before.embeddings, 4.0)
+    assert np.allclose(out_after.embeddings, 4.0)
+
+
+def test_torch_export_matches_direct_torch_probabilities_within_1e6() -> None:
+    """Numerical exactness probe: exported sklearn/safe pipeline matches PyTorch forward <= 1e-6."""
+    import torch
+
+    rng = np.random.default_rng(31)
+    x = np.vstack(
+        [
+            rng.normal(-2.0, 0.5, (20, 6)),
+            rng.normal(2.0, 0.5, (20, 6)),
+            rng.normal(0.0, 0.5, (20, 6)),
+        ]
+    ).astype(np.float32)
+    y = ["angry"] * 20 + ["happy"] * 20 + ["sad"] * 20
+
+    res = train_torch_mlp_head(
+        x_train=x,
+        y_train=y,
+        config=TorchHeadTrainConfig(hidden_dims=(16, 8), max_epochs=15, batch_size=16, seed=7),
+    )
+    probe_x = rng.normal(0.0, 1.5, (12, 6)).astype(np.float32)
+
+    # Compute probabilities via sklearn Pipeline, safe .ser SafeClassifier, and direct Torch forward.
+    sk_probs = np.asarray(res.pipeline.predict_proba(probe_x), dtype=np.float64)
+    raw = encode_model(
+        res.pipeline,
+        model_id="parity",
+        profile="fast",
+        feature_version=3,
+        enabled_features=None,
+        datasets=(),
+        split_ledger_digest="0" * 64,
+        ser_version="1.5.0",
+        created_at="2026-12-05T00:00:00Z",
+    )
+    safe_probs = np.asarray(
+        verify_artifact(raw).classifier.predict_proba(probe_x), dtype=np.float64
+    )
+
+    scaler = res.pipeline.steps[0][1]
+    clf = res.pipeline.steps[1][1]
+    t = torch.from_numpy(np.asarray(scaler.transform(probe_x), dtype=np.float64))
+    for i, (w, b) in enumerate(zip(clf.coefs_, clf.intercepts_, strict=True)):
+        t = t @ torch.from_numpy(w) + torch.from_numpy(b)
+        if i < len(clf.coefs_) - 1:
+            t = torch.relu(t)
+    torch_probs = torch.softmax(t, dim=1).numpy()
+
+    assert np.max(np.abs(sk_probs - torch_probs)) < 1e-6
+    assert np.max(np.abs(safe_probs - torch_probs)) < 1e-6
+
+
+def test_main_cache_key_format_still_hits_under_default_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base-format cache compatibility: an entry keyed without encoder_layer_policy still hits."""
+    import hashlib
+    import json
+
+    wav = tmp_path / "clip.wav"
+    sf.write(wav, np.zeros(16000, dtype=np.float32), 16000)
+
+    monkeypatch.delenv("SER_ENCODER_LAYER_POLICY", raising=False)
+    cache = EmbeddingCache(tmp_path / "frames")
+    # Compute the exact pre-PR #250 key format (no encoder_layer_policy field).
+    audio_sha = hashlib.sha256(wav.read_bytes()).hexdigest()
+    legacy_payload = {
+        "audio_sha256": audio_sha,
+        "backend_id": "hf_xlsr",
+        "model_id": "m@rev",
+        "frame_size_seconds": 1.0,
+        "frame_stride_seconds": 1.0,
+    }
+    legacy_key = hashlib.sha256(
+        json.dumps(legacy_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    seq = EncodedSequence(
+        embeddings=np.ones((4, 3), dtype=np.float32),
+        frame_start_seconds=np.array([0.0, 0.25, 0.5, 0.75]),
+        frame_end_seconds=np.array([0.25, 0.5, 0.75, 1.0]),
+        backend_id="hf_xlsr",
+    )
+    entry = cache.get_or_compute(
+        audio_path=str(wav),
+        backend_id="hf_xlsr",
+        model_id="m@rev",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        compute=lambda: seq,
+    )
+    assert entry.cache_key == legacy_key
+    hit = cache.get_or_compute(
+        audio_path=str(wav),
+        backend_id="hf_xlsr",
+        model_id="m@rev",
+        frame_size_seconds=1.0,
+        frame_stride_seconds=1.0,
+        compute=lambda: (_ for _ in ()).throw(AssertionError("Expected cache hit")),
+    )
+    assert hit.cache_hit is True

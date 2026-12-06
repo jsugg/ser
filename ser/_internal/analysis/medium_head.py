@@ -228,10 +228,26 @@ def load_medium_head(request: BackendLoadRequest) -> LoadedMediumHead:
     if request.artifact_format == "legacy-pickle":
         if not request.manifest.baseline:
             raise ValueError("Legacy medium pickle requires baseline opt-in.")
+        from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+        active_policy = resolve_layer_selection_policy().policy_id
+        if active_policy != "last":
+            raise ValueError(
+                f"Legacy medium head requires encoder layer policy 'last', "
+                f"but SER_ENCODER_LAYER_POLICY is {active_policy!r}."
+            )
         loaded = _load_legacy_medium_head(request.payload)
     elif request.encoder_spec is not None:
         loaded = load_safe_encoder_head(request, max_chunk_seconds=DEFAULT_MEDIUM_MAX_CHUNK_S)
     else:
+        from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+        active_policy = resolve_layer_selection_policy().policy_id
+        if active_policy != "last":
+            raise ValueError(
+                f"Torch medium head without encoder spec requires encoder layer policy 'last', "
+                f"but SER_ENCODER_LAYER_POLICY is {active_policy!r}."
+            )
         loaded = _load_torch_mlp_payload(request.payload)
 
     manifest_labels = request.manifest.identity.labels

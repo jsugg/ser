@@ -29,6 +29,7 @@ def load_accurate(request: BackendLoadRequest) -> EncoderBackend:
             local_files_only=True,
             device="cpu",
             dtype="float32",
+            layer_policy=head.layer_policy,
         )
         encoder.prepare_runtime()
         pooled_dim = encoder.feature_dim * 2

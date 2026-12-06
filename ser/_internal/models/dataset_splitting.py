@@ -520,6 +520,27 @@ def split_utterances_three_way(
     )
 
 
+def _validate_manifest_partition_speaker_isolation(
+    *,
+    train: Sequence[Utterance],
+    dev: Sequence[Utterance],
+    test: Sequence[Utterance],
+) -> None:
+    """Rejects explicit train/dev/test manifests that share speaker IDs across partitions."""
+    owners: dict[str, str] = {}
+    for partition_name, rows in (("train", train), ("dev", dev), ("test", test)):
+        for row in rows:
+            speaker = (row.speaker_id or "").strip()
+            if not speaker:
+                continue
+            prev = owners.setdefault(speaker, partition_name)
+            if prev != partition_name:
+                raise ValueError(
+                    f"Explicit manifest split leaks speaker {speaker!r} across "
+                    f"{prev!r} and {partition_name!r}."
+                )
+
+
 def _split_utterances_three_way(
     *,
     samples: list[Utterance],
@@ -531,6 +552,7 @@ def _split_utterances_three_way(
         dev = [item for item in samples if item.split == "dev"]
         test = [item for item in samples if item.split == "test"]
         if train and dev and test:
+            _validate_manifest_partition_speaker_isolation(train=train, dev=dev, test=test)
             if resolve_profile_name(settings) == "fast":
                 fast_split_digest({"train": train, "dev": dev, "test": test})
                 train.sort(key=lambda s: s.sample_id)

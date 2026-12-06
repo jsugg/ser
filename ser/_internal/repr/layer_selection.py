@@ -33,19 +33,21 @@ class LayerSelectionPolicy:
 
 
 def parse_layer_selection_policy(raw: str | None) -> LayerSelectionPolicy:
-    """Parses ``SER_ENCODER_LAYER_POLICY`` values.
+    """Parses ``SER_ENCODER_LAYER_POLICY`` or recorded ``policy_id`` values.
 
     Accepted forms:
     - ``""`` or ``"last"``: final transformer layer (default).
     - ``"mean_all"``: uniform average across all returned hidden states.
     - ``"12"`` or ``"-6"``: a single 0-based or negative hidden-state index.
-    - ``"8,12,16,20"`` or ``"12:19"``: uniform average of the named layers (Python slice for ``a:b``).
+    - ``"8,12,16,20"``, ``"layers:8,12,16,20"``, or ``"12:19"``: uniform average of the named layers.
     """
     text = (raw or "").strip().lower()
     if not text or text == "last":
         return LayerSelectionPolicy(mode="last")
     if text == "mean_all":
         return LayerSelectionPolicy(mode="mean_all")
+    if text.startswith("layers:"):
+        text = text.removeprefix("layers:")
     if ":" in text:
         parts = text.split(":")
         if len(parts) != 2:

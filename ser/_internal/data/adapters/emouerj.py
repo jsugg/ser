@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import soundfile as sf
 
 from ser._internal.data.catalog.public_datasets import (
@@ -17,6 +15,7 @@ from ser._internal.data.catalog.public_datasets import (
     EMOUERJ_DATASET_REVISION,
     EMOUERJ_SOURCE_URL,
 )
+from ser._internal.data.curation_ledger import normalized_audio_sha256
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology
@@ -64,13 +63,10 @@ def parse_emouerj_filename(path: Path) -> EmoUerjFilename | None:
 
 
 def _normalized_pcm_sha256(path: Path) -> str:
-    frames, rate = sf.read(path, dtype="float32", always_2d=True)
-    if not frames.size:
-        raise ValueError(f"emoUERJ audio is empty: {path}")
-    mono = frames.mean(axis=1, dtype=np.float32).astype("<f4", copy=False)
-    digest = hashlib.sha256(str(rate).encode("ascii"))
-    digest.update(mono.tobytes())
-    return digest.hexdigest()
+    with sf.SoundFile(path) as handle:
+        if handle.frames <= 0:
+            raise ValueError(f"emoUERJ audio is empty: {path}")
+    return normalized_audio_sha256(path)
 
 
 def build_emouerj_manifest_jsonl(
@@ -81,16 +77,19 @@ def build_emouerj_manifest_jsonl(
     default_language: str = "pt-BR",
 ) -> list[Utterance]:
     """Builds a speaker-attributed Manifest v2 JSONL for emoUERJ."""
-    root = dataset_root.expanduser()
+    root = dataset_root.expanduser().resolve()
     utterances: list[Utterance] = []
     seen_ids: set[str] = set()
     for path in sorted(root.rglob("*.wav")):
         if not path.is_file():
             continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"emoUERJ audio path escapes dataset root: {path}")
         parsed = parse_emouerj_filename(path)
         if parsed is None:
             continue
-        relative = path.relative_to(root).as_posix()
+        relative = resolved.relative_to(root).as_posix()
         sample_id = f"{EMOUERJ_CORPUS_ID}:{relative}"
         if sample_id in seen_ids:
             continue
@@ -99,12 +98,12 @@ def build_emouerj_manifest_jsonl(
             schema_version=MANIFEST_SCHEMA_VERSION,
             sample_id=sample_id,
             corpus=EMOUERJ_CORPUS_ID,
-            audio_path=path,
+            audio_path=resolved,
             label=parsed.label,
             raw_label=parsed.raw_emotion,
             speaker_id=f"{EMOUERJ_CORPUS_ID}:{parsed.speaker_id}",
             language=default_language,
-            normalized_audio_sha256=_normalized_pcm_sha256(path),
+            normalized_audio_sha256=_normalized_pcm_sha256(resolved),
             dataset_revision=EMOUERJ_DATASET_REVISION,
             dataset_policy_id=EMOUERJ_DATASET_POLICY_ID,
             dataset_license_id=EMOUERJ_DATASET_LICENSE_ID,

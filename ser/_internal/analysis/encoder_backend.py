@@ -51,6 +51,7 @@ class EncoderHead:
     window_size_seconds: float
     window_stride_seconds: float
     max_chunk_seconds: float
+    layer_policy: str = "last"
 
 
 def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: float) -> EncoderHead:
@@ -80,6 +81,7 @@ def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: fl
         spec.frame_size_seconds,
         spec.frame_stride_seconds,
         max_chunk_seconds,
+        layer_policy=spec.layer_policy,
     )
 
 

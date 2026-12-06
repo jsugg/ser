@@ -585,6 +585,7 @@ class XLSRBackend:
         dtype: str = "auto",
         feature_extractor: _FeatureExtractor | None = None,
         model: _EncoderModel | None = None,
+        layer_policy: str | None = None,
     ) -> None:
         """Initializes backend and optional injected test doubles.
 
@@ -623,6 +624,16 @@ class XLSRBackend:
         self._torch_runtime: TorchRuntime | None = None
         self._weights_revision: str | None = None
         self._file_digests: dict[str, str] = {}
+        from ser._internal.repr.layer_selection import (
+            parse_layer_selection_policy,
+            resolve_layer_selection_policy,
+        )
+
+        self._layer_policy = (
+            parse_layer_selection_policy(layer_policy)
+            if layer_policy is not None
+            else resolve_layer_selection_policy()
+        )
 
     @property
     def backend_id(self) -> str:
@@ -873,17 +884,15 @@ class XLSRBackend:
         """Runs model forward pass and normalizes hidden-state outputs."""
         from ser._internal.repr.layer_selection import (
             extract_selected_hidden_state,
-            resolve_layer_selection_policy,
             with_hidden_states_kwarg,
         )
 
-        policy = resolve_layer_selection_policy()
-        call_inputs = with_hidden_states_kwarg(inputs, policy)
+        call_inputs = with_hidden_states_kwarg(inputs, self._layer_policy)
         with self._no_grad_context():
             outputs = model(**call_inputs)
         return extract_selected_hidden_state(
             outputs=outputs,
-            policy=policy,
+            policy=self._layer_policy,
             normalize=self._normalize_hidden_state,
         )
 

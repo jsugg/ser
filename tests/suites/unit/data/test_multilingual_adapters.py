@@ -160,8 +160,8 @@ def test_meld_adapter_loads_splits_speakers_and_transcripts(tmp_path: Path) -> N
     )
     assert len(rows) == 2
     assert [(r.split, r.native_split, r.label, r.speaker_id, r.session_id) for r in rows] == [
-        (None, "train", "happy", "meld:rachel", "meld:train:dia0"),
-        (None, "dev", "angry", "meld:ross", "meld:dev:dia1"),
+        (None, None, "happy", "meld:rachel", "meld:train:dia0"),
+        (None, None, "angry", "meld:ross", "meld:dev:dia1"),
     ]
     assert rows[0].transcript == "That is great!"
 

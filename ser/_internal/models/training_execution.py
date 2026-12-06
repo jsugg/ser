@@ -186,30 +186,74 @@ def _compute_hierarchical_weights(
     return np.asarray(weights, dtype=np.float64)
 
 
-def _dev_arrays_from_calibration_examples(
-    calibration_examples: Sequence[tuple[object, object, np.ndarray]] | None,
-) -> tuple[np.ndarray | None, list[str] | None, list[str] | None]:
-    """Flattens speaker-disjoint dev calibration examples into window arrays for early stopping."""
-    if not calibration_examples:
-        return None, None, None
-    matrices: list[np.ndarray] = []
-    labels: list[str] = []
+def _carve_grouped_early_stop_holdout(
+    *,
+    x_train: np.ndarray,
+    y_train: Sequence[str],
+    train_meta: Sequence[object] | None,
+    train_utterances: Sequence[object] | None,
+    sample_weight: np.ndarray | None,
+    holdout_fraction: float = 0.10,
+) -> tuple[
+    np.ndarray,
+    list[str],
+    np.ndarray | None,
+    np.ndarray | None,
+    list[str] | None,
+    list[str] | None,
+]:
+    """Carves a deterministic speaker/utterance-disjoint early-stopping holdout from ``x_train``.
+
+    This keeps the trainer completely isolated from calibration ``dev`` rows and independent of
+    the calibration toggle. Returns ``(x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids)``.
+    If fewer than 2 distinct groups or classes exist, returns the full train set with no holdout.
+    """
+    import hashlib
+
+    y_list = [str(item) for item in y_train]
+    if not train_meta or len(train_meta) != len(y_list):
+        return x_train, y_list, sample_weight, None, None, None
+
+    speaker_by_sample: dict[str, str] = {}
+    for utt in train_utterances or ():
+        sid = getattr(utt, "sample_id", None)
+        spk = getattr(utt, "speaker_id", None)
+        if isinstance(sid, str) and sid and isinstance(spk, str) and spk.strip():
+            speaker_by_sample[sid] = spk.strip()
+
+    groups: list[str] = []
     sample_ids: list[str] = []
-    for sample, _spans, vectors in calibration_examples:
-        arr = np.asarray(vectors, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[0] == 0:
-            continue
-        req_label = getattr(sample, "require_label", None)
-        label = str(req_label()) if callable(req_label) else str(getattr(sample, "label", ""))
-        sid = str(getattr(sample, "sample_id", ""))
-        if not label or not sid:
-            continue
-        matrices.append(arr)
-        labels.extend([label] * int(arr.shape[0]))
-        sample_ids.extend([sid] * int(arr.shape[0]))
-    if not matrices:
-        return None, None, None
-    return np.vstack(matrices), labels, sample_ids
+    for idx, meta in enumerate(train_meta):
+        sid = getattr(meta, "sample_id", None)
+        sid_str = sid if isinstance(sid, str) and sid else f"row:{idx}"
+        sample_ids.append(sid_str)
+        groups.append(speaker_by_sample.get(sid_str, sid_str))
+
+    unique_groups = sorted(
+        set(groups),
+        key=lambda g: hashlib.sha256(f"torch-early-stop-v1:{g}".encode()).hexdigest(),
+    )
+    if len(unique_groups) < 3:
+        return x_train, y_list, sample_weight, None, None, None
+
+    n_val_groups = max(1, min(len(unique_groups) - 1, round(len(unique_groups) * holdout_fraction)))
+    val_groups = set(unique_groups[:n_val_groups])
+    fit_idx = [i for i, g in enumerate(groups) if g not in val_groups]
+    val_idx = [i for i, g in enumerate(groups) if g in val_groups]
+    if not fit_idx or not val_idx:
+        return x_train, y_list, sample_weight, None, None, None
+    fit_classes = {y_list[i] for i in fit_idx}
+    val_classes = {y_list[i] for i in val_idx}
+    if len(fit_classes) < 2 or not val_classes.issubset(fit_classes):
+        return x_train, y_list, sample_weight, None, None, None
+
+    x_fit = x_train[fit_idx]
+    y_fit = [y_list[i] for i in fit_idx]
+    w_fit = sample_weight[fit_idx] if sample_weight is not None else None
+    x_val = x_train[val_idx]
+    y_val = [y_list[i] for i in val_idx]
+    val_sids = [sample_ids[i] for i in val_idx]
+    return x_fit, y_fit, w_fit, x_val, y_val, val_sids
 
 
 def execute_default_profile_training(
@@ -502,22 +546,35 @@ def run_medium_profile_training(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
     }
-    x_dev, y_dev, dev_sample_ids = _dev_arrays_from_calibration_examples(calibration_examples)
+    x_fit: np.ndarray = prepared.x_train.astype(np.float32, copy=False)
+    y_fit: Sequence[str] = prepared.y_train
+    w_fit = sample_weight
+    x_val: np.ndarray | None = None
+    y_val: list[str] | None = None
+    val_sample_ids: list[str] | None = None
+    if trainer_mode == "torch":
+        x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
+            x_train=x_fit,
+            y_train=prepared.y_train,
+            train_meta=prepared.train_meta,
+            train_utterances=prepared.train_utterances,
+            sample_weight=sample_weight,
+        )
     execution = execute_default_profile_training(
         create_classifier=create_validated_classifier,
-        x_train=prepared.x_train.astype(np.float32, copy=False),
-        y_train=prepared.y_train,
+        x_train=x_fit,
+        y_train=y_fit,
         x_test=prepared.x_test,
         y_test=prepared.y_test,
         test_meta=prepared.test_meta,
         min_support=min_support,
         evaluate_predictions=evaluate_predictions,
         attach_grouped_metrics=attach_grouped_metrics,
-        sample_weight=sample_weight,
+        sample_weight=w_fit,
         torch_head_config=torch_cfg,
-        x_dev=x_dev,
-        y_dev=y_dev,
-        dev_sample_ids=dev_sample_ids,
+        x_dev=x_val,
+        y_dev=y_val,
+        dev_sample_ids=val_sample_ids,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
@@ -635,26 +692,37 @@ def run_accurate_profile_training(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
     }
-    x_dev, y_dev, dev_sample_ids = _dev_arrays_from_calibration_examples(
-        getattr(prepared, "calibration_examples", ())
-    )
+    trainer_mode = resolve_head_trainer_mode()
+    torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    x_fit: np.ndarray = prepared.x_train
+    y_fit: Sequence[str] = prepared.y_train
+    w_fit = sample_weight
+    x_val: np.ndarray | None = None
+    y_val: list[str] | None = None
+    val_sample_ids: list[str] | None = None
+    if trainer_mode == "torch":
+        x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
+            x_train=x_fit,
+            y_train=prepared.y_train,
+            train_meta=prepared.train_meta,
+            train_utterances=prepared.train_utterances,
+            sample_weight=sample_weight,
+        )
     execution = execute_default_profile_training(
         create_classifier=create_classifier,
-        x_train=prepared.x_train,
-        y_train=prepared.y_train,
+        x_train=x_fit,
+        y_train=y_fit,
         x_test=prepared.x_test,
         y_test=prepared.y_test,
         test_meta=prepared.test_meta,
         min_support=min_support,
         evaluate_predictions=evaluate_predictions,
         attach_grouped_metrics=attach_grouped_metrics,
-        sample_weight=sample_weight,
-        torch_head_config=(
-            _build_torch_head_config(settings) if resolve_head_trainer_mode() == "torch" else None
-        ),
-        x_dev=x_dev,
-        y_dev=y_dev,
-        dev_sample_ids=dev_sample_ids,
+        sample_weight=w_fit,
+        torch_head_config=torch_cfg,
+        x_dev=x_val,
+        y_dev=y_val,
+        dev_sample_ids=val_sample_ids,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),

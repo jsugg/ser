@@ -7,13 +7,11 @@ Hugging Face repository is granted and real locale shards are held locally.
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import soundfile as sf
 
 from ser._internal.data.catalog.public_datasets import (
@@ -23,6 +21,7 @@ from ser._internal.data.catalog.public_datasets import (
     BASIS_GLOBAL_EMOTIONS_DATASET_REVISION,
     BASIS_GLOBAL_EMOTIONS_SOURCE_URL,
 )
+from ser._internal.data.curation_ledger import normalized_audio_sha256
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology
@@ -62,13 +61,19 @@ def map_basis_emotion(*, steer: str | None, intensity: str | None = None) -> tup
 
 
 def _normalized_pcm_sha256(path: Path) -> str:
-    frames, rate = sf.read(path, dtype="float32", always_2d=True)
-    if not frames.size:
-        raise ValueError(f"Basis Global Emotions audio is empty: {path}")
-    mono = frames.mean(axis=1, dtype=np.float32).astype("<f4", copy=False)
-    digest = hashlib.sha256(str(rate).encode("ascii"))
-    digest.update(mono.tobytes())
-    return digest.hexdigest()
+    with sf.SoundFile(path) as handle:
+        if handle.frames <= 0:
+            raise ValueError(f"Basis Global Emotions audio is empty: {path}")
+    return normalized_audio_sha256(path)
+
+
+def _contained_path(path: Path, *, trusted_root: Path, label: str) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_relative_to(trusted_root):
+        raise ValueError(
+            f"Basis Global Emotions {label} escapes trusted root {trusted_root}: {path}"
+        )
+    return resolved
 
 
 def _iter_csv_records(path: Path) -> Iterable[Mapping[str, Any]]:
@@ -105,6 +110,7 @@ def _extract_parquet_records(
     *,
     parquet_paths: Sequence[Path],
     audio_out_dir: Path,
+    trusted_root: Path,
     allowed_locales: frozenset[str] | None,
 ) -> list[dict[str, Any]]:
     """Extracts audio bytes and metadata rows from Basis Hugging Face parquet shards."""
@@ -115,7 +121,9 @@ def _extract_parquet_records(
             "Reading Basis Global Emotions parquet shards requires 'pyarrow'."
         ) from err
 
-    resolved_out_dir = audio_out_dir.resolve()
+    resolved_out_dir = _contained_path(
+        audio_out_dir, trusted_root=trusted_root, label="audio output dir"
+    )
     resolved_out_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
     for shard in sorted(parquet_paths):
@@ -165,8 +173,8 @@ def build_basis_global_emotions_manifest_jsonl(
     default_language: str = "und",
 ) -> list[Utterance]:
     """Builds a cross-locale speaker-attributed Manifest v2 JSONL for Basis Global Emotions."""
-    root = dataset_root.expanduser()
-    audio_root = audio_base_dir.expanduser() if audio_base_dir is not None else root
+    root = dataset_root.expanduser().resolve()
+    audio_root = audio_base_dir.expanduser().resolve() if audio_base_dir is not None else root
     allowed_locales = (
         frozenset(item.strip().lower() for item in locales if item.strip()) if locales else None
     )
@@ -191,6 +199,7 @@ def build_basis_global_emotions_manifest_jsonl(
         records = _extract_parquet_records(
             parquet_paths=parquet_paths,
             audio_out_dir=root / "audio",
+            trusted_root=root,
             allowed_locales=allowed_locales,
         )
 
@@ -215,6 +224,7 @@ def build_basis_global_emotions_manifest_jsonl(
         audio_path = Path(raw_audio).expanduser()
         if not audio_path.is_absolute():
             audio_path = (audio_root / audio_path).expanduser()
+        audio_path = _contained_path(audio_path, trusted_root=audio_root, label="audio path")
         if not audio_path.is_file():
             continue
 

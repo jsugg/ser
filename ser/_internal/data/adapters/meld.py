@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 from pathlib import Path
 
-import numpy as np
 import soundfile as sf
 
 from ser._internal.data.catalog.public_datasets import (
@@ -16,6 +14,7 @@ from ser._internal.data.catalog.public_datasets import (
     MELD_DATASET_REVISION,
     MELD_SOURCE_URL,
 )
+from ser._internal.data.curation_ledger import normalized_audio_sha256
 from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, SplitName, Utterance
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology
@@ -38,13 +37,17 @@ _SPLIT_CSVS: tuple[tuple[SplitName, str, str], ...] = (
 
 
 def _normalized_pcm_sha256(path: Path) -> str:
-    frames, rate = sf.read(path, dtype="float32", always_2d=True)
-    if not frames.size:
-        raise ValueError(f"MELD audio is empty: {path}")
-    mono = frames.mean(axis=1, dtype=np.float32).astype("<f4", copy=False)
-    digest = hashlib.sha256(str(rate).encode("ascii"))
-    digest.update(mono.tobytes())
-    return digest.hexdigest()
+    with sf.SoundFile(path) as handle:
+        if handle.frames <= 0:
+            raise ValueError(f"MELD audio is empty: {path}")
+    return normalized_audio_sha256(path)
+
+
+def _contained_audio(path: Path, *, trusted_root: Path) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_relative_to(trusted_root):
+        raise ValueError(f"MELD audio path escapes trusted root {trusted_root}: {path}")
+    return resolved
 
 
 def _resolve_meld_audio(
@@ -65,7 +68,7 @@ def _resolve_meld_audio(
     )
     for candidate in candidates:
         if candidate.is_file():
-            return candidate
+            return _contained_audio(candidate, trusted_root=audio_base)
     return None
 
 
@@ -79,8 +82,8 @@ def build_meld_manifest_jsonl(
     default_language: str = "en",
 ) -> list[Utterance]:
     """Builds a Manifest v2 JSONL for MELD from split CSVs and extracted WAV files."""
-    root = dataset_root.expanduser()
-    audio_base = audio_base_dir.expanduser() if audio_base_dir is not None else root
+    root = dataset_root.expanduser().resolve()
+    audio_base = audio_base_dir.expanduser().resolve() if audio_base_dir is not None else root
 
     csv_sources: list[tuple[SplitName | None, Path, str]] = []
     if labels_csv_path is not None:
@@ -113,6 +116,7 @@ def build_meld_manifest_jsonl(
                     audio_path = Path(explicit_audio).expanduser()
                     if not audio_path.is_absolute():
                         audio_path = (audio_base / audio_path).expanduser()
+                    audio_path = _contained_audio(audio_path, trusted_root=audio_base)
                     if not audio_path.is_file():
                         continue
                 else:
@@ -133,9 +137,10 @@ def build_meld_manifest_jsonl(
                 speaker_id = f"{MELD_CORPUS_ID}:{speaker_raw.lower()}" if speaker_raw else None
                 split_tag = default_split or "train"
                 # Scope dialogue IDs by source split because MELD reuses dialogue numbers
-                # (0, 1, 2, ...) independently in train/dev/test CSVs. Keep upstream split
-                # as ``native_split`` only and leave ``split=None`` so SER's speaker-disjoint
-                # splitter partitions speakers cleanly (upstream train/test share 69 speakers).
+                # (0, 1, 2, ...) independently in train/dev/test CSVs. Do not populate
+                # ``split`` or ``native_split`` because upstream MELD folds share 69 speakers
+                # (the recipe auditor treats ``native_split`` as an official leak-free split).
+                # Upstream fold provenance stays encoded in ``sample_id`` and ``session_id``.
                 session_id = (
                     f"{MELD_CORPUS_ID}:{split_tag}:dia{dialogue_id}" if dialogue_id else None
                 )
@@ -161,7 +166,7 @@ def build_meld_manifest_jsonl(
                     language=default_language,
                     transcript=transcript,
                     split=None,
-                    native_split=default_split,
+                    native_split=None,
                     normalized_audio_sha256=_normalized_pcm_sha256(audio_path),
                     dataset_revision=MELD_DATASET_REVISION,
                     dataset_policy_id=MELD_DATASET_POLICY_ID,

@@ -207,10 +207,6 @@ def research_recipe_v1() -> DatasetRecipe:
         "asvp-esd",
         "spanish-meacorpus-2023",
         "biic-podcast",
-        "emouerj",
-        "basis-global-emotions",
-        "meld",
-        "emovome",
     )
     policies = [
         CorpusRecipe(corpus=corpus, exact_primary_labels=CANONICAL_EMOTIONS)
