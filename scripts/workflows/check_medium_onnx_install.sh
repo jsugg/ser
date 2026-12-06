@@ -57,6 +57,62 @@ echo "import _install_import_audit; _install_import_audit.start(allowed=('onnxru
   > "$site_packages/_install_import_audit.pth"
 import_log="$work_dir/venv/install-import-audit.log"
 
+# Analysis enforces PINNED_ONNX_GRAPHS; lazily approve the generated stand-in graph in every
+# interpreter of this temporary check venv without modifying ser/ or eagerly importing ser.
+cp "$work_dir/stand-in/pin.json" "$site_packages/_stand_in_onnx_pin.json"
+cat > "$site_packages/_stand_in_onnx_pin.py" <<'PY'
+from __future__ import annotations
+
+import dataclasses
+import importlib.abc
+import importlib.util
+import json
+import sys
+from collections.abc import Sequence
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+from types import MappingProxyType, ModuleType
+
+_PIN_MODULE = "ser._internal.repr.onnx_xlsr"
+_PIN_FILE = Path(__file__).with_suffix(".json")
+
+
+class _ApproveStandInGraph(importlib.abc.MetaPathFinder):
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname != _PIN_MODULE:
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(fullname)
+        if spec is None or spec.loader is None:
+            return spec
+        loader = spec.loader
+        execute = loader.exec_module
+
+        def approve(module: ModuleType) -> None:
+            execute(module)
+            repo, revision, sha256, size = json.loads(_PIN_FILE.read_text(encoding="utf-8"))
+            table = vars(module)["PINNED_ONNX_GRAPHS"]
+            key = (repo, revision)
+            vars(module)["PINNED_ONNX_GRAPHS"] = MappingProxyType(
+                {**table, key: dataclasses.replace(table[key], sha256=sha256, size_bytes=size)}
+            )
+
+        loader.exec_module = approve
+        return spec
+
+
+def install() -> None:
+    if not any(isinstance(finder, _ApproveStandInGraph) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _ApproveStandInGraph())
+PY
+echo "import _stand_in_onnx_pin; _stand_in_onnx_pin.install()" \
+  > "$site_packages/_stand_in_onnx_pin.pth"
+
 export HOME="$work_dir/home"
 export SER_DATA_DIR="$work_dir/data"
 export SER_CACHE_DIR="$work_dir/cache"

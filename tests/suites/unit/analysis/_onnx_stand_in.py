@@ -2,20 +2,74 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.abc
 import importlib.machinery
+import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoadRequest
 
+if TYPE_CHECKING:
+    import pytest
+
 HIDDEN_SIZE = 1024
 FORBIDDEN = ("torch", "transformers")
+PIN_ENV = "SER_TEST_ONNX_STAND_IN_PIN"
+
+
+def pin_stand_in_graph(monkeypatch: pytest.MonkeyPatch, graph: bytes) -> None:
+    """Approves a stand-in graph as the default pin here and, via the env, in spawned workers."""
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.repr import onnx_xlsr
+
+    repo_id, _, revision = default_profile_model_id("medium").rpartition("@")
+    digest = hashlib.sha256(graph).hexdigest()
+    monkeypatch.setattr(
+        onnx_xlsr,
+        "PINNED_ONNX_GRAPHS",
+        MappingProxyType(
+            {
+                **onnx_xlsr.PINNED_ONNX_GRAPHS,
+                (repo_id, revision): replace(
+                    onnx_xlsr.PINNED_ONNX_GRAPHS[(repo_id, revision)],
+                    sha256=digest,
+                    size_bytes=len(graph),
+                ),
+            }
+        ),
+    )
+    monkeypatch.setenv(PIN_ENV, json.dumps([digest, len(graph)]))
+
+
+def _approve_stand_in_graph() -> None:
+    """Worker side of ``pin_stand_in_graph``; runs only in a throwaway spawned process."""
+    from dataclasses import replace
+
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.repr import onnx_xlsr
+
+    approved = os.environ.get(PIN_ENV)
+    if approved is None:
+        return
+    digest, size = json.loads(approved)
+    repo_id, _, revision = default_profile_model_id("medium").rpartition("@")
+    key = (repo_id, revision)
+    pin = replace(onnx_xlsr.PINNED_ONNX_GRAPHS[key], sha256=digest, size_bytes=size)
+    # Throwaway worker process: rebind the read-only table instead of mutating it.
+    onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(  # type: ignore[misc]
+        {**onnx_xlsr.PINNED_ONNX_GRAPHS, key: pin}
+    )
 
 
 class FakeSessionOptions:
@@ -98,6 +152,7 @@ def load_with_fake_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     sys.modules["onnxruntime"] = fake_onnxruntime()
     from ser._internal.analysis.medium import load_medium
 
+    _approve_stand_in_graph()
     backend = load_medium(request)
     (session,) = FakeInferenceSession.created
     options = session.sess_options
@@ -115,6 +170,7 @@ def load_without_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
     sys.modules["onnxruntime"] = None  # type: ignore[assignment]
     from ser._internal.analysis.medium import load_medium
 
+    _approve_stand_in_graph()
     return load_medium(request)
 
 
@@ -181,4 +237,5 @@ def load_with_stalled_session(request: BackendLoadRequest) -> AnalysisBackend:
     sys.modules["onnxruntime"] = module
     from ser._internal.analysis.medium import load_medium
 
+    _approve_stand_in_graph()
     return load_medium(request)

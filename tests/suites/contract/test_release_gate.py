@@ -19,6 +19,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 import pytest
@@ -29,7 +30,9 @@ from tests.suites.contract._release_checks import (
 )
 from tests.suites.contract._release_gate import RELEASE_CHECKS
 from tests.suites.contract._support import clean_environment
-from tests.suites.contract.conftest import ContractModel
+from tests.suites.contract.conftest import APPROVAL_ENV, ContractModel
+
+from ser.api import AnalysisConfig
 
 _CONTRACT_DIR = Path(__file__).parent
 _ROOT = _CONTRACT_DIR.parents[2]
@@ -739,7 +742,10 @@ def test_the_release_record_checks_the_graph_against_both_pins(
         sha256="0" * 64 if mismatch == "digest" else str(details["sha256"]),
         size_bytes=graph.size_bytes + 1 if mismatch == "size" else cast(int, details["size_bytes"]),
     )
-    monkeypatch.setitem(PINNED_ONNX_GRAPHS, encoder, project_pin)
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+        MappingProxyType({**PINNED_ONNX_GRAPHS, encoder: project_pin}),
+    )
     path = tmp_path / "record.json"
     path.write_text(json.dumps(record))
     monkeypatch.setenv(RECORD_ENV, str(path))
@@ -748,17 +754,68 @@ def test_the_release_record_checks_the_graph_against_both_pins(
         release_record()
 
 
+def test_generated_medium_does_not_clobber_source_pinned_release_model(
+    generated_medium: ContractModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``generated_medium`` approves its synthetic graph only while loading it, leaving the
+    process's source pin and environment intact for ``release_record()`` and ``release_model``."""
+    from tests.suites.contract._audio import tone
+
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+
+    encoder = _encoder_key(generated_medium)
+    synthetic = generated_medium.graph
+    assert synthetic is not None
+    original_pin = PINNED_ONNX_GRAPHS[encoder]
+    # Instantiating generated_medium must not mutate the source pin or process environment.
+    assert original_pin.sha256 != synthetic.sha256
+    assert APPROVAL_ENV not in os.environ
+
+    # Loading generated_medium succeeds and restores both PINNED_ONNX_GRAPHS and os.environ.
+    with generated_medium.load(AnalysisConfig(isolation="inline")) as analyzer:
+        assert analyzer.analyze(tone(0.5), sample_rate_hz=16_000)["status"] == "ok"
+    assert APPROVAL_ENV not in os.environ
+
+    # release_record() still enforces the untouched source pin, rejecting the synthetic graph.
+    record_path = tmp_path / "release-record.json"
+    record_path.write_text(json.dumps(_recorded_medium(generated_medium)))
+    monkeypatch.setenv(RECORD_ENV, str(record_path))
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
+        release_record()
+
+    # When the project pins a release graph, an unapproved release_model loads cleanly alongside
+    # generated_medium in the same pytest session.
+    source_pin = replace(original_pin, sha256=synthetic.sha256, size_bytes=synthetic.size_bytes)
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+        MappingProxyType({**PINNED_ONNX_GRAPHS, encoder: source_pin}),
+    )
+    parsed = release_record()
+    assert parsed.onnx_graph == synthetic
+    source_release = ContractModel(generated_medium.artifact, synthetic)
+    with source_release.load(AnalysisConfig(isolation="inline")) as analyzer:
+        assert analyzer.analyze(tone(0.5), sample_rate_hz=16_000)["status"] == "ok"
+    assert APPROVAL_ENV not in os.environ
+
+
 def _approve_fixture_graph(project: Path, model: ContractModel) -> None:
     """Commit a conftest that pins the fixture graph as the project's approved graph."""
     graph = model.graph
     assert graph is not None
     suite = project / "tests" / "suites" / "contract"
     (suite / "conftest.py").write_text(f"""from dataclasses import replace
-from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+from types import MappingProxyType
+
+from ser._internal.repr import onnx_xlsr
 
 key = {_encoder_key(model)!r}
-PINNED_ONNX_GRAPHS[key] = replace(
-    PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
+onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(
+    {{
+        **onnx_xlsr.PINNED_ONNX_GRAPHS,
+        key: replace(
+            onnx_xlsr.PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
+        ),
+    }}
 )
 """)
     _git(project, "add", "tests/suites/contract/conftest.py")

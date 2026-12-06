@@ -16,9 +16,11 @@ from ser._internal.models.artifact_safe import EncoderRuntime
 from ser._internal.repr.backend import EncodedSequence, FeatureMatrix, PoolingWindow
 from ser._internal.repr.onnx_xlsr import (
     ONNX_MAX_CHUNK_SECONDS,
-    PINNED_ONNX_GRAPHS,
+    OnnxGraphNotPinned,
     OnnxXLSRBackend,
+    PinnedOnnxGraph,
     load_verified_onnx_encoder,
+    require_pinned_onnx_graph,
 )
 from ser.config import AppConfig
 
@@ -45,7 +47,7 @@ def encoder_runtime_for(encoder: MediumOnnxEncoder) -> EncoderRuntime:
 
 def encoder_runtime_report(encoder: MediumOnnxEncoder) -> dict[str, object]:
     """Returns the training-report record of the Int8 encoder, without local paths."""
-    return {
+    report: dict[str, object] = {
         "kind": "onnx-int8",
         "onnx_sha256": encoder.onnx_sha256,
         "onnx_size_bytes": encoder.onnx_size_bytes,
@@ -54,6 +56,9 @@ def encoder_runtime_report(encoder: MediumOnnxEncoder) -> dict[str, object]:
         "opset_version": encoder.opset_version,
         "quantization_options": _options_json(encoder.quantization_options),
     }
+    if encoder.layer_policy != "last":
+        report["layer_policy"] = encoder.layer_policy
+    return report
 
 
 def onnx_graph_path(settings: AppConfig, explicit: str | None = None) -> Path:
@@ -72,19 +77,37 @@ def onnx_graph_path(settings: AppConfig, explicit: str | None = None) -> Path:
         raise ValueError("The medium ONNX encoder graph path is invalid.") from None
 
 
-def read_export_record(onnx_path: Path, *, model_id: str) -> MediumOnnxEncoder:
+def read_export_record(
+    onnx_path: Path, *, model_id: str, layer_policy: str | None = None
+) -> MediumOnnxEncoder:
     """Checks the graph's export record against the project's pin for ``model_id``.
 
-    The digest, size, opset and quantisation come from ``PINNED_ONNX_GRAPHS``, never from the
-    record, which only has to agree with them. The graph bytes are verified against the pin
-    when the encoder loads.
+    The digest, size, opset and quantisation come from the pinned graph for the active encoder
+    layer policy (``SER_ENCODER_LAYER_POLICY`` unless ``layer_policy`` is given), never from the
+    record, which only has to agree with them. The default ``last`` record carries no
+    ``layer_policy`` key; any other policy must record exactly the pinned one. The graph bytes
+    are verified against the pin when the encoder loads.
     """
     from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
 
+    active_layer_policy = (
+        resolve_layer_selection_policy().policy_id if layer_policy is None else layer_policy
+    )
     repo_id, _, revision = model_id.rpartition("@")
     sources = PINNED_FILE_SHA256.get((repo_id, revision))
-    graph = PINNED_ONNX_GRAPHS.get((repo_id, revision))
+    try:
+        graph: PinnedOnnxGraph | None = require_pinned_onnx_graph(
+            model_id, layer_policy=active_layer_policy
+        )
+    except OnnxGraphNotPinned:
+        graph = None
     if sources is None or graph is None:
+        if active_layer_policy != "last":
+            raise ValueError(
+                f"Int8 medium training with encoder layer policy {active_layer_policy!r} "
+                f"requires a pinned Int8 graph exported with that policy for {model_id}."
+            )
         raise ValueError(f"Int8 medium training requires a pinned Int8 graph, not {model_id}.")
     if not onnx_path.is_file():
         raise ValueError(f"The medium ONNX encoder graph {onnx_path.name} is missing.")
@@ -118,6 +141,14 @@ def read_export_record(onnx_path: Path, *, model_id: str) -> MediumOnnxEncoder:
         "opset_version": graph.opset_version,
         "quantization_options": _options_json(graph.quantization_options),
     }
+    if active_layer_policy == "last":
+        if "layer_policy" in record:
+            raise ValueError(
+                f"{EXPORT_RECORD_FILENAME} layer_policy does not match the pinned Int8 graph "
+                f"for {model_id}."
+            )
+    else:
+        expected["layer_policy"] = graph.layer_policy
     for key, value in expected.items():
         if key not in record or not _same_json(record[key], value):
             raise ValueError(
@@ -130,6 +161,7 @@ def read_export_record(onnx_path: Path, *, model_id: str) -> MediumOnnxEncoder:
         source_sha256=tuple(sorted(sources.items())),
         opset_version=graph.opset_version,
         quantization_options=graph.quantization_options,
+        layer_policy=graph.layer_policy,
     )
 
 
@@ -198,19 +230,29 @@ class OnnxTrainingEncoder:
 def build_onnx_training_encoder(
     model_id: str, encoder: MediumOnnxEncoder, settings: AppConfig
 ) -> OnnxTrainingEncoder:
-    """Loads the configured Int8 graph after verifying it against the pinned digest and size."""
+    """Loads the Int8 graph the source pins for ``model_id`` and the active layer policy.
+
+    ``encoder`` is a caller-supplied record (``ser.api.train`` accepts one), so it is only checked
+    against the pin; the digest and size the graph is verified against come from the pin.
+    """
     from ser._internal.repr.layer_selection import resolve_layer_selection_policy
 
-    layer_policy = resolve_layer_selection_policy()
-    if layer_policy.needs_hidden_states:
+    active_policy = resolve_layer_selection_policy().policy_id
+    if active_policy != encoder.layer_policy:
         raise ValueError(
-            f"SER_ENCODER_LAYER_POLICY={layer_policy.policy_id!r} is not supported with "
-            "encoder_runtime=onnx_int8; the pinned Int8 ONNX graph emits the last layer only."
+            f"SER_ENCODER_LAYER_POLICY={active_policy!r} does not match the pinned "
+            f"Int8 ONNX graph's layer policy {encoder.layer_policy!r}."
+        )
+    pin = require_pinned_onnx_graph(model_id, layer_policy=active_policy)
+    if (encoder.onnx_sha256, encoder.onnx_size_bytes) != (pin.sha256, pin.size_bytes):
+        raise ValueError(
+            f"The Int8 ONNX graph record does not match the pinned Int8 graph for encoder layer "
+            f"policy {active_policy!r} and {model_id}."
         )
     loaded = load_verified_onnx_encoder(
         onnx_graph_path(settings),
-        expected_sha256=encoder.onnx_sha256,
-        expected_size_bytes=encoder.onnx_size_bytes,
+        expected_sha256=pin.sha256,
+        expected_size_bytes=pin.size_bytes,
         max_threads=max(1, os.cpu_count() or 1),
     )
     return OnnxTrainingEncoder(loaded, model_id=model_id)
