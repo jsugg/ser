@@ -34,6 +34,66 @@ A GitHub Release page (never a prerelease) may be published for a tag only while
 are `disabled_manually` and both variables are unset; see
 [Publishing a Release page](#publishing-a-release-page). Nothing is uploaded to a package index.
 
+## Running the release gate
+
+Before cutting a release tag, run the release gate on the designated reference host using the
+versioned scripts under `scripts/release/` rather than ad-hoc shell commands. Both scripts run
+under `set -euo pipefail`, validate all inputs (flags or `SER_RELEASE_*` environment variables),
+support `--dry-run` to print the resolved plan without executing anything, and exit non-zero with
+`FAILED <step>` on any error without printing a success marker.
+
+1. Prepare the reference host checkout and verify the private release model bundle (see
+   `tests/suites/contract/README.md` for the release record schema and `make test-release-gate`
+   checks):
+   ```bash
+   scripts/release/setup_reference_host.sh \
+     --ref <commit-sha-or-tag> \
+     --repo-dir /path/to/ser-checkout \
+     --model-dir /path/to/release-model-bundle \
+     --rewrite-record
+   ```
+   This verifies the model (and optional ONNX graph) SHA-256 digests, writes and checks
+   `SHA256SUMS`, checks out `<commit-sha-or-tag>` cleanly, warms both online and offline
+   `uv sync` and `scripts/workflows/check_core_install.sh` checks, validates the release record,
+   and ends with a single `SETUP_OK ...` line.
+
+2. Run the release gate inside a bounded UTC window that avoids scheduled host maintenance or
+   periodic jobs:
+   ```bash
+   scripts/release/run_release_gate.sh \
+     --ref <commit-sha-or-tag> \
+     --repo-dir /path/to/ser-checkout \
+     --model-dir /path/to/release-model-bundle \
+     --evidence-dir /path/to/release-evidence \
+     --expected-version X.Y.Z \
+     --window-end <YYYY-MM-DDTHH:MM:SSZ> \
+     --max-duration-minutes 60 \
+     --avoid 02:55-03:10 \
+     --avoid 05:58-06:05
+   ```
+   `--evidence-dir` must be absent or empty at start and must not equal or lie beneath
+   `--model-dir`, `--repo-dir` (including `reports/release-gate`), or the release record's
+   directory; the script never deletes pre-existing files from it or from `reports/release-gate`.
+   Pass `--quiet-marker <path>` if the host uses a quiet-window marker file (written before start
+   and cleared to `0 0` on exit, failure, or `SIGINT`/`SIGTERM`/`SIGHUP` only after the gate
+   process group has exited, failure has been logged, and any lock is released), `--max-load` /
+   `--max-other-cpu` to tune pre-start clean-host thresholds, `--kill-after-seconds` for the
+   `SIGTERM`-to-`SIGKILL` grace period, and `--lock-cmd` / `--wrapper` (each a single executable
+   path without inline arguments; callers using a quiet-aware lock must arrange any lock-specific
+   exemption in their wrapper or environment) or `--post-check-cmd` (run inside the lock before
+   release) when needed. `--now-utc` / `SER_RELEASE_NOW_UTC` is accepted only together with
+   `--dry-run`.
+
+   The script refuses to start if the run window crosses any `--avoid` window, exceeds
+   `--max-duration-minutes`, or if the host does not settle within the clean-host thresholds. It
+   delegates the gate itself to `UV_OFFLINE=1 make test-release-gate RELEASE_RECORD=...` under
+   `scripts/release/supervise.py` (dedicated session, hard cap, process-group cleanup), verifies
+   the gate's own recorded exit status, copies the resulting verdicts, logs, and release record
+   into `--evidence-dir`, clears the quiet marker, writes and verifies `SHA256SUMS` atomically,
+   and prints one final `RELEASE_GATE_OK ...` line on success. Process supervision covers the
+   gate's process group only: wrappers and gated commands must remain in that group, because any
+   descendant calling `setsid()` leaves the group and escapes supervision.
+
 ## Tagging a version (current release process)
 
 1. Fetch `origin/main` and confirm `<commit-sha>` is on `origin/main`:
