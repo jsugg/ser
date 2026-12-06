@@ -449,9 +449,15 @@ def test_the_legacy_model_notice_never_reaches_the_streams(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
 ) -> None:
     """With warnings as errors: a run that loads the legacy comparator prints only its
-    block and digest, and a run refused after loading it only its one error line."""
+    block, inventory counts and digest, and a run refused after loading it only its one error line.
+    """
     bundle = synth.write_bundle(synth.clean_spec(), tmp_path / "bundle")
-    model = _runs.write_model(tmp_path / "models", "synth-candidate", label_set_id=LABEL_SET)
+    model = _runs.write_model(
+        tmp_path / "models",
+        "synth-candidate",
+        label_set_id=LABEL_SET,
+        inventory=_runs.separating_inventory(bundle),
+    )
     comparator = _runs.write_model(
         tmp_path / "models", "synth-fast", profile="fast", label_set_id=LABEL_SET
     )
@@ -481,7 +487,11 @@ def test_the_legacy_model_notice_never_reaches_the_streams(
     if outcome == "success":
         assert (status, err) == (0, "")
         digest = synth.sha256_hex((tmp_path / "out" / "report.json").read_bytes())
-        assert out.splitlines()[-1] == f"report_sha256={digest}"
+        archived = (tmp_path / "out" / "inputs" / "model-inventory.jsonl").read_bytes()
+        assert out.splitlines()[-2:] == [
+            f"model_inventory_rows={len(archived.splitlines())} comparator_inventory_rows=0",
+            f"report_sha256={digest}",
+        ]
     else:
         assert (status, out, err) == (1, "", "ser-bench: error: native_probe_inconclusive\n")
 
