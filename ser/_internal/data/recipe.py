@@ -211,6 +211,7 @@ def research_recipe_v1() -> DatasetRecipe:
         "basis-global-emotions",
         "meld",
         "emovome",
+        "emolia",
     )
     policies = [
         CorpusRecipe(corpus=corpus, exact_primary_labels=CANONICAL_EMOTIONS)
@@ -264,6 +265,7 @@ def en_es_pt_recipe_v1() -> DatasetRecipe:
         "basis-global-emotions",
         "emovome",
         "emouerj",
+        "emolia",
         "mesd",
     )
     policies: list[CorpusRecipe] = [

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from ser._internal.data.adapters.basis_global_emotions import (
     build_basis_global_emotions_manifest_jsonl,
 )
+from ser._internal.data.adapters.emolia import build_emolia_manifest_jsonl
 from ser._internal.data.adapters.emouerj import build_emouerj_manifest_jsonl
 from ser._internal.data.adapters.emovome import build_emovome_manifest_jsonl
 from ser._internal.data.adapters.meld import build_meld_manifest_jsonl
@@ -508,6 +509,50 @@ class EmovomeDatasetStrategy:
         return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
 
 
+class EmoliaDatasetStrategy:
+    """Strategy for Emolia (VoiceNet/emolia & laion/Emolia, ungated CC BY 4.0 WebDataset)."""
+
+    supports_source_overrides = True
+
+    def download(
+        self,
+        *,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        source_repo_id: str | None,
+        source_revision: str | None,
+    ) -> tuple[str | None, str | None]:
+        del descriptor, source_repo_id, source_revision
+        raise RuntimeError(
+            "Emolia is a ~1.6 TB sharded WebDataset on Hugging Face "
+            "(https://huggingface.co/datasets/VoiceNet/emolia, ungated CC BY 4.0). "
+            f"Download the desired .tar shard(s) into {dataset_root} and re-run with "
+            "`--skip-download` to extract and filter EN/ES clips into a manifest."
+        )
+
+    def prepare_manifest(
+        self,
+        *,
+        settings: AppConfig,
+        descriptor: DatasetDescriptor,
+        dataset_root: Path,
+        ontology: LabelOntology,
+        manifest_path: Path,
+        language: str,
+        labels_csv_path: Path | None,
+        audio_base_dir: Path | None,
+        options: dict[str, str],
+    ) -> PreparedManifestResult:
+        del settings, descriptor, language, labels_csv_path, audio_base_dir
+        rows = build_emolia_manifest_jsonl(
+            dataset_root=dataset_root,
+            ontology=ontology,
+            output_path=manifest_path,
+        )
+        logger.info("Prepared %d Emolia rows.", len(rows))
+        return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
+
+
 __all__ = [
     "AsvpEsdDatasetStrategy",
     "AttHackDatasetStrategy",
@@ -516,6 +561,7 @@ __all__ = [
     "CoraaSerDatasetStrategy",
     "EmoUerjDatasetStrategy",
     "Emodb2DatasetStrategy",
+    "EmoliaDatasetStrategy",
     "EmovDbDatasetStrategy",
     "EmovomeDatasetStrategy",
     "EscorpusPeDatasetStrategy",

@@ -159,6 +159,7 @@ def test_build_default_dataset_strategies_contains_expected_ids() -> None:
         "basis-global-emotions",
         "meld",
         "emovome",
+        "emolia",
     }
 
 

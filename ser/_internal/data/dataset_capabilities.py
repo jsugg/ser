@@ -380,6 +380,30 @@ _PROFILES: dict[str, DatasetCapabilityProfile] = {
         ),
         notes=("Raw audio requires academic-only institutional agreement via Zenodo 10694370.",),
     ),
+    "emolia": DatasetCapabilityProfile(
+        dataset_id="emolia",
+        summary=(
+            "Ungated CC BY 4.0 natural in-the-wild multilingual emotional speech "
+            "(VoiceNet/emolia & laion/Emolia; EN, ES, DE, FR, ZH; WebDataset FLAC + JSON)."
+        ),
+        modalities=("audio", "text", "metadata"),
+        label_schema="emotion_8_class_plus_scalars",
+        has_label_mapping=True,
+        supervised_ser_candidate=True,
+        ssl_candidate=True,
+        multimodal_candidate=True,
+        mergeable_with_emotion_ontology=True,
+        recommended_uses=(
+            "supervised_ser_training",
+            "cross_lingual_emotion_transfer",
+            "domain_adaptation",
+            "ssl_pretraining",
+        ),
+        notes=(
+            "Ungated direct download from Hugging Face (CC BY 4.0); filter selected "
+            "WebDataset shards by language (e.g. es, en), DNSMOS, and emotion score confidence.",
+        ),
+    ),
 }
 
 
