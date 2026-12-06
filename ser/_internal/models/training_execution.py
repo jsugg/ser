@@ -142,8 +142,9 @@ def _parse_wave2_float_env(
     *,
     min_value: float | None = None,
     max_value: float | None = None,
+    max_exclusive: bool = False,
 ) -> float:
-    """Strictly parses an opt-in Wave 2 float env var; unset uses default, blank/invalid raises."""
+    """Strictly parses an opt-in Wave 2/4A float env var; unset uses default, blank/invalid raises."""
     import math
 
     from ser._internal.heads.torch_trainer import TorchHeadConfigError
@@ -160,10 +161,14 @@ def _parse_wave2_float_env(
         raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.") from err
     if not math.isfinite(value):
         raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.")
-    if (min_value is not None and value < min_value) or (
-        max_value is not None and value > max_value
-    ):
-        raise TorchHeadConfigError(f"{name} must be in [{min_value}, {max_value}], got {value!r}.")
+    above_max = max_value is not None and (
+        value >= max_value if max_exclusive else value > max_value
+    )
+    if (min_value is not None and value < min_value) or above_max:
+        upper_bracket = ")" if max_exclusive else "]"
+        raise TorchHeadConfigError(
+            f"{name} must be in [{min_value}, {max_value}{upper_bracket}, got {value!r}."
+        )
     return value
 
 
@@ -214,13 +219,19 @@ def _build_torch_head_config(settings: object) -> Any:
     seed = int(getattr(nn_cfg, "random_state", 42))
     batch_size_raw = getattr(nn_cfg, "batch_size", 256)
     batch_size = int(batch_size_raw) if isinstance(batch_size_raw, int) else 256
+    max_epochs = int(_float_env("SER_TORCH_HEAD_MAX_EPOCHS", 80))
+    warmup_epochs_opt = _parse_wave2_optional_int_env(
+        "SER_TORCH_HEAD_WARMUP_EPOCHS",
+        min_value=0,
+        max_value=max(0, max_epochs - 1),
+    )
     cfg = TorchHeadTrainConfig(
         hidden_dims=tuple(int(d) for d in hidden),
         dropout=_float_env("SER_TORCH_HEAD_DROPOUT", 0.25),
         learning_rate=_float_env("SER_TORCH_HEAD_LR", 1e-3),
         weight_decay=_float_env("SER_TORCH_HEAD_WEIGHT_DECAY", 1e-2),
         batch_size=batch_size,
-        max_epochs=int(_float_env("SER_TORCH_HEAD_MAX_EPOCHS", 80)),
+        max_epochs=max_epochs,
         patience=int(_float_env("SER_TORCH_HEAD_PATIENCE", 12)),
         label_smoothing=_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
         noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
@@ -248,6 +259,14 @@ def _build_torch_head_config(settings: object) -> Any:
             min_value=0.0,
             max_value=1.0,
         ),
+        ema_decay=_parse_wave2_float_env(
+            "SER_TORCH_HEAD_EMA_DECAY",
+            0.0,
+            min_value=0.0,
+            max_value=1.0,
+            max_exclusive=True,
+        ),
+        warmup_epochs=0 if warmup_epochs_opt is None else warmup_epochs_opt,
         seed=seed,
     )
     cfg.validate()
@@ -273,6 +292,18 @@ def _torch_wave2_fields(torch_cfg: Any) -> dict[str, object]:
     }
 
 
+def _torch_ema_warmup_fields(torch_cfg: Any | None) -> dict[str, object]:
+    """Returns opt-in EMA / LR warmup fields only when explicitly enabled."""
+    if torch_cfg is None:
+        return {}
+    fields: dict[str, object] = {}
+    if getattr(torch_cfg, "ema_decay", 0.0) > 0.0:
+        fields["ema_decay"] = float(torch_cfg.ema_decay)
+    if getattr(torch_cfg, "warmup_epochs", 0) > 0:
+        fields["warmup_epochs"] = int(torch_cfg.warmup_epochs)
+    return fields
+
+
 def _torch_head_report_controls(
     torch_cfg: Any,
     *,
@@ -282,7 +313,7 @@ def _torch_head_report_controls(
     fit_dtype: str | None = None,
     compact: bool = False,
 ) -> dict[str, object]:
-    """Builds Torch head controls for reports; preserves exact main keys when Wave 2 is off."""
+    """Builds Torch head controls for reports; preserves exact main keys when opt-in controls are off."""
     if compact:
         controls: dict[str, object] = {
             "trainer": "torch",
@@ -311,14 +342,19 @@ def _torch_head_report_controls(
             controls["fit_windows"] = fit_windows
             controls["early_stop_holdout_windows"] = holdout_windows
         controls.update(_torch_wave2_fields(torch_cfg))
+    controls.update(_torch_ema_warmup_fields(torch_cfg))
     return controls
 
 
 def _torch_wave2_provenance(torch_cfg: Any | None) -> dict[str, object]:
-    """Returns Wave 2 provenance block only when opt-in loss/distillation controls are active."""
-    if not _has_wave2_torch_options(torch_cfg):
+    """Returns opt-in Torch head training provenance block only when controls are active."""
+    fields: dict[str, object] = {}
+    if _has_wave2_torch_options(torch_cfg):
+        fields.update(_torch_wave2_fields(torch_cfg))
+    fields.update(_torch_ema_warmup_fields(torch_cfg))
+    if not fields:
         return {}
-    return {"torch_head_training": _torch_wave2_fields(torch_cfg)}
+    return {"torch_head_training": fields}
 
 
 def _compute_hierarchical_weights(

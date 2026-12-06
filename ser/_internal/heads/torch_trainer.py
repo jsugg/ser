@@ -54,14 +54,17 @@ class TorchHeadTrainConfig:
     ensemble_seeds: int | None = None
     distill_temperature: float = 2.0
     distill_alpha: float = 0.5
+    ema_decay: float = 0.0
+    warmup_epochs: int = 0
     seed: int = 42
 
     def validate(self) -> None:
-        """Validates opt-in Wave 2 logit-adjustment and distillation controls before fitting."""
+        """Validates opt-in Wave 2/4A controls before fitting."""
         for name, value in (
             ("logit_adjust_tau", self.logit_adjust_tau),
             ("distill_temperature", self.distill_temperature),
             ("distill_alpha", self.distill_alpha),
+            ("ema_decay", self.ema_decay),
         ):
             if (
                 isinstance(value, bool)
@@ -83,6 +86,20 @@ class TorchHeadTrainConfig:
         if not (0.0 <= self.distill_alpha <= 1.0):
             raise TorchHeadConfigError(
                 f"distill_alpha must be in [0.0, 1.0], got {self.distill_alpha!r}."
+            )
+        if not (0.0 <= self.ema_decay < 1.0):
+            raise TorchHeadConfigError(
+                f"ema_decay must be 0.0 (disabled) or in (0.0, 1.0), got {self.ema_decay!r}."
+            )
+        if (
+            isinstance(self.warmup_epochs, bool)
+            or not isinstance(self.warmup_epochs, int)
+            or self.warmup_epochs < 0
+            or (self.warmup_epochs > 0 and self.warmup_epochs >= self.max_epochs)
+        ):
+            raise TorchHeadConfigError(
+                f"warmup_epochs must be an integer in [0, {max(0, self.max_epochs - 1)}], "
+                f"got {self.warmup_epochs!r} (max_epochs={self.max_epochs})."
             )
         if self.ensemble_seeds is not None and (
             isinstance(self.ensemble_seeds, bool)
@@ -332,6 +349,8 @@ def train_torch_mlp_head(
                 mixup_alpha=cfg.mixup_alpha,
                 logit_adjust_tau=cfg.logit_adjust_tau,
                 ensemble_seeds=None,
+                ema_decay=cfg.ema_decay,
+                warmup_epochs=cfg.warmup_epochs,
                 seed=cfg.seed + offset * 1009,
             )
             member = train_torch_mlp_head(
@@ -362,6 +381,8 @@ def train_torch_mlp_head(
             ensemble_seeds=None,
             distill_temperature=cfg.distill_temperature,
             distill_alpha=cfg.distill_alpha,
+            ema_decay=cfg.ema_decay,
+            warmup_epochs=cfg.warmup_epochs,
             seed=cfg.seed + 99991,
         )
         return train_torch_mlp_head(
@@ -461,14 +482,21 @@ def _train_torch_mlp_head_scoped(
         if active_aux:
             multitask_loss = MaskedUncertaintyWeightedLoss(["primary_emotion", *active_aux])
 
-    params: list[Any] = list(trunk.parameters()) + list(primary_head.parameters())
+    ema_params: list[Any] = list(trunk.parameters()) + list(primary_head.parameters())
+    ema_shadow: list[Any] | None = (
+        [param.detach().clone() for param in ema_params] if cfg.ema_decay > 0.0 else None
+    )
+
+    params: list[Any] = list(ema_params)
     if len(aux_heads) > 0:
         params += list(aux_heads.parameters())
     if multitask_loss is not None:
         params += list(multitask_loss.parameters())
 
     optimizer = torch.optim.AdamW(params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, cfg.max_epochs))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, cfg.max_epochs - cfg.warmup_epochs)
+    )
 
     x_tr_t = torch.from_numpy(x_tr_scaled)
     y_tr_t = torch.from_numpy(y_tr_idx)
@@ -510,6 +538,22 @@ def _train_torch_mlp_head_scoped(
         )
         return layers
 
+    @contextmanager
+    def _apply_ema_weights() -> Iterator[None]:
+        if ema_shadow is None:
+            yield
+            return
+        live_backup = [param.detach().clone() for param in ema_params]
+        with torch.no_grad():
+            for param, shadow in zip(ema_params, ema_shadow, strict=True):
+                param.copy_(shadow)
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for param, backup in zip(ema_params, live_backup, strict=True):
+                    param.copy_(backup)
+
     best_weights = _snapshot_weights()
     best_dev_uar: float | None = None
     best_epoch = 0
@@ -518,6 +562,14 @@ def _train_torch_mlp_head_scoped(
 
     for epoch in range(1, cfg.max_epochs + 1):
         epochs_run = epoch
+        if cfg.warmup_epochs > 0:
+            if epoch <= cfg.warmup_epochs:
+                warmup_scale = float(epoch) / float(cfg.warmup_epochs + 1)
+                for group in optimizer.param_groups:
+                    group["lr"] = cfg.learning_rate * warmup_scale
+            elif epoch == cfg.warmup_epochs + 1:
+                for group in optimizer.param_groups:
+                    group["lr"] = cfg.learning_rate
         trunk.train()
         primary_head.train()
         aux_heads.train()
@@ -639,34 +691,45 @@ def _train_torch_mlp_head_scoped(
 
             loss.backward()
             optimizer.step()
+            if ema_shadow is not None:
+                decay = cfg.ema_decay
+                one_minus_decay = 1.0 - decay
+                with torch.no_grad():
+                    for shadow, param in zip(ema_shadow, ema_params, strict=True):
+                        shadow.mul_(decay).add_(param.detach(), alpha=one_minus_decay)
 
-        scheduler.step()
+        if epoch > cfg.warmup_epochs:
+            scheduler.step()
 
         if has_dev and x_dv_t is not None and y_dv_idx is not None:
-            trunk.eval()
-            primary_head.eval()
-            with torch.no_grad():
-                dev_logits = primary_head(trunk(x_dv_t))
-                if len(classes) == 2:
-                    pos = torch.sigmoid(dev_logits.squeeze(1)).cpu().numpy()
-                    dev_probs = np.column_stack((1.0 - pos, pos)).astype(np.float64)
+            with _apply_ema_weights():
+                trunk.eval()
+                primary_head.eval()
+                with torch.no_grad():
+                    dev_logits = primary_head(trunk(x_dv_t))
+                    if len(classes) == 2:
+                        pos = torch.sigmoid(dev_logits.squeeze(1)).cpu().numpy()
+                        dev_probs = np.column_stack((1.0 - pos, pos)).astype(np.float64)
+                    else:
+                        dev_probs = (
+                            torch.softmax(dev_logits, dim=1).cpu().numpy().astype(np.float64)
+                        )
+                dev_uar = _utterance_dev_uar(
+                    probs=dev_probs, y_true=y_dv_idx, sample_ids=dev_sample_ids
+                )
+                if best_dev_uar is None or dev_uar > best_dev_uar + 1e-5:
+                    best_dev_uar = dev_uar
+                    best_epoch = epoch
+                    best_weights = _snapshot_weights()
+                    stale_epochs = 0
                 else:
-                    dev_probs = torch.softmax(dev_logits, dim=1).cpu().numpy().astype(np.float64)
-            dev_uar = _utterance_dev_uar(
-                probs=dev_probs, y_true=y_dv_idx, sample_ids=dev_sample_ids
-            )
-            if best_dev_uar is None or dev_uar > best_dev_uar + 1e-5:
-                best_dev_uar = dev_uar
+                    stale_epochs += 1
+                    if stale_epochs >= cfg.patience:
+                        break
+        else:
+            with _apply_ema_weights():
                 best_epoch = epoch
                 best_weights = _snapshot_weights()
-                stale_epochs = 0
-            else:
-                stale_epochs += 1
-                if stale_epochs >= cfg.patience:
-                    break
-        else:
-            best_epoch = epoch
-            best_weights = _snapshot_weights()
 
     pipeline = _export_to_sklearn_pipeline(
         scaler=scaler,
