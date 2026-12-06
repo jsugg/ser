@@ -22,7 +22,11 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from tests.suites.contract._release_checks import RECORD_ENV, release_record
+from tests.suites.contract._release_checks import (
+    RECORD_ENV,
+    check_medium_onnx_install_record,
+    release_record,
+)
 from tests.suites.contract._release_gate import RELEASE_CHECKS
 from tests.suites.contract._support import clean_environment
 from tests.suites.contract.conftest import ContractModel
@@ -459,10 +463,42 @@ for last; do :; done
 if [ "$1" = --reference ]; then echo "reference stand-in"; exit "${STAND_IN_REFERENCE:-0}"; fi
 echo "check stand-in"; exit "${STAND_IN_CHECK:-0}"
 """
-_MEDIUM_ONNX_INSTALL = """#!/bin/sh
+
+
+def _completion_record(nonce: str) -> dict[str, object]:
+    """A completion record as ``check_medium_onnx_install.sh`` writes it after passing."""
+    call = {
+        "status": "ok",
+        "top_label": "calm",
+        "confidence": 0.75,
+        "labels": {"calm": 0.75, "sad": 0.25},
+    }
+    return {
+        "schema": "ser.medium-onnx-install/v1",
+        "nonce": nonce,
+        "analyses": {"inline": [call, call], "worker": [call, call]},
+        "audit": {
+            "processes": [
+                {"pid": 10, "role": "probe"},
+                {"pid": 11, "role": "subprocess"},
+                {"pid": 12, "role": "analysis-worker"},
+            ],
+            "problems": [],
+        },
+    }
+
+
+# Bash, as the real script, so that a BASH_ENV the gate failed to drop would run first.
+_MEDIUM_ONNX_INSTALL = (
+    """#!/usr/bin/env bash
 [ "$#" = 1 ] && [ "$1" = 3.12 ] || { echo "asked for $*" >&2; exit 3; }
-echo "medium stand-in"; exit "${STAND_IN_MEDIUM:-0}"
+echo "medium stand-in"
+[ "${STAND_IN_MEDIUM:-0}" = 0 ] || exit "$STAND_IN_MEDIUM"
+cat > "$MEDIUM_ONNX_INSTALL_RESULT" <<JSON
 """
+    + json.dumps(_completion_record("@NONCE@")).replace("@NONCE@", "${MEDIUM_ONNX_INSTALL_NONCE}")
+    + "\nJSON\n"
+)
 _U01 = """import pytest
 from tests.suites.contract._release_checks import check_core_install, check_medium_onnx_install
 
@@ -753,6 +789,8 @@ def test_the_release_target_runs_u7_and_u8_with_the_recorded_medium_graph(
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
     artefacts = project / "reports" / "release-gate"
     assert (artefacts / "u1-medium-onnx-install.log").read_text() == "medium stand-in\n"
+    completion = json.loads((artefacts / "u1-medium-onnx-install.json").read_text())
+    assert len(completion["nonce"]) == 32 and completion["audit"]["problems"] == []
     for check in ("u7", "u8"):
         verdict = json.loads((artefacts / f"{check}.json").read_text())
         assert verdict["model"]["profile"] == "medium"
@@ -774,6 +812,117 @@ def test_the_release_target_fails_a_medium_record_whose_medium_onnx_install_fail
     assert len(failed) == 1, output[-3000:]
     assert "test_a_clean_medium_onnx_install_analyses_without_torch" in failed[0], output[-3000:]
     assert "check_medium_onnx_install.sh 3.12 exited 1: medium stand-in" in output, output[-3000:]
+
+
+def _medium_project(tmp_path: Path, generated_medium: ContractModel) -> tuple[Path, Path]:
+    project, record = _release_project(tmp_path)
+    record.write_text(json.dumps(_recorded_medium(generated_medium)))
+    _approve_fixture_graph(project, generated_medium)
+    return project, record
+
+
+def _only_the_medium_check_fails(result: subprocess.CompletedProcess[str], reason: str) -> None:
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output[-3000:]
+    failed = [line for line in result.stdout.splitlines() if line.startswith("FAILED ")]
+    assert len(failed) == 1, output[-3000:]
+    assert "test_a_clean_medium_onnx_install_analyses_without_torch" in failed[0], output[-3000:]
+    assert reason in output, output[-3000:]
+
+
+@_needs_make
+def test_an_empty_medium_check_that_exits_0_fails_the_gate(
+    tmp_path: Path, generated_medium: ContractModel
+) -> None:
+    project, record = _medium_project(tmp_path, generated_medium)
+    script = project / "scripts" / "workflows" / "check_medium_onnx_install.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    _git(project, "commit", "-qam", "test: a medium check that does nothing")
+
+    result = _make(project, "test-release-gate", f"RELEASE_RECORD={record}")
+
+    _only_the_medium_check_fails(result, "check_medium_onnx_install.sh 3.12 exited 0 but wrote no")
+
+
+@_needs_make
+def test_a_bash_startup_file_cannot_turn_a_failing_medium_check_into_a_pass(
+    tmp_path: Path, generated_medium: ContractModel
+) -> None:
+    project, record = _medium_project(tmp_path, generated_medium)
+    startup = tmp_path / "startup.sh"
+    nonce = "${MEDIUM_ONNX_INSTALL_NONCE}"
+    forged = json.dumps(_completion_record("@NONCE@")).replace("@NONCE@", nonce)
+    startup.write_text(
+        f'cat > "$MEDIUM_ONNX_INSTALL_RESULT" 2>/dev/null <<JSON\n{forged}\nJSON\nexit 0\n'
+    )
+
+    result = _make(
+        project,
+        "test-release-gate",
+        f"RELEASE_RECORD={record}",
+        env={"STAND_IN_MEDIUM": "1", "BASH_ENV": str(startup)},
+    )
+
+    _only_the_medium_check_fails(
+        result, "check_medium_onnx_install.sh 3.12 exited 1: medium stand-in"
+    )
+
+
+def _patched_record(change: str) -> dict[str, object]:
+    record = _completion_record("fresh")
+    analyses = cast(dict[str, list[dict[str, object]]], record["analyses"])
+    audit = cast(dict[str, list[object]], record["audit"])
+    if change == "nonce":
+        record["nonce"] = "stale"
+    elif change == "schema":
+        record["schema"] = "other"
+    elif change == "no-worker-analysis":
+        del analyses["worker"]
+    elif change == "one-call":
+        analyses["inline"] = analyses["inline"][:1]
+    elif change == "call-not-ok":
+        analyses["worker"] = [
+            analyses["worker"][0],
+            {**analyses["worker"][1], "status": "model_error"},
+        ]
+    elif change == "top-label-not-scored":
+        analyses["inline"] = [
+            {**analyses["inline"][0], "top_label": "angry"},
+            analyses["inline"][1],
+        ]
+    elif change == "empty-audit":
+        audit["processes"] = []
+    elif change == "no-audited-worker":
+        audit["processes"] = audit["processes"][:2]
+    elif change == "audit-problem":
+        audit["problems"] = ["heavy module torch imported by the probe process 10"]
+    return record
+
+
+def test_a_complete_record_with_the_fresh_nonce_passes() -> None:
+    check_medium_onnx_install_record(json.dumps(_completion_record("fresh")), "fresh")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("not-json", "is not JSON"),
+        ("nonce", "nonce of another run"),
+        ("schema", "is not a ser.medium-onnx-install/v1 record"),
+        ("no-worker-analysis", "inline and worker analyses"),
+        ("one-call", "two calls"),
+        ("call-not-ok", "not a scored ok record"),
+        ("top-label-not-scored", "not a scored ok record"),
+        ("empty-audit", "audited no probe"),
+        ("no-audited-worker", "audited no analysis-worker"),
+        ("audit-problem", "heavy module torch imported"),
+    ],
+)
+def test_an_incomplete_or_foreign_completion_record_fails(change: str, message: str) -> None:
+    text = "{not json" if change == "not-json" else json.dumps(_patched_record(change))
+
+    with pytest.raises(pytest.fail.Exception, match=re.escape(message)):
+        check_medium_onnx_install_record(text, "fresh")
 
 
 @pytest.mark.parametrize(

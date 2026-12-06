@@ -164,10 +164,13 @@ PY
   exit
 fi
 
-# The shared import audit logs heavy imports of every process of the venv (install_import_audit.py).
+# The shared import audit registers every interpreter of the venv through a .pth line, whatever
+# its environment, and logs to the venv (install_import_audit.py, which names what escapes).
 site_packages="$("$venv_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 cp "$repo_root/scripts/workflows/install_import_audit.py" "$site_packages/_install_import_audit.py"
-echo "import _install_import_audit" > "$site_packages/_install_import_audit.pth"
+echo "import _install_import_audit; _install_import_audit.start()" \
+  > "$site_packages/_install_import_audit.pth"
+import_log="$work_dir/venv/install-import-audit.log"
 
 cat > "$work_dir/probe.py" <<'PY'
 import importlib.metadata as md
@@ -259,14 +262,13 @@ if __name__ == "__main__":
     main()
 PY
 
-import_log="$work_dir/imports.log"
 set +e
-INSTALL_AUDIT_LOG="$import_log" INSTALL_AUDIT_ROLE=probe "$venv_python" -I probe.py
+INSTALL_AUDIT_ROLE=probe "$venv_python" -I probe.py
 probe_status=$?
-doctor_output="$(INSTALL_AUDIT_LOG="$import_log" INSTALL_AUDIT_ROLE=doctor \
-  "$work_dir/venv/bin/ser" doctor --profile fast 2>&1)"
+doctor_output="$(INSTALL_AUDIT_ROLE=doctor "$work_dir/venv/bin/ser" doctor --profile fast 2>&1)"
 doctor_status=$?
-"$venv_python" -I "$repo_root/scripts/workflows/check_import_audit.py" "$import_log" \
+# -S keeps the checker itself out of the audit.
+"$venv_python" -I -S "$repo_root/scripts/workflows/check_import_audit.py" "$import_log" \
   --process probe --process doctor --worker-of probe
 audit_status=$?
 set -e

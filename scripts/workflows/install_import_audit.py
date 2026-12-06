@@ -1,16 +1,23 @@
-"""Import audit for the clean-install checks, loaded by a ``.pth`` file in the checked venv.
+"""Import audit for the clean-install checks, installed into the checked venv itself.
 
 ``check_core_install.sh`` and ``check_medium_onnx_install.sh`` copy this file into the
-venv's ``site-packages`` as ``_install_import_audit.py`` with a ``.pth`` line that imports
-it, so every Python process of that venv, analysis workers included, logs each import of
-a forbidden heavy module to ``INSTALL_AUDIT_LOG``. ``INSTALL_AUDIT_ALLOW`` names,
-comma-separated, heavy modules the check expects (``onnxruntime`` for ``ser[medium-onnx]``).
+venv's ``site-packages`` as ``_install_import_audit.py`` with a ``.pth`` line that calls
+``start(allowed=...)``. Python's ``site`` runs that line in every interpreter of the venv
+however it was launched and whatever environment it was given (``-I``, ``-E`` and
+``env={}`` included), so every process, analysis workers and their children included,
+logs each import of a forbidden heavy module to ``install-import-audit.log`` in
+``sys.prefix``. Nothing is read from the environment to register or to choose the log.
 ``check_import_audit.py`` reads the log.
 
-Each log line is ``pid ppid role event detail``. The first process started with
-``INSTALL_AUDIT_ROLE`` takes that role; its children are ``subprocess``, except a
-``multiprocessing`` spawn child that imports ``ser._internal.analysis.worker``
-(``analysis-worker``) and the resource tracker.
+Two launches escape, by construction: ``python -S`` (no ``site``, so no ``.pth``) and an
+interpreter of another environment. Neither runs the code under test as installed: ``-S``
+cannot import the venv's ``ser`` or its dependencies, and another interpreter does not
+use the checked install. ``ser`` launches workers with the venv's own interpreter.
+
+Each log line is ``pid ppid role event detail``. ``INSTALL_AUDIT_ROLE`` only labels: the
+first process that sees it takes that role; every other process is ``subprocess``, except
+a ``multiprocessing`` spawn child (``spawn-child``, then ``analysis-worker`` once it imports
+``ser._internal.analysis.worker``) and the resource tracker.
 """
 
 import importlib
@@ -36,9 +43,9 @@ HEAVY = frozenset(
         "huggingface_hub",
     }
 )
-ALLOWED = frozenset(filter(None, os.environ.get("INSTALL_AUDIT_ALLOW", "").split(",")))
-FORBIDDEN = HEAVY - ALLOWED
-_log = os.environ.get("INSTALL_AUDIT_LOG", "")
+LOG_NAME = "install-import-audit.log"
+FORBIDDEN = HEAVY
+_log = ""
 _role = "subprocess"
 
 
@@ -98,7 +105,13 @@ def _wrap_dunder_import(original: Callable[..., ModuleType]) -> Callable[..., Mo
     return __import__
 
 
-if _log:
+def start(allowed: Sequence[str] = ()) -> None:
+    """Registers this interpreter; the venv's ``.pth`` line calls it once per process."""
+    global FORBIDDEN, _log, _role
+    if _log:
+        return
+    FORBIDDEN = HEAVY - frozenset(allowed)
+    _log = os.path.join(sys.prefix, LOG_NAME)
     if os.environ.get("INSTALL_AUDIT_ROLE") and not os.environ.get("INSTALL_AUDIT_STARTED"):
         _role = os.environ["INSTALL_AUDIT_ROLE"]
         os.environ["INSTALL_AUDIT_STARTED"] = "1"

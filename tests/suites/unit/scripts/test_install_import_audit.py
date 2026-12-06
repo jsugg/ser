@@ -101,48 +101,54 @@ def test_the_log_check_exits_1_and_reports_on_stderr(
     assert check_import_audit.main([str(tmp_path / "absent.log"), "--process", "probe"]) == 1
 
 
-def _audited_run(tmp_path: Path, code: str, **env: str) -> list[str]:
-    """Runs ``code`` in a fresh interpreter whose site loads the audit as the checks do."""
-    site = tmp_path / "site"
-    site.mkdir()
+def _audited_venv(tmp_path: Path, allowed: tuple[str, ...] = ()) -> Path:
+    """A venv with the audit installed as the install checks install it, and empty
+    stand-in ``torch``, ``transformers`` and ``onnxruntime`` packages; returns its python."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    python = venv / "bin" / "python"
+    purelib = subprocess.run(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    site = Path(purelib)
     shutil.copy(WORKFLOWS / "install_import_audit.py", site / "_install_import_audit.py")
-    for name in ("torch", "transformers", "onnxruntime"):
-        (site / "fakes" / name).mkdir(parents=True)
-        (site / "fakes" / name / "__init__.py").write_text("")
-    (site / "sitecustomize.py").write_text(
-        "import os, sys\n"
-        "sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'fakes'))\n"
-        "import _install_import_audit\n"
+    (site / "_install_import_audit.pth").write_text(
+        f"import _install_import_audit; _install_import_audit.start(allowed={allowed!r})\n"
     )
-    log = tmp_path / "imports.log"
+    for name in ("torch", "transformers", "onnxruntime"):
+        (site / name).mkdir()
+        (site / name / "__init__.py").write_text("")
+    return python
+
+
+def _audited_run(python: Path, code: str) -> list[str]:
+    """Runs ``code`` as the probe in the audited venv and returns the venv's audit log."""
     clean = {key: value for key, value in os.environ.items() if not key.startswith("INSTALL_AUDIT")}
     subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=tmp_path,
-        env={
-            **clean,
-            "PYTHONPATH": str(site),
-            "INSTALL_AUDIT_LOG": str(log),
-            "INSTALL_AUDIT_ROLE": "probe",
-            **env,
-        },
+        [str(python), "-I", "-c", code],
+        cwd=python.parent,
+        env={**clean, "INSTALL_AUDIT_ROLE": "probe"},
         check=True,
         timeout=60,
     )
+    log = python.parents[1] / "install-import-audit.log"
     return log.read_text(encoding="utf-8").splitlines()
 
 
 def test_the_audit_logs_each_forbidden_import_and_the_allowed_list_exempts_one(
     tmp_path: Path,
 ) -> None:
+    python = _audited_venv(tmp_path, allowed=("onnxruntime",))
     lines = _audited_run(
-        tmp_path,
+        python,
         "import importlib, subprocess, sys\n"
         "import torch\n"
         "importlib.import_module('transformers')\n"
         "import onnxruntime\n"
         "subprocess.run([sys.executable, '-c', 'import torch'], check=True)\n",
-        INSTALL_AUDIT_ALLOW="onnxruntime",
     )
 
     events = [line.split(" ", 2)[2] for line in lines]
@@ -164,8 +170,27 @@ def test_the_audit_logs_each_forbidden_import_and_the_allowed_list_exempts_one(
     ]
 
 
+def test_a_child_started_with_a_fresh_environment_is_still_audited(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    python = _audited_venv(tmp_path, allowed=("onnxruntime",))
+    lines = _audited_run(
+        python,
+        "import os, subprocess, sys\n"
+        "subprocess.run([sys.executable, '-c', 'import onnxruntime, torch'],"
+        " env={'PATH': os.defpath}, check=True)\n",
+    )
+
+    child = [line for line in lines if line.split()[2] == "subprocess"]
+    assert child and child[0].endswith(" subprocess start ")
+    assert child[-1].endswith(" subprocess import torch import-statement")
+    log = python.parents[1] / "install-import-audit.log"
+    assert check_import_audit.main([str(log), "--process", "probe"]) == 1
+    assert "heavy module torch imported by the subprocess process" in capsys.readouterr().err
+
+
 def test_without_an_allowed_list_onnxruntime_is_forbidden(tmp_path: Path) -> None:
-    lines = _audited_run(tmp_path, "import onnxruntime\n")
+    lines = _audited_run(_audited_venv(tmp_path), "import onnxruntime\n")
 
     assert any(line.endswith("probe import onnxruntime import-statement") for line in lines)
 
@@ -176,6 +201,7 @@ def test_both_install_checks_install_the_shared_audit_instead_of_a_copy(script: 
 
     assert '"$repo_root/scripts/workflows/install_import_audit.py"' in text
     assert '"$repo_root/scripts/workflows/check_import_audit.py"' in text
+    assert '"$work_dir/venv/install-import-audit.log"' in text
     assert "--worker-of probe" in text
     assert "addaudithook" not in text
 
@@ -183,8 +209,8 @@ def test_both_install_checks_install_the_shared_audit_instead_of_a_copy(script: 
 def test_the_medium_check_allows_only_onnxruntime_and_writes_the_model_outside_its_venv() -> None:
     text = (WORKFLOWS / "check_medium_onnx_install.sh").read_text(encoding="utf-8")
 
-    assert "export INSTALL_AUDIT_ALLOW=onnxruntime\n" in text
-    assert text.count("INSTALL_AUDIT_ALLOW") == 1
+    assert "_install_import_audit.start(allowed=('onnxruntime',))" in text
+    assert "INSTALL_AUDIT_ALLOW" not in text and "INSTALL_AUDIT_LOG" not in text
     assert '"$work_dir/build-venv/bin/python" -I -B "$repo_root/scripts/workflows/' in text
     assert "write_medium_onnx_stand_in.py" in text
     assert '"ser[medium-onnx] @ ${wheels[0]}"' in text
