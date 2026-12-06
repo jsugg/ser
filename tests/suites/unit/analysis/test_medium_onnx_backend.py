@@ -37,6 +37,11 @@ GRAPH = b"stand-in onnx int8 xls-r graph bytes"
 WORKER = replace(UNHURRIED, max_threads=2)
 
 
+@pytest.fixture(autouse=True)
+def _pin_the_stand_in_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    stand_in.pin_stand_in_graph(monkeypatch, GRAPH)
+
+
 def _runtime(graph: bytes = GRAPH) -> EncoderRuntime:
     return EncoderRuntime(
         onnx_sha256=hashlib.sha256(graph).hexdigest(),

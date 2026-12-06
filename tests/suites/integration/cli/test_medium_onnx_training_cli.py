@@ -114,10 +114,14 @@ if os.environ.get("SER_TEST_ONNX_PIN"):
     from ser._internal.repr import onnx_xlsr
 
     _sha256, _size = json.loads(os.environ["SER_TEST_ONNX_PIN"])
-    for _key, _pin in list(onnx_xlsr.PINNED_ONNX_GRAPHS.items()):
-        onnx_xlsr.PINNED_ONNX_GRAPHS[_key] = dataclasses.replace(
-            _pin, sha256=_sha256, size_bytes=_size
-        )
+    from types import MappingProxyType
+
+    onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(
+        {
+            _key: dataclasses.replace(_pin, sha256=_sha256, size_bytes=_size)
+            for _key, _pin in onnx_xlsr.PINNED_ONNX_GRAPHS.items()
+        }
+    )
 """
 
 

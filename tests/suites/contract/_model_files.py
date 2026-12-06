@@ -13,9 +13,13 @@ the public API and CLI.
 from __future__ import annotations
 
 import hashlib
+import json
 import pickle
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 from sklearn.neural_network import MLPClassifier
 from tests.suites.contract._onnx_graph import OnnxGraph
@@ -105,3 +109,33 @@ def write_medium_model(
     return SafeModel(
         path, hashlib.sha256(data).hexdigest(), hashlib.sha256(payload).hexdigest(), manifest
     )
+
+
+def graph_approval(graph: OnnxGraph) -> str:
+    """Serialises the generated graph's pin for ``_probe/sitecustomize.py``."""
+    from ser._internal.config.schema import default_profile_model_id
+
+    repo, _, revision = default_profile_model_id("medium").partition("@")
+    return json.dumps([repo, revision, graph.sha256, graph.size_bytes])
+
+
+@contextmanager
+def approved_graph(graph: OnnxGraph) -> Iterator[str]:
+    """Pins the generated graph as the default Int8 graph in this process for the block.
+
+    Yields the same approval as JSON for ``_probe/sitecustomize.py``, which applies it in the
+    processes the suite starts; the pin table is read-only, so nothing there is edited in place.
+    """
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.repr import onnx_xlsr
+
+    repo, _, revision = default_profile_model_id("medium").partition("@")
+    original = onnx_xlsr.PINNED_ONNX_GRAPHS
+    approved = replace(original[(repo, revision)], sha256=graph.sha256, size_bytes=graph.size_bytes)
+    onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(  # type: ignore[misc]
+        {**original, (repo, revision): approved}
+    )
+    try:
+        yield graph_approval(graph)
+    finally:
+        onnx_xlsr.PINNED_ONNX_GRAPHS = original  # type: ignore[misc]
