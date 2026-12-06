@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,30 @@ def _settings(download_root: Path) -> AppConfig:
     return cast(
         AppConfig,
         SimpleNamespace(models=SimpleNamespace(whisper_download_root=download_root)),
+    )
+
+
+def test_faster_whisper_vad_import_sets_telemetry_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.unit.analysis import _onnx_stand_in as stand_in
+
+    stand_in.check_onnxruntime_import(monkeypatch)
+
+    def transcribe(**kwargs: object) -> tuple[tuple[()], None]:
+        assert kwargs["vad_filter"] is True
+        importlib.import_module("onnxruntime")
+        return (), None
+
+    assert (
+        FasterWhisperAdapter().transcribe(
+            model=SimpleNamespace(transcribe=transcribe),
+            runtime_request=_runtime_request(use_vad=True),
+            file_path="sample.wav",
+            language="en",
+            settings=_settings(tmp_path),
+        )
+        == []
     )
 
 

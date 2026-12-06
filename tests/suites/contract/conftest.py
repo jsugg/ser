@@ -84,6 +84,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(pytest.mark.contract)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _disable_onnxruntime_telemetry() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("ORT_DISABLE_TELEMETRY", "1")
+        yield
+
+
 @dataclass(frozen=True)
 class Models:
     """Data-only models from ``_safe_model.py`` and legacy pickles from
