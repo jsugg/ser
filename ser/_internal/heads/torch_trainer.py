@@ -54,9 +54,9 @@ class TorchHeadTrainConfig:
     ensemble_seeds: int | None = None
     distill_temperature: float = 2.0
     distill_alpha: float = 0.5
+    seed: int = 42
     ema_decay: float = 0.0
     warmup_epochs: int = 0
-    seed: int = 42
 
     def validate(self) -> None:
         """Validates opt-in Wave 2/4A controls before fitting."""
@@ -64,7 +64,7 @@ class TorchHeadTrainConfig:
             ("logit_adjust_tau", self.logit_adjust_tau),
             ("distill_temperature", self.distill_temperature),
             ("distill_alpha", self.distill_alpha),
-            ("ema_decay", self.ema_decay),
+            ("ema_decay (SER_TORCH_HEAD_EMA_DECAY)", self.ema_decay),
         ):
             if (
                 isinstance(value, bool)
@@ -89,7 +89,8 @@ class TorchHeadTrainConfig:
             )
         if not (0.0 <= self.ema_decay < 1.0):
             raise TorchHeadConfigError(
-                f"ema_decay must be 0.0 (disabled) or in (0.0, 1.0), got {self.ema_decay!r}."
+                f"ema_decay (SER_TORCH_HEAD_EMA_DECAY) must be 0.0 (disabled) or in (0.0, 1.0), "
+                f"got {self.ema_decay!r}."
             )
         if (
             isinstance(self.warmup_epochs, bool)
@@ -98,8 +99,9 @@ class TorchHeadTrainConfig:
             or (self.warmup_epochs > 0 and self.warmup_epochs >= self.max_epochs)
         ):
             raise TorchHeadConfigError(
-                f"warmup_epochs must be an integer in [0, {max(0, self.max_epochs - 1)}], "
-                f"got {self.warmup_epochs!r} (max_epochs={self.max_epochs})."
+                f"warmup_epochs (SER_TORCH_HEAD_WARMUP_EPOCHS) must be an integer in "
+                f"[0, {max(0, self.max_epochs - 1)}], got {self.warmup_epochs!r} "
+                f"(max_epochs={self.max_epochs})."
             )
         if self.ensemble_seeds is not None and (
             isinstance(self.ensemble_seeds, bool)

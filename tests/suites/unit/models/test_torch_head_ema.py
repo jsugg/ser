@@ -141,22 +141,23 @@ def test_ema_and_warmup_env_and_config_reject_invalid_values_with_exit_code_2(
     monkeypatch.delenv("SER_TORCH_HEAD_EMA_DECAY", raising=False)
     monkeypatch.delenv("SER_TORCH_HEAD_WARMUP_EPOCHS", raising=False)
 
-    for bad_cfg in (
-        TorchHeadTrainConfig(ema_decay=-0.01),
-        TorchHeadTrainConfig(ema_decay=1.0),
-        TorchHeadTrainConfig(ema_decay=1.5),
-        TorchHeadTrainConfig(ema_decay=float("nan")),
-        TorchHeadTrainConfig(ema_decay=float("inf")),
-        TorchHeadTrainConfig(ema_decay=True),
-        TorchHeadTrainConfig(warmup_epochs=-1),
-        TorchHeadTrainConfig(max_epochs=10, warmup_epochs=10),
-        TorchHeadTrainConfig(max_epochs=10, warmup_epochs=15),
-        TorchHeadTrainConfig(warmup_epochs=True),
+    for bad_cfg, expected_env_name in (
+        (TorchHeadTrainConfig(ema_decay=-0.01), "SER_TORCH_HEAD_EMA_DECAY"),
+        (TorchHeadTrainConfig(ema_decay=1.0), "SER_TORCH_HEAD_EMA_DECAY"),
+        (TorchHeadTrainConfig(ema_decay=1.5), "SER_TORCH_HEAD_EMA_DECAY"),
+        (TorchHeadTrainConfig(ema_decay=float("nan")), "SER_TORCH_HEAD_EMA_DECAY"),
+        (TorchHeadTrainConfig(ema_decay=float("inf")), "SER_TORCH_HEAD_EMA_DECAY"),
+        (TorchHeadTrainConfig(ema_decay=True), "SER_TORCH_HEAD_EMA_DECAY"),
+        (TorchHeadTrainConfig(warmup_epochs=-1), "SER_TORCH_HEAD_WARMUP_EPOCHS"),
+        (TorchHeadTrainConfig(max_epochs=10, warmup_epochs=10), "SER_TORCH_HEAD_WARMUP_EPOCHS"),
+        (TorchHeadTrainConfig(max_epochs=10, warmup_epochs=15), "SER_TORCH_HEAD_WARMUP_EPOCHS"),
+        (TorchHeadTrainConfig(warmup_epochs=True), "SER_TORCH_HEAD_WARMUP_EPOCHS"),
     ):
         with pytest.raises(TorchHeadConfigError) as exc_info:
             bad_cfg.validate()
         disp = classify_training_exception(exc_info.value)
         assert disp.exit_code == 2 and disp.include_traceback is False
+        assert expected_env_name in disp.message
 
     for env_name, bad_val in (
         ("SER_TORCH_HEAD_EMA_DECAY", ""),
@@ -331,3 +332,28 @@ def test_opt_in_ema_and_warmup_recorded_in_controls_and_provenance(
     assert _torch_wave2_provenance(both_cfg) == {
         "torch_head_training": {"ema_decay": 0.95, "warmup_epochs": 3}
     }
+
+
+def test_torch_head_train_config_preserves_positional_seed_order() -> None:
+    """Appending ema_decay and warmup_epochs after seed preserves positional constructor parity."""
+    cfg = TorchHeadTrainConfig(
+        (64,),
+        0.2,
+        1e-3,
+        1e-2,
+        128,
+        40,
+        10,
+        0.05,
+        0.01,
+        0.1,
+        0.0,
+        None,
+        2.0,
+        0.5,
+        123,
+    )
+    assert cfg.seed == 123
+    assert cfg.ema_decay == 0.0
+    assert cfg.warmup_epochs == 0
+    cfg.validate()
