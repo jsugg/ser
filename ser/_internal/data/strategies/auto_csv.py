@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from ser._internal.data.adapters.basis_global_emotions import (
     build_basis_global_emotions_manifest_jsonl,
 )
-from ser._internal.data.adapters.emolia import build_emolia_manifest_jsonl
 from ser._internal.data.adapters.emouerj import build_emouerj_manifest_jsonl
 from ser._internal.data.adapters.emovome import build_emovome_manifest_jsonl
 from ser._internal.data.adapters.meld import build_meld_manifest_jsonl
@@ -509,64 +508,6 @@ class EmovomeDatasetStrategy:
         return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
 
 
-class EmoliaDatasetStrategy:
-    """Strategy for Emolia (VoiceNet/emolia & laion/Emolia, ungated CC BY 4.0 WebDataset)."""
-
-    supports_source_overrides = True
-
-    def download(
-        self,
-        *,
-        descriptor: DatasetDescriptor,
-        dataset_root: Path,
-        source_repo_id: str | None,
-        source_revision: str | None,
-    ) -> tuple[str | None, str | None]:
-        del descriptor, source_repo_id, source_revision
-        raise RuntimeError(
-            "Emolia is a ~1.6 TB sharded WebDataset on Hugging Face "
-            "(https://huggingface.co/datasets/VoiceNet/emolia, ungated CC BY 4.0). "
-            f"Download the desired .tar shard(s) into {dataset_root} and re-run with "
-            "`--skip-download` to extract and filter EN/ES clips into a manifest."
-        )
-
-    def prepare_manifest(
-        self,
-        *,
-        settings: AppConfig,
-        descriptor: DatasetDescriptor,
-        dataset_root: Path,
-        ontology: LabelOntology,
-        manifest_path: Path,
-        language: str,
-        labels_csv_path: Path | None,
-        audio_base_dir: Path | None,
-        options: dict[str, str],
-    ) -> PreparedManifestResult:
-        del settings, descriptor, language, labels_csv_path, audio_base_dir
-        import os
-
-        raw_langs = os.getenv("SER_EMOLIA_LANGUAGES", "en,es").strip()
-        languages = tuple(item.strip().lower() for item in raw_langs.split(",") if item.strip())
-        min_dnsmos = float(os.getenv("SER_EMOLIA_MIN_DNSMOS", "2.5"))
-        min_score = float(os.getenv("SER_EMOLIA_MIN_SCORE", "0.55"))
-        min_margin = float(os.getenv("SER_EMOLIA_MIN_MARGIN", "0.10"))
-        raw_max = os.getenv("SER_EMOLIA_MAX_SAMPLES", "").strip()
-        max_samples = int(raw_max) if raw_max else None
-        rows = build_emolia_manifest_jsonl(
-            dataset_root=dataset_root,
-            ontology=ontology,
-            output_path=manifest_path,
-            languages=languages or ("en", "es"),
-            min_dnsmos=min_dnsmos,
-            min_score=min_score,
-            min_margin=min_margin,
-            max_samples=max_samples,
-        )
-        logger.info("Prepared %d Emolia pseudo-labelled training rows.", len(rows))
-        return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
-
-
 __all__ = [
     "AsvpEsdDatasetStrategy",
     "AttHackDatasetStrategy",
@@ -575,7 +516,6 @@ __all__ = [
     "CoraaSerDatasetStrategy",
     "EmoUerjDatasetStrategy",
     "Emodb2DatasetStrategy",
-    "EmoliaDatasetStrategy",
     "EmovDbDatasetStrategy",
     "EmovomeDatasetStrategy",
     "EscorpusPeDatasetStrategy",

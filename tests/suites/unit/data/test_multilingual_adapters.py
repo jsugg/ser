@@ -7,9 +7,7 @@ because raw audio from those gated/institutional sources is not held in this rep
 from __future__ import annotations
 
 import csv
-import io
 import json
-import tarfile
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +17,6 @@ from ser._internal.data.adapters.basis_global_emotions import (
     build_basis_global_emotions_manifest_jsonl,
     map_basis_emotion,
 )
-from ser._internal.data.adapters.emolia import build_emolia_manifest_jsonl, map_emolia_record_label
 from ser._internal.data.adapters.emouerj import (
     build_emouerj_manifest_jsonl,
     parse_emouerj_filename,
@@ -197,93 +194,11 @@ def test_emovome_adapter_maps_release_headers_and_participants(tmp_path: Path) -
     ]
 
 
-def test_emolia_adapter_extracts_webdataset_tar_and_filters_languages(tmp_path: Path) -> None:
-    assert map_emolia_record_label({"emo": {"EMO": "joy"}}) == ("happy", "joy")
-    assert map_emolia_record_label(
-        {"emotion_annotation": {"Anger_best": 0.82, "Sadness_best": 0.15}}
-    ) == ("angry", "Anger_best")
-    assert (
-        map_emolia_record_label({"emotion_annotation": {"Anger_best": 0.60, "Sadness_best": 0.58}})
-        is None
-    )
-
-    wav_src = tmp_path / "src.wav"
-    _write_wav(wav_src, seed=40)
-    wav_bytes = wav_src.read_bytes()
-
-    tar_path = tmp_path / "emolia-000000.tar"
-    entries = [
-        (
-            "000001",
-            {
-                "id": "es_1",
-                "language": "es",
-                "speaker": "spk_es_1",
-                "text": "Qué alegría verte",
-                "dnsmos": 3.4,
-                "emo": {"EMO": "happy"},
-            },
-        ),
-        (
-            "000002",
-            {
-                "id": "fr_skip",
-                "language": "fr",
-                "speaker": "spk_fr_1",
-                "dnsmos": 3.5,
-                "emo": {"EMO": "happy"},
-            },
-        ),
-        (
-            "000003",
-            {
-                "id": "en_low_mos",
-                "language": "en",
-                "speaker": "spk_en_1",
-                "dnsmos": 1.2,
-                "emo": {"EMO": "angry"},
-            },
-        ),
-    ]
-    with tarfile.open(tar_path, "w") as tf:
-        for stem, meta in entries:
-            meta_bytes = json.dumps(meta).encode("utf-8")
-            j_info = tarfile.TarInfo(name=f"{stem}.json")
-            j_info.size = len(meta_bytes)
-            tf.addfile(j_info, io.BytesIO(meta_bytes))
-
-            a_info = tarfile.TarInfo(name=f"{stem}.wav")
-            a_info.size = len(wav_bytes)
-            tf.addfile(a_info, io.BytesIO(wav_bytes))
-
-    rows = build_emolia_manifest_jsonl(
-        dataset_root=tmp_path,
-        ontology=_ontology(),
-        output_path=tmp_path / "emolia.jsonl",
-        languages=("en", "es"),
-    )
-    assert len(rows) == 1
-    assert rows[0].sample_id == "emolia:es_1"
-    assert rows[0].label == "happy"
-    assert rows[0].language == "es"
-    assert rows[0].speaker_id == "emolia:spk_es_1"
-    assert rows[0].transcript == "Qué alegría verte"
-    assert rows[0].split == "train"
-    assert rows[0].annotations[0].target == "emotion"
-    assert rows[0].annotations[0].source == "pseudo_label:moss_audio_8b_instruct"
-
-
 def test_en_es_pt_v1_recipe_loads_and_validates() -> None:
     recipe = load_dataset_recipe("en-es-pt-v1")
     recipe.validate()
     corpus_ids = {c.corpus for c in recipe.corpora}
-    assert {
-        "ravdess",
-        "crema-d",
-        "meld",
-        "basis-global-emotions",
-        "emovome",
-        "emouerj",
-        "emolia",
-    }.issubset(corpus_ids)
+    assert {"ravdess", "crema-d", "meld", "basis-global-emotions", "emovome", "emouerj"}.issubset(
+        corpus_ids
+    )
     assert {"escorpus-pe", "coraa-ser"}.issubset(corpus_ids)

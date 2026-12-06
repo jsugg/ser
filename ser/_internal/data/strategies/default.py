@@ -42,7 +42,6 @@ from .auto_csv import (
     CafeDatasetStrategy,
     CoraaSerDatasetStrategy,
     Emodb2DatasetStrategy,
-    EmoliaDatasetStrategy,
     EmoUerjDatasetStrategy,
     EmovDbDatasetStrategy,
     EmovomeDatasetStrategy,
@@ -489,5 +488,4 @@ def build_default_dataset_strategies() -> dict[str, DatasetStrategy]:
         "basis-global-emotions": BasisGlobalEmotionsDatasetStrategy(),
         "meld": MeldDatasetStrategy(),
         "emovome": EmovomeDatasetStrategy(),
-        "emolia": EmoliaDatasetStrategy(),
     }

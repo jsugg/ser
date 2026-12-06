@@ -10,8 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Dataset adapters, strategies, and catalog entries for `emouerj` (Brazilian Portuguese, Zenodo
-  5427549), `meld` (conversational English), `emolia` (ungated CC BY 4.0 `VoiceNet/emolia` &
-  `laion/Emolia` WebDataset ES/EN natural speech), `basis-global-emotions` (EN/ES/PT-BR/multilingual;
+  5427549), `meld` (conversational English), `basis-global-emotions` (EN/ES/PT-BR/multilingual;
   validated on synthetic fixtures only), and `emovome` (natural Spanish; validated on synthetic
   fixtures only), plus the built-in `en-es-pt-v1` dataset recipe.
 - Opt-in hierarchical corpus × class × utterance-length sample weighting for medium and accurate

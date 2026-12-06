@@ -247,14 +247,6 @@ SUPPORTED_DATASETS: dict[str, DatasetDescriptor] = {
         source_url="https://zenodo.org/records/10694370",
         requires_manual_download=True,
     ),
-    "emolia": DatasetDescriptor(
-        dataset_id="emolia",
-        display_name="Emolia (VoiceNet / LAION)",
-        policy_id="open",
-        license_id="cc-by-4.0",
-        source_url="https://huggingface.co/datasets/VoiceNet/emolia",
-        requires_manual_download=True,
-    ),
 }
 
 

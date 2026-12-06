@@ -13,7 +13,6 @@ from .crema_d import (
     build_crema_d_manifest_jsonl,
     build_crema_d_utterances,
 )
-from .emolia import build_emolia_manifest_jsonl
 from .emouerj import build_emouerj_manifest_jsonl
 from .emovome import build_emovome_manifest_jsonl
 from .meld import build_meld_manifest_jsonl
@@ -81,7 +80,6 @@ __all__ = [
     "build_crema_d_manifest_jsonl",
     "build_crema_d_utterances",
     "build_emodb_2_manifest_jsonl",
-    "build_emolia_manifest_jsonl",
     "build_emouerj_manifest_jsonl",
     "build_emov_db_manifest_jsonl",
     "build_emovome_manifest_jsonl",
