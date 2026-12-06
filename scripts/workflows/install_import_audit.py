@@ -19,7 +19,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from types import ModuleType
-from typing import Any
+from typing import Any, Protocol
 
 HEAVY = frozenset(
     {
@@ -65,9 +65,11 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
     _check(args[0], "import-statement")
 
 
-def _wrap_import_module(
-    original: Callable[[str, str | None], ModuleType],
-) -> Callable[[str, str | None], ModuleType]:
+class _ImportModule(Protocol):
+    def __call__(self, name: str, package: str | None = None) -> ModuleType: ...
+
+
+def _wrap_import_module(original: _ImportModule) -> _ImportModule:
     def import_module(name: str, package: str | None = None) -> ModuleType:
         resolved = name
         if isinstance(name, str) and name.startswith("."):
