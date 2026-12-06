@@ -26,11 +26,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   encoders, bound into frame and pooled embedding cache keys, recorded in the `.ser` manifest,
   checked at analysis load time, and refused for the pinned last-layer-only medium ONNX Int8
   runtime.
-- Opt-in logit-adjusted softmax (`SER_TORCH_HEAD_LOGIT_ADJUST_TAU`), focal loss modulation
-  (`SER_TORCH_HEAD_FOCAL_GAMMA`), and multi-seed ensemble distillation into a single `.ser`
-  student head (`SER_TORCH_HEAD_ENSEMBLE_SEEDS`, `SER_TORCH_HEAD_DISTILL_TEMP`,
-  `SER_TORCH_HEAD_DISTILL_ALPHA`) for `SER_HEAD_TRAINER=torch` (defaults preserve single-seed
-  cross-entropy).
+- Opt-in logit-adjusted softmax (`SER_TORCH_HEAD_LOGIT_ADJUST_TAU`) and multi-seed ensemble
+  distillation into a single `.ser` student head (`SER_TORCH_HEAD_ENSEMBLE_SEEDS`,
+  `SER_TORCH_HEAD_DISTILL_TEMP`, `SER_TORCH_HEAD_DISTILL_ALPHA`) for `SER_HEAD_TRAINER=torch`
+  (defaults preserve single-seed cross-entropy).
 
 ### Changed
 

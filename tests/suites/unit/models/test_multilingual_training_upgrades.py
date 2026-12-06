@@ -585,10 +585,10 @@ def test_main_cache_key_format_still_hits_under_default_policy(
     assert hit.cache_hit is True
 
 
-def test_torch_head_logit_adjustment_focal_and_ensemble_distillation() -> None:
+def test_torch_head_logit_adjustment_and_ensemble_distillation() -> None:
     rng = np.random.default_rng(19)
     # Deliberately imbalanced 3-class dataset (60 majority, 10/10 minorities) to test
-    # logit adjustment + focal modulation + 3-seed ensemble distillation into one .ser head.
+    # logit adjustment + 3-seed ensemble distillation into one .ser head.
     x_maj = rng.normal(loc=0.0, scale=0.6, size=(60, 8)).astype(np.float32)
     x_min1 = rng.normal(loc=-2.2, scale=0.5, size=(10, 8)).astype(np.float32)
     x_min2 = rng.normal(loc=2.2, scale=0.5, size=(10, 8)).astype(np.float32)
@@ -612,7 +612,6 @@ def test_torch_head_logit_adjustment_focal_and_ensemble_distillation() -> None:
         max_epochs=30,
         patience=10,
         logit_adjust_tau=1.0,
-        focal_gamma=1.5,
         ensemble_seeds=3,
         distill_temperature=2.0,
         distill_alpha=0.5,
@@ -653,117 +652,21 @@ def test_torch_head_logit_adjustment_focal_and_ensemble_distillation() -> None:
     assert verified.classifier.predict_proba(x_dev).shape == (18, 3)
 
 
-def test_focal_loss_is_differentiable_through_modulator_multiclass_and_binary() -> None:
-    """Blocker 1 regression: focal modulator (1 - p_t)^gamma must keep gradients."""
-    import torch
-    from torch.nn import functional as F
-
-    from ser._internal.heads.torch_trainer import (
-        _binary_loss_per_sample,
-        _multiclass_loss_per_sample,
+def test_torch_head_config_and_env_reject_invalid_values_with_exit_code_2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker 1/2 + Major 3 regression: exit_code=2, default report key parity, pre-existing kept."""
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+    from ser._internal.models.training_execution import (
+        _build_torch_head_config,
+        _torch_head_report_controls,
     )
-
-    # Multiclass interior probability check against finite differences.
-    logits = torch.tensor([[0.8, -0.3, 0.1]], dtype=torch.float64, requires_grad=True)
-    targets = torch.tensor([0], dtype=torch.long)
-    loss = _multiclass_loss_per_sample(
-        F=F, torch=torch, logits=logits, targets=targets, label_smoothing=0.05, focal_gamma=1.5
-    ).sum()
-    loss.backward()
-    assert logits.grad is not None
-    grad_actual = float(logits.grad[0, 0].item())
-
-    eps = 1e-6
-    with torch.no_grad():
-        lp = logits.detach().clone()
-        lm = logits.detach().clone()
-        lp[0, 0] += eps
-        lm[0, 0] -= eps
-        f_plus = float(
-            _multiclass_loss_per_sample(
-                F=F, torch=torch, logits=lp, targets=targets, label_smoothing=0.05, focal_gamma=1.5
-            ).item()
-        )
-        f_minus = float(
-            _multiclass_loss_per_sample(
-                F=F, torch=torch, logits=lm, targets=targets, label_smoothing=0.05, focal_gamma=1.5
-            ).item()
-        )
-    grad_fd = (f_plus - f_minus) / (2.0 * eps)
-    assert np.isclose(grad_actual, grad_fd, rtol=1e-4, atol=1e-6)
-
-    # Binary interior probability check against finite differences.
-    bin_logits = torch.tensor([0.7], dtype=torch.float64, requires_grad=True)
-    bin_targets = torch.tensor([1], dtype=torch.long)
-    bin_loss = _binary_loss_per_sample(
-        F=F,
-        torch=torch,
-        logits=bin_logits,
-        targets_idx=bin_targets,
-        label_smoothing=0.05,
-        focal_gamma=1.5,
-    ).sum()
-    bin_loss.backward()
-    assert bin_logits.grad is not None
-    bin_grad_actual = float(bin_logits.grad[0].item())
-    with torch.no_grad():
-        bp = bin_logits.detach().clone() + eps
-        bm = bin_logits.detach().clone() - eps
-        bf_plus = float(
-            _binary_loss_per_sample(
-                F=F,
-                torch=torch,
-                logits=bp,
-                targets_idx=bin_targets,
-                label_smoothing=0.05,
-                focal_gamma=1.5,
-            ).item()
-        )
-        bf_minus = float(
-            _binary_loss_per_sample(
-                F=F,
-                torch=torch,
-                logits=bm,
-                targets_idx=bin_targets,
-                label_smoothing=0.05,
-                focal_gamma=1.5,
-            ).item()
-        )
-    assert np.isclose(bin_grad_actual, (bf_plus - bf_minus) / (2.0 * eps), rtol=1e-4, atol=1e-6)
-
-    # Saturated float32 logits with gamma in (0, 1) must keep finite loss and finite gradients.
-    sat_mc = torch.tensor([[30.0, -30.0, -30.0]], dtype=torch.float32, requires_grad=True)
-    sat_mc_loss = _multiclass_loss_per_sample(
-        F=F, torch=torch, logits=sat_mc, targets=targets, label_smoothing=0.05, focal_gamma=0.5
-    ).sum()
-    sat_mc_loss.backward()
-    assert sat_mc.grad is not None
-    assert torch.isfinite(sat_mc_loss) and torch.all(torch.isfinite(sat_mc.grad))
-
-    sat_bin = torch.tensor([30.0], dtype=torch.float32, requires_grad=True)
-    sat_bin_loss = _binary_loss_per_sample(
-        F=F,
-        torch=torch,
-        logits=sat_bin,
-        targets_idx=bin_targets,
-        label_smoothing=0.05,
-        focal_gamma=0.5,
-    ).sum()
-    sat_bin_loss.backward()
-    assert sat_bin.grad is not None
-    assert torch.isfinite(sat_bin_loss) and torch.all(torch.isfinite(sat_bin.grad))
-
-
-def test_torch_head_config_and_env_reject_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Blocker 2/3 + Major 4/6 regression: strict validation for Wave 2, backward-compat for pre-existing."""
-    from ser._internal.models.training_execution import _build_torch_head_config
+    from ser._internal.runtime.commands import classify_training_exception
 
     for bad_cfg in (
         TorchHeadTrainConfig(logit_adjust_tau=-0.5),
         TorchHeadTrainConfig(logit_adjust_tau=float("inf")),
         TorchHeadTrainConfig(logit_adjust_tau=100.0),
-        TorchHeadTrainConfig(focal_gamma=float("nan")),
-        TorchHeadTrainConfig(focal_gamma=25.0),
         TorchHeadTrainConfig(distill_temperature=0.0),
         TorchHeadTrainConfig(distill_temperature=1e-50),
         TorchHeadTrainConfig(distill_temperature=1e200),
@@ -775,8 +678,10 @@ def test_torch_head_config_and_env_reject_invalid_values(monkeypatch: pytest.Mon
         TorchHeadTrainConfig(ensemble_seeds=-3),
         TorchHeadTrainConfig(ensemble_seeds=100),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(TorchHeadConfigError) as exc_info:
             bad_cfg.validate()
+        disp = classify_training_exception(exc_info.value)
+        assert disp.exit_code == 2 and disp.include_traceback is False
 
     for env_name, bad_val in (
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", ""),
@@ -789,33 +694,80 @@ def test_torch_head_config_and_env_reject_invalid_values(monkeypatch: pytest.Mon
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", ""),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "not-a-float"),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "nan"),
-        ("SER_TORCH_HEAD_FOCAL_GAMMA", "inf"),
         ("SER_TORCH_HEAD_DISTILL_TEMP", "-5"),
         ("SER_TORCH_HEAD_DISTILL_TEMP", "1e-50"),
         ("SER_TORCH_HEAD_DISTILL_ALPHA", "-1"),
     ):
         monkeypatch.setenv(env_name, bad_val)
-        with pytest.raises(ValueError):
+        with pytest.raises(TorchHeadConfigError) as exc_info:
             _build_torch_head_config(SimpleNamespace())
+        assert classify_training_exception(exc_info.value).exit_code == 2
         monkeypatch.delenv(env_name, raising=False)
 
-    # Pre-existing settings accepted by main remain accepted.
+    # Pre-existing settings accepted by main (including 1.0 dropout and 1.0 label_smoothing) stay accepted.
     monkeypatch.setenv("SER_TORCH_HEAD_MAX_EPOCHS", "30.0")
-    monkeypatch.setenv("SER_TORCH_HEAD_LABEL_SMOOTHING", "0.75")
+    monkeypatch.setenv("SER_TORCH_HEAD_LABEL_SMOOTHING", "1.0")
+    monkeypatch.setenv("SER_TORCH_HEAD_DROPOUT", "1.0")
     compat_cfg = _build_torch_head_config(SimpleNamespace())
     assert compat_cfg.max_epochs == 30
-    assert compat_cfg.label_smoothing == 0.75
+    assert compat_cfg.label_smoothing == 1.0
+    assert compat_cfg.dropout == 1.0
     assert compat_cfg.ensemble_seeds is None
 
+    # Blocker 1 regression: default medium/accurate report controls match main (5990a4e1) keys exactly.
+    main_medium_keys = {
+        "trainer",
+        "hidden_layer_sizes",
+        "dropout",
+        "learning_rate",
+        "weight_decay",
+        "label_smoothing",
+        "noise_std",
+        "mixup_alpha",
+        "max_epochs",
+        "patience",
+        "sample_weighting",
+        "fit_dtype",
+    }
+    med_controls = _torch_head_report_controls(
+        compat_cfg,
+        effective_weighting="unweighted",
+        fit_windows=57,
+        holdout_windows=3,
+        fit_dtype="float32",
+    )
+    assert set(med_controls.keys()) == main_medium_keys
 
-def test_binary_focal_and_logit_adjustment_and_pairwise_combinations() -> None:
-    """Major 3 + pairwise loss combinations: binary tau/gamma take effect and all pairs run cleanly."""
+    main_accurate_keys = {
+        "trainer",
+        "sample_weighting",
+        "fit_windows",
+        "early_stop_holdout_windows",
+    }
+    acc_controls = _torch_head_report_controls(
+        compat_cfg,
+        effective_weighting="unweighted",
+        fit_windows=57,
+        holdout_windows=3,
+        compact=True,
+    )
+    assert set(acc_controls.keys()) == main_accurate_keys
+
+
+def test_production_logit_adjustment_wiring_matches_reference_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Minor 4: verifies real trainer logit-adjustment wiring on binary & multiclass."""
+    import torch
+
+    import ser._internal.heads.torch_trainer as trainer_mod
+
     rng = np.random.default_rng(29)
+    # 1) Binary logit adjustment changes fitted probabilities on imbalanced data.
     x_bin = np.vstack([rng.normal(-0.8, 1.0, (40, 6)), rng.normal(0.8, 1.0, (8, 6))]).astype(
         np.float32
     )
     y_bin = ["angry"] * 40 + ["sad"] * 8
-
     base = train_torch_mlp_head(
         x_train=x_bin,
         y_train=y_bin,
@@ -835,57 +787,55 @@ def test_binary_focal_and_logit_adjustment_and_pairwise_combinations() -> None:
             seed=5,
         ),
     )
-    with_gamma = train_torch_mlp_head(
-        x_train=x_bin,
-        y_train=y_bin,
-        config=TorchHeadTrainConfig(
-            hidden_dims=(12,),
-            max_epochs=10,
-            batch_size=16,
-            label_smoothing=0.0,
-            focal_gamma=1.5,
-            seed=5,
-        ),
-    )
     p_base = np.asarray(base.pipeline.predict_proba(x_bin), dtype=np.float64)
     p_tau = np.asarray(with_tau.pipeline.predict_proba(x_bin), dtype=np.float64)
-    p_gamma = np.asarray(with_gamma.pipeline.predict_proba(x_bin), dtype=np.float64)
     assert np.max(np.abs(p_base - p_tau)) > 1e-3
-    assert np.max(np.abs(p_base - p_gamma)) > 1e-3
 
-    # Pairwise combinations on multiclass verified against an independent reference formula.
-    import torch
-    from torch.nn import functional as F
+    # 2) Multiclass production trainer wiring: spy on _multiclass_loss_per_sample to verify the
+    # exact adjusted logits and scalar CE loss match the independent NumPy reference.
+    x_mc = np.vstack(
+        [
+            rng.normal(-1.5, 0.8, (24, 6)),
+            rng.normal(0.0, 0.8, (12, 6)),
+            rng.normal(1.5, 0.8, (6, 6)),
+        ]
+    ).astype(np.float32)
+    y_mc = ["neutral"] * 24 + ["happy"] * 12 + ["angry"] * 6
+    tau, ls = 1.0, 0.05
+    captured_losses: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    orig_mc = trainer_mod._multiclass_loss_per_sample
 
-    from ser._internal.heads.torch_trainer import (
-        _compute_log_class_priors,
-        _multiclass_loss_per_sample,
-    )
-
-    y_idx = np.asarray([0] * 24 + [1] * 12 + [2] * 6, dtype=np.int64)
-    log_priors = _compute_log_class_priors(y_idx, 3)
-    raw_logits = np.asarray([[0.7, -0.2, 0.4], [-0.5, 0.9, -0.1]], dtype=np.float64)
-    tgt = np.asarray([0, 2], dtype=np.int64)
-    for ls, tau, gamma in ((0.05, 0.0, 1.5), (0.0, 1.0, 1.5), (0.05, 1.0, 0.0), (0.05, 1.0, 1.5)):
-        adj = raw_logits + tau * log_priors[None, :]
-        actual = (
-            _multiclass_loss_per_sample(
-                F=F,
-                torch=torch,
-                logits=torch.from_numpy(adj),
-                targets=torch.from_numpy(tgt),
-                label_smoothing=ls,
-                focal_gamma=gamma,
+    def _spy_mc(*, F: object, logits: object, targets: object, label_smoothing: float) -> object:
+        out = orig_mc(F=F, logits=logits, targets=targets, label_smoothing=label_smoothing)
+        assert isinstance(logits, torch.Tensor) and isinstance(targets, torch.Tensor)
+        assert isinstance(out, torch.Tensor)
+        captured_losses.append(
+            (
+                logits.detach().cpu().numpy().astype(np.float64),
+                targets.detach().cpu().numpy().astype(np.int64),
+                out.detach().cpu().numpy().astype(np.float64),
             )
-            .numpy()
-            .astype(np.float64)
         )
-        # Independent numpy reference: softmax(adj), smooth CE, and (1 - p_t)^gamma.
-        shifted = adj - adj.max(axis=1, keepdims=True)
-        probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
-        q = np.full_like(probs, ls / 3.0)
-        q[np.arange(len(tgt)), tgt] += 1.0 - ls
-        ref_ce = -np.sum(q * np.log(probs), axis=1)
-        ref_pt = probs[np.arange(len(tgt)), tgt]
-        ref_loss = (1.0 - ref_pt) ** gamma * ref_ce
-        assert np.allclose(actual, ref_loss, rtol=1e-6, atol=1e-7)
+        return out
+
+    monkeypatch.setattr(trainer_mod, "_multiclass_loss_per_sample", _spy_mc)
+    train_torch_mlp_head(
+        x_train=x_mc,
+        y_train=y_mc,
+        config=TorchHeadTrainConfig(
+            hidden_dims=(12,),
+            max_epochs=1,
+            batch_size=42,
+            label_smoothing=ls,
+            logit_adjust_tau=tau,
+            seed=11,
+        ),
+    )
+    assert len(captured_losses) == 1
+    adj_np, tgt_np, actual_loss = captured_losses[0]
+    shifted = adj_np - adj_np.max(axis=1, keepdims=True)
+    probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
+    q = np.full_like(probs, ls / 3.0)
+    q[np.arange(len(tgt_np)), tgt_np] += 1.0 - ls
+    ref_loss = -np.sum(q * np.log(probs), axis=1)
+    assert np.allclose(actual_loss, ref_loss, rtol=1e-5, atol=1e-6)

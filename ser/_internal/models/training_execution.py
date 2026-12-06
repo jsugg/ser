@@ -139,18 +139,20 @@ def _parse_wave2_float_env(name: str, default: float) -> float:
     """Strictly parses an opt-in Wave 2 float env var; unset uses default, blank/invalid raises."""
     import math
 
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
     raw = os.getenv(name)
     if raw is None:
         return default
     stripped = raw.strip()
     if not stripped:
-        raise ValueError(f"{name} must be a finite number when set, got empty value.")
+        raise TorchHeadConfigError(f"{name} must be a finite number when set, got empty value.")
     try:
         value = float(stripped)
     except ValueError as err:
-        raise ValueError(f"{name} must be a finite number, got {raw!r}.") from err
+        raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.") from err
     if not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite number, got {raw!r}.")
+        raise TorchHeadConfigError(f"{name} must be a finite number, got {raw!r}.")
     return value
 
 
@@ -161,20 +163,24 @@ def _parse_wave2_optional_int_env(
     max_value: int,
 ) -> int | None:
     """Strictly parses an opt-in Wave 2 integer env var; unset returns None, blank/invalid raises."""
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
     raw = os.getenv(name)
     if raw is None:
         return None
     stripped = raw.strip()
     if not stripped:
-        raise ValueError(
+        raise TorchHeadConfigError(
             f"{name} must be an integer in [{min_value}, {max_value}] when set, got empty value."
         )
     digits = stripped[1:] if stripped.startswith(("+", "-")) else stripped
     if not digits.isdigit():
-        raise ValueError(f"{name} must be an integer, got {raw!r}.")
+        raise TorchHeadConfigError(f"{name} must be an integer, got {raw!r}.")
     value = int(stripped, 10)
     if not (min_value <= value <= max_value):
-        raise ValueError(f"{name} must be an integer in [{min_value}, {max_value}], got {value!r}.")
+        raise TorchHeadConfigError(
+            f"{name} must be an integer in [{min_value}, {max_value}], got {value!r}."
+        )
     return value
 
 
@@ -198,7 +204,6 @@ def _build_torch_head_config(settings: object) -> Any:
         noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
         mixup_alpha=_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
         logit_adjust_tau=_parse_wave2_float_env("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", 0.0),
-        focal_gamma=_parse_wave2_float_env("SER_TORCH_HEAD_FOCAL_GAMMA", 0.0),
         ensemble_seeds=_parse_wave2_optional_int_env(
             "SER_TORCH_HEAD_ENSEMBLE_SEEDS",
             min_value=2,
@@ -214,9 +219,7 @@ def _build_torch_head_config(settings: object) -> Any:
 
 def _has_wave2_torch_options(torch_cfg: Any | None) -> bool:
     return torch_cfg is not None and (
-        torch_cfg.logit_adjust_tau > 0.0
-        or torch_cfg.focal_gamma > 0.0
-        or torch_cfg.ensemble_seeds is not None
+        torch_cfg.logit_adjust_tau > 0.0 or torch_cfg.ensemble_seeds is not None
     )
 
 
@@ -227,7 +230,6 @@ def _torch_wave2_fields(torch_cfg: Any) -> dict[str, object]:
         "teacher_mixup_alpha": torch_cfg.mixup_alpha,
         "student_mixup_alpha": 0.0 if is_ensemble else torch_cfg.mixup_alpha,
         "logit_adjust_tau": torch_cfg.logit_adjust_tau,
-        "focal_gamma": torch_cfg.focal_gamma,
         "ensemble_seeds": torch_cfg.ensemble_seeds if is_ensemble else 1,
         "distill_temperature": torch_cfg.distill_temperature,
         "distill_alpha": torch_cfg.distill_alpha,
@@ -243,7 +245,7 @@ def _torch_head_report_controls(
     fit_dtype: str | None = None,
     compact: bool = False,
 ) -> dict[str, object]:
-    """Builds Torch head controls for reports; adds Wave 2 keys only when opted in."""
+    """Builds Torch head controls for reports; preserves exact main keys when Wave 2 is off."""
     if compact:
         controls: dict[str, object] = {
             "trainer": "torch",
@@ -264,12 +266,13 @@ def _torch_head_report_controls(
             "max_epochs": torch_cfg.max_epochs,
             "patience": torch_cfg.patience,
             "sample_weighting": effective_weighting,
-            "fit_windows": fit_windows,
-            "early_stop_holdout_windows": holdout_windows,
         }
         if fit_dtype is not None:
             controls["fit_dtype"] = fit_dtype
     if _has_wave2_torch_options(torch_cfg):
+        if not compact:
+            controls["fit_windows"] = fit_windows
+            controls["early_stop_holdout_windows"] = holdout_windows
         controls.update(_torch_wave2_fields(torch_cfg))
     return controls
 
