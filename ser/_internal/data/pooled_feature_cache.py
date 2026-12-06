@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from zipfile import BadZipFile
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,9 +51,21 @@ class PooledFeatureCache(EmbeddingCache):
     """
 
     def __init__(
-        self, cache_dir: Path, *, encoder_identity: Mapping[str, str] | None = None
+        self,
+        cache_dir: Path,
+        *,
+        encoder_identity: Mapping[str, str] | None = None,
+        read_only: bool = False,
+        legacy_m6: bool = False,
     ) -> None:
-        super().__init__(cache_dir)
+        if legacy_m6 and not read_only:
+            raise ValueError("the original M6-1 pooled cache is only supported in read-only mode")
+        if read_only:
+            self._cache_dir = cache_dir
+        else:
+            super().__init__(cache_dir)
+        self.read_only = read_only
+        self.legacy_m6 = legacy_m6
         self.encoder_identity = dict(sorted((encoder_identity or {}).items()))
 
     def get_or_compute_pooled(
@@ -83,7 +96,7 @@ class PooledFeatureCache(EmbeddingCache):
             duration_seconds=duration_seconds,
             audio_form=audio_form,
         )
-        binding = {
+        binding: dict[str, object] = {
             "frame_key": frame_key,
             "pooling": pooling,
             "window": [float(frame_size_seconds).hex(), float(frame_stride_seconds).hex()],
@@ -91,6 +104,8 @@ class PooledFeatureCache(EmbeddingCache):
             "canonical_audio_revision": CANONICAL_AUDIO_REVISION,
             "encoder": self.encoder_identity,
         }
+        if self.legacy_m6:
+            binding = {"frame_key": frame_key, "pooling": POOLING_ID}
         key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         path = (
             self._cache_dir
@@ -99,6 +114,14 @@ class PooledFeatureCache(EmbeddingCache):
             / model_id.replace("/", "__").replace(" ", "_")
             / f"{key}.npz"
         )
+        if self.read_only:
+            try:
+                pooled = _read(path)
+            except (BadZipFile, KeyError, ValueError) as error:
+                raise ValueError(f"Pooled feature cache entry is invalid: {path}") from error
+            if pooled.backend_id != backend_id:
+                raise ValueError(f"Pooled feature cache backend mismatch: {path}")
+            return pooled, True
         if path.exists():
             try:
                 pooled = _read(path)
