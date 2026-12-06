@@ -230,11 +230,17 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
         if request.max_threads is not None:
             _configure_worker_runtime(request.max_threads)
         head = load_medium_head(request)
-        encoder = build_offline_xlsr_encoder(
-            head.encoder_model_id,
-            max_chunk_seconds=head.max_chunk_seconds,
-            layer_policy=head.layer_policy,
-        )
+        if head.layer_policy != "last":
+            encoder = build_offline_xlsr_encoder(
+                head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+                layer_policy=head.layer_policy,
+            )
+        else:
+            encoder = build_offline_xlsr_encoder(
+                head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+            )
         encoder.prepare_runtime()
         pooled_dim = encoder.feature_dim * 2
     if head.expected_feature_size is not None and head.expected_feature_size != pooled_dim:

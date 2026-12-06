@@ -606,13 +606,18 @@ def medium_embedding_cache_name(settings: AppConfig) -> str:
     return f"medium_embeddings_onnx_int8_{encoder.onnx_sha256}"
 
 
+def accurate_embedding_cache_name() -> str:
+    """Returns the accurate embedding namespace, scoped by encoder layer policy when non-last."""
+    return _layer_scoped_namespace(PROFILE_CACHE_NAMESPACES["accurate"])
+
+
 def expected_cache_namespace(settings: AppConfig) -> str:
     """Returns the code-owned cache namespace for the selected profile."""
     profile = resolve_profile_name(settings)
     if profile == "medium":
         return medium_embedding_cache_name(settings)
     if profile == "accurate":
-        return _layer_scoped_namespace(PROFILE_CACHE_NAMESPACES["accurate"])
+        return accurate_embedding_cache_name()
     return PROFILE_CACHE_NAMESPACES[profile]
 
 

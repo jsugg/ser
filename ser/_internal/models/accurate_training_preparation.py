@@ -94,12 +94,12 @@ def train_accurate_whisper_profile_model(
     embedding_cache_name: str | None = None,
 ) -> None:
     """Runs accurate training from settings using delegated hooks."""
-    from ser._internal.models.training_readiness import expected_cache_namespace
+    from ser._internal.models.training_readiness import accurate_embedding_cache_name
 
     resolved_cache_name = (
         embedding_cache_name
         if embedding_cache_name is not None
-        else expected_cache_namespace(settings)
+        else accurate_embedding_cache_name()
     )
     resolved_model_id = resolve_model_id_for_settings(settings)
     resolved_device, resolved_dtype = resolve_runtime_selectors_for_settings(settings)

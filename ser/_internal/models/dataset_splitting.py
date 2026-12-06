@@ -552,10 +552,11 @@ def _split_utterances_three_way(
         train = [item for item in samples if item.split == "train"]
         dev = [item for item in samples if item.split == "dev"]
         test = [item for item in samples if item.split == "test"]
-        if train and test:
+        is_fast = resolve_profile_name(settings) == "fast"
+        if train and test and not is_fast:
             _validate_manifest_partition_speaker_isolation(train=train, dev=dev, test=test)
         if train and dev and test:
-            if resolve_profile_name(settings) == "fast":
+            if is_fast:
                 fast_split_digest({"train": train, "dev": dev, "test": test})
                 train.sort(key=lambda s: s.sample_id)
                 dev.sort(key=lambda s: s.sample_id)
