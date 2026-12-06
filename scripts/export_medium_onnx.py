@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Final, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -37,6 +37,10 @@ from ser._internal.config.schema import default_profile_model_id  # noqa: E402
 from ser._internal.repr.hf_xlsr import (  # noqa: E402
     PINNED_FILE_SHA256,
     load_verified_encoder,
+)
+from ser._internal.repr.layer_selection import (  # noqa: E402
+    LayerSelectionPolicy,
+    parse_layer_selection_policy,
 )
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE  # noqa: E402
 
@@ -110,6 +114,17 @@ class _HiddenStateOutput(Protocol):
 
 class _EncoderCallable(Protocol):
     def __call__(self, *, input_values: object) -> _HiddenStateOutput: ...
+
+
+class _AllHiddenStatesOutput(Protocol):
+    @property
+    def hidden_states(self) -> Sequence[object]: ...
+
+
+class _AllHiddenStatesEncoderCallable(Protocol):
+    def __call__(
+        self, *, input_values: object, output_hidden_states: bool
+    ) -> _AllHiddenStatesOutput: ...
 
 
 @dataclass(frozen=True)
@@ -506,7 +521,7 @@ def validate_export_record(record: Mapping[str, object]) -> None:
         "source_id",
         "source_sha256",
     }
-    if set(record.keys()) != expected_keys:
+    if set(record.keys()) - {"layer_policy"} != expected_keys:
         raise ExportError(
             f"Export record keys {sorted(record.keys())} do not match expected {sorted(expected_keys)}."
         )
@@ -553,6 +568,9 @@ def validate_export_record(record: Mapping[str, object]) -> None:
         if not isinstance(ver, str) or not ver.strip():
             raise ExportError(f"Invalid exporter version string for {pkg!r}.")
 
+    if "layer_policy" in record:
+        _validate_recorded_layer_policy(record["layer_policy"])
+
     quant_opts = record["quantization_options"]
     expected_quant: dict[str, object] = {
         "op_types_to_quantize": list(QUANTIZE_OP_TYPES),
@@ -577,6 +595,78 @@ def validate_export_record(record: Mapping[str, object]) -> None:
     }
     if export_opts != expected_export:
         raise ExportError("Invalid export record export_options.")
+
+
+def _validate_recorded_layer_policy(value: object) -> None:
+    """Accepts only a canonical, non-default ``layer_policy`` (the default is recorded by omission)."""
+    if not isinstance(value, str):
+        raise ExportError("Invalid export record layer_policy; expected string.")
+    try:
+        parsed = parse_layer_selection_policy(value)
+    except ValueError as err:
+        raise ExportError(f"Invalid export record layer_policy {value!r}: {err}") from err
+    if parsed.policy_id == "last":
+        raise ExportError(
+            "Export record layer_policy must be omitted for the default 'last' policy."
+        )
+    if parsed.policy_id != value:
+        raise ExportError(
+            f"Invalid export record layer_policy {value!r}; expected canonical {parsed.policy_id!r}."
+        )
+
+
+def _resolve_layer_policy(raw: str) -> LayerSelectionPolicy:
+    try:
+        return parse_layer_selection_policy(raw)
+    except ValueError as err:
+        raise ExportError(f"Invalid --layer-policy {raw!r}: {err}") from err
+
+
+def _layer_truncation_depth(policy: LayerSelectionPolicy, num_layers: int) -> int | None:
+    """Returns how many transformer layers to keep, or None when every layer is still needed."""
+    if not policy.indices:
+        return None
+    if all(0 < idx < num_layers for idx in policy.indices):
+        return max(policy.indices)
+    return None
+
+
+def _truncate_unused_encoder_layers(
+    model: object, policy: LayerSelectionPolicy, torch_mod: ModuleType
+) -> int | None:
+    """Drops transformer layers above the deepest selected hidden state; returns the kept depth."""
+    encoder = getattr(model, "encoder", None)
+    layers = getattr(encoder, "layers", None)
+    if encoder is None or layers is None:
+        return None
+    depth = _layer_truncation_depth(policy, len(layers))
+    if depth is None:
+        return None
+    encoder.layers = layers[:depth]
+    # Stable-layer-norm encoders normalise only the final hidden state; once truncated, that slot
+    # holds the raw output of layer ``depth``, so drop the norm to match the untruncated model.
+    if getattr(getattr(model, "config", None), "do_stable_layer_norm", False) and hasattr(
+        encoder, "layer_norm"
+    ):
+        encoder.layer_norm = torch_mod.nn.Identity()
+    return depth
+
+
+def _average_hidden_states(hidden_states: Sequence[object], policy: LayerSelectionPolicy) -> object:
+    """Averages the selected hidden states using only Add/Div so the graph keeps standard ops."""
+    total = len(hidden_states)
+    indices = tuple(range(total)) if policy.mode == "mean_all" else policy.indices
+    accumulated: Any = None
+    for idx in indices:
+        if idx < -total or idx >= total:
+            raise ExportError(f"Encoder layer index {idx} out of range for {total} hidden states.")
+        state: Any = hidden_states[idx]
+        accumulated = state if accumulated is None else accumulated + state
+    if accumulated is None:
+        raise ExportError(f"Encoder layer policy {policy.policy_id!r} selected no hidden states.")
+    if len(indices) == 1:
+        return accumulated
+    return accumulated / float(len(indices))
 
 
 def _resolve_out_path_preserve_leaf(out_dir: Path) -> Path:
@@ -780,6 +870,7 @@ def _load_and_export_fp32_onnx(
     pinned_digests: Mapping[str, str],
     fp32_path: Path,
     local_files_only: bool,
+    layer_policy: LayerSelectionPolicy,
 ) -> tuple[dict[str, str], int]:
     """Loads the verified PyTorch encoder and exports FP32 ONNX inside an isolated frame."""
     try:
@@ -815,6 +906,9 @@ def _load_and_export_fp32_onnx(
         eval_fn()
     del eval_fn
 
+    if layer_policy.needs_hidden_states:
+        _truncate_unused_encoder_layers(encoder_model, layer_policy, torch_mod)
+
     module_base = cast(type[object], torch_mod.nn.Module)
 
     class _LastHiddenStateWrapper(module_base):  # type: ignore[valid-type, misc]
@@ -825,6 +919,10 @@ def _load_and_export_fp32_onnx(
         def forward(self, input_values: object) -> object:
             if not callable(self.model):
                 raise ExportError("Verified encoder model is not callable.")
+            if layer_policy.needs_hidden_states:
+                hidden_fn = cast(_AllHiddenStatesEncoderCallable, self.model)
+                outputs = hidden_fn(input_values=input_values, output_hidden_states=True)
+                return _average_hidden_states(outputs.hidden_states, layer_policy)
             inner_fn = cast(_EncoderCallable, self.model)
             return inner_fn(input_values=input_values).last_hidden_state
 
@@ -865,8 +963,10 @@ def export_medium_onnx(
     *,
     force: bool = False,
     download: bool = False,
+    layer_policy: str = "last",
 ) -> dict[str, object]:
     """Exports, quantises, validates, and atomically publishes the medium Int8 ONNX encoder."""
+    policy = _resolve_layer_policy(layer_policy)
     resolved_cache = cache_dir.expanduser().resolve(strict=False)
     normalized_out = _resolve_out_path_preserve_leaf(out_dir)
 
@@ -923,6 +1023,7 @@ def export_medium_onnx(
             pinned_digests=pinned_digests,
             fp32_path=fp32_path,
             local_files_only=not download,
+            layer_policy=policy,
         )
         gc.collect()
 
@@ -1006,6 +1107,8 @@ def export_medium_onnx(
             "source_id": DEFAULT_SOURCE_ID,
             "source_sha256": source_sha256,
         }
+        if policy.policy_id != "last":
+            record["layer_policy"] = policy.policy_id
         validate_export_record(record)
 
         staged_record_path = staging_dir / RECORD_FILENAME
@@ -1062,6 +1165,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fetch missing pinned XLS-R files into --cache-dir. The default is offline.",
     )
+    parser.add_argument(
+        "--layer-policy",
+        default="last",
+        help=(
+            "Encoder hidden-layer policy: 'last' (default, final layer), 'mean_all', a single "
+            "index, or an averaged set such as '8,12,16' or '12:19'. Non-default policies "
+            "truncate transformer layers above the deepest selected one."
+        ),
+    )
     return parser
 
 
@@ -1069,7 +1181,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         record = export_medium_onnx(
-            args.cache_dir, args.out, force=args.force, download=args.download
+            args.cache_dir,
+            args.out,
+            force=args.force,
+            download=args.download,
+            layer_policy=args.layer_policy,
         )
     except (ExportError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
