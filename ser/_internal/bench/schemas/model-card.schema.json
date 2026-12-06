@@ -226,6 +226,9 @@
             "null"
           ]
         },
+        "qualifier": {
+          "const": "calibration_rows_not_recorded"
+        },
         "stages": {
           "items": {
             "additionalProperties": false,
