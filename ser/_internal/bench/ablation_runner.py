@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
 from threading import Event, Thread
-from typing import Final, Literal
+from typing import Final
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,6 +25,7 @@ from ser._internal.bench.ablation import (
     OUTER_SEEDS,
     DevClip,
     Prediction,
+    parse_scoring_plan,
     partition_dev,
     summarize_final,
 )
@@ -38,6 +39,7 @@ from ser._internal.models.artifact_safe import (
     VerifiedArtifact,
     declare_calibration,
     encode_model,
+    model_created_at,
     scaled_probabilities,
     training_inventory_bytes,
     verify_artifact,
@@ -48,6 +50,7 @@ from ser._internal.models.medium_feature_dataset import medium_pooling_id
 from ser._internal.models.medium_noise_controls import apply_medium_noise_controls
 from ser._internal.models.medium_onnx_training import encoder_runtime_for, read_export_record
 from ser._internal.models.medium_training_preparation import _fit_dev_calibration
+from ser._internal.models.training_execution import _torch_wave2_fields
 from ser._internal.models.training_preparation import can_early_stop
 from ser._internal.models.training_readiness import medium_embedding_cache_name
 from ser._internal.models.training_support import create_classifier
@@ -61,8 +64,6 @@ ARMS: Final = ("Baseline", "A", "B", "C", "D1", "D2")
 HEARTBEAT_SECONDS: Final = 300
 _LOG = logging.getLogger(__name__)
 _MODEL_ID: Final = default_profile_model_id("medium")
-
-type CacheLayout = Literal["current", "legacy-frame-key"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,9 +102,7 @@ class _Cache:
         return pooled
 
 
-def _open_cache(
-    root: Path, graph: Path, out: Path, settings: AppConfig, *, cache_layout: CacheLayout
-) -> _Cache:
+def _open_cache(root: Path, graph: Path, out: Path, settings: AppConfig) -> _Cache:
     if out.resolve().is_relative_to(root.resolve()):
         raise ValueError("the output directory must be outside the pooled cache")
     if resolve_layer_selection_policy().needs_hidden_states:
@@ -119,7 +118,6 @@ def _open_cache(
         root,
         encoder_identity={"namespace": namespace, "dtype": "onnx-int8"},
         read_only=True,
-        legacy_frame_key=cache_layout == "legacy-frame-key",
     )
     return _Cache(features, settings, encoder)
 
@@ -257,6 +255,9 @@ def _export(
     fitted: _Windows,
     dev_fit: Sequence[EncoderCalibrationExample[Utterance]],
     split_digest: str,
+    *,
+    arm: str,
+    seed: int,
 ) -> bytes:
     runtime = cache.settings.medium_runtime
     samples = [source.sample for source in train] + [sample for sample, _, _ in dev_fit]
@@ -275,6 +276,10 @@ def _export(
         ser_version=__version__,
         training_rows_sha256=sha256_hex(training_inventory_bytes(fitted.ids)),
         encoder_runtime=encoder_runtime_for(cache.encoder),
+        created_at=model_created_at(),
+        torch_head_training=(
+            _torch_wave2_fields(_torch_config(arm, seed)) if arm in {"D1", "D2"} else None
+        ),
     )
     verified = verify_artifact(artifact)
     calibration = _fit_dev_calibration(verified, dev_fit)
@@ -331,18 +336,38 @@ def _input_digest(*partitions: Sequence[SourceClip]) -> str:
     )
 
 
-def _completed(directory: Path, identity: str) -> bool:
+def _completion_identity(run_digest: str, arm: str, seed: int) -> str:
+    return sha256_hex(dumps_document([run_digest, arm, seed]))
+
+
+def _completion_digest(directory: Path, identity: str) -> str | None:
     marker = directory / "done.json"
     if not marker.exists():
-        return False
-    record = loads_strict(marker.read_bytes())
+        return None
+    raw = marker.read_bytes()
+    record = loads_strict(raw)
     if not isinstance(record, dict) or record.get("input_sha256") != identity:
         raise ValueError(f"{directory} was completed with different inputs; use a new --out-dir")
-    return all(
-        (directory / output).is_file()
-        and sha256_hex((directory / output).read_bytes()) == record.get(output)
+    if any(
+        not (directory / output).is_file()
+        or sha256_hex((directory / output).read_bytes()) != record.get(output)
         for output in ("model.ser", "predictions.jsonl")
-    )
+    ):
+        return None
+    return sha256_hex(raw)
+
+
+def completion_hashes(out: Path) -> dict[str, dict[str, str]]:
+    """Bind a selection to all completed arms, including their model and prediction files."""
+    run_digest = sha256_hex((out / "run.json").read_bytes())
+    hashes: dict[str, dict[str, str]] = {}
+    for arm, seed in product(ARMS, OUTER_SEEDS):
+        directory = out / arm / str(seed)
+        digest = _completion_digest(directory, _completion_identity(run_digest, arm, seed))
+        if digest is None:
+            raise ValueError(f"ablation run is incomplete for {arm} seed={seed}")
+        hashes.setdefault(arm, {})[str(seed)] = digest
+    return hashes
 
 
 def run_arms(
@@ -354,7 +379,6 @@ def run_arms(
     out: Path,
     arms: Sequence[str],
     seeds: Sequence[int],
-    cache_layout: CacheLayout = "current",
 ) -> None:
     partition = partition_dev(source.clip for source in dev)
     lookup = {source.clip.key: source for source in dev}
@@ -384,7 +408,7 @@ def run_arms(
         )
 
     settings = get_settings()
-    cache = _open_cache(cache_root, graph, out, settings, cache_layout=cache_layout)
+    cache = _open_cache(cache_root, graph, out, settings)
     split_digest = _input_digest(train, fit, select)
     runtime = cache.settings.medium_runtime
     fit_policy = (
@@ -399,7 +423,6 @@ def run_arms(
             "protocol": "ablation-v1",
             "split_sha256": split_digest,
             "onnx_sha256": cache.encoder.onnx_sha256,
-            "cache_layout": cache_layout,
             "fit_policy": fit_policy,
             "dev_counts": {corpus: asdict(counts) for corpus, counts in partition.counts.items()},
             "seen_groups": sorted(train_groups | dev_groups),
@@ -416,9 +439,9 @@ def run_arms(
     fit_examples = select_examples = None
     for arm, seed in product(arms, seeds):
         directory = out / arm / str(seed)
-        identity = sha256_hex(dumps_document([run_digest, arm, seed]))
+        identity = _completion_identity(run_digest, arm, seed)
         with _heartbeat(f"{arm} seed={seed}"), _job_lock(directory, cache_root):
-            if _completed(directory, identity):
+            if _completion_digest(directory, identity) is not None:
                 _LOG.info("%s seed=%d already completed", arm, seed)
                 continue
             with threadpool_limits(limits=FIT_THREAD_LIMIT):
@@ -429,11 +452,20 @@ def run_arms(
                     )
                     fit_examples = _examples(cache, fit)
                     fit_windows = _windows((sample, matrix) for sample, _, matrix in fit_examples)
-                assert fit_examples is not None and fit_windows is not None
-                model = _fit(settings, arm, seed, train_windows, fit_windows)
-                artifact = _export(model, cache, train, train_windows, fit_examples, split_digest)
-                if select_examples is None:
                     select_examples = _examples(cache, select)
+                assert fit_examples is not None and fit_windows is not None
+                assert select_examples is not None
+                model = _fit(settings, arm, seed, train_windows, fit_windows)
+                artifact = _export(
+                    model,
+                    cache,
+                    train,
+                    train_windows,
+                    fit_examples,
+                    split_digest,
+                    arm=arm,
+                    seed=seed,
+                )
                 predictions = _prediction_lines(
                     _predict(verify_artifact(artifact), select_examples, select, seed, "dev-select")
                 )
@@ -460,23 +492,32 @@ def run_final(
     graph: Path,
     out: Path,
     arm: str,
-    cache_layout: CacheLayout = "current",
+    report_path: Path,
 ) -> None:
-    """Score the previously chosen arm's saved heads on a separate test manifest."""
-    cache = _open_cache(cache_root, graph, out, get_settings(), cache_layout=cache_layout)
+    """Score the promoted arm's saved heads on a separate test manifest."""
     final_dir = out / "final-frozen"
     with _heartbeat(f"final-frozen {arm}"), _job_lock(final_dir, cache_root):
         output = final_dir / "predictions.jsonl"
         if output.exists():
             raise ValueError(f"final evaluation already published at {output}")
+        report_bytes = report_path.read_bytes()
+        report = loads_strict(report_bytes)
+        if not isinstance(report, dict) or "winner" not in report:
+            raise ValueError("invalid ablation compare report")
+        if report["winner"] is None:
+            raise ValueError("the compare report has no winner")
+        if report["winner"] != arm or arm not in ARMS[1:]:
+            raise ValueError("the final arm must match the compare report winner")
+        if completion_hashes(out) != report.get("done_sha256"):
+            raise ValueError("compare report completion record hashes do not match this run")
+        plan = parse_scoring_plan(report.get("plan"))
+        cache = _open_cache(cache_root, graph, out, get_settings())
         run_bytes = (out / "run.json").read_bytes()
         run_record = loads_strict(run_bytes)
         if not isinstance(run_record, dict) or not isinstance(
             seen := run_record.get("seen_groups"), list
         ):
             raise ValueError("invalid ablation run record")
-        if run_record.get("cache_layout") != cache_layout:
-            raise ValueError("use the same pooled cache format as the original run")
         seen_groups = set()
         for group in seen:
             if (
@@ -493,7 +534,7 @@ def run_final(
             directory = out / arm / str(seed)
             artifact = (directory / "model.ser").read_bytes()
             marker = loads_strict((directory / "done.json").read_bytes())
-            identity = sha256_hex(dumps_document([run_digest, arm, seed]))
+            identity = _completion_identity(run_digest, arm, seed)
             if (
                 not isinstance(marker, dict)
                 or marker.get("input_sha256") != identity
@@ -516,12 +557,13 @@ def run_final(
                 for model, seed in zip(models, OUTER_SEEDS, strict=True)
                 for row in _predict(model, examples, test, seed, "test")
             ]
-        results = summarize_final(predictions)
+        results = summarize_final(predictions, plan.corpus_labels)
         atomic_write_bytes(
             final_dir / "metrics.json",
             dumps_document(
                 {
                     "arm": arm,
+                    "report_sha256": sha256_hex(report_bytes),
                     "seeds": OUTER_SEEDS,
                     "corpora": {corpus: asdict(scores) for corpus, scores in results.items()},
                 }

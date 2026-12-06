@@ -9,21 +9,26 @@ import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
 
 from ser._internal.bench.ablation import (
     OUTER_SEEDS,
     AblationReport,
     Breakdown,
     DevClip,
-    DiagnosticRole,
     Prediction,
     ScoringPlan,
     compare_arms,
     metric_label,
+    parse_scoring_plan,
     partition_dev,
 )
-from ser._internal.bench.ablation_runner import ARMS, SourceClip, run_arms, run_final
+from ser._internal.bench.ablation_runner import (
+    ARMS,
+    SourceClip,
+    completion_hashes,
+    run_arms,
+    run_final,
+)
 from ser._internal.bench.canonical_json import (
     JsonValue,
     dumps_document,
@@ -55,29 +60,7 @@ def _text(row: dict[str, JsonValue], key: str) -> str:
 
 
 def _plan(path: Path) -> ScoringPlan:
-    value = loads_strict(path.read_bytes())
-    if not isinstance(value, dict):
-        raise ValueError("the scoring plan must be a JSON object")
-    primary = value.get("primary_corpora")
-    if not isinstance(primary, list) or not all(isinstance(corpus, str) for corpus in primary):
-        raise ValueError("primary_corpora must be a list of corpus IDs")
-    diagnostics = value.get("diagnostics", [])
-    if not isinstance(diagnostics, list):
-        raise ValueError("diagnostics must be a list of role objects")
-    roles = []
-    for role in diagnostics:
-        if not isinstance(role, dict):
-            raise ValueError("diagnostics must be a list of role objects")
-        negative_recall = role.get("negative_recall", False)
-        regression_alarm = role.get("regression_alarm", False)
-        if not isinstance(negative_recall, bool) or not isinstance(regression_alarm, bool):
-            raise ValueError("negative_recall and regression_alarm must be booleans")
-        roles.append(
-            DiagnosticRole(
-                _text(role, "name"), _text(role, "corpus"), negative_recall, regression_alarm
-            )
-        )
-    return ScoringPlan(tuple(cast(list[str], primary)), tuple(roles))
+    return parse_scoring_plan(loads_strict(path.read_bytes()))
 
 
 def _clip(row: dict[str, JsonValue]) -> DevClip:
@@ -138,8 +121,9 @@ def _breakdown(name: str, scores: Breakdown) -> list[str]:
             f"{pair.label} → {pair.predicted} ({pair.mean_clips:.2f})"
             for pair in score.top_confusions
         )
+        ece = "NA" if score.ece is None else f"{score.ece:.6f}"
         lines.append(
-            f"| {_cell(corpus)} | {score.clips} | {score.groups} | {score.uar:.6f} | {score.ece:.6f} | "
+            f"| {_cell(corpus)} | {score.clips} | {score.groups} | {score.uar:.6f} | {ece} | "
             f"{recalls} | {pairs or 'None'} |"
         )
     recalls = ", ".join(f"{label} {value:.6f}" for label, value in scores.primary_recall.items())
@@ -181,12 +165,31 @@ def _markdown(report: AblationReport) -> str:
 
 
 def _compare(args: argparse.Namespace) -> None:
-    candidates = {name: _predictions(Path(path)) for name, path in args.candidate}
-    if len(candidates) != len(args.candidate):
+    paths = {name: Path(path) for name, path in args.candidate}
+    if len(paths) != len(args.candidate):
         raise ValueError("candidate arm names must be unique")
-    report = compare_arms(_predictions(args.baseline), candidates, plan=_plan(args.plan))
+    plan = _plan(args.plan)
+    out = None
+    done_sha256 = {}
+    if any(path.is_dir() for path in (args.baseline, *paths.values())):
+        baseline = args.baseline.resolve()
+        out = baseline.parent
+        if baseline != out / ARMS[0] or {name: path.resolve() for name, path in paths.items()} != {
+            arm: out / arm for arm in ARMS[1:]
+        }:
+            raise ValueError("compare requires all six runner arm directories from one --out-dir")
+        done_sha256 = completion_hashes(out)
+    report = compare_arms(
+        _predictions(args.baseline),
+        {name: _predictions(path) for name, path in paths.items()},
+        plan=plan,
+    )
+    if out is not None and completion_hashes(out) != done_sha256:
+        raise ValueError("arm completion records changed during compare; rerun compare")
     markdown = _markdown(report)
-    json_report = dumps_document(asdict(report))
+    json_report = dumps_document(
+        asdict(report) | {"done_sha256": done_sha256, "plan": asdict(plan)}
+    )
     if args.markdown_out is None:
         print(markdown, end="")
     else:
@@ -221,24 +224,35 @@ def _run(args: argparse.Namespace) -> None:
         "cache_root": args.cache,
         "graph": args.onnx_model,
         "out": args.out_dir,
-        "cache_layout": args.cache_layout,
     }
     if args.final_frozen:
         if (
             args.test is None
-            or args.arm is None
+            or args.report is None
             or any(value is not None for value in (args.train, args.dev, args.seed))
         ):
-            raise ValueError("--final-frozen requires --test and a single --arm")
-        run_final(args.test, lambda: _sources(args.test, "test"), arm=args.arm, **cache_args)
+            raise ValueError(
+                "--final-frozen requires --test and --report, without --train, --dev or --seed"
+            )
+        run_final(
+            args.test,
+            lambda: _sources(args.test, "test"),
+            arm=args.arm,
+            report_path=args.report,
+            **cache_args,
+        )
     else:
+        if args.report is not None:
+            raise ValueError("--report requires --final-frozen")
+        if args.seed is None:
+            raise ValueError("run requires --seed")
         if args.train is None or args.dev is None:
             raise ValueError("run requires separate --train and --dev manifests")
         run_arms(
             _sources(args.train, "train"),
             _sources(args.dev, "dev"),
-            arms=(args.arm,) if args.arm else ARMS,
-            seeds=(args.seed,) if args.seed is not None else OUTER_SEEDS,
+            arms=(args.arm,),
+            seeds=(args.seed,),
             **cache_args,
         )
 
@@ -254,8 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--plan",
         type=Path,
         required=True,
-        help="JSON with primary_corpora and optional diagnostics (name, corpus, "
-        "negative_recall, regression_alarm)",
+        help="JSON with primary_corpora, corpus_labels and optional diagnostics",
     )
     compare.add_argument(
         "--baseline",
@@ -279,19 +292,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     run.add_argument("--cache", type=Path, required=True, help="graph-bound cache directory")
     run.add_argument(
-        "--cache-layout",
-        choices=("current", "legacy-frame-key"),
-        default="current",
-        help="use legacy-frame-key for an older read-only pooled cache",
-    )
-    run.add_argument(
         "--onnx-model", type=Path, required=True, help="pinned graph with export record"
     )
     run.add_argument("--out-dir", type=Path, required=True)
-    run.add_argument("--arm", choices=ARMS, help="fit only this arm")
+    run.add_argument("--arm", choices=ARMS, required=True, help="arm to fit or evaluate")
     run.add_argument("--seed", type=int, choices=OUTER_SEEDS, help="fit only this outer seed")
     run.add_argument("--train", type=Path, help="train-only manifest JSONL with group_id")
     run.add_argument("--dev", type=Path, help="dev-only manifest JSONL with group_id")
+    run.add_argument("--report", type=Path, help="compare JSON naming the promoted arm")
     run.add_argument("--test", type=Path, help="held-out test-only manifest JSONL with group_id")
     run.add_argument(
         "--final-frozen", action="store_true", help="score a saved arm on held-out test"

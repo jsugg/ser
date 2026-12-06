@@ -1,2 +1,1 @@
-- Deterministic, group-disjoint `dev-fit` and `dev-select` partitions and paired bootstrap
-  reports for comparing calibrated medium-head ablations against baseline using a JSON scoring plan.
+Add a head ablation runner with deterministic development splits, separate calibration and selection clips, and benchmark scoring with paired group bootstrap. Each fit names one arm and seed and reads the current pooled cache. A complete comparison report authorizes one held-out evaluation of its winning arm.

@@ -12,14 +12,17 @@ from typing import Final
 import numpy as np
 from numpy.typing import NDArray
 
+from ser._internal.bench import scoring
 from ser._internal.bench.bootstrap import draw_indices
+from ser._internal.bench.canonical_json import JsonValue, format_probability
 from ser._internal.bench.contracts import BOOTSTRAP_RESAMPLES, REFERENCE_LABELS
 
 OUTER_SEEDS: Final = (42, 137, 2026)
 _NEGATIVE_CLASSES: Final = ("angry", "disgust", "fearful", "sad")
 _LABEL_INDEX: Final = {label: i for i, label in enumerate(REFERENCE_LABELS)}
 _N_LABELS: Final = len(REFERENCE_LABELS)
-_ECE_EDGES: Final = np.arange(1, 10) / 10
+_CONFUSION_LABELS: Final = (*REFERENCE_LABELS, "no_prediction")
+_PREDICTION_INDEX: Final = {label: i for i, label in enumerate(_CONFUSION_LABELS)}
 
 type _Floats = NDArray[np.float64]
 type _ClipKey = tuple[str, str]
@@ -32,11 +35,13 @@ class DiagnosticRole:
     corpus: str
     negative_recall: bool = False
     regression_alarm: bool = False
+    optional: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ScoringPlan:
     primary_corpora: tuple[str, ...]
+    corpus_labels: dict[str, tuple[str, ...]]
     diagnostics: tuple[DiagnosticRole, ...] = ()
 
     def __post_init__(self) -> None:
@@ -53,6 +58,67 @@ class ScoringPlan:
             or any(not role.name.strip() or not role.corpus.strip() for role in self.diagnostics)
         ):
             raise ValueError("diagnostics must have unique role names and nonempty corpus IDs")
+
+        corpora = (*self.primary_corpora, *(role.corpus for role in self.diagnostics))
+        if len(corpora) != len(set(corpora)):
+            raise ValueError("a corpus appears in more than one role")
+        if missing := set(corpora) - self.corpus_labels.keys():
+            raise ValueError(f"missing label set for corpora {sorted(missing)}")
+        for corpus, labels in self.corpus_labels.items():
+            if (
+                not corpus.strip()
+                or not labels
+                or len(set(labels)) != len(labels)
+                or not set(labels) <= _LABEL_INDEX.keys()
+            ):
+                raise ValueError(f"invalid label set for corpus {corpus!r}")
+
+
+def _string_list(value: JsonValue, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of strings")
+    strings = []
+    for entry in value:
+        if not isinstance(entry, str):
+            raise ValueError(f"{field} must be a list of strings")
+        strings.append(entry)
+    return tuple(strings)
+
+
+def _diagnostic_role(value: JsonValue) -> DiagnosticRole:
+    if not isinstance(value, dict):
+        raise ValueError("diagnostics must be a list of role objects")
+    flags = ("negative_recall", "regression_alarm", "optional")
+    if unknown := value.keys() - {"name", "corpus", *flags}:
+        raise ValueError(f"unknown diagnostic keys {sorted(unknown)}")
+    name, corpus = value.get("name"), value.get("corpus")
+    if not isinstance(name, str) or not isinstance(corpus, str):
+        raise ValueError("diagnostics require a name and corpus")
+    options = {}
+    for key in flags:
+        flag = value.get(key, False)
+        if not isinstance(flag, bool):
+            raise ValueError(f"diagnostic {key} must be a boolean")
+        options[key] = flag
+    return DiagnosticRole(name, corpus, **options)
+
+
+def parse_scoring_plan(value: JsonValue) -> ScoringPlan:
+    if not isinstance(value, dict):
+        raise ValueError("the scoring plan must be a JSON object")
+    if unknown := value.keys() - {"primary_corpora", "corpus_labels", "diagnostics"}:
+        raise ValueError(f"unknown scoring plan keys {sorted(unknown)}")
+    labels = value.get("corpus_labels")
+    if not isinstance(labels, dict):
+        raise ValueError("corpus_labels must be an object mapping corpus IDs to label sets")
+    diagnostics = value.get("diagnostics", [])
+    if not isinstance(diagnostics, list):
+        raise ValueError("diagnostics must be a list of role objects")
+    return ScoringPlan(
+        _string_list(value.get("primary_corpora"), "primary_corpora"),
+        {corpus: _string_list(entries, corpus) for corpus, entries in labels.items()},
+        tuple(_diagnostic_role(role) for role in diagnostics),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +220,7 @@ class CorpusBreakdown:
     clips: int
     groups: int
     uar: float
-    ece: float
+    ece: float | None
     recall: dict[str, float]
     top_confusions: tuple[ConfusionPair, ...]
 
@@ -262,46 +328,77 @@ def _macro_recall(hits: _Floats, support: _Floats) -> _Floats:
     )
 
 
+def _score_row(row: Prediction, labels: tuple[str, ...]) -> scoring.RowScore:
+    probabilities = {label: format_probability(value) for label, value in row.probabilities.items()}
+    return scoring.score_row(
+        row.label,
+        {
+            "dataset": row.clip.corpus,
+            "sample_id": row.clip.clip_id,
+            "outcome": "returned",
+            "status": "ok",
+            "error": None,
+            "probabilities": probabilities,
+        },
+        tuple(probabilities),
+        labels,
+    )
+
+
 def _score_corpus(
-    by_seed: dict[int, dict[_ClipKey, Prediction]], samples: _GroupSamples
+    by_seed: dict[int, dict[_ClipKey, Prediction]], samples: _GroupSamples, labels: tuple[str, ...]
 ) -> _CorpusScores:
-    """Compute per-seed metrics for the original clips and the same group resamples."""
+    """Aggregate benchmark tallies over the original clips and paired group draws."""
     n_groups = len(samples.groups)
-    group_indices = {group: i for i, group in enumerate(samples.groups)}
-    confusion = np.zeros((len(OUTER_SEEDS), n_groups, _N_LABELS, _N_LABELS))
+    confusion = np.zeros((len(OUTER_SEEDS), n_groups, _N_LABELS, len(_CONFUSION_LABELS)))
     bin_gaps = np.zeros((len(OUTER_SEEDS), n_groups, 10))
+    valid = np.zeros((len(OUTER_SEEDS), n_groups, 1))
+    point_uar, point_ece = [], []
     for i, seed in enumerate(OUTER_SEEDS):
-        for _, row in sorted(by_seed[seed].items()):
-            group = group_indices[row.clip.group_id]
-            label = _LABEL_INDEX[row.label]
-            winner = min(row.probabilities, key=lambda key: (-row.probabilities[key], key))
-            prediction = _LABEL_INDEX[winner]
-            confidence = row.probabilities[winner]
-            confusion[i, group, label, prediction] += 1
-            bin_index = np.searchsorted(_ECE_EDGES, confidence, side="right")
-            bin_gaps[i, group, bin_index] += (label == prediction) - confidence
+        rows_by_group: dict[str, list[scoring.RowScore]] = defaultdict(list)
+        for row in by_seed[seed].values():
+            if row.label in labels:
+                rows_by_group[row.clip.group_id].append(_score_row(row, labels))
+        tallies = [scoring.tally(rows_by_group[group], labels) for group in samples.groups]
+        point = scoring.compute_metrics(scoring.Tally.combine((t, 1) for t in tallies), labels)
+        assert point is not None
+        point_uar.append(float(point.uar))
+        if point.ece is not None:
+            point_ece.append(float(point.ece))
+        for group, tally in enumerate(tallies):
+            for (label, predicted), count in tally.confusion.items():
+                confusion[i, group, _LABEL_INDEX[label], _PREDICTION_INDEX[predicted]] = count
+            for index, confidence in tally.bin_confidence.items():
+                bin_gaps[i, group, index - 1] = float(tally.bin_correct[index] - confidence)
+            valid[i, group, 0] = tally.n_valid
 
     # Index 0 holds the original sample. Every following row is a paired bootstrap draw.
     weights = np.vstack((np.ones(n_groups), samples.weights))
-    hits = weights @ np.diagonal(confusion, axis1=-2, axis2=-1).copy()
+    hits = weights @ np.diagonal(confusion[..., :_N_LABELS], axis1=-2, axis2=-1).copy()
     support = weights @ confusion.sum(axis=-1)
-    ece = np.abs(weights @ bin_gaps).sum(axis=-1) / support.sum(axis=-1)
+    valid_counts = (weights @ valid)[..., 0]
+    ece = np.divide(
+        np.abs(weights @ bin_gaps).sum(axis=-1),
+        valid_counts,
+        out=np.full(valid_counts.shape, np.nan),
+        where=valid_counts != 0,
+    )
     mean_confusion = confusion.sum(axis=1).mean(axis=0)
     mean_recall = _recall(hits[:, 0], support[:, 0]).mean(axis=0)
     top_pairs = sorted(
         (
             ConfusionPair(label, predicted, float(mean_confusion[i, j]))
             for i, label in enumerate(REFERENCE_LABELS)
-            for j, predicted in enumerate(REFERENCE_LABELS)
+            for j, predicted in enumerate(_CONFUSION_LABELS)
             if i != j and mean_confusion[i, j] > 0
         ),
         key=lambda pair: (-pair.mean_clips, pair.label, pair.predicted),
     )
-    point = CorpusBreakdown(
+    point_scores = CorpusBreakdown(
         clips=int(support[0, 0].sum()),
         groups=n_groups,
-        uar=float(_macro_recall(hits[:, 0], support[:, 0]).mean()),
-        ece=float(ece[:, 0].mean()),
+        uar=float(np.mean(point_uar)),
+        ece=float(np.mean(point_ece)) if len(point_ece) == len(OUTER_SEEDS) else None,
         recall={
             label: float(mean_recall[i])
             for i, label in enumerate(REFERENCE_LABELS)
@@ -309,14 +406,31 @@ def _score_corpus(
         },
         top_confusions=tuple(top_pairs[:5]),
     )
-    return _CorpusScores(point, hits, support, ece)
+    return _CorpusScores(point_scores, hits, support, ece)
+
+
+def _scorable_rows(
+    corpus: str, rows: Iterable[Prediction], corpus_labels: Mapping[str, tuple[str, ...]]
+) -> tuple[tuple[str, ...], list[Prediction]]:
+    if corpus not in corpus_labels:
+        raise ValueError(f"missing label set for corpus {corpus!r}")
+    eligible = set(corpus_labels[corpus])
+    selected = [row for row in rows if row.label in eligible]
+    if not selected:
+        raise ValueError(f"{corpus} has no clips in its scoring label set")
+    labels = tuple(sorted({row.label for row in selected}))
+    return labels, selected
 
 
 def _score_arm(
-    predictions: _CorpusPredictions, samples: Mapping[str, _GroupSamples], plan: ScoringPlan
+    predictions: _CorpusPredictions,
+    samples: Mapping[str, _GroupSamples],
+    labels: Mapping[str, tuple[str, ...]],
+    plan: ScoringPlan,
 ) -> tuple[Breakdown, dict[str, _Floats]]:
     scores = {
-        corpus: _score_corpus(predictions[corpus], sample) for corpus, sample in samples.items()
+        corpus: _score_corpus(predictions[corpus], sample, labels[corpus])
+        for corpus, sample in samples.items()
     }
     primary = [scores[corpus] for corpus in plan.primary_corpora]
     hits = np.sum([score.hits for score in primary], axis=0)
@@ -355,6 +469,8 @@ def _score_arm(
 
 
 def _compare(baseline: _Floats, candidate: _Floats) -> MetricComparison:
+    if not (np.isfinite(baseline[0]) and np.isfinite(candidate[0])):
+        raise ValueError("a comparison metric is undefined on the original clips")
     delta = candidate - baseline
     # A draw without any true negative-class clip has no negative-class recall.
     draws = delta[1:][np.isfinite(delta[1:])]
@@ -440,6 +556,13 @@ def compare_arms(
     missing = set(plan.primary_corpora) - reference.keys()
     if missing:
         raise ValueError(f"Baseline is missing primary corpora {sorted(missing)}")
+    missing_diagnostics = {
+        role.corpus for role in plan.diagnostics if not role.optional
+    } - reference.keys()
+    if missing_diagnostics:
+        raise ValueError(
+            f"Baseline is missing required diagnostic corpora {sorted(missing_diagnostics)}"
+        )
     unknown = reference.keys() - {
         *plan.primary_corpora,
         *(role.corpus for role in plan.diagnostics),
@@ -447,16 +570,18 @@ def compare_arms(
     if unknown:
         raise ValueError(f"Baseline has unexpected corpora {sorted(unknown)}")
     _validate_pairing(reference, reference, "Baseline")
-    samples = {
-        corpus: _bootstrap_groups(corpus, by_seed[OUTER_SEEDS[0]].values())
-        for corpus, by_seed in sorted(reference.items())
-    }
-    baseline_breakdown, baseline_scores = _score_arm(reference, samples, plan)
+    samples, labels = {}, {}
+    for corpus, by_seed in sorted(reference.items()):
+        labels[corpus], rows = _scorable_rows(
+            corpus, by_seed[OUTER_SEEDS[0]].values(), plan.corpus_labels
+        )
+        samples[corpus] = _bootstrap_groups(corpus, rows)
+    baseline_breakdown, baseline_scores = _score_arm(reference, samples, labels, plan)
     arms = {}
     for name, predictions in sorted(candidates.items()):
         indexed = _index_predictions(predictions, name)
         _validate_pairing(indexed, reference, name)
-        breakdown, scores = _score_arm(indexed, samples, plan)
+        breakdown, scores = _score_arm(indexed, samples, labels, plan)
         metrics = {key: _compare(baseline_scores[key], score) for key, score in scores.items()}
         arms[name] = ArmComparison(
             metrics, breakdown, promotion_failures(metrics, plan.diagnostics)
@@ -466,14 +591,17 @@ def compare_arms(
     )
 
 
-def summarize_final(predictions: Iterable[Prediction]) -> dict[str, CorpusBreakdown]:
+def summarize_final(
+    predictions: Iterable[Prediction], corpus_labels: Mapping[str, tuple[str, ...]]
+) -> dict[str, CorpusBreakdown]:
     """Mean per-corpus metrics after the winner has been frozen."""
     indexed = _index_predictions(predictions, "Frozen arm", split="test")
     _validate_pairing(indexed, indexed, "Frozen arm")
     result = {}
     for corpus, by_seed in sorted(indexed.items()):
-        groups = tuple(sorted({row.clip.group_id for row in by_seed[OUTER_SEEDS[0]].values()}))
+        labels, rows = _scorable_rows(corpus, by_seed[OUTER_SEEDS[0]].values(), corpus_labels)
+        groups = tuple(sorted({row.clip.group_id for row in rows}))
         result[corpus] = _score_corpus(
-            by_seed, _GroupSamples(groups, np.empty((0, len(groups))))
+            by_seed, _GroupSamples(groups, np.empty((0, len(groups)))), labels
         ).point
     return result

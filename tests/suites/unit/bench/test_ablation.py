@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 from typing import cast
@@ -25,12 +26,17 @@ from ser._internal.bench.ablation import (
 )
 from ser._internal.bench.bootstrap import draw_indices
 
-main = cast(Callable[[list[str]], int], import_module("scripts.eval_ablation").main)
-_PLAN = ScoringPlan(("corpus-a", "corpus-b", "corpus-c", "corpus-d", "corpus-e"))
+_cli = import_module("scripts.eval_ablation")
+main = cast(Callable[[list[str]], int], _cli.main)
+_PRIMARY = ("corpus-a", "corpus-b", "corpus-c", "corpus-d", "corpus-e")
+_LABELS = ("angry", "happy")
+_PLAN = ScoringPlan(_PRIMARY, corpus_labels=dict.fromkeys(_PRIMARY, _LABELS))
 _DIAGNOSTIC_PLAN = replace(
     _PLAN,
+    corpus_labels=_PLAN.corpus_labels
+    | dict.fromkeys(("corpus-f", "diag-corpus"), ("angry", "disgust", "fearful", "happy", "sad")),
     diagnostics=(
-        DiagnosticRole("secondary", "corpus-f"),
+        DiagnosticRole("secondary", "corpus-f", optional=True),
         DiagnosticRole("diagnostic", "diag-corpus", negative_recall=True, regression_alarm=True),
     ),
 )
@@ -255,6 +261,89 @@ def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> No
     assert "secondary.uar" not in report["arms"]["A"]["metrics"]
 
 
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"diagnostic": []}, "unknown scoring plan keys"),
+        ({"test_corpora": []}, "unknown scoring plan keys"),
+        (
+            {"diagnostics": [{"name": "alarm", "corpus": "diag", "regresion_alarm": True}]},
+            "unknown diagnostic keys",
+        ),
+        ({"diagnostics": [{"name": "alarm", "corpus": "corpus-a"}]}, "more than one role"),
+        (
+            {
+                "diagnostics": [
+                    {"name": "alarm", "corpus": "diag"},
+                    {"name": "other", "corpus": "diag"},
+                ]
+            },
+            "more than one role",
+        ),
+        ({"diagnostics": [{"name": "alarm", "corpus": "diag", "optional": "true"}]}, "boolean"),
+        ({"corpus_labels": {"corpus-a": ["angry"]}}, "missing label set"),
+        ({"corpus_labels": dict.fromkeys(_PRIMARY, ["angry", "unknown"])}, "invalid label set"),
+    ],
+)
+def test_plan_rejects_invalid_fields(
+    tmp_path: Path, changes: dict[str, object], error: str
+) -> None:
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(asdict(_PLAN) | changes), encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        _cli._plan(plan)
+
+
+def test_missing_required_diagnostic_is_rejected() -> None:
+    baseline, candidate = _predictions()
+    with pytest.raises(ValueError, match="missing required diagnostic corpora.*diag-corpus"):
+        compare_arms(baseline, {"A": candidate}, plan=_DIAGNOSTIC_PLAN)
+
+
+def test_corpus_scoring_uses_benchmark_projection_and_tally() -> None:
+    from ser._internal.bench.scoring import compute_metrics, score_row, tally
+
+    corpus = "corpus-a"
+    vectors = {
+        "angry": {"angry": 0.24, "happy": 0.16, "surprised": 0.6},
+        "happy": {"angry": 0.1, "happy": 0.3, "surprised": 0.6},
+        "surprised": {"angry": 0.0, "happy": 0.0, "surprised": 1.0},
+    }
+    rows = [
+        Prediction(DevClip(corpus, label, label), seed, label, probabilities)
+        for seed in OUTER_SEEDS
+        for label, probabilities in vectors.items()
+    ]
+    benchmark = compute_metrics(
+        tally(
+            [
+                score_row(
+                    label,
+                    {
+                        "dataset": corpus,
+                        "sample_id": label,
+                        "outcome": "returned",
+                        "status": "ok",
+                        "error": None,
+                        "probabilities": {k: repr(v) for k, v in vectors[label].items()},
+                    },
+                    tuple(vectors[label]),
+                    _LABELS,
+                )
+                for label in _LABELS
+            ],
+            _LABELS,
+        ),
+        _LABELS,
+    )
+    assert benchmark is not None and benchmark.ece is not None
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: _LABELS})
+    report = compare_arms(rows, {"A": rows}, plan=plan)
+    actual = report.baseline.corpora[corpus]
+    assert (actual.clips, actual.groups) == (2, 2)
+    assert (actual.uar, actual.ece) == (float(benchmark.uar), float(benchmark.ece))
+
+
 def test_diagnostic_breakdown_and_overlapping_interval_tie_break() -> None:
     baseline, candidate = _predictions()
     diagnostic = [
@@ -292,6 +381,8 @@ def test_runner_refuses_test_without_final_flag(
                 str(tmp_path / "model.onnx"),
                 "--out-dir",
                 str(tmp_path / "out"),
+                "--arm",
+                "A",
                 "--test",
                 str(tmp_path / "unopened.jsonl"),
             ]
@@ -342,14 +433,20 @@ def test_read_only_pooled_cache_never_mutates_entries(tmp_path: Path) -> None:
 
 
 def test_runner_fits_resumes_and_scores_test_once(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from ser._internal.bench import ablation_runner
     from ser._internal.bench.canonical_json import dumps_document, dumps_lines
     from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.data import Utterance
     from ser._internal.data.pooled_feature_cache import PooledFeatureCache, PooledFeatures
-    from ser._internal.models.artifact_safe import verify_artifact
+    from ser._internal.models.artifact_safe import Calibration, VerifiedArtifact, verify_artifact
     from ser._internal.models.feature_runtime_encoding import MEDIUM_AUDIO_FORM
     from ser._internal.models.medium_feature_dataset import medium_pooling_id
+    from ser._internal.models.training_types import EncoderCalibrationExample
     from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
     from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
     from ser.config import get_settings
@@ -415,7 +512,7 @@ def test_runner_fits_resumes_and_scores_test_once(
         path.write_bytes(dumps_lines(rows))
         return path
 
-    train, dev = manifest("train", 145), manifest("dev", 2)
+    train, dev = manifest("train", 145), manifest("dev", 3)
     out = tmp_path / "runs"
     args = [
         "run",
@@ -430,91 +527,177 @@ def test_runner_fits_resumes_and_scores_test_once(
     ]
     fit_args = args + ["--train", str(train), "--dev", str(dev)]
     caplog.set_level("INFO")
+    dev_clips = [_cli._clip(json.loads(line)) for line in dev.read_bytes().splitlines()]
+    partitions = partition_dev(dev_clips)
+    fit_ids = {clip.clip_id for clip in partitions.dev_fit}
+    assert len(fit_ids) == 4 and len(partitions.dev_select) == 2
+    original_fit_calibration = ablation_runner._fit_dev_calibration
+    calibration_calls: list[set[str]] = []
+
+    def record_calibration(
+        model: VerifiedArtifact, examples: list[EncoderCalibrationExample[Utterance]]
+    ) -> Calibration:
+        calibration_calls.append({sample.sample_id for sample, _, _ in examples})
+        return original_fit_calibration(model, examples)
+
+    monkeypatch.setattr(ablation_runner, "_fit_dev_calibration", record_calibration)
+    monkeypatch.setenv("SER_MODEL_CREATED_AT", "2026-12-06T00:00:00Z")
     assert main(fit_args + ["--seed", "42"]) == 0, capsys.readouterr().err
     seed42 = out / "Baseline" / "42"
     model = seed42 / "model.ser"
     timestamp = model.stat().st_mtime_ns
     verified = verify_artifact(model.read_bytes())
-    assert verified.calibration is not None and verified.calibration.n_samples == 2
+    assert verified.calibration is not None and verified.calibration.n_samples == 4
+    assert calibration_calls == [fit_ids]
+    assert (
+        cast(dict[str, object], verified.manifest["provenance"])["created_at"]
+        == "2026-12-06T00:00:00Z"
+    )
     prediction_rows = [
         json.loads(line) for line in (seed42 / "predictions.jsonl").read_bytes().splitlines()
     ]
     assert len(prediction_rows) == 2
     assert {row["split"] for row in prediction_rows} == {"dev-select"}
     assert caplog.text.index(
-        "dev-fit groups=1 clips=2 dev-select groups=1 clips=2"
+        "dev-fit groups=2 clips=4 dev-select groups=1 clips=2"
     ) < caplog.text.index("Baseline seed=42 start")
 
-    assert main(fit_args) == 0, capsys.readouterr().err
+    assert main(fit_args) == 2
+    assert "--seed" in capsys.readouterr().err
+    assert main(fit_args + ["--seed", "42"]) == 0, capsys.readouterr().err
     assert "Baseline seed=42 already completed" in caplog.text
     assert model.stat().st_mtime_ns == timestamp
 
     d2_args = args[:-1] + ["D2", "--train", str(train), "--dev", str(dev), "--seed", "42"]
     assert main(d2_args) == 0, capsys.readouterr().err
     distilled = verify_artifact((out / "D2" / "42" / "model.ser").read_bytes())
-    assert distilled.calibration is not None and distilled.calibration.n_samples == 2
+    assert distilled.calibration is not None and distilled.calibration.n_samples == 4
+    assert calibration_calls == [fit_ids, fit_ids]
+    provenance = cast(dict[str, object], distilled.manifest["provenance"])
+    assert cast(dict[str, object], provenance["torch_head_training"])["ensemble_seeds"] == 5
 
-    test = manifest("test", 1)
-    final_args = args + ["--test", str(test), "--final-frozen"]
-    assert main(final_args + ["--cache-layout", "legacy-frame-key"]) == 2
-    assert "same pooled cache format" in capsys.readouterr().err
-    assert main(final_args) == 0, capsys.readouterr().err
+    # Reuse the fitted artifact to exercise the completion ledger for all six arms.
+    run_digest = sha256((out / "run.json").read_bytes()).hexdigest()
+    artifact = model.read_bytes()
+    for arm in ablation_runner.ARMS:
+        for seed in OUTER_SEEDS:
+            directory = out / arm / str(seed)
+            directory.mkdir(parents=True, exist_ok=True)
+            predictions = dumps_lines(
+                row
+                | {
+                    "seed": seed,
+                    "probabilities": {
+                        label: float((label == row["label"]) == (arm == "A")) for label in _LABELS
+                    },
+                }
+                for row in prediction_rows
+            )
+            (directory / "model.ser").write_bytes(artifact)
+            (directory / "predictions.jsonl").write_bytes(predictions)
+            (directory / "done.json").write_bytes(
+                dumps_document(
+                    {
+                        "input_sha256": sha256(dumps_document([run_digest, arm, seed])).hexdigest(),
+                        "model.ser": sha256(artifact).hexdigest(),
+                        "predictions.jsonl": sha256(predictions).hexdigest(),
+                    }
+                )
+            )
+
+    report_path = tmp_path / "report.json"
+    plan = tmp_path / "plan.json"
+    plan.write_bytes(
+        dumps_document(
+            {
+                "primary_corpora": ["crema-d"],
+                "corpus_labels": {
+                    "crema-d": list(_LABELS),
+                },
+            }
+        )
+    )
+    compare_args = [
+        "compare",
+        "--plan",
+        str(plan),
+        "--baseline",
+        str(out / "Baseline"),
+        "--json-out",
+        str(report_path),
+        "--markdown-out",
+        str(tmp_path / "report.md"),
+    ]
+    for arm in ablation_runner.ARMS[1:]:
+        compare_args += ["--candidate", arm, str(out / arm)]
+    assert main(compare_args) == 0, capsys.readouterr().err
+    report_bytes = report_path.read_bytes()
+    report = json.loads(report_bytes)
+    assert report["winner"] == "A"
+    assert report["done_sha256"] == {
+        arm: {
+            str(seed): sha256((out / arm / str(seed) / "done.json").read_bytes()).hexdigest()
+            for seed in OUTER_SEEDS
+        }
+        for arm in ablation_runner.ARMS
+    }
+
+    # This absent test manifest proves refusal precedes any attempt to read test.
+    final_args = args[:-2] + ["--final-frozen", "--test", str(tmp_path / "unopened.jsonl")]
+    report_args = ["--report", str(report_path)]
+    assert main(final_args + ["--arm", "A"]) == 2
+    assert "--report" in capsys.readouterr().err
+    assert main(final_args + report_args + ["--arm", "B"]) == 2
+    assert "compare report winner" in capsys.readouterr().err
+    report_path.write_bytes(dumps_document(report | {"winner": None}))
+    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert "no winner" in capsys.readouterr().err
+    report_path.write_bytes(report_bytes)
+
+    marker = out / "B" / "137" / "done.json"
+    marker_bytes = marker.read_bytes()
+    marker.unlink()
+    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert "incomplete" in capsys.readouterr().err
+    assert main(compare_args) == 2
+    assert "incomplete" in capsys.readouterr().err
+    marker.write_bytes(marker_bytes + b"\n")
+    assert main(final_args + report_args + ["--arm", "A"]) == 2
+    assert "completion record hashes" in capsys.readouterr().err
+    marker.write_bytes(marker_bytes)
+
+    final_args[-1] = str(manifest("test", 1))
+    assert main(final_args + report_args + ["--arm", "A"]) == 0, capsys.readouterr().err
     metrics = json.loads((out / "final-frozen" / "metrics.json").read_bytes())
-    assert metrics["arm"] == "Baseline"
+    assert metrics["arm"] == "A"
+    assert metrics["report_sha256"] == sha256(report_bytes).hexdigest()
     assert metrics["corpora"]["crema-d"]["clips"] == 2
-    assert main(args + ["--test", str(tmp_path / "missing.jsonl"), "--final-frozen"]) == 2
+    assert main(final_args + report_args + ["--arm", "A"]) == 2
     assert "final evaluation already published" in capsys.readouterr().err
 
-
-def test_reads_legacy_frame_key(tmp_path: Path) -> None:
-    from hashlib import sha256
-
-    from ser._internal.data.pooled_feature_cache import PooledFeatureCache, PooledFeatures
-
-    audio = tmp_path / "clip.wav"
-    audio.write_bytes(b"cached source")
-    frame_binding = {
-        "audio_sha256": sha256(audio.read_bytes()).hexdigest(),
-        "backend_id": "hf_xlsr",
-        "model_id": "test",
-        "frame_size_seconds": 3.0,
-        "frame_stride_seconds": 1.0,
-        "segment_start_seconds": 0.123457,
-        "segment_duration_seconds": 1.0,
-    }
-    frame_key = sha256(
-        json.dumps(frame_binding, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    key = sha256(
-        json.dumps({"frame_key": frame_key, "pooling": "mean_std_pool/v1"}, sort_keys=True).encode()
-    ).hexdigest()
-    entry = tmp_path / "pooled" / "hf_xlsr" / "test" / f"{key}.npz"
-    entry.parent.mkdir(parents=True)
-    np.savez(
-        entry,
-        features=np.ones((1, 2)),
-        window_start_seconds=np.array([0.0]),
-        window_end_seconds=np.array([1.0]),
-        sequence_end_seconds=np.array(1.0),
+    # Removing a dev-select entry must fail before a fresh arm enters fitting.
+    missing_id = partitions.dev_select[0].clip_id
+    entry = cache._pooled_entry_path(
+        source_path=tmp_path / f"{missing_id}.wav",
         backend_id="hf_xlsr",
+        model_id=model_id,
+        frame_size_seconds=runtime.pool_window_size_seconds,
+        frame_stride_seconds=runtime.pool_window_stride_seconds,
+        start_seconds=None,
+        duration_seconds=None,
+        audio_form=MEDIUM_AUDIO_FORM,
+        pooling=medium_pooling_id(),
     )
 
-    def forbidden() -> PooledFeatures:
-        raise AssertionError("a read-only lookup called the encoder")
+    def unexpected_fit(*args: object, **kwargs: object) -> None:
+        pytest.fail("fitting began before checking every dev-select cache entry")
 
-    cache = PooledFeatureCache(tmp_path, read_only=True, legacy_frame_key=True)
-    pooled, hit = cache.get_or_compute_pooled(
-        audio_path=str(audio),
-        backend_id="hf_xlsr",
-        model_id="test",
-        frame_size_seconds=3.0,
-        frame_stride_seconds=1.0,
-        start_seconds=0.1234567,
-        duration_seconds=1.0,
-        pooling="new-pooling-identity",
-        compute=forbidden,
-    )
-    assert hit and pooled.features.tolist() == [[1.0, 1.0]]
+    monkeypatch.setattr(ablation_runner, "_fit", unexpected_fit)
+    entry.unlink()
+    fresh = fit_args + ["--seed", "42"]
+    fresh[fresh.index("--out-dir") + 1] = str(tmp_path / "fresh")
+    assert main(fresh) == 2
+    assert missing_id in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
