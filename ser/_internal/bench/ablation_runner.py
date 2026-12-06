@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
 from threading import Event, Thread
-from typing import Final
+from typing import Final, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -62,6 +62,8 @@ HEARTBEAT_SECONDS: Final = 300
 _LOG = logging.getLogger(__name__)
 _MODEL_ID: Final = default_profile_model_id("medium")
 
+type CacheLayout = Literal["current", "legacy-frame-key"]
+
 
 @dataclass(frozen=True, slots=True)
 class SourceClip:
@@ -100,7 +102,7 @@ class _Cache:
 
 
 def _open_cache(
-    root: Path, graph: Path, out: Path, settings: AppConfig, *, legacy_m6: bool
+    root: Path, graph: Path, out: Path, settings: AppConfig, *, cache_layout: CacheLayout
 ) -> _Cache:
     if out.resolve().is_relative_to(root.resolve()):
         raise ValueError("the output directory must be outside the pooled cache")
@@ -117,7 +119,7 @@ def _open_cache(
         root,
         encoder_identity={"namespace": namespace, "dtype": "onnx-int8"},
         read_only=True,
-        legacy_m6=legacy_m6,
+        legacy_frame_key=cache_layout == "legacy-frame-key",
     )
     return _Cache(features, settings, encoder)
 
@@ -352,7 +354,7 @@ def run_arms(
     out: Path,
     arms: Sequence[str],
     seeds: Sequence[int],
-    legacy_m6: bool = False,
+    cache_layout: CacheLayout = "current",
 ) -> None:
     partition = partition_dev(source.clip for source in dev)
     lookup = {source.clip.key: source for source in dev}
@@ -382,7 +384,7 @@ def run_arms(
         )
 
     settings = get_settings()
-    cache = _open_cache(cache_root, graph, out, settings, legacy_m6=legacy_m6)
+    cache = _open_cache(cache_root, graph, out, settings, cache_layout=cache_layout)
     split_digest = _input_digest(train, fit, select)
     runtime = cache.settings.medium_runtime
     fit_policy = (
@@ -397,7 +399,7 @@ def run_arms(
             "protocol": "ablation-v1",
             "split_sha256": split_digest,
             "onnx_sha256": cache.encoder.onnx_sha256,
-            "legacy_m6_cache": legacy_m6,
+            "cache_layout": cache_layout,
             "fit_policy": fit_policy,
             "dev_counts": {corpus: asdict(counts) for corpus, counts in partition.counts.items()},
             "seen_groups": sorted(train_groups | dev_groups),
@@ -458,10 +460,10 @@ def run_final(
     graph: Path,
     out: Path,
     arm: str,
-    legacy_m6: bool = False,
+    cache_layout: CacheLayout = "current",
 ) -> None:
     """Score the previously chosen arm's saved heads on a separate test manifest."""
-    cache = _open_cache(cache_root, graph, out, get_settings(), legacy_m6=legacy_m6)
+    cache = _open_cache(cache_root, graph, out, get_settings(), cache_layout=cache_layout)
     final_dir = out / "final-frozen"
     with _heartbeat(f"final-frozen {arm}"), _job_lock(final_dir, cache_root):
         output = final_dir / "predictions.jsonl"
@@ -473,7 +475,7 @@ def run_final(
             seen := run_record.get("seen_groups"), list
         ):
             raise ValueError("invalid ablation run record")
-        if run_record.get("legacy_m6_cache") is not legacy_m6:
+        if run_record.get("cache_layout") != cache_layout:
             raise ValueError("use the same pooled cache format as the original run")
         seen_groups = set()
         for group in seen:

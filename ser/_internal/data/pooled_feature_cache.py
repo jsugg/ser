@@ -56,16 +56,16 @@ class PooledFeatureCache(EmbeddingCache):
         *,
         encoder_identity: Mapping[str, str] | None = None,
         read_only: bool = False,
-        legacy_m6: bool = False,
+        legacy_frame_key: bool = False,
     ) -> None:
-        if legacy_m6 and not read_only:
-            raise ValueError("the original M6-1 pooled cache is only supported in read-only mode")
+        if legacy_frame_key and not read_only:
+            raise ValueError("the legacy frame-key layout requires read-only mode")
         if read_only:
             self._cache_dir = cache_dir
         else:
             super().__init__(cache_dir)
         self.read_only = read_only
-        self.legacy_m6 = legacy_m6
+        self.legacy_frame_key = legacy_frame_key
         self.encoder_identity = dict(sorted((encoder_identity or {}).items()))
 
     def get_or_compute_pooled(
@@ -104,7 +104,7 @@ class PooledFeatureCache(EmbeddingCache):
             "canonical_audio_revision": CANONICAL_AUDIO_REVISION,
             "encoder": self.encoder_identity,
         }
-        if self.legacy_m6:
+        if self.legacy_frame_key:
             binding = {"frame_key": frame_key, "pooling": POOLING_ID}
         key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         path = (

@@ -1,4 +1,4 @@
-"""Dev partition and paired metrics for the A–D2 ablation plan."""
+"""Dev partition and paired metrics for head ablations."""
 
 from __future__ import annotations
 
@@ -15,10 +15,7 @@ from numpy.typing import NDArray
 from ser._internal.bench.bootstrap import draw_indices
 from ser._internal.bench.contracts import BOOTSTRAP_RESAMPLES, REFERENCE_LABELS
 
-ENGLISH_CORPORA: Final = ("crema-d", "ears", "meld", "msp-podcast", "ravdess")
 OUTER_SEEDS: Final = (42, 137, 2026)
-_PT: Final = "emouerj"
-_ES: Final = "mspmea-spanish"
 _NEGATIVE_CLASSES: Final = ("angry", "disgust", "fearful", "sad")
 _LABEL_INDEX: Final = {label: i for i, label in enumerate(REFERENCE_LABELS)}
 _N_LABELS: Final = len(REFERENCE_LABELS)
@@ -27,6 +24,35 @@ _ECE_EDGES: Final = np.arange(1, 10) / 10
 type _Floats = NDArray[np.float64]
 type _ClipKey = tuple[str, str]
 type _CorpusPredictions = dict[str, dict[int, dict[_ClipKey, Prediction]]]
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticRole:
+    name: str
+    corpus: str
+    negative_recall: bool = False
+    regression_alarm: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ScoringPlan:
+    primary_corpora: tuple[str, ...]
+    diagnostics: tuple[DiagnosticRole, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            not self.primary_corpora
+            or len(set(self.primary_corpora)) != len(self.primary_corpora)
+            or any(not corpus.strip() for corpus in self.primary_corpora)
+        ):
+            raise ValueError("primary_corpora must contain unique nonempty corpus IDs")
+        roles = {role.name for role in self.diagnostics}
+        if (
+            len(roles) != len(self.diagnostics)
+            or "primary" in roles
+            or any(not role.name.strip() or not role.corpus.strip() for role in self.diagnostics)
+        ):
+            raise ValueError("diagnostics must have unique role names and nonempty corpus IDs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +162,7 @@ class CorpusBreakdown:
 @dataclass(frozen=True, slots=True)
 class Breakdown:
     corpora: dict[str, CorpusBreakdown]
-    english_recall: dict[str, float]
+    primary_recall: dict[str, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,14 +203,6 @@ def _index_predictions(
         if clip.key in seed_rows:
             raise ValueError(f"{name} has a duplicate prediction for seed {row.seed}, {clip.key!r}")
         seed_rows[clip.key] = row
-    if split == "test":
-        return indexed
-    missing = set(ENGLISH_CORPORA) - indexed.keys()
-    if missing:
-        raise ValueError(f"{name} is missing English corpora {sorted(missing)}")
-    unknown = indexed.keys() - {*ENGLISH_CORPORA, _PT, _ES}
-    if unknown:
-        raise ValueError(f"{name} has unexpected corpora {sorted(unknown)}")
     return indexed
 
 
@@ -295,38 +313,39 @@ def _score_corpus(
 
 
 def _score_arm(
-    predictions: _CorpusPredictions, samples: Mapping[str, _GroupSamples]
+    predictions: _CorpusPredictions, samples: Mapping[str, _GroupSamples], plan: ScoringPlan
 ) -> tuple[Breakdown, dict[str, _Floats]]:
     scores = {
         corpus: _score_corpus(predictions[corpus], sample) for corpus, sample in samples.items()
     }
-    english = [scores[corpus] for corpus in ENGLISH_CORPORA]
-    hits = np.sum([score.hits for score in english], axis=0)
-    support = np.sum([score.support for score in english], axis=0)
+    primary = [scores[corpus] for corpus in plan.primary_corpora]
+    hits = np.sum([score.hits for score in primary], axis=0)
+    support = np.sum([score.support for score in primary], axis=0)
     recall = _recall(hits, support)
+    worst_recall = np.where(support != 0, recall, np.inf).min(axis=-1).mean(axis=0)
     metrics = {
-        "english_uar": np.mean(
-            [_macro_recall(score.hits, score.support) for score in english], axis=(0, 1)
+        "primary.uar": np.mean(
+            [_macro_recall(score.hits, score.support) for score in primary], axis=(0, 1)
         ),
-        "worst_class_recall": np.where(support != 0, recall, np.inf).min(axis=-1).mean(axis=0),
-        "english_ece": np.mean([score.ece for score in english], axis=(0, 1)),
+        "primary.worst_class_recall": worst_recall,
+        "primary.ece": np.mean([score.ece for score in primary], axis=(0, 1)),
     }
-    if _PT in scores:
-        pt = scores[_PT]
-        metrics["pt_br_uar"] = _macro_recall(pt.hits, pt.support).mean(axis=0)
-    if _ES in scores:
-        es = scores[_ES]
+    for role in plan.diagnostics:
+        if (score := scores.get(role.corpus)) is None:
+            continue
+        metrics[f"{role.name}.uar"] = _macro_recall(score.hits, score.support).mean(axis=0)
+        if not role.negative_recall:
+            continue
         indices = [_LABEL_INDEX[label] for label in _NEGATIVE_CLASSES]
-        negative_support = es.support[..., indices]
+        negative_support = score.support[..., indices]
         if not negative_support[:, 0].any():
-            raise ValueError("mspmea-spanish dev-select has no negative-class clips")
-        metrics["es_synth_uar"] = _macro_recall(es.hits, es.support).mean(axis=0)
-        metrics["es_synth_negative_recall"] = _macro_recall(
-            es.hits[..., indices], negative_support
+            raise ValueError(f"{role.corpus} dev-select has no negative-class clips")
+        metrics[f"{role.name}.negative_recall"] = _macro_recall(
+            score.hits[..., indices], negative_support
         ).mean(axis=0)
     breakdown = Breakdown(
         corpora={corpus: score.point for corpus, score in scores.items()},
-        english_recall={
+        primary_recall={
             label: float(recall[:, 0, i].mean())
             for i, label in enumerate(REFERENCE_LABELS)
             if support[0, 0, i]
@@ -347,27 +366,38 @@ def _compare(baseline: _Floats, candidate: _Floats) -> MetricComparison:
     )
 
 
-def promotion_failures(metrics: Mapping[str, MetricComparison]) -> tuple[str, ...]:
-    """Apply section 4, using a CI wholly below zero as evidence of material recall loss."""
+def metric_label(key: str) -> str:
+    role, _, metric = key.rpartition(".")
+    label = {
+        "uar": "UAR",
+        "ece": "ECE",
+        "worst_class_recall": "worst-class recall",
+        "negative_recall": "negative-class recall",
+    }[metric]
+    return f"{'Primary' if role == 'primary' else role} {label}"
+
+
+def promotion_failures(
+    metrics: Mapping[str, MetricComparison], diagnostics: tuple[DiagnosticRole, ...] = ()
+) -> tuple[str, ...]:
+    """Use a CI wholly below zero as evidence of material recall loss."""
     failures = []
-    uar = metrics["english_uar"]
+    uar = metrics["primary.uar"]
     if uar.ci95[0] <= 0:
         failures.append(
-            "English UAR improvement is inconclusive"
+            "Primary UAR improvement is inconclusive"
             if uar.ci95[1] >= 0
-            else "English UAR regressed"
+            else "Primary UAR regressed"
         )
-    if metrics["worst_class_recall"].ci95[1] < 0:
-        failures.append("English worst-class recall regressed")
-    ece = metrics["english_ece"]
+    if metrics["primary.worst_class_recall"].ci95[1] < 0:
+        failures.append("Primary worst-class recall regressed")
+    ece = metrics["primary.ece"]
     if ece.candidate > ece.baseline and ece.ci95[0] > 0:
-        failures.append("English ECE regressed")
-    for key, label in (
-        ("es_synth_uar", "es-synth UAR"),
-        ("es_synth_negative_recall", "es-synth negative-class recall"),
-    ):
-        if key in metrics and metrics[key].ci95[1] < 0:
-            failures.append(f"{label} regression alarm")
+        failures.append("Primary ECE regressed")
+    alarm_roles = {role.name for role in diagnostics if role.regression_alarm}
+    for key, metric in metrics.items():
+        if key.rpartition(".")[0] in alarm_roles and metric.ci95[1] < 0:
+            failures.append(f"{metric_label(key)} regression alarm")
     return tuple(failures)
 
 
@@ -375,27 +405,30 @@ def _select_winner(arms: Mapping[str, ArmComparison]) -> str | None:
     eligible = [name for name, arm in arms.items() if not arm.promotion_failures]
     if not eligible:
         return None
-    leader = max(eligible, key=lambda name: arms[name].metrics["english_uar"].candidate)
-    leader_low, leader_high = arms[leader].metrics["english_uar"].ci95
+    leader = max(eligible, key=lambda name: arms[name].metrics["primary.uar"].candidate)
+    leader_low, leader_high = arms[leader].metrics["primary.uar"].ci95
     tied = [
         name
         for name in eligible
-        if arms[name].metrics["english_uar"].ci95[0] <= leader_high
-        and arms[name].metrics["english_uar"].ci95[1] >= leader_low
+        if arms[name].metrics["primary.uar"].ci95[0] <= leader_high
+        and arms[name].metrics["primary.uar"].ci95[1] >= leader_low
     ]
-    tie_breakers = ("pt_br_uar", "es_synth_uar", "es_synth_negative_recall", "english_uar")
-    keys = [key for key in tie_breakers if key in arms[leader].metrics]
+    keys = [key for key in arms[leader].metrics if key.rpartition(".")[0] != "primary"]
+    keys.append("primary.uar")
     return max(tied, key=lambda name: tuple(arms[name].metrics[key].candidate for key in keys))
 
 
 def compare_arms(
-    baseline: Iterable[Prediction], candidates: Mapping[str, Iterable[Prediction]]
+    baseline: Iterable[Prediction],
+    candidates: Mapping[str, Iterable[Prediction]],
+    *,
+    plan: ScoringPlan,
 ) -> AblationReport:
     """Compare matched post-calibration dev-select observations by outer seed and clip.
 
     Bootstrap draws are paired across arms and seeds and stratified by corpus. UAR and
-    ECE give each English corpus equal weight. Worst-class recall takes the minimum
-    over present English classes after pooling their clip counts across corpora.
+    ECE give each primary corpus equal weight. Worst-class recall takes the minimum
+    over present classes after pooling their clip counts across primary corpora.
     Each metric is computed for each seed before averaging. Positive deltas always
     mean the candidate's metric is larger.
     """
@@ -404,19 +437,30 @@ def compare_arms(
     ):
         raise ValueError("provide named candidate arms distinct from Baseline")
     reference = _index_predictions(baseline, "Baseline")
+    missing = set(plan.primary_corpora) - reference.keys()
+    if missing:
+        raise ValueError(f"Baseline is missing primary corpora {sorted(missing)}")
+    unknown = reference.keys() - {
+        *plan.primary_corpora,
+        *(role.corpus for role in plan.diagnostics),
+    }
+    if unknown:
+        raise ValueError(f"Baseline has unexpected corpora {sorted(unknown)}")
     _validate_pairing(reference, reference, "Baseline")
     samples = {
         corpus: _bootstrap_groups(corpus, by_seed[OUTER_SEEDS[0]].values())
         for corpus, by_seed in sorted(reference.items())
     }
-    baseline_breakdown, baseline_scores = _score_arm(reference, samples)
+    baseline_breakdown, baseline_scores = _score_arm(reference, samples, plan)
     arms = {}
     for name, predictions in sorted(candidates.items()):
         indexed = _index_predictions(predictions, name)
         _validate_pairing(indexed, reference, name)
-        breakdown, scores = _score_arm(indexed, samples)
+        breakdown, scores = _score_arm(indexed, samples, plan)
         metrics = {key: _compare(baseline_scores[key], score) for key, score in scores.items()}
-        arms[name] = ArmComparison(metrics, breakdown, promotion_failures(metrics))
+        arms[name] = ArmComparison(
+            metrics, breakdown, promotion_failures(metrics, plan.diagnostics)
+        )
     return AblationReport(
         OUTER_SEEDS, BOOTSTRAP_RESAMPLES, baseline_breakdown, arms, _select_winner(arms)
     )

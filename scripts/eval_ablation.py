@@ -9,14 +9,18 @@ import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 from ser._internal.bench.ablation import (
     OUTER_SEEDS,
     AblationReport,
     Breakdown,
     DevClip,
+    DiagnosticRole,
     Prediction,
+    ScoringPlan,
     compare_arms,
+    metric_label,
     partition_dev,
 )
 from ser._internal.bench.ablation_runner import ARMS, SourceClip, run_arms, run_final
@@ -29,15 +33,6 @@ from ser._internal.bench.canonical_json import (
 from ser._internal.data import Utterance
 from ser._internal.data.label_ontology import resolve_label_ontology
 from ser.config import get_settings
-
-_METRICS = {
-    "english_uar": "English UAR",
-    "worst_class_recall": "English worst-class recall",
-    "english_ece": "English ECE",
-    "pt_br_uar": "emouerj pt-BR UAR",
-    "es_synth_uar": "es-synth UAR",
-    "es_synth_negative_recall": "es-synth negative-class recall",
-}
 
 
 def _rows(path: Path) -> Iterator[dict[str, JsonValue]]:
@@ -57,6 +52,32 @@ def _text(row: dict[str, JsonValue], key: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{key} must be a nonempty string")
     return value
+
+
+def _plan(path: Path) -> ScoringPlan:
+    value = loads_strict(path.read_bytes())
+    if not isinstance(value, dict):
+        raise ValueError("the scoring plan must be a JSON object")
+    primary = value.get("primary_corpora")
+    if not isinstance(primary, list) or not all(isinstance(corpus, str) for corpus in primary):
+        raise ValueError("primary_corpora must be a list of corpus IDs")
+    diagnostics = value.get("diagnostics", [])
+    if not isinstance(diagnostics, list):
+        raise ValueError("diagnostics must be a list of role objects")
+    roles = []
+    for role in diagnostics:
+        if not isinstance(role, dict):
+            raise ValueError("diagnostics must be a list of role objects")
+        negative_recall = role.get("negative_recall", False)
+        regression_alarm = role.get("regression_alarm", False)
+        if not isinstance(negative_recall, bool) or not isinstance(regression_alarm, bool):
+            raise ValueError("negative_recall and regression_alarm must be booleans")
+        roles.append(
+            DiagnosticRole(
+                _text(role, "name"), _text(role, "corpus"), negative_recall, regression_alarm
+            )
+        )
+    return ScoringPlan(tuple(cast(list[str], primary)), tuple(roles))
 
 
 def _clip(row: dict[str, JsonValue]) -> DevClip:
@@ -118,11 +139,11 @@ def _breakdown(name: str, scores: Breakdown) -> list[str]:
             for pair in score.top_confusions
         )
         lines.append(
-            f"| {corpus} | {score.clips} | {score.groups} | {score.uar:.6f} | {score.ece:.6f} | "
+            f"| {_cell(corpus)} | {score.clips} | {score.groups} | {score.uar:.6f} | {score.ece:.6f} | "
             f"{recalls} | {pairs or 'None'} |"
         )
-    recalls = ", ".join(f"{label} {value:.6f}" for label, value in scores.english_recall.items())
-    lines.extend(("", f"Pooled English class recall. {recalls}.", ""))
+    recalls = ", ".join(f"{label} {value:.6f}" for label, value in scores.primary_recall.items())
+    lines.extend(("", f"Pooled primary class recall. {recalls}.", ""))
     return lines
 
 
@@ -140,7 +161,7 @@ def _markdown(report: AblationReport) -> str:
         for key, metric in arm.metrics.items():
             low, high = metric.ci95
             lines.append(
-                f"| {_cell(name)} | {_METRICS[key]} | {metric.baseline:.6f} | "
+                f"| {_cell(name)} | {_cell(metric_label(key))} | {metric.baseline:.6f} | "
                 f"{metric.candidate:.6f} | {metric.delta:+.6f} | [{low:+.6f}, {high:+.6f}] |"
             )
     lines.extend(("", "## Promotion", ""))
@@ -149,13 +170,10 @@ def _markdown(report: AblationReport) -> str:
     lines.extend(
         (
             "",
-            "A recall regression is flagged when its paired interval is wholly below "
-            "zero. es-synth supplies a tie-breaker and a regression alarm.",
+            "A recall regression is flagged when its paired interval is wholly below zero.",
             "",
         )
     )
-    if "emouerj" in report.baseline.corpora:
-        lines.extend(("emouerj is a one-speaker signal under the frozen split.", ""))
     lines.extend(_breakdown("Baseline", report.baseline))
     for name, arm in report.arms.items():
         lines.extend(_breakdown(name, arm.breakdown))
@@ -166,7 +184,7 @@ def _compare(args: argparse.Namespace) -> None:
     candidates = {name: _predictions(Path(path)) for name, path in args.candidate}
     if len(candidates) != len(args.candidate):
         raise ValueError("candidate arm names must be unique")
-    report = compare_arms(_predictions(args.baseline), candidates)
+    report = compare_arms(_predictions(args.baseline), candidates, plan=_plan(args.plan))
     markdown = _markdown(report)
     json_report = dumps_document(asdict(report))
     if args.markdown_out is None:
@@ -203,7 +221,7 @@ def _run(args: argparse.Namespace) -> None:
         "cache_root": args.cache,
         "graph": args.onnx_model,
         "out": args.out_dir,
-        "legacy_m6": args.legacy_m6_cache,
+        "cache_layout": args.cache_layout,
     }
     if args.final_frozen:
         if (
@@ -233,6 +251,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     split.add_argument("--out-dir", type=Path, required=True)
     compare = commands.add_parser("compare", help="score post-calibration dev-select predictions")
     compare.add_argument(
+        "--plan",
+        type=Path,
+        required=True,
+        help="JSON with primary_corpora and optional diagnostics (name, corpus, "
+        "negative_recall, regression_alarm)",
+    )
+    compare.add_argument(
         "--baseline",
         type=Path,
         required=True,
@@ -254,9 +279,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     run.add_argument("--cache", type=Path, required=True, help="graph-bound cache directory")
     run.add_argument(
-        "--legacy-m6-cache",
-        action="store_true",
-        help="read the original M6-1 pooled cache key format",
+        "--cache-layout",
+        choices=("current", "legacy-frame-key"),
+        default="current",
+        help="use legacy-frame-key for an older read-only pooled cache",
     )
     run.add_argument(
         "--onnx-model", type=Path, required=True, help="pinned graph with export record"

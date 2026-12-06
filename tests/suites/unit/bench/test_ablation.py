@@ -13,11 +13,12 @@ import numpy as np
 import pytest
 
 from ser._internal.bench.ablation import (
-    ENGLISH_CORPORA,
     OUTER_SEEDS,
     DevClip,
+    DiagnosticRole,
     MetricComparison,
     Prediction,
+    ScoringPlan,
     compare_arms,
     partition_dev,
     promotion_failures,
@@ -25,20 +26,28 @@ from ser._internal.bench.ablation import (
 from ser._internal.bench.bootstrap import draw_indices
 
 main = cast(Callable[[list[str]], int], import_module("scripts.eval_ablation").main)
+_PLAN = ScoringPlan(("corpus-a", "corpus-b", "corpus-c", "corpus-d", "corpus-e"))
+_DIAGNOSTIC_PLAN = replace(
+    _PLAN,
+    diagnostics=(
+        DiagnosticRole("secondary", "corpus-f"),
+        DiagnosticRole("diagnostic", "diag-corpus", negative_recall=True, regression_alarm=True),
+    ),
+)
 
 
 def test_dev_partition_uses_hash_order_per_corpus() -> None:
     rows = [
         DevClip(corpus, f"{group}/{i}", group)
-        for corpus in ("crema-d", "msp-podcast")
+        for corpus in ("corpus-a", "corpus-b")
         for group in ("a", "b", "c", "d", "e")
         for i in range(2 if group == "b" else 1)
     ]
     result = partition_dev(rows)
     assert result == partition_dev(list(reversed(rows)))
     expected = {
-        "crema-d": ({"b", "c", "d"}, {"a", "e"}),
-        "msp-podcast": ({"c", "d", "e"}, {"a", "b"}),
+        "corpus-a": ({"a", "c", "e"}, {"b", "d"}),
+        "corpus-b": ({"a", "c", "d"}, {"b", "e"}),
     }
     for corpus, (fit, select) in expected.items():
         actual_fit = {row.group_id for row in result.dev_fit if row.corpus == corpus}
@@ -61,7 +70,7 @@ def test_dev_partition_rejects_duplicate_clips() -> None:
 
 def _predictions() -> tuple[list[Prediction], list[Prediction]]:
     baseline, candidate = [], []
-    for corpus in ENGLISH_CORPORA:
+    for corpus in _PLAN.primary_corpora:
         for group, clips, truth in (("a", 3, "angry"), ("b", 1, "angry"), ("b", 2, "happy")):
             for i in range(clips):
                 clip = DevClip(corpus, f"{group}/{truth}/{i}", group)
@@ -81,22 +90,22 @@ def _predictions() -> tuple[list[Prediction], list[Prediction]]:
 
 def test_bootstrap_is_paired_by_group_and_stratified_by_corpus() -> None:
     baseline, candidate = _predictions()
-    report = compare_arms(baseline, {"A": candidate, "same": baseline[::-1]})
+    report = compare_arms(baseline, {"A": candidate, "same": baseline[::-1]}, plan=_PLAN)
     arm = report.arms["A"]
-    uar = arm.metrics["english_uar"]
+    uar = arm.metrics["primary.uar"]
     assert (uar.baseline, uar.candidate, uar.delta) == pytest.approx((0.625, 1, 0.375))
-    assert arm.metrics["worst_class_recall"].delta == pytest.approx(0.75)
-    assert arm.metrics["english_ece"].delta == pytest.approx(-0.1)
-    assert report.baseline.corpora["crema-d"].recall == {"angry": 0.25, "happy": 1}
-    assert report.baseline.corpora["crema-d"].top_confusions[0].mean_clips == 3
+    assert arm.metrics["primary.worst_class_recall"].delta == pytest.approx(0.75)
+    assert arm.metrics["primary.ece"].delta == pytest.approx(-0.1)
+    assert report.baseline.corpora["corpus-a"].recall == {"angry": 0.25, "happy": 1}
+    assert report.baseline.corpora["corpus-a"].top_confusions[0].mean_clips == 3
     assert all(metric.ci95 == (0, 0) for metric in report.arms["same"].metrics.values())
 
     # There are only three possible group draws per corpus.
     # aa: only angry is present. ab: both classes are present. bb: both are perfect.
-    n_a = np.array([(draw_indices(corpus, 2) == 0).sum(axis=1) for corpus in ENGLISH_CORPORA])
+    n_a = np.array([(draw_indices(corpus, 2) == 0).sum(axis=1) for corpus in _PLAN.primary_corpora])
     expected = {
-        "english_uar": np.array([0, 0.375, 1])[n_a].mean(axis=0),
-        "english_ece": np.array([0, -0.1, -0.6])[n_a].mean(axis=0),
+        "primary.uar": np.array([0, 0.375, 1])[n_a].mean(axis=0),
+        "primary.ece": np.array([0, -0.1, -0.6])[n_a].mean(axis=0),
     }
     for metric, values in expected.items():
         assert arm.metrics[metric].ci95 == pytest.approx(np.quantile(values, [0.025, 0.975]))
@@ -109,40 +118,41 @@ def test_averages_scored_seeds_without_ensembling_probabilities() -> None:
         original if original.seed == 42 else improved
         for original, improved in zip(baseline, candidate, strict=True)
     ]
-    metrics = compare_arms(baseline, {"A": mixed}).arms["A"].metrics
-    assert metrics["english_uar"].candidate == pytest.approx(0.875)
-    assert metrics["worst_class_recall"].candidate == pytest.approx(0.75)
+    metrics = compare_arms(baseline, {"A": mixed}, plan=_PLAN).arms["A"].metrics
+    assert metrics["primary.uar"].candidate == pytest.approx(0.875)
+    assert metrics["primary.worst_class_recall"].candidate == pytest.approx(0.75)
 
 
 @pytest.mark.parametrize("interval", [(-0.1, 0.0), (0.0, 0.2), (-0.1, 0.2)])
 def test_a_uar_interval_touching_zero_never_promotes(interval: tuple[float, float]) -> None:
     metrics = {
-        "english_uar": MetricComparison(0.5, 0.55, 0.05, interval),
-        "english_ece": MetricComparison(0.1, 0.11, 0.01, (-0.01, 0.03)),
-        "worst_class_recall": MetricComparison(0.3, 0.31, 0.01, (-0.01, 0.03)),
-        "es_synth_uar": MetricComparison(0.4, 0.9, 0.5, (0.4, 0.6)),
+        "primary.uar": MetricComparison(0.5, 0.55, 0.05, interval),
+        "primary.ece": MetricComparison(0.1, 0.11, 0.01, (-0.01, 0.03)),
+        "primary.worst_class_recall": MetricComparison(0.3, 0.31, 0.01, (-0.01, 0.03)),
+        "diagnostic.uar": MetricComparison(0.4, 0.9, 0.5, (0.4, 0.6)),
     }
-    assert promotion_failures(metrics) == ("English UAR improvement is inconclusive",)
-    metrics["english_uar"] = replace(metrics["english_uar"], ci95=(0.01, 0.2))
+    assert promotion_failures(metrics) == ("Primary UAR improvement is inconclusive",)
+    metrics["primary.uar"] = replace(metrics["primary.uar"], ci95=(0.01, 0.2))
     assert promotion_failures(metrics) == ()
 
 
 @pytest.mark.parametrize(
-    "metric", ["english_ece", "worst_class_recall", "es_synth_uar", "es_synth_negative_recall"]
+    "metric",
+    ["primary.ece", "primary.worst_class_recall", "diagnostic.uar", "diagnostic.negative_recall"],
 )
 def test_promotion_flags_established_regressions(metric: str) -> None:
     metrics = {
-        "english_uar": MetricComparison(0.5, 0.6, 0.1, (0.01, 0.2)),
-        "english_ece": MetricComparison(0.1, 0.12, 0.02, (0.0, 0.04)),
-        "worst_class_recall": MetricComparison(0.3, 0.28, -0.02, (-0.04, 0.0)),
+        "primary.uar": MetricComparison(0.5, 0.6, 0.1, (0.01, 0.2)),
+        "primary.ece": MetricComparison(0.1, 0.12, 0.02, (0.0, 0.04)),
+        "primary.worst_class_recall": MetricComparison(0.3, 0.28, -0.02, (-0.04, 0.0)),
     }
     assert not promotion_failures(metrics)
     metrics[metric] = (
         MetricComparison(0.1, 0.12, 0.02, (0.01, 0.04))
-        if metric == "english_ece"
+        if metric == "primary.ece"
         else MetricComparison(0.3, 0.28, -0.02, (-0.04, -0.01))
     )
-    assert len(promotion_failures(metrics)) == 1
+    assert len(promotion_failures(metrics, _DIAGNOSTIC_PLAN.diagnostics)) == 1
 
 
 @pytest.mark.parametrize(
@@ -167,7 +177,7 @@ def test_rejects_unpaired_or_invalid_predictions(change: str) -> None:
         case "probabilities":
             candidate[0] = replace(row, probabilities={"angry": 1.2})
     with pytest.raises(ValueError):
-        compare_arms(baseline, {"A": candidate})
+        compare_arms(baseline, {"A": candidate}, plan=_PLAN)
 
 
 def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> None:
@@ -197,6 +207,11 @@ def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> No
     assert all(row["extra"] == 42 for row in rows)
 
     baseline, candidate = _predictions()
+    diagnostic = [
+        replace(row, clip=replace(row.clip, corpus="diag-corpus"))
+        for row in baseline
+        if row.clip.corpus == "corpus-a"
+    ]
     files = [tmp_path / name for name in ("baseline.jsonl", "candidate.jsonl")]
     for path, predictions in zip(files, (baseline, candidate), strict=True):
         path.write_text(
@@ -206,15 +221,19 @@ def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> No
                     | {key: value for key, value in asdict(row).items() if key != "clip"}
                 )
                 + "\n"
-                for row in predictions
+                for row in predictions + diagnostic
             ),
             encoding="utf-8",
         )
     md, js = tmp_path / "report.md", tmp_path / "report.json"
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(asdict(_DIAGNOSTIC_PLAN)), encoding="utf-8")
     assert (
         main(
             [
                 "compare",
+                "--plan",
+                str(plan),
                 "--baseline",
                 str(files[0]),
                 "--candidate",
@@ -228,32 +247,36 @@ def test_cli_partitions_dev_and_writes_both_report_formats(tmp_path: Path) -> No
         )
         == 0
     )
-    assert "English UAR" in md.read_text(encoding="utf-8")
+    assert "Primary UAR" in md.read_text(encoding="utf-8")
     assert "angry → happy" in md.read_text(encoding="utf-8")
-    assert json.loads(js.read_text(encoding="utf-8"))["winner"] == "A"
+    report = json.loads(js.read_text(encoding="utf-8"))
+    assert report["winner"] == "A"
+    assert "diagnostic.negative_recall" in report["arms"]["A"]["metrics"]
+    assert "secondary.uar" not in report["arms"]["A"]["metrics"]
 
 
 def test_diagnostic_breakdown_and_overlapping_interval_tie_break() -> None:
     baseline, candidate = _predictions()
     diagnostic = [
         Prediction(DevClip(corpus, label, "group"), seed, label, {label: 1.0})
-        for corpus in ("emouerj", "mspmea-spanish")
+        for corpus in ("corpus-f", "diag-corpus")
         for label in ("angry", "disgust", "fearful", "sad", "happy")
         for seed in OUTER_SEEDS
     ]
-    incorrect_pt = [
-        replace(row, probabilities={"angry": 1.0}) if row.clip.corpus == "emouerj" else row
+    incorrect = [
+        replace(row, probabilities={"angry": 1.0}) if row.clip.corpus == "corpus-f" else row
         for row in diagnostic
     ]
     report = compare_arms(
-        baseline + incorrect_pt,
-        {"A": candidate + incorrect_pt, "B": candidate + diagnostic},
+        baseline + incorrect,
+        {"A": candidate + incorrect, "B": candidate + diagnostic},
+        plan=_DIAGNOSTIC_PLAN,
     )
     assert report.winner == "B"
     metrics = report.arms["B"].metrics
-    assert metrics["pt_br_uar"].delta == pytest.approx(0.8)
-    assert metrics["pt_br_uar"].ci95 == pytest.approx((0.8, 0.8))
-    assert metrics["es_synth_negative_recall"].candidate == 1
+    assert metrics["secondary.uar"].delta == pytest.approx(0.8)
+    assert metrics["secondary.uar"].ci95 == pytest.approx((0.8, 0.8))
+    assert metrics["diagnostic.negative_recall"].candidate == 1
 
 
 def test_runner_refuses_test_without_final_flag(
@@ -432,7 +455,10 @@ def test_runner_fits_resumes_and_scores_test_once(
     assert distilled.calibration is not None and distilled.calibration.n_samples == 2
 
     test = manifest("test", 1)
-    assert main(args + ["--test", str(test), "--final-frozen"]) == 0, capsys.readouterr().err
+    final_args = args + ["--test", str(test), "--final-frozen"]
+    assert main(final_args + ["--cache-layout", "legacy-frame-key"]) == 2
+    assert "same pooled cache format" in capsys.readouterr().err
+    assert main(final_args) == 0, capsys.readouterr().err
     metrics = json.loads((out / "final-frozen" / "metrics.json").read_bytes())
     assert metrics["arm"] == "Baseline"
     assert metrics["corpora"]["crema-d"]["clips"] == 2
@@ -440,7 +466,7 @@ def test_runner_fits_resumes_and_scores_test_once(
     assert "final evaluation already published" in capsys.readouterr().err
 
 
-def test_reads_original_m6_key_in_legacy_mode(tmp_path: Path) -> None:
+def test_reads_legacy_frame_key(tmp_path: Path) -> None:
     from hashlib import sha256
 
     from ser._internal.data.pooled_feature_cache import PooledFeatureCache, PooledFeatures
@@ -476,7 +502,7 @@ def test_reads_original_m6_key_in_legacy_mode(tmp_path: Path) -> None:
     def forbidden() -> PooledFeatures:
         raise AssertionError("a read-only lookup called the encoder")
 
-    cache = PooledFeatureCache(tmp_path, read_only=True, legacy_m6=True)
+    cache = PooledFeatureCache(tmp_path, read_only=True, legacy_frame_key=True)
     pooled, hit = cache.get_or_compute_pooled(
         audio_path=str(audio),
         backend_id="hf_xlsr",
