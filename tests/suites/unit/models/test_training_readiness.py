@@ -19,6 +19,8 @@ from hypothesis import strategies as st
 from ser._internal.config.schema import (  # noqa: TID251
     DataLoaderConfig,
     DatasetConfig,
+    MediumRuntimeConfig,
+    MediumTrainingConfig,
     ModelsConfig,
     RuntimeFlags,
 )
@@ -269,6 +271,288 @@ def test_readiness_reports_unreadable_memory_without_blocking(
             "Available memory could not be determined; memory check skipped.",
         )
     ]
+
+
+def _medium_settings(tmp_path: Path) -> AppConfig:
+    return replace(
+        _settings(tmp_path),
+        runtime_flags=RuntimeFlags(profile_pipeline=True, medium_profile=True),
+    )
+
+
+def _accurate_settings(tmp_path: Path) -> AppConfig:
+    return replace(
+        _settings(tmp_path),
+        runtime_flags=RuntimeFlags(profile_pipeline=True, accurate_profile=True),
+    )
+
+
+def test_medium_uncached_resource_estimates_unchanged_when_pooled_cache_disabled(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default parity: uncached medium retains 8 MiB/clip disk and 2 MiB/clip RAM."""
+    monkeypatch.delenv("SER_MEDIUM_POOLED_CACHE", raising=False)
+    sample_count = 100_000
+    expected_disk_requirement = max(128 * _MIB, sample_count * 4 * _MIB) * 2
+    expected_memory_requirement = max(512 * _MIB, sample_count * 2 * _MIB)
+    settings = _medium_settings(tmp_path)
+
+    readiness_host.disk_free_bytes = expected_disk_requirement - 1
+    readiness_host.available_memory_bytes = expected_memory_requirement - 1
+    failing = _resource_findings(settings, sample_count, fast_clips=[], class_count=8)
+    disk_findings = [f for f in failing if f.reason_code is FailureReasonCode.DISK_SPACE_LOW]
+    mem_findings = [
+        f
+        for f in failing
+        if f.reason_code is FailureReasonCode.RESOURCE_LIMIT and "memory" in f.message
+    ]
+    assert len(disk_findings) == 1
+    assert f"({expected_disk_requirement} bytes)" in disk_findings[0].message
+    assert len(mem_findings) == 1
+    assert f"{expected_memory_requirement / _MIB:.1f} MiB" in mem_findings[0].message
+
+    readiness_host.disk_free_bytes = expected_disk_requirement
+    readiness_host.available_memory_bytes = expected_memory_requirement
+    passing = _resource_findings(settings, sample_count, fast_clips=[], class_count=8)
+    assert [f.message for f in passing if f.blocking] == []
+
+
+def test_medium_pooled_cache_readiness_passes_for_large_inventory_on_adequate_host(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled-cache medium training for 100k clips passes with 160 GiB disk and 46 GiB RAM."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    readiness_host.disk_free_bytes = 160 * gib
+    readiness_host.available_memory_bytes = 46 * gib
+
+    findings = _resource_findings(_medium_settings(tmp_path), 100_000, fast_clips=[], class_count=8)
+
+    assert [f.message for f in findings if f.blocking] == []
+
+
+def test_medium_pooled_cache_readiness_still_blocks_when_disk_or_memory_insufficient(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled-cache medium still fails honestly when disk or RAM is genuinely too low."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "1")
+    gib = 1024 * _MIB
+    settings = _medium_settings(tmp_path)
+
+    # Insufficient disk (10 GiB for 100k clips), ample RAM.
+    readiness_host.disk_free_bytes = 10 * gib
+    readiness_host.available_memory_bytes = 64 * gib
+    low_disk = _resource_findings(settings, 100_000, fast_clips=[], class_count=8)
+    assert [f.reason_code for f in low_disk if f.blocking] == [FailureReasonCode.DISK_SPACE_LOW]
+
+    # Ample disk, insufficient RAM (8 GiB for 100k clips).
+    readiness_host.disk_free_bytes = 200 * gib
+    readiness_host.available_memory_bytes = 8 * gib
+    low_mem = _resource_findings(settings, 100_000, fast_clips=[], class_count=8)
+    assert [f.reason_code for f in low_mem if f.blocking] == [FailureReasonCode.RESOURCE_LIMIT]
+    assert "memory" in low_mem[0].message
+
+    # Small inventory still respects base headroom on tiny disk/RAM hosts.
+    readiness_host.disk_free_bytes = 64 * _MIB
+    readiness_host.available_memory_bytes = 256 * _MIB
+    tiny_host = _resource_findings(settings, 8, fast_clips=[], class_count=2)
+    assert {f.reason_code for f in tiny_host if f.blocking} == {
+        FailureReasonCode.DISK_SPACE_LOW,
+        FailureReasonCode.RESOURCE_LIMIT,
+    }
+
+
+def test_pooled_cache_env_does_not_alter_non_medium_profile_estimates(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SER_MEDIUM_POOLED_CACHE only relaxes medium profile, not accurate profile."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    readiness_host.disk_free_bytes = 160 * gib
+    readiness_host.available_memory_bytes = 46 * gib
+
+    findings = _resource_findings(
+        _accurate_settings(tmp_path), 100_000, fast_clips=[], class_count=8
+    )
+
+    assert {f.reason_code for f in findings if f.blocking} == {
+        FailureReasonCode.DISK_SPACE_LOW,
+        FailureReasonCode.RESOURCE_LIMIT,
+    }
+
+
+def test_medium_pooled_cache_preserves_fd_limit_check(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-disk/memory resource checks remain untouched when pooled cache is active."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    readiness_host.disk_free_bytes = 160 * gib
+    readiness_host.available_memory_bytes = 46 * gib
+    readiness_host.fd_soft_limit = 16
+
+    findings = _resource_findings(_medium_settings(tmp_path), 100_000, fast_clips=[], class_count=8)
+
+    assert [f.reason_code for f in findings if f.blocking] == [FailureReasonCode.RESOURCE_LIMIT]
+    assert "File descriptor limit" in findings[0].message
+
+
+def test_medium_pooled_cache_blocks_when_clip_durations_increase_window_density(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Holding clip count and host fixed, longer clips increase window density and block."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    settings = _medium_settings(tmp_path)
+    readiness_host.disk_free_bytes = 50 * gib
+    readiness_host.available_memory_bytes = 27 * gib
+
+    short_findings = _resource_findings(
+        settings,
+        80_000,
+        fast_clips=[],
+        class_count=8,
+        medium_clip_durations=[4.0] * 80_000,
+    )
+    assert [f.message for f in short_findings if f.blocking] == []
+
+    long_findings = _resource_findings(
+        settings,
+        80_000,
+        fast_clips=[],
+        class_count=8,
+        medium_clip_durations=[60.0] * 80_000,
+    )
+    assert {f.reason_code for f in long_findings if f.blocking} == {
+        FailureReasonCode.DISK_SPACE_LOW,
+        FailureReasonCode.RESOURCE_LIMIT,
+    }
+
+
+def test_medium_pooled_cache_blocks_when_pooling_stride_decreases(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Holding clip count, durations, and host fixed, a smaller stride increases density and blocks."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    readiness_host.disk_free_bytes = 25 * gib
+    readiness_host.available_memory_bytes = 15 * gib
+    durations = [4.0] * 20_000
+
+    coarse = replace(
+        _medium_settings(tmp_path),
+        medium_runtime=MediumRuntimeConfig(
+            pool_window_size_seconds=1.0,
+            pool_window_stride_seconds=1.0,
+        ),
+    )
+    assert [
+        f.message
+        for f in _resource_findings(
+            coarse,
+            20_000,
+            fast_clips=[],
+            class_count=8,
+            medium_clip_durations=durations,
+        )
+        if f.blocking
+    ] == []
+
+    dense = replace(
+        _medium_settings(tmp_path),
+        medium_runtime=MediumRuntimeConfig(
+            pool_window_size_seconds=1.0,
+            pool_window_stride_seconds=0.1,
+        ),
+    )
+    dense_findings = _resource_findings(
+        dense,
+        20_000,
+        fast_clips=[],
+        class_count=8,
+        medium_clip_durations=durations,
+    )
+    assert {f.reason_code for f in dense_findings if f.blocking} == {
+        FailureReasonCode.DISK_SPACE_LOW,
+        FailureReasonCode.RESOURCE_LIMIT,
+    }
+
+
+def test_medium_pooled_cache_applies_max_windows_per_clip_only_after_pooling(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row cap shrinks stacked training matrices in RAM, but cache still stores raw pooled windows."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    readiness_host.disk_free_bytes = 50 * gib
+    readiness_host.available_memory_bytes = 27 * gib
+
+    capped = replace(
+        _medium_settings(tmp_path),
+        medium_training=MediumTrainingConfig(max_windows_per_clip=6),
+    )
+    findings = _resource_findings(
+        capped,
+        80_000,
+        fast_clips=[],
+        class_count=8,
+        medium_clip_durations=[60.0] * 80_000,
+    )
+    # 80k * 60 raw windows still exceeds 50 GiB disk for cache, while 80k * 6 kept windows fits 27 GiB RAM.
+    assert [f.reason_code for f in findings if f.blocking] == [FailureReasonCode.DISK_SPACE_LOW]
+
+
+def test_medium_pooled_cache_scales_with_pooling_strategy_width(
+    tmp_path: Path,
+    readiness_host: ReadinessHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wider pooling strategies (e.g. mean_std_q10_q90) double row width and block accordingly."""
+    monkeypatch.setenv("SER_MEDIUM_POOLED_CACHE", "true")
+    gib = 1024 * _MIB
+    settings = _medium_settings(tmp_path)
+    readiness_host.disk_free_bytes = 55 * gib
+    readiness_host.available_memory_bytes = 35 * gib
+    durations = [6.0] * 100_000
+
+    monkeypatch.setenv("SER_POOLING_STRATEGY", "mean_std")
+    mean_std_findings = _resource_findings(
+        settings,
+        100_000,
+        fast_clips=[],
+        class_count=8,
+        medium_clip_durations=durations,
+    )
+    assert [f.message for f in mean_std_findings if f.blocking] == []
+
+    monkeypatch.setenv("SER_POOLING_STRATEGY", "mean_std_q10_q90")
+    enriched_findings = _resource_findings(
+        settings,
+        100_000,
+        fast_clips=[],
+        class_count=8,
+        medium_clip_durations=durations,
+    )
+    assert {f.reason_code for f in enriched_findings if f.blocking} == {
+        FailureReasonCode.DISK_SPACE_LOW,
+        FailureReasonCode.RESOURCE_LIMIT,
+    }
 
 
 def test_readiness_logs_start_phase_and_done_events(
