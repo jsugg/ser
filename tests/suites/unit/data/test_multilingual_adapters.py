@@ -268,6 +268,9 @@ def test_emolia_adapter_extracts_webdataset_tar_and_filters_languages(tmp_path: 
     assert rows[0].language == "es"
     assert rows[0].speaker_id == "emolia:spk_es_1"
     assert rows[0].transcript == "Qué alegría verte"
+    assert rows[0].split == "train"
+    assert rows[0].annotations[0].target == "emotion"
+    assert rows[0].annotations[0].source == "pseudo_label:moss_audio_8b_instruct"
 
 
 def test_en_es_pt_v1_recipe_loads_and_validates() -> None:

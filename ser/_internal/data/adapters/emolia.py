@@ -25,7 +25,7 @@ from ser._internal.data.catalog.public_datasets import (
     EMOLIA_DATASET_REVISION,
     EMOLIA_SOURCE_URL,
 )
-from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, Utterance
+from ser._internal.data.manifest import MANIFEST_SCHEMA_VERSION, TargetAnnotation, Utterance
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology
 
@@ -198,6 +198,29 @@ def _extract_tar_shards(
     return results
 
 
+def _emolia_annotation_source(record: Mapping[str, Any]) -> tuple[str, float | None]:
+    """Returns ``(annotation_source, confidence)`` marking Emolia labels as pseudo-labelled."""
+    emo_block = record.get("emo")
+    if isinstance(emo_block, Mapping):
+        raw_tag = str(emo_block.get("EMO") or emo_block.get("emo") or "").strip().lower()
+        if raw_tag in EMOLIA_EMO_TAG_MAP:
+            return ("pseudo_label:moss_audio_8b_instruct", None)
+    annotations = record.get("emotion_annotation")
+    if isinstance(annotations, Mapping):
+        scores = [
+            float(v)
+            for k, v in annotations.items()
+            if isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and (str(k).strip().lower().removesuffix("_best") in EMOLIA_SCALAR_TO_CANONICAL)
+        ]
+        if scores:
+            top = max(scores)
+            clamped = max(0.0, min(1.0, top))
+            return ("pseudo_label:laion_emonet", clamped)
+    return ("pseudo_label:emolia_model_scores", None)
+
+
 def build_emolia_manifest_jsonl(
     *,
     dataset_root: Path,
@@ -209,7 +232,13 @@ def build_emolia_manifest_jsonl(
     min_margin: float = 0.10,
     max_samples: int | None = None,
 ) -> list[Utterance]:
-    """Builds a Manifest v2 JSONL from local Emolia WebDataset ``.tar`` shards or paired JSON/audio."""
+    """Builds a Manifest v2 JSONL from local Emolia WebDataset ``.tar`` shards or paired JSON/audio.
+
+    Emolia emotion labels are model-generated pseudo-labels (MOSS-Audio-8B-Instruct ``emo.EMO``
+    or LAION EmoNet ``emotion_annotation`` scalars). Every row is therefore pinned to
+    ``split="train"`` and carries an explicit ``TargetAnnotation(target="emotion",
+    source="pseudo_label:...")`` so pseudo-labelled data can never enter a validation or test split.
+    """
     root = dataset_root.expanduser()
     allowed_languages = (
         frozenset(item.strip().lower() for item in languages if item.strip()) if languages else None
@@ -265,6 +294,7 @@ def build_emolia_manifest_jsonl(
         seen_ids.add(sample_id)
 
         transcript = str(meta.get("text") or "").strip() or None
+        ann_source, ann_conf = _emolia_annotation_source(meta)
         utterance = Utterance(
             schema_version=MANIFEST_SCHEMA_VERSION,
             sample_id=sample_id,
@@ -275,6 +305,11 @@ def build_emolia_manifest_jsonl(
             speaker_id=speaker_id,
             language=lang,
             transcript=transcript,
+            annotations=(
+                TargetAnnotation(target="emotion", source=ann_source, confidence=ann_conf),
+            ),
+            split="train",
+            native_split=None,
             normalized_audio_sha256=_normalized_pcm_sha256(audio_path),
             dataset_revision=EMOLIA_DATASET_REVISION,
             dataset_policy_id=EMOLIA_DATASET_POLICY_ID,

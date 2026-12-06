@@ -544,12 +544,26 @@ class EmoliaDatasetStrategy:
         options: dict[str, str],
     ) -> PreparedManifestResult:
         del settings, descriptor, language, labels_csv_path, audio_base_dir
+        import os
+
+        raw_langs = os.getenv("SER_EMOLIA_LANGUAGES", "en,es").strip()
+        languages = tuple(item.strip().lower() for item in raw_langs.split(",") if item.strip())
+        min_dnsmos = float(os.getenv("SER_EMOLIA_MIN_DNSMOS", "2.5"))
+        min_score = float(os.getenv("SER_EMOLIA_MIN_SCORE", "0.55"))
+        min_margin = float(os.getenv("SER_EMOLIA_MIN_MARGIN", "0.10"))
+        raw_max = os.getenv("SER_EMOLIA_MAX_SAMPLES", "").strip()
+        max_samples = int(raw_max) if raw_max else None
         rows = build_emolia_manifest_jsonl(
             dataset_root=dataset_root,
             ontology=ontology,
             output_path=manifest_path,
+            languages=languages or ("en", "es"),
+            min_dnsmos=min_dnsmos,
+            min_score=min_score,
+            min_margin=min_margin,
+            max_samples=max_samples,
         )
-        logger.info("Prepared %d Emolia rows.", len(rows))
+        logger.info("Prepared %d Emolia pseudo-labelled training rows.", len(rows))
         return PreparedManifestResult(manifest_paths=(manifest_path,), options=options)
 
 

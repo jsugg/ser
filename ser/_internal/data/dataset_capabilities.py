@@ -402,6 +402,8 @@ _PROFILES: dict[str, DatasetCapabilityProfile] = {
         notes=(
             "Ungated direct download from Hugging Face (CC BY 4.0); filter selected "
             "WebDataset shards by language (e.g. es, en), DNSMOS, and emotion score confidence.",
+            "PSEUDO-LABELLED: emotion labels come from MOSS-Audio-8B-Instruct / LAION EmoNet "
+            "model scores; pinned to split='train' only and never valid as a benchmark test set.",
         ),
     ),
 }
