@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # Install the built wheel with only the medium-onnx extra, resolved from the
 # package index rather than uv.lock, and check that ONNX Runtime is usable
-# without PyTorch or Transformers (ADR 0009).
+# without PyTorch or Transformers (ADR 0009): a medium ONNX model loads through
+# the public API and analyses a WAV inline and in a worker process, and no
+# audited process imports a heavy module other than onnxruntime.
+#
+# With MEDIUM_ONNX_INSTALL_RESULT set, a passing run writes there, last, a completion
+# record: MEDIUM_ONNX_INSTALL_NONCE, the inline and worker analysis results and the
+# audit summary. The release gate supplies a fresh nonce and validates the record, so
+# an exit status alone never passes it.
 set -euo pipefail
 
 python_request="${1:-3.12}"
@@ -24,57 +31,173 @@ if [[ ${#wheels[@]} -ne 1 ]]; then
 fi
 
 cd "$work_dir"
+
+# The stand-in model is written in a build venv of its own (the wheel and onnx, as the
+# medium extra pins it), so the checked venv never holds onnx or a model writer.
+onnx_requirement="$("$python" -I -c '
+import sys, tomllib
+extras = tomllib.load(open(sys.argv[1], "rb"))["project"]["optional-dependencies"]
+(requirement,) = [r for r in extras["medium"] if r.split(">")[0].split("=")[0] == "onnx"]
+print(requirement)
+' "$repo_root/pyproject.toml")"
+uv venv --no-config --python "$python" --no-python-downloads "$work_dir/build-venv"
+uv pip install --no-config --python "$work_dir/build-venv/bin/python" "${wheels[0]}" "$onnx_requirement"
+"$work_dir/build-venv/bin/python" -I -B "$repo_root/scripts/workflows/write_medium_onnx_stand_in.py" \
+  "$repo_root" "$work_dir/stand-in"
+
 uv venv --no-config --python "$python" --no-python-downloads "$work_dir/venv"
 venv_python="$work_dir/venv/bin/python"
 uv pip install --no-config --python "$venv_python" "ser[medium-onnx] @ ${wheels[0]}"
+
+# The shared import audit registers every interpreter of the venv through a .pth line, whatever
+# its environment, and logs to the venv (install_import_audit.py, which names what escapes).
+site_packages="$("$venv_python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+cp "$repo_root/scripts/workflows/install_import_audit.py" "$site_packages/_install_import_audit.py"
+echo "import _install_import_audit; _install_import_audit.start(allowed=('onnxruntime',))" \
+  > "$site_packages/_install_import_audit.pth"
+import_log="$work_dir/venv/install-import-audit.log"
 
 export HOME="$work_dir/home"
 export SER_DATA_DIR="$work_dir/data"
 export SER_CACHE_DIR="$work_dir/cache"
 export DATASET_FOLDER="$work_dir/dataset"
+export SER_MEDIUM_ONNX_PATH="$work_dir/stand-in/encoder.onnx"
 mkdir -p "$HOME"
 
 cat > "$work_dir/probe.py" <<'PY'
+import hashlib
 import importlib.metadata as md
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
 
-for name in ("ser", "onnxruntime", "numpy"):
-    print(f"{name} {md.version(name)}")
+from _install_import_audit import FORBIDDEN
 
-for name in ("torch", "transformers"):
-    assert importlib.util.find_spec(name) is None, f"{name} is installed by ser[medium-onnx]"
+RATE_HZ = 16_000
 
-import ser.api
 
-assert Path(ser.api.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), ser.api.__file__
-assert "onnxruntime" not in sys.modules, "import ser.api imported onnxruntime"
-print("import ser.api: onnxruntime not imported")
+# Spawned analysis workers import this module as __mp_main__; only the probe runs main().
+def main() -> None:
+    stand_in = Path(sys.argv[1])
 
-import onnxruntime
+    for name in ("ser", "onnxruntime", "numpy"):
+        print(f"{name} {md.version(name)}")
 
-providers = onnxruntime.get_available_providers()
-assert "CPUExecutionProvider" in providers, providers
-print(f"onnxruntime providers: {', '.join(providers)}")
+    installed = sorted(name for name in FORBIDDEN if importlib.util.find_spec(name) is not None)
+    assert not installed, f"heavy packages installed by ser[medium-onnx]: {installed}"
+    assert importlib.util.find_spec("onnx") is None, "onnx is installed by ser[medium-onnx]"
 
-doctor = subprocess.run(
-    [str(Path(sys.executable).with_name("ser")), "doctor", "--json"],
-    capture_output=True,
-    text=True,
-    check=False,
-)
-assert doctor.returncode in (0, 2), (doctor.returncode, doctor.stdout, doctor.stderr)
-assert "Traceback" not in doctor.stderr, doctor.stderr
-findings = {item["code"]: item["message"] for item in json.loads(doctor.stdout)["findings"]}
-onnx_status = findings["optional_profile_runtime_medium_onnx"]
-torch_status = findings["optional_profile_runtime_medium"]
-assert onnx_status == "medium-onnx runtime dependencies: available.", onnx_status
-assert "missing" in torch_status and "torch" in torch_status, torch_status
-print(f"ser doctor --json: {onnx_status} {torch_status}")
+    import ser.api
+
+    assert Path(ser.api.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), ser.api.__file__
+    assert "onnxruntime" not in sys.modules, "import ser.api imported onnxruntime"
+    print("import ser.api: onnxruntime not imported")
+
+    import onnxruntime
+
+    providers = onnxruntime.get_available_providers()
+    assert "CPUExecutionProvider" in providers, providers
+    print(f"onnxruntime providers: {', '.join(providers)}")
+
+    doctor = subprocess.run(
+        [str(Path(sys.executable).with_name("ser")), "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert doctor.returncode in (0, 2), (doctor.returncode, doctor.stdout, doctor.stderr)
+    assert "Traceback" not in doctor.stderr, doctor.stderr
+    findings = {item["code"]: item["message"] for item in json.loads(doctor.stdout)["findings"]}
+    onnx_status = findings["optional_profile_runtime_medium_onnx"]
+    torch_status = findings["optional_profile_runtime_medium"]
+    assert onnx_status == "medium-onnx runtime dependencies: available.", onnx_status
+    assert "missing" in torch_status and "torch" in torch_status, torch_status
+    print(f"ser doctor --json: {onnx_status} {torch_status}")
+
+    import numpy as np
+    import soundfile as sf
+
+    from ser.api import UTTERANCE_SCHEMA_VERSION, AnalysisConfig, UtteranceAnalyzer
+
+    t = np.arange(3 * RATE_HZ, dtype=np.float64) / RATE_HZ
+    wav = Path("tone.wav")
+    sf.write(wav, (0.2 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32), RATE_HZ)
+    head = stand_in / "head.ser"
+    head_sha256 = hashlib.sha256(head.read_bytes()).hexdigest()
+
+    analyses: dict[str, list[dict[str, object]]] = {}
+    for config in (
+        AnalysisConfig(isolation="inline", timeout_floor_s=120),
+        AnalysisConfig(isolation="worker", timeout_floor_s=120, worker_start_timeout_s=120),
+    ):
+        with UtteranceAnalyzer.load(
+            profile="medium", model_path=head, expected_sha256=head_sha256, config=config
+        ) as analyzer:
+            for call in (1, 2):
+                record = analyzer.analyze(wav)
+                assert record["status"] == "ok", (config.isolation, call, record)
+                assert record["schema_version"] == UTTERANCE_SCHEMA_VERSION, record
+                assert record["model_sha256"] == head_sha256, record
+                labels = record["labels"]
+                assert labels and all(0.0 <= value <= 1.0 for value in labels.values()), record
+                assert math.isclose(sum(labels.values()), 1.0, abs_tol=1e-6), labels
+                # The stand-in head scores a low tone as calm (tests/suites/contract/_model_files.py).
+                assert record["top_label"] == max(labels, key=labels.__getitem__) == "calm", record
+                assert math.isclose(record["confidence"], labels["calm"]), record
+                assert record["frames"], record
+                assert math.isclose(record["audio"]["duration_s"], 3.0, abs_tol=0.01), record
+                analyses.setdefault(config.isolation, []).append(
+                    {key: record[key] for key in ("status", "top_label", "confidence", "labels")}
+                )
+        print(
+            f"medium {config.isolation} analysis: ok on both calls,"
+            f" top label calm ({labels['calm']:.3f})"
+        )
+
+    loaded = sorted(FORBIDDEN.intersection(name.partition(".")[0] for name in sys.modules))
+    assert not loaded, f"heavy modules imported: {loaded}"
+    Path("analyses.json").write_text(json.dumps(analyses), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
 PY
 
-"$venv_python" -I probe.py
+set +e
+INSTALL_AUDIT_ROLE=probe "$venv_python" -I probe.py \
+  "$work_dir/stand-in"
+probe_status=$?
+# -S keeps the checker itself out of the audit.
+"$venv_python" -I -S "$repo_root/scripts/workflows/check_import_audit.py" "$import_log" \
+  --process probe --worker-of probe --summary "$work_dir/audit.json"
+audit_status=$?
+set -e
+
+if [[ $probe_status -ne 0 ]]; then
+  printf 'The probe exited %s.\n' "$probe_status" >&2
+fi
+if [[ $probe_status -ne 0 || $audit_status -ne 0 ]]; then
+  echo "medium-onnx install check failed." >&2
+  exit 1
+fi
+echo "heavy modules other than onnxruntime imported by any audited process: none"
+if [[ -n ${MEDIUM_ONNX_INSTALL_RESULT:-} ]]; then
+  "$venv_python" -I -S -c '
+import json, sys
+analyses, audit, nonce, result = sys.argv[1:]
+record = {
+    "schema": "ser.medium-onnx-install/v1",
+    "nonce": nonce,
+    "analyses": json.load(open(analyses, encoding="utf-8")),
+    "audit": json.load(open(audit, encoding="utf-8")),
+}
+with open(result, "w", encoding="utf-8") as stream:
+    json.dump(record, stream)
+' "$work_dir/analyses.json" "$work_dir/audit.json" "${MEDIUM_ONNX_INSTALL_NONCE:-}" \
+    "$MEDIUM_ONNX_INSTALL_RESULT"
+  echo "completion record: $MEDIUM_ONNX_INSTALL_RESULT"
+fi
 echo "medium-onnx install check passed."

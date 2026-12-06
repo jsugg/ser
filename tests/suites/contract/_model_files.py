@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from sklearn.neural_network import MLPClassifier
-from tests.suites.contract._release_checks import OnnxGraph
+from tests.suites.contract._onnx_graph import OnnxGraph
 from tests.suites.contract._safe_model import (
     LIGHT_FEATURES,
     FixturePolicy,
