@@ -35,6 +35,13 @@ from ser.config import AppConfig
 logger = get_logger(__name__)
 
 
+def _auxiliary_only_loader_kwargs() -> dict[str, bool]:
+    """Requests auxiliary-only rows only when opted in; default loader calls stay as before."""
+    return (
+        {"include_auxiliary_only": True} if _training_execution.torch_aux_training_active() else {}
+    )
+
+
 def train_model(*, settings: AppConfig) -> None:
     """Runs fast-profile training with one explicit settings snapshot."""
 
@@ -137,7 +144,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
-            include_auxiliary_only=_training_execution.torch_aux_training_active(),
+            **_auxiliary_only_loader_kwargs(),
         ),
     )
     if (
@@ -233,7 +240,7 @@ def train_accurate_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
-            include_auxiliary_only=_training_execution.torch_aux_training_active(),
+            **_auxiliary_only_loader_kwargs(),
         ),
     )
     if (
@@ -314,7 +321,7 @@ def train_accurate_research_model(*, settings: AppConfig) -> None:
             _data_loader.load_utterances,
             settings=settings,
             allow_prepare=False,
-            include_auxiliary_only=_training_execution.torch_aux_training_active(),
+            **_auxiliary_only_loader_kwargs(),
         ),
     )
     if (
