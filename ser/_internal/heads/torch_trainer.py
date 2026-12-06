@@ -27,6 +27,10 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelBinarizer, StandardScaler
 
 MAX_ENSEMBLE_SEEDS: Final[int] = 32
+MIN_DISTILL_TEMPERATURE: Final[float] = 0.05
+MAX_DISTILL_TEMPERATURE: Final[float] = 100.0
+MAX_LOGIT_ADJUST_TAU: Final[float] = 20.0
+MAX_FOCAL_GAMMA: Final[float] = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +49,7 @@ class TorchHeadTrainConfig:
     mixup_alpha: float = 0.0
     logit_adjust_tau: float = 0.0
     focal_gamma: float = 0.0
-    ensemble_seeds: int = 1
+    ensemble_seeds: int | None = None
     distill_temperature: float = 2.0
     distill_alpha: float = 0.5
     seed: int = 42
@@ -80,20 +84,29 @@ class TorchHeadTrainConfig:
             raise ValueError(f"learning_rate must be > 0, got {self.learning_rate!r}.")
         if self.weight_decay < 0.0:
             raise ValueError(f"weight_decay must be >= 0, got {self.weight_decay!r}.")
-        if not (0.0 <= self.label_smoothing <= 0.5):
+        if not (0.0 <= self.label_smoothing < 1.0):
             raise ValueError(
-                f"label_smoothing must be in [0.0, 0.5], got {self.label_smoothing!r}."
+                f"label_smoothing must be in [0.0, 1.0), got {self.label_smoothing!r}."
             )
         if self.noise_std < 0.0:
             raise ValueError(f"noise_std must be >= 0, got {self.noise_std!r}.")
         if self.mixup_alpha < 0.0:
             raise ValueError(f"mixup_alpha must be >= 0, got {self.mixup_alpha!r}.")
-        if self.logit_adjust_tau < 0.0:
-            raise ValueError(f"logit_adjust_tau must be >= 0, got {self.logit_adjust_tau!r}.")
-        if self.focal_gamma < 0.0:
-            raise ValueError(f"focal_gamma must be >= 0, got {self.focal_gamma!r}.")
-        if self.distill_temperature <= 0.0:
-            raise ValueError(f"distill_temperature must be > 0, got {self.distill_temperature!r}.")
+        if not (0.0 <= self.logit_adjust_tau <= MAX_LOGIT_ADJUST_TAU):
+            raise ValueError(
+                f"logit_adjust_tau must be in [0.0, {MAX_LOGIT_ADJUST_TAU}], "
+                f"got {self.logit_adjust_tau!r}."
+            )
+        if not (0.0 <= self.focal_gamma <= MAX_FOCAL_GAMMA):
+            raise ValueError(
+                f"focal_gamma must be in [0.0, {MAX_FOCAL_GAMMA}], got {self.focal_gamma!r}."
+            )
+        if not (MIN_DISTILL_TEMPERATURE <= self.distill_temperature <= MAX_DISTILL_TEMPERATURE):
+            raise ValueError(
+                f"distill_temperature must be in "
+                f"[{MIN_DISTILL_TEMPERATURE}, {MAX_DISTILL_TEMPERATURE}], "
+                f"got {self.distill_temperature!r}."
+            )
         if not (0.0 <= self.distill_alpha <= 1.0):
             raise ValueError(f"distill_alpha must be in [0.0, 1.0], got {self.distill_alpha!r}.")
         for name, count in (
@@ -106,14 +119,14 @@ class TorchHeadTrainConfig:
                 raise ValueError(f"{name} must be an integer, got {count!r}.")
         if self.batch_size < 1 or self.max_epochs < 1 or self.patience < 1:
             raise ValueError("batch_size, max_epochs, and patience must be >= 1.")
-        if (
+        if self.ensemble_seeds is not None and (
             isinstance(self.ensemble_seeds, bool)
             or not isinstance(self.ensemble_seeds, int)
-            or not (1 <= self.ensemble_seeds <= MAX_ENSEMBLE_SEEDS)
+            or not (2 <= self.ensemble_seeds <= MAX_ENSEMBLE_SEEDS)
         ):
             raise ValueError(
-                f"ensemble_seeds must be an integer in [1, {MAX_ENSEMBLE_SEEDS}], "
-                f"got {self.ensemble_seeds!r}."
+                f"ensemble_seeds must be None (single seed) or an integer in "
+                f"[2, {MAX_ENSEMBLE_SEEDS}], got {self.ensemble_seeds!r}."
             )
 
 
@@ -169,6 +182,9 @@ def _export_to_sklearn_pipeline(
     seed: int,
 ) -> Pipeline:
     """Builds a fitted ``Pipeline(StandardScaler, MLPClassifier)`` holding the trained weights."""
+    for w, b in linear_layers:
+        if not (np.all(np.isfinite(w)) and np.all(np.isfinite(b))):
+            raise ValueError("Trained torch head produced non-finite weights; refusing export.")
     clf = MLPClassifier(
         hidden_layer_sizes=hidden_dims,
         activation="relu",
@@ -256,9 +272,8 @@ def _binary_loss_per_sample(
 ) -> Any:
     """Computes differentiable binary focal cross-entropy with optional label smoothing.
 
-    When ``label_smoothing > 0``, the BCE target is ``y_s = y*(1 - s) + 0.5*s`` while the
-    focal modulating factor ``(1 - p_t)^gamma`` uses the true class probability ``p_t``
-    with full gradient flow through ``logits``.
+    Uses ``-expm1(log_pt)`` clamped away from zero so ``(1 - p_t)^gamma`` remains
+    differentiable and finite even for ``0 < gamma < 1`` at saturated logits.
     """
     y_float = targets_idx.to(dtype=logits.dtype)
     if label_smoothing > 0.0:
@@ -266,9 +281,9 @@ def _binary_loss_per_sample(
     bce = F.binary_cross_entropy_with_logits(logits, y_float, reduction="none")
     if focal_gamma <= 0.0:
         return bce
-    p_pos = torch.sigmoid(logits)
-    pt = torch.where(targets_idx == 1, p_pos, 1.0 - p_pos).clamp(1e-6, 1.0)
-    modulator = (1.0 - pt).pow(focal_gamma)
+    log_pt = torch.where(targets_idx == 1, F.logsigmoid(logits), F.logsigmoid(-logits))
+    one_minus_pt = (-torch.expm1(log_pt)).clamp(min=1e-7)
+    modulator = one_minus_pt.pow(focal_gamma)
     return modulator * bce
 
 
@@ -283,16 +298,16 @@ def _multiclass_loss_per_sample(
 ) -> Any:
     """Computes differentiable multiclass focal cross-entropy with optional label smoothing.
 
-    When ``label_smoothing > 0``, the CE target is ``(1 - s)*one_hot(y) + s/K`` while the
-    focal modulating factor ``(1 - p_t)^gamma`` uses the true class probability ``p_t``
-    with full gradient flow through ``logits``.
+    Uses ``-expm1(log_pt)`` clamped away from zero so ``(1 - p_t)^gamma`` remains
+    differentiable and finite even for ``0 < gamma < 1`` at saturated logits.
     """
     ce = F.cross_entropy(logits, targets, reduction="none", label_smoothing=label_smoothing)
     if focal_gamma <= 0.0:
         return ce
-    probs = torch.softmax(logits, dim=1)
-    pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
-    modulator = (1.0 - pt).pow(focal_gamma)
+    log_probs = F.log_softmax(logits, dim=1)
+    log_pt = log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)
+    one_minus_pt = (-torch.expm1(log_pt)).clamp(min=1e-7)
+    modulator = one_minus_pt.pow(focal_gamma)
     return modulator * ce
 
 
@@ -361,7 +376,7 @@ def train_torch_mlp_head(
         else:
             has_dev = False
 
-    if cfg.ensemble_seeds > 1 and teacher_logits is None:
+    if cfg.ensemble_seeds is not None and teacher_logits is None:
         member_logits: list[NDArray[np.float32]] = []
         for offset in range(cfg.ensemble_seeds):
             member_cfg = TorchHeadTrainConfig(
@@ -377,7 +392,7 @@ def train_torch_mlp_head(
                 mixup_alpha=cfg.mixup_alpha,
                 logit_adjust_tau=cfg.logit_adjust_tau,
                 focal_gamma=cfg.focal_gamma,
-                ensemble_seeds=1,
+                ensemble_seeds=None,
                 seed=cfg.seed + offset * 1009,
             )
             member = train_torch_mlp_head(
@@ -406,7 +421,7 @@ def train_torch_mlp_head(
             mixup_alpha=0.0,
             logit_adjust_tau=cfg.logit_adjust_tau,
             focal_gamma=cfg.focal_gamma,
-            ensemble_seeds=1,
+            ensemble_seeds=None,
             distill_temperature=cfg.distill_temperature,
             distill_alpha=cfg.distill_alpha,
             seed=cfg.seed + 99991,

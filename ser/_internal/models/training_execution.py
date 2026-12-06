@@ -125,14 +125,28 @@ def resolve_head_trainer_mode() -> HeadTrainerMode:
     return "sklearn"
 
 
-def _parse_float_env(name: str, default: float) -> float:
-    import math
-
+def _float_env(name: str, default: float) -> float:
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
     try:
-        value = float(raw)
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _parse_wave2_float_env(name: str, default: float) -> float:
+    """Strictly parses an opt-in Wave 2 float env var; unset uses default, blank/invalid raises."""
+    import math
+
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"{name} must be a finite number when set, got empty value.")
+    try:
+        value = float(stripped)
     except ValueError as err:
         raise ValueError(f"{name} must be a finite number, got {raw!r}.") from err
     if not math.isfinite(value):
@@ -140,34 +154,27 @@ def _parse_float_env(name: str, default: float) -> float:
     return value
 
 
-def _parse_int_env(
+def _parse_wave2_optional_int_env(
     name: str,
-    default: int,
     *,
     min_value: int,
-    max_value: int | None = None,
-    min_explicit: int | None = None,
-) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        # Reject floats like '1.5', NaN, inf, and non-integer strings.
-        if raw.startswith(("+", "-")):
-            digits = raw[1:]
-        else:
-            digits = raw
-        if not digits.isdigit():
-            raise ValueError
-        value = int(raw, 10)
-    except ValueError as err:
-        raise ValueError(f"{name} must be an integer, got {raw!r}.") from err
-    effective_min = min_explicit if min_explicit is not None else min_value
-    if value < effective_min or (max_value is not None and value > max_value):
-        bound = (
-            f"[{effective_min}, {max_value}]" if max_value is not None else f">= {effective_min}"
+    max_value: int,
+) -> int | None:
+    """Strictly parses an opt-in Wave 2 integer env var; unset returns None, blank/invalid raises."""
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(
+            f"{name} must be an integer in [{min_value}, {max_value}] when set, got empty value."
         )
-        raise ValueError(f"{name} must be an integer in {bound}, got {value!r}.")
+    digits = stripped[1:] if stripped.startswith(("+", "-")) else stripped
+    if not digits.isdigit():
+        raise ValueError(f"{name} must be an integer, got {raw!r}.")
+    value = int(stripped, 10)
+    if not (min_value <= value <= max_value):
+        raise ValueError(f"{name} must be an integer in [{min_value}, {max_value}], got {value!r}.")
     return value
 
 
@@ -181,30 +188,50 @@ def _build_torch_head_config(settings: object) -> Any:
     batch_size = int(batch_size_raw) if isinstance(batch_size_raw, int) else 256
     cfg = TorchHeadTrainConfig(
         hidden_dims=tuple(int(d) for d in hidden),
-        dropout=_parse_float_env("SER_TORCH_HEAD_DROPOUT", 0.25),
-        learning_rate=_parse_float_env("SER_TORCH_HEAD_LR", 1e-3),
-        weight_decay=_parse_float_env("SER_TORCH_HEAD_WEIGHT_DECAY", 1e-2),
+        dropout=_float_env("SER_TORCH_HEAD_DROPOUT", 0.25),
+        learning_rate=_float_env("SER_TORCH_HEAD_LR", 1e-3),
+        weight_decay=_float_env("SER_TORCH_HEAD_WEIGHT_DECAY", 1e-2),
         batch_size=batch_size,
-        max_epochs=_parse_int_env("SER_TORCH_HEAD_MAX_EPOCHS", 80, min_value=1, max_value=10_000),
-        patience=_parse_int_env("SER_TORCH_HEAD_PATIENCE", 12, min_value=1, max_value=10_000),
-        label_smoothing=_parse_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
-        noise_std=_parse_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
-        mixup_alpha=_parse_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
-        logit_adjust_tau=_parse_float_env("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", 0.0),
-        focal_gamma=_parse_float_env("SER_TORCH_HEAD_FOCAL_GAMMA", 0.0),
-        ensemble_seeds=_parse_int_env(
+        max_epochs=int(_float_env("SER_TORCH_HEAD_MAX_EPOCHS", 80)),
+        patience=int(_float_env("SER_TORCH_HEAD_PATIENCE", 12)),
+        label_smoothing=_float_env("SER_TORCH_HEAD_LABEL_SMOOTHING", 0.05),
+        noise_std=_float_env("SER_TORCH_HEAD_NOISE_STD", 0.02),
+        mixup_alpha=_float_env("SER_TORCH_HEAD_MIXUP_ALPHA", 0.2),
+        logit_adjust_tau=_parse_wave2_float_env("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", 0.0),
+        focal_gamma=_parse_wave2_float_env("SER_TORCH_HEAD_FOCAL_GAMMA", 0.0),
+        ensemble_seeds=_parse_wave2_optional_int_env(
             "SER_TORCH_HEAD_ENSEMBLE_SEEDS",
-            1,
-            min_value=1,
-            min_explicit=2,
+            min_value=2,
             max_value=MAX_ENSEMBLE_SEEDS,
         ),
-        distill_temperature=_parse_float_env("SER_TORCH_HEAD_DISTILL_TEMP", 2.0),
-        distill_alpha=_parse_float_env("SER_TORCH_HEAD_DISTILL_ALPHA", 0.5),
+        distill_temperature=_parse_wave2_float_env("SER_TORCH_HEAD_DISTILL_TEMP", 2.0),
+        distill_alpha=_parse_wave2_float_env("SER_TORCH_HEAD_DISTILL_ALPHA", 0.5),
         seed=seed,
     )
     cfg.validate()
     return cfg
+
+
+def _has_wave2_torch_options(torch_cfg: Any | None) -> bool:
+    return torch_cfg is not None and (
+        torch_cfg.logit_adjust_tau > 0.0
+        or torch_cfg.focal_gamma > 0.0
+        or torch_cfg.ensemble_seeds is not None
+    )
+
+
+def _torch_wave2_fields(torch_cfg: Any) -> dict[str, object]:
+    """Returns the opt-in Wave 2 loss/distillation fields (distinguishing teacher vs student Mixup)."""
+    is_ensemble = torch_cfg.ensemble_seeds is not None
+    return {
+        "teacher_mixup_alpha": torch_cfg.mixup_alpha,
+        "student_mixup_alpha": 0.0 if is_ensemble else torch_cfg.mixup_alpha,
+        "logit_adjust_tau": torch_cfg.logit_adjust_tau,
+        "focal_gamma": torch_cfg.focal_gamma,
+        "ensemble_seeds": torch_cfg.ensemble_seeds if is_ensemble else 1,
+        "distill_temperature": torch_cfg.distill_temperature,
+        "distill_alpha": torch_cfg.distill_alpha,
+    }
 
 
 def _torch_head_report_controls(
@@ -214,57 +241,44 @@ def _torch_head_report_controls(
     fit_windows: int,
     holdout_windows: int,
     fit_dtype: str | None = None,
+    compact: bool = False,
 ) -> dict[str, object]:
-    """Builds complete Torch head controls for reports and provenance."""
-    student_mixup = 0.0 if torch_cfg.ensemble_seeds > 1 else torch_cfg.mixup_alpha
-    controls: dict[str, object] = {
-        "trainer": "torch",
-        "hidden_layer_sizes": torch_cfg.hidden_dims,
-        "dropout": torch_cfg.dropout,
-        "learning_rate": torch_cfg.learning_rate,
-        "weight_decay": torch_cfg.weight_decay,
-        "label_smoothing": torch_cfg.label_smoothing,
-        "noise_std": torch_cfg.noise_std,
-        "mixup_alpha": torch_cfg.mixup_alpha,
-        "teacher_mixup_alpha": torch_cfg.mixup_alpha,
-        "student_mixup_alpha": student_mixup,
-        "logit_adjust_tau": torch_cfg.logit_adjust_tau,
-        "focal_gamma": torch_cfg.focal_gamma,
-        "ensemble_seeds": torch_cfg.ensemble_seeds,
-        "distill_temperature": torch_cfg.distill_temperature,
-        "distill_alpha": torch_cfg.distill_alpha,
-        "max_epochs": torch_cfg.max_epochs,
-        "patience": torch_cfg.patience,
-        "sample_weighting": effective_weighting,
-        "fit_windows": fit_windows,
-        "early_stop_holdout_windows": holdout_windows,
-    }
-    if fit_dtype is not None:
-        controls["fit_dtype"] = fit_dtype
+    """Builds Torch head controls for reports; adds Wave 2 keys only when opted in."""
+    if compact:
+        controls: dict[str, object] = {
+            "trainer": "torch",
+            "sample_weighting": effective_weighting,
+            "fit_windows": fit_windows,
+            "early_stop_holdout_windows": holdout_windows,
+        }
+    else:
+        controls = {
+            "trainer": "torch",
+            "hidden_layer_sizes": torch_cfg.hidden_dims,
+            "dropout": torch_cfg.dropout,
+            "learning_rate": torch_cfg.learning_rate,
+            "weight_decay": torch_cfg.weight_decay,
+            "label_smoothing": torch_cfg.label_smoothing,
+            "noise_std": torch_cfg.noise_std,
+            "mixup_alpha": torch_cfg.mixup_alpha,
+            "max_epochs": torch_cfg.max_epochs,
+            "patience": torch_cfg.patience,
+            "sample_weighting": effective_weighting,
+            "fit_windows": fit_windows,
+            "early_stop_holdout_windows": holdout_windows,
+        }
+        if fit_dtype is not None:
+            controls["fit_dtype"] = fit_dtype
+    if _has_wave2_torch_options(torch_cfg):
+        controls.update(_torch_wave2_fields(torch_cfg))
     return controls
 
 
 def _torch_wave2_provenance(torch_cfg: Any | None) -> dict[str, object]:
     """Returns Wave 2 provenance block only when opt-in loss/distillation controls are active."""
-    if torch_cfg is None:
+    if not _has_wave2_torch_options(torch_cfg):
         return {}
-    if (
-        torch_cfg.logit_adjust_tau == 0.0
-        and torch_cfg.focal_gamma == 0.0
-        and torch_cfg.ensemble_seeds == 1
-    ):
-        return {}
-    return {
-        "torch_head_training": {
-            "logit_adjust_tau": torch_cfg.logit_adjust_tau,
-            "focal_gamma": torch_cfg.focal_gamma,
-            "ensemble_seeds": torch_cfg.ensemble_seeds,
-            "distill_temperature": torch_cfg.distill_temperature,
-            "distill_alpha": torch_cfg.distill_alpha,
-            "teacher_mixup_alpha": torch_cfg.mixup_alpha,
-            "student_mixup_alpha": 0.0 if torch_cfg.ensemble_seeds > 1 else torch_cfg.mixup_alpha,
-        }
-    }
+    return {"torch_head_training": _torch_wave2_fields(torch_cfg)}
 
 
 def _compute_hierarchical_weights(
@@ -825,6 +839,7 @@ def run_accurate_profile_training(
                 effective_weighting=effective_weighting,
                 fit_windows=int(x_fit.shape[0]),
                 holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
+                compact=True,
             )
         )
     execution = execute_default_profile_training(

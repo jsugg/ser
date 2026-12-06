@@ -731,20 +731,47 @@ def test_focal_loss_is_differentiable_through_modulator_multiclass_and_binary() 
         )
     assert np.isclose(bin_grad_actual, (bf_plus - bf_minus) / (2.0 * eps), rtol=1e-4, atol=1e-6)
 
+    # Saturated float32 logits with gamma in (0, 1) must keep finite loss and finite gradients.
+    sat_mc = torch.tensor([[30.0, -30.0, -30.0]], dtype=torch.float32, requires_grad=True)
+    sat_mc_loss = _multiclass_loss_per_sample(
+        F=F, torch=torch, logits=sat_mc, targets=targets, label_smoothing=0.05, focal_gamma=0.5
+    ).sum()
+    sat_mc_loss.backward()
+    assert sat_mc.grad is not None
+    assert torch.isfinite(sat_mc_loss) and torch.all(torch.isfinite(sat_mc.grad))
+
+    sat_bin = torch.tensor([30.0], dtype=torch.float32, requires_grad=True)
+    sat_bin_loss = _binary_loss_per_sample(
+        F=F,
+        torch=torch,
+        logits=sat_bin,
+        targets_idx=bin_targets,
+        label_smoothing=0.05,
+        focal_gamma=0.5,
+    ).sum()
+    sat_bin_loss.backward()
+    assert sat_bin.grad is not None
+    assert torch.isfinite(sat_bin_loss) and torch.all(torch.isfinite(sat_bin.grad))
+
 
 def test_torch_head_config_and_env_reject_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Blocker 2 regression: invalid numeric/integer/range settings raise ValueError."""
+    """Blocker 2/3 + Major 4/6 regression: strict validation for Wave 2, backward-compat for pre-existing."""
     from ser._internal.models.training_execution import _build_torch_head_config
 
     for bad_cfg in (
         TorchHeadTrainConfig(logit_adjust_tau=-0.5),
         TorchHeadTrainConfig(logit_adjust_tau=float("inf")),
+        TorchHeadTrainConfig(logit_adjust_tau=100.0),
         TorchHeadTrainConfig(focal_gamma=float("nan")),
+        TorchHeadTrainConfig(focal_gamma=25.0),
         TorchHeadTrainConfig(distill_temperature=0.0),
+        TorchHeadTrainConfig(distill_temperature=1e-50),
+        TorchHeadTrainConfig(distill_temperature=1e200),
         TorchHeadTrainConfig(distill_temperature=-2.0),
         TorchHeadTrainConfig(distill_alpha=-0.1),
         TorchHeadTrainConfig(distill_alpha=1.5),
         TorchHeadTrainConfig(ensemble_seeds=0),
+        TorchHeadTrainConfig(ensemble_seeds=1),
         TorchHeadTrainConfig(ensemble_seeds=-3),
         TorchHeadTrainConfig(ensemble_seeds=100),
     ):
@@ -752,21 +779,33 @@ def test_torch_head_config_and_env_reject_invalid_values(monkeypatch: pytest.Mon
             bad_cfg.validate()
 
     for env_name, bad_val in (
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", ""),
+        ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "   "),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "0"),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1"),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "-3"),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1.5"),
         ("SER_TORCH_HEAD_ENSEMBLE_SEEDS", "1000000000"),
+        ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", ""),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "not-a-float"),
         ("SER_TORCH_HEAD_LOGIT_ADJUST_TAU", "nan"),
         ("SER_TORCH_HEAD_FOCAL_GAMMA", "inf"),
         ("SER_TORCH_HEAD_DISTILL_TEMP", "-5"),
+        ("SER_TORCH_HEAD_DISTILL_TEMP", "1e-50"),
         ("SER_TORCH_HEAD_DISTILL_ALPHA", "-1"),
     ):
         monkeypatch.setenv(env_name, bad_val)
         with pytest.raises(ValueError):
             _build_torch_head_config(SimpleNamespace())
         monkeypatch.delenv(env_name, raising=False)
+
+    # Pre-existing settings accepted by main remain accepted.
+    monkeypatch.setenv("SER_TORCH_HEAD_MAX_EPOCHS", "30.0")
+    monkeypatch.setenv("SER_TORCH_HEAD_LABEL_SMOOTHING", "0.75")
+    compat_cfg = _build_torch_head_config(SimpleNamespace())
+    assert compat_cfg.max_epochs == 30
+    assert compat_cfg.label_smoothing == 0.75
+    assert compat_cfg.ensemble_seeds is None
 
 
 def test_binary_focal_and_logit_adjustment_and_pairwise_combinations() -> None:
@@ -814,29 +853,39 @@ def test_binary_focal_and_logit_adjustment_and_pairwise_combinations() -> None:
     assert np.max(np.abs(p_base - p_tau)) > 1e-3
     assert np.max(np.abs(p_base - p_gamma)) > 1e-3
 
-    # Pairwise combinations on multiclass: (focal+smoothing), (focal+tau), (smoothing+tau), (all 3).
-    x_mc = np.vstack(
-        [
-            rng.normal(-1.5, 0.8, (24, 6)),
-            rng.normal(0.0, 0.8, (12, 6)),
-            rng.normal(1.5, 0.8, (6, 6)),
-        ]
-    ).astype(np.float32)
-    y_mc = ["neutral"] * 24 + ["happy"] * 12 + ["angry"] * 6
+    # Pairwise combinations on multiclass verified against an independent reference formula.
+    import torch
+    from torch.nn import functional as F
+
+    from ser._internal.heads.torch_trainer import (
+        _compute_log_class_priors,
+        _multiclass_loss_per_sample,
+    )
+
+    y_idx = np.asarray([0] * 24 + [1] * 12 + [2] * 6, dtype=np.int64)
+    log_priors = _compute_log_class_priors(y_idx, 3)
+    raw_logits = np.asarray([[0.7, -0.2, 0.4], [-0.5, 0.9, -0.1]], dtype=np.float64)
+    tgt = np.asarray([0, 2], dtype=np.int64)
     for ls, tau, gamma in ((0.05, 0.0, 1.5), (0.0, 1.0, 1.5), (0.05, 1.0, 0.0), (0.05, 1.0, 1.5)):
-        out = train_torch_mlp_head(
-            x_train=x_mc,
-            y_train=y_mc,
-            config=TorchHeadTrainConfig(
-                hidden_dims=(12,),
-                max_epochs=6,
-                batch_size=12,
+        adj = raw_logits + tau * log_priors[None, :]
+        actual = (
+            _multiclass_loss_per_sample(
+                F=F,
+                torch=torch,
+                logits=torch.from_numpy(adj),
+                targets=torch.from_numpy(tgt),
                 label_smoothing=ls,
-                logit_adjust_tau=tau,
                 focal_gamma=gamma,
-                seed=11,
-            ),
+            )
+            .numpy()
+            .astype(np.float64)
         )
-        probs = np.asarray(out.pipeline.predict_proba(x_mc), dtype=np.float64)
-        assert np.all(np.isfinite(probs))
-        assert np.allclose(probs.sum(axis=1), 1.0)
+        # Independent numpy reference: softmax(adj), smooth CE, and (1 - p_t)^gamma.
+        shifted = adj - adj.max(axis=1, keepdims=True)
+        probs = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
+        q = np.full_like(probs, ls / 3.0)
+        q[np.arange(len(tgt)), tgt] += 1.0 - ls
+        ref_ce = -np.sum(q * np.log(probs), axis=1)
+        ref_pt = probs[np.arange(len(tgt)), tgt]
+        ref_loss = (1.0 - ref_pt) ** gamma * ref_ce
+        assert np.allclose(actual, ref_loss, rtol=1e-6, atol=1e-7)
