@@ -320,7 +320,11 @@ def train_torch_mlp_head(
     )
 
     scaler = StandardScaler()
-    x_tr_scaled = np.asarray(scaler.fit_transform(x_tr_raw), dtype=np.float32)
+    if primary_mask is None:
+        x_tr_scaled = np.asarray(scaler.fit_transform(x_tr_raw), dtype=np.float32)
+    else:
+        scaler.fit(x_tr_raw[primary_rows])
+        x_tr_scaled = np.asarray(scaler.transform(x_tr_raw), dtype=np.float32)
 
     has_dev = x_dev is not None and y_dev is not None and len(y_dev) > 0
     x_dv_t: Any = None

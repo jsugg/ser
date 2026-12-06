@@ -72,6 +72,9 @@ _CORAA_BINARY_AFFECT: dict[str, BinaryAffect] = {
     "non_neutral_female": "non_neutral",
     "non_neutral_male": "non_neutral",
 }
+_CORAA_SOURCE_LABEL = re.compile(
+    r"_(non[-_]?neutral(?:[-_]?(?:female|male))?|neutral)(?:_[0-9]+)?$"
+)
 
 
 def infer_label_from_path_tokens(path: Path) -> str | None:
@@ -180,17 +183,15 @@ def infer_att_hack_label(path: Path) -> str | None:
 
 
 def infer_coraa_ser_label(path: Path) -> str | None:
-    """Infers one CORAA-SER label from canonical filename patterns."""
-    normalized = path.stem.lower().replace("-", "_")
-    compact = normalized.replace("_", "")
-    if "nonneutralfemale" in compact:
-        return "non_neutral_female"
-    if "nonneutralmale" in compact:
-        return "non_neutral_male"
-    tokens = [token for token in re.split(r"[^a-z0-9]+", normalized) if token]
-    if "neutral" in tokens:
-        return "neutral"
-    return None
+    """Reads the source label at the end of a CORAA-SER training filename."""
+    match = _CORAA_SOURCE_LABEL.search(path.stem.lower())
+    if match is None:
+        return None
+    return {
+        "neutral": "neutral",
+        "nonneutralfemale": "non_neutral_female",
+        "nonneutralmale": "non_neutral_male",
+    }.get(match[1].replace("-", "").replace("_", ""))
 
 
 __all__ = [

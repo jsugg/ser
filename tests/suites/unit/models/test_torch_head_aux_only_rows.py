@@ -8,6 +8,8 @@ import logging
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,9 +25,12 @@ import ser._internal.data.data_loader as dl
 import ser._internal.heads.multitask_loss as multitask_mod
 import ser._internal.heads.torch_trainer as trainer_mod
 import ser._internal.models.training_execution as execution_mod
+import ser._internal.models.training_reporting as reporting_mod
 import ser.config as config
-from ser._internal.data.manifest import Utterance, partition_auxiliary_only_utterances
+from ser._internal.config.schema import default_profile_model_id
+from ser._internal.data.manifest import Utterance, VadTarget, partition_auxiliary_only_utterances
 from ser._internal.heads.torch_trainer import TorchHeadTrainConfig, train_torch_mlp_head
+from ser._internal.models.artifact_persistence import persist_training_report
 from ser._internal.models.artifact_safe import encode_model, verify_artifact
 from ser._internal.models.auxiliary_only_preparation import prepare_auxiliary_only_features
 from ser._internal.models.training_execution import (
@@ -42,6 +47,7 @@ from ser._internal.models.training_types import (
     TrainingEvaluation,
 )
 from ser.config import AppConfig
+from ser.runtime.schema import ARTIFACT_SCHEMA_VERSION
 
 _EMOTIONS = ("angry", "calm", "disgust", "fearful", "happy", "neutral", "sad", "surprised")
 _RAVDESS_CODES = dict(zip(("01", "02", "03", "04", "05", "06", "07", "08"), _EMOTIONS, strict=True))
@@ -51,15 +57,18 @@ _WINDOWS = 2
 _DIM = 6
 _N_ESCORPUS = 6
 _N_CORAA = 6
+_CREATED_AT = "2026-12-06T00:00:00Z"
 _ENCODE_KWARGS: dict[str, Any] = {
     "model_id": "aux-only-e2e",
-    "profile": "fast",
+    "profile": "medium",
+    "encoder_model_id": default_profile_model_id("medium"),
+    "pooling_strategy": "mean_std",
     "feature_version": 3,
     "enabled_features": None,
     "datasets": (),
     "split_ledger_digest": "0" * 64,
     "ser_version": "1.5.0",
-    "created_at": "2026-12-06T00:00:00Z",
+    "created_at": _CREATED_AT,
 }
 
 
@@ -298,8 +307,12 @@ def _instrument(monkeypatch: pytest.MonkeyPatch) -> _Instruments:
                 if not bool(torch.any(active)):
                     continue
                 value = task_losses[active].mean()
+                weighted_aux_loss = super().forward({task: task_losses}, {task: active})
                 (grad,) = torch.autograd.grad(
-                    value, record.trunk_weights[-1], retain_graph=True, allow_unused=True
+                    weighted_aux_loss,
+                    record.trunk_weights[-1],
+                    retain_graph=True,
+                    allow_unused=True,
                 )
                 record.aux_loss_by_task.setdefault(task, []).append(float(value.detach()))
                 record.aux_trunk_grad_by_task.setdefault(task, []).append(
@@ -366,18 +379,11 @@ def _train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, include_auxiliary
         test_noise_stats={},
         auxiliary_only=auxiliary_only,
     )
-    calls = _spy_trainer(monkeypatch)
-    instruments = _instrument(monkeypatch)
-    report: dict[str, Any] = {}
     artifact: dict[str, Any] = {}
     blobs: list[bytes] = []
 
     def _capture_artifact(**kwargs: Any) -> dict[str, object]:
         artifact.update(kwargs)
-        return {}
-
-    def _capture_report(**kwargs: Any) -> dict[str, object]:
-        report.update(kwargs)
         return {}
 
     def _persist(model: Pipeline, _artifact: dict[str, object]) -> Path:
@@ -388,38 +394,52 @@ def _train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, include_auxiliary
         path.write_bytes(blobs[-1])
         return path
 
-    run_medium_profile_training(
-        prepared=prepared,
-        utterances=list(primary),
-        settings=_Settings(tmp_path / "report.json"),
-        logger=logging.getLogger(__name__),
-        profile_label="Medium",
-        backend_id="hf_xlsr",
-        profile_id="medium",
-        pooling_strategy="mean_std",
-        create_classifier=_make_pipeline,
-        min_support=1,
-        evaluate_predictions=lambda **kwargs: TrainingEvaluation(
-            float(np.mean(np.asarray(kwargs["y_true"]) == np.asarray(kwargs["y_pred"]))),
-            0.0,
-            0.0,
-            {},
-        ),
-        attach_grouped_metrics=lambda **_kwargs: {},
-        build_model_artifact=_capture_artifact,
-        extract_artifact_metadata=lambda _artifact: {},
-        persist_model_artifacts=_persist,
-        build_provenance_metadata=lambda **_kwargs: {},
-        build_dataset_controls=lambda rows: {"utterances": len(rows)},
-        build_medium_noise_controls=lambda **_kwargs: {},
-        build_grouped_evaluation_controls=lambda _split: {},
-        build_training_report=_capture_report,
-        persist_training_report=lambda _report, _path: None,
+    monkeypatch.setattr(
+        reporting_mod,
+        "datetime",
+        SimpleNamespace(now=lambda **_: datetime.fromisoformat(_CREATED_AT)),
     )
-    report.pop("artifacts", None)  # tmp path only; bytes are compared separately
+    report_path = tmp_path / "report.json"
+    with monkeypatch.context() as probes:
+        calls = _spy_trainer(probes)
+        instruments = _instrument(probes)
+        run_medium_profile_training(
+            prepared=prepared,
+            utterances=list(primary),
+            settings=_Settings(report_path),
+            logger=logging.getLogger(__name__),
+            profile_label="Medium",
+            backend_id="hf_xlsr",
+            profile_id="medium",
+            pooling_strategy="mean_std",
+            create_classifier=_make_pipeline,
+            min_support=1,
+            evaluate_predictions=lambda **kwargs: TrainingEvaluation(
+                float(np.mean(np.asarray(kwargs["y_true"]) == np.asarray(kwargs["y_pred"]))),
+                0.0,
+                0.0,
+                {},
+            ),
+            attach_grouped_metrics=lambda **_kwargs: {},
+            build_model_artifact=_capture_artifact,
+            extract_artifact_metadata=lambda _artifact: {"profile": "medium"},
+            persist_model_artifacts=_persist,
+            build_provenance_metadata=lambda **_kwargs: {},
+            build_dataset_controls=lambda rows: {"utterances": len(rows)},
+            build_medium_noise_controls=lambda **_kwargs: {},
+            build_grouped_evaluation_controls=lambda _split: {},
+            build_training_report=partial(
+                reporting_mod.build_training_report,
+                dataset_glob_pattern="*.wav",
+                artifact_version=1,
+                artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
+                globber=lambda _: [],
+            ),
+            persist_training_report=persist_training_report,
+        )
     return _Run(
         model_bytes=blobs[-1],
-        report=report,
+        report=json.loads(report_path.read_text(encoding="utf-8")),
         artifact=artifact,
         trainer_calls=calls,
         aux_loss_by_task=instruments.aux_loss_by_task,
@@ -450,6 +470,7 @@ def _assert_auxiliary_rows_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     }, "loader must drop declared non-train auxiliary rows"
     assert not set(call["dev_sample_ids"]) & run.aux_only_ids
     assert set(call["y_dev"]) <= set(_EMOTIONS)
+    assert run.report["dataset_effective_samples"] == (5 * len(_EMOTIONS) + 1) * _WINDOWS
 
     # Primary mask isolates appended rows; primary class set and weights ignore them.
     assert mask is not None and mask.dtype == np.bool_
@@ -540,6 +561,27 @@ def test_seeded_leak_into_primary_loss_is_detected(
         _assert_auxiliary_rows_isolated(tmp_path, monkeypatch)
 
 
+def test_hierarchical_weights_exclude_auxiliary_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aux_tasks_on: None
+) -> None:
+    monkeypatch.setenv("SER_SAMPLE_WEIGHTING", "hierarchical")
+    original = execution_mod.window_sample_weights
+    weighted_ids: list[str] = []
+
+    def _record_weights(**kwargs: Any) -> Any:
+        weighted_ids.extend(kwargs["sample_ids"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(execution_mod, "window_sample_weights", _record_weights)
+    run = _train(tmp_path, monkeypatch, include_auxiliary=True)
+    call = run.trainer_calls[0]
+    mask = call["primary_mask"]
+    weights = call["sample_weight"]
+    assert len(weighted_ids) == int(mask.sum())
+    assert set(weighted_ids).isdisjoint(run.aux_only_ids)
+    assert np.all(weights[mask] > 0) and np.all(weights[~mask] == 0)
+
+
 def test_unset_aux_tasks_matches_primary_only_bytes_and_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -620,16 +662,27 @@ def test_aux_rows_with_prepared_plan_fail_fast(
 def test_aux_rows_pass_consent_gate_and_skip_failed_encodes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aux_tasks_on: None
 ) -> None:
-    rows = tuple(
+    monkeypatch.setenv(TORCH_HEAD_AUX_TASKS_ENV, "binary_affect")
+    rows = (
         Utterance(
-            schema_version=2,
-            sample_id=f"coraa-ser:{name}",
-            corpus="coraa-ser",
-            audio_path=tmp_path / f"{name}.wav",
-            label=None,
-            binary_affect="neutral",
-        )
-        for name in ("ok", "broken")
+            2,
+            "escorpus-pe:vad",
+            "escorpus-pe",
+            tmp_path / "vad.wav",
+            None,
+            vad=VadTarget(0.0, 0.0, 0.0),
+        ),
+        *(
+            Utterance(
+                schema_version=2,
+                sample_id=f"coraa-ser:{name}",
+                corpus="coraa-ser",
+                audio_path=tmp_path / f"{name}.wav",
+                label=None,
+                binary_affect="neutral",
+            )
+            for name in ("ok", "broken")
+        ),
     )
     consented: list[list[str]] = []
 
@@ -693,6 +746,9 @@ def test_trainer_priors_and_classes_ignore_masked_rows(monkeypatch: pytest.Monke
     assert result.classes == _EMOTIONS
     assert len(seen) == 1 and len(seen[0]) == 48
     assert np.bincount(seen[0], minlength=8).tolist() == [6] * 8
+    np.testing.assert_allclose(
+        result.pipeline.named_steps["scaler"].mean_, x[mask].mean(axis=0, dtype=np.float64)
+    )
 
 
 @pytest.mark.parametrize(

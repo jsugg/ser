@@ -141,11 +141,12 @@ def escorpus_pe_auxiliary_targets(file_name: str, _raw_label: str) -> CsvAuxilia
 
 
 def coraa_ser_auxiliary_targets(_file_name: str, raw_label: str) -> CsvAuxiliaryTargets:
-    """Maps the exact CORAA-SER source label to ``binary_affect``; categorical rules unchanged."""
-    affect = coraa_ser_binary_affect(raw_label)
-    if affect is None:
-        return CsvAuxiliaryTargets()
-    return CsvAuxiliaryTargets(binary_affect=affect, source=f"{CORAA_SER_CORPUS_ID}:source_label")
+    """Maps the CORAA-SER source label to binary affect only."""
+    return CsvAuxiliaryTargets(
+        binary_affect=coraa_ser_binary_affect(raw_label),
+        primary_label_allowed=False,
+        source=f"{CORAA_SER_CORPUS_ID}:source_label",
+    )
 
 
 def _build_manifest_jsonl(

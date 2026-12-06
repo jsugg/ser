@@ -26,7 +26,6 @@ from ser._internal.data.dataset_registry import load_dataset_registry
 from ser._internal.data.label_ontology import resolve_label_ontology
 from ser._internal.data.manifest import (
     Utterance,
-    is_auxiliary_only_utterance,
     partition_auxiliary_only_utterances,
 )
 from ser._internal.data.manifest_jsonl import load_manifest_jsonl
@@ -129,9 +128,14 @@ def _load_utterances_for_settings(
                     f"ser data download --dataset {utterance.corpus} --skip-download"
                 )
         primary_rows, auxiliary_rows = partition_auxiliary_only_utterances(utterances)
-        admitted_auxiliary: list[Utterance] = [
-            row for row in auxiliary_rows if row.split in {None, "train"}
-        ]
+        eligible_auxiliary = {
+            row.sample_id: row
+            for row in auxiliary_rows
+            if include_auxiliary_only
+            and row.split in {None, "train"}
+            and row.native_split in {None, "train"}
+        }
+        admitted_auxiliary = [replace(row, split="train") for row in eligible_auxiliary.values()]
         if isinstance(dataset_recipe, str):
             recipe = load_dataset_recipe(dataset_recipe)
             report = audit_dataset_recipe(
@@ -158,11 +162,11 @@ def _load_utterances_for_settings(
                 and by_sample_id[entry.sample_id].label is not None
             ]
             admitted_auxiliary = [
-                replace(by_sample_id[entry.sample_id], split="train")
+                replace(eligible_auxiliary[entry.sample_id], split="train")
                 for entry in report.ledger
                 if entry.split == "train"
                 and {"vad", "binary_affect"} & set(entry.tasks)
-                and is_auxiliary_only_utterance(by_sample_id[entry.sample_id])
+                and entry.sample_id in eligible_auxiliary
             ]
             utterances = primary_rows
             logger.info(

@@ -27,8 +27,7 @@ logger = get_logger(__name__)
 class CsvAuxiliaryTargets:
     """Exact non-categorical targets one CSV row carries from its source.
 
-    ``primary_label_allowed=False`` marks rows whose CSV ``emotion`` column is not an exact source
-    label (for example a heuristic proxy), so no categorical label is emitted for them.
+    ``primary_label_allowed=False`` keeps auxiliary targets out of the primary ontology.
     """
 
     vad: VadTarget | None = None
@@ -136,22 +135,22 @@ def _build_csv_labeled_utterances(
                 or row.get("class")
                 or ""
             ).strip()
-            if not raw_label:
-                parse_errors.append(f"Row {index}: missing emotion for {file_name}")
-                continue
             normalized_raw = raw_label.lower()
             auxiliary = (
                 resolve_auxiliary_targets(file_name, normalized_raw)
                 if resolve_auxiliary_targets is not None
                 else _NO_AUXILIARY_TARGETS
             )
+            has_auxiliary = auxiliary.vad is not None or auxiliary.binary_affect is not None
+            if not raw_label and not has_auxiliary:
+                parse_errors.append(f"Row {index}: missing emotion for {file_name}")
+                continue
             mapped_raw = spec.label_mapping.get(normalized_raw, normalized_raw)
             mapped_label = (
                 remap_label(raw_label=mapped_raw, mapping=None, ontology=ontology)
                 if auxiliary.primary_label_allowed
                 else None
             )
-            has_auxiliary = auxiliary.vad is not None or auxiliary.binary_affect is not None
             if mapped_label is None and not has_auxiliary:
                 continue
 
@@ -161,6 +160,8 @@ def _build_csv_labeled_utterances(
                 or row.get("subset")
                 or row.get("partition")
             )
+            if split is None and has_auxiliary and mapped_label is None:
+                split = "train"
             start_seconds = _read_optional_float(
                 row,
                 "start_seconds",
@@ -211,7 +212,7 @@ def _build_csv_labeled_utterances(
                     corpus=spec.corpus_id,
                     audio_path=(base_dir / file_name).expanduser(),
                     label=mapped_label,
-                    raw_label=raw_label if auxiliary.primary_label_allowed else None,
+                    raw_label=(raw_label or None) if auxiliary.vad is None else None,
                     vad=auxiliary.vad,
                     binary_affect=auxiliary.binary_affect,
                     annotations=_auxiliary_annotations(auxiliary),

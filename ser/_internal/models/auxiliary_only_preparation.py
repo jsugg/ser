@@ -12,6 +12,7 @@ import numpy as np
 from ser._internal.data.manifest import Utterance
 from ser._internal.models.training_execution import (
     TORCH_HEAD_AUX_TASKS_ENV,
+    resolve_torch_head_aux_tasks,
     torch_aux_training_active,
 )
 from ser._internal.models.training_orchestration import current_training_state
@@ -40,6 +41,10 @@ def prepare_auxiliary_only_features(
     """
     rows = current_training_state().auxiliary_only_utterances
     if not rows or not torch_aux_training_active():
+        return None
+    tasks = resolve_torch_head_aux_tasks()
+    rows = tuple(row for row in rows if any(getattr(row, task) is not None for task in tasks))
+    if not rows:
         return None
     if plan_active:
         from ser._internal.heads.torch_trainer import TorchHeadConfigError

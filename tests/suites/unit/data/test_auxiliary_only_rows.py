@@ -67,6 +67,7 @@ def test_escorpus_pe_manifest_emits_vad_only_rows_without_categorical_labels(
 ) -> None:
     files = ["Audio7_36-05-05-04.wav", "Audio7_40-01-01-03.wav", "Audio7_41-07-01-03.wav"]
     rows = [f"raw/escorpus-pe/{name},{infer_escorpus_pe_label(Path(name))}" for name in files]
+    rows.append("raw/escorpus-pe/Audio8_12-02-05-04.wav,")
     rows.append("raw/escorpus-pe/legacy_angry_take.wav,angry")
     labels_csv = tmp_path / "labels.csv"
     labels_csv.write_text("FileName,emotion\n" + "\n".join(rows) + "\n", encoding="utf-8")
@@ -88,6 +89,7 @@ def test_escorpus_pe_manifest_emits_vad_only_rows_without_categorical_labels(
     assert set(by_name) == {
         "Audio7_36-05-05-04.wav",
         "Audio7_40-01-01-03.wav",
+        "Audio8_12-02-05-04.wav",
         "legacy_angry_take.wav",
     }
     happy_vad = by_name["Audio7_36-05-05-04.wav"]
@@ -97,6 +99,8 @@ def test_escorpus_pe_manifest_emits_vad_only_rows_without_categorical_labels(
         ("vad", "escorpus-pe:filename_vad")
     ]
     assert by_name["Audio7_40-01-01-03.wav"].vad == VadTarget(-1.0, -1.0, 0.0)
+    assert by_name["Audio8_12-02-05-04.wav"].vad == VadTarget(-0.5, 1.0, 0.5)
+    assert all(row.split == "train" for row in utterances if row.vad is not None)
     assert is_auxiliary_only_utterance(happy_vad)
     legacy = by_name["legacy_angry_take.wav"]
     assert legacy.label == "angry" and legacy.vad is None and legacy.schema_version == 1
@@ -107,13 +111,14 @@ def test_escorpus_pe_manifest_emits_vad_only_rows_without_categorical_labels(
     ]
 
 
-def test_coraa_manifest_populates_binary_affect_and_keeps_label_rules(tmp_path: Path) -> None:
+def test_coraa_manifest_populates_binary_affect_only(tmp_path: Path) -> None:
     labels_csv = tmp_path / "labels.csv"
     labels_csv.write_text(
         "FileName,emotion\n"
         "raw/coraa-ser/a_neutral.wav,neutral\n"
         "raw/coraa-ser/b_nonneutralfemale.wav,non_neutral_female\n"
-        "raw/coraa-ser/c_non-neutral-male.wav,non_neutral_male\n",
+        "raw/coraa-ser/c_non-neutral-male.wav,non-neutral-male\n"
+        "raw/coraa-ser/d_neutral.wav,happy\n",
         encoding="utf-8",
     )
     output = tmp_path / "manifest.jsonl"
@@ -130,16 +135,21 @@ def test_coraa_manifest_populates_binary_affect_and_keeps_label_rules(tmp_path: 
 
     assert utterances is not None
     assert [(row.label, row.binary_affect) for row in utterances] == [
-        ("neutral", "neutral"),
+        (None, "neutral"),
         (None, "non_neutral"),
         (None, "non_neutral"),
     ]
-    assert [is_auxiliary_only_utterance(row) for row in utterances] == [False, True, True]
+    assert all(is_auxiliary_only_utterance(row) and row.split == "train" for row in utterances)
+    assert [row.raw_label for row in utterances] == [
+        "neutral",
+        "non_neutral_female",
+        "non-neutral-male",
+    ]
     reloaded = load_manifest_jsonl(output, ontology=_ontology(), base_dir=tmp_path)
     assert [row.binary_affect for row in reloaded] == ["neutral", "non_neutral", "non_neutral"]
 
 
-def _loader_settings(manifest: Path) -> AppConfig:
+def _loader_settings(*manifests: Path, recipe: str | None = None) -> AppConfig:
     return cast(
         AppConfig,
         SimpleNamespace(
@@ -147,7 +157,10 @@ def _loader_settings(manifest: Path) -> AppConfig:
             feature_flags=config.FeatureFlags(),
             audio_read=config.AudioReadConfig(),
             dataset=SimpleNamespace(
-                glob_pattern="unused", folder=Path("unused"), manifest_paths=(manifest,)
+                glob_pattern="unused",
+                folder=Path("unused"),
+                manifest_paths=manifests,
+                recipe=recipe,
             ),
             models=SimpleNamespace(num_cores=1, folder=Path("unused/models")),
             data_loader=SimpleNamespace(max_workers=1, max_failed_file_ratio=0.5),
@@ -172,6 +185,8 @@ def _write_manifest(path: Path) -> Path:
          "audio_path": "c2.wav", "binary_affect": "neutral", "split": "test"},
         {"schema_version": 2, "sample_id": "coraa-ser:c-dev", "corpus": "coraa-ser",
          "audio_path": "c3.wav", "binary_affect": "neutral", "split": "dev"},
+        {"schema_version": 2, "sample_id": "coraa-ser:c-native-test", "corpus": "coraa-ser",
+         "audio_path": "c4.wav", "binary_affect": "neutral", "native_split": "test"},
     ]  # fmt: skip
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     return path
@@ -195,4 +210,48 @@ def test_loader_admits_auxiliary_only_rows_for_train_split_only(tmp_path: Path) 
         "escorpus-pe:v2",
         "coraa-ser:c1",
     ]
-    assert all(row.split in {None, "train"} for row in auxiliary)
+    assert all(row.split == "train" for row in auxiliary)
+
+
+def test_source_manifests_admit_ungrouped_aux_rows_with_multilingual_recipe(tmp_path: Path) -> None:
+    primary = tmp_path / "primary.jsonl"
+    primary.write_text(
+        "\n".join(
+            json.dumps(
+                dict(
+                    sample_id=f"ravdess:{label}",
+                    corpus="ravdess",
+                    audio_path=f"{label}.wav",
+                    label=label,
+                    split="train",
+                )
+            )
+            for label in ("happy", "sad")
+        ),
+        encoding="utf-8",
+    )
+    paths = [primary]
+    for builder, filename, label in (
+        (build_escorpus_pe_manifest_jsonl, "Audio7_36-05-05-04.wav", ""),
+        (build_coraa_ser_manifest_jsonl, "id_neutral.wav", "neutral"),
+    ):
+        csv_path = tmp_path / "labels.csv"
+        csv_path.write_text(f"FileName,emotion\n{filename},{label}\n", encoding="utf-8")
+        path = tmp_path / f"{filename}.jsonl"
+        builder(
+            dataset_root=tmp_path,
+            labels_csv_path=csv_path,
+            audio_base_dir=tmp_path,
+            ontology=_ontology(),
+            default_language="und",
+            max_failed_file_ratio=0.5,
+            output_path=path,
+        )
+        paths.append(path)
+    settings = _loader_settings(*paths, recipe="en-es-pt-v1")
+    rows = dl.load_utterances(settings=settings, allow_prepare=False, include_auxiliary_only=True)
+    assert rows is not None
+    assert {row.corpus for row in rows if row.label is None and row.split == "train"} == {
+        "escorpus-pe",
+        "coraa-ser",
+    }
