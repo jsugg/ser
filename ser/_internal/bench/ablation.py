@@ -436,6 +436,7 @@ def _score_corpus(
     )
     total_confusion = confusion.sum(axis=(0, 1))
     mean_confusion = total_confusion / len(OUTER_SEEDS)
+    pooled_support = support[:, 0].sum(axis=0)
     mean_recall = _recall(hits[:, 0], support[:, 0]).mean(axis=0)
     top_pairs = sorted(
         (
@@ -443,8 +444,8 @@ def _score_corpus(
                 label=label,
                 predicted=predicted,
                 mean_clips=float(mean_confusion[i, j]),
-                count=int(round(float(total_confusion[i, j]))),
-                rate=float(mean_confusion[i, j] / support[0, 0, i]),
+                count=(pair_count := int(round(float(total_confusion[i, j])))),
+                rate=pair_count / int(round(float(pooled_support[i]))),
             )
             for i, label in enumerate(REFERENCE_LABELS)
             for j, predicted in enumerate(_CONFUSION_LABELS)
@@ -653,8 +654,11 @@ def _md_cell(value: str) -> str:
     return value.replace("|", r"\|").replace("\n", " ").replace("\r", " ")
 
 
-def format_confusion_diagnostics_markdown(report: AblationReport) -> str:
+def format_confusion_diagnostics_markdown(
+    report: AblationReport, *, corpus_aliases: Mapping[str, str] | None = None
+) -> str:
     """Render compact per-arm, per-corpus class recall and top-5 confusion pairs."""
+    aliases = corpus_aliases or {}
     labels = tuple(
         label
         for label in REFERENCE_LABELS
@@ -673,6 +677,7 @@ def format_confusion_diagnostics_markdown(report: AblationReport) -> str:
         *((name, arm.breakdown) for name, arm in report.arms.items()),
     ]
     for corpus in report.baseline.corpora:
+        display_corpus = aliases.get(corpus, corpus)
         for arm_name, breakdown in arm_breakdowns:
             score = breakdown.corpora[corpus]
             recall_cells = [
@@ -682,7 +687,12 @@ def format_confusion_diagnostics_markdown(report: AblationReport) -> str:
                 f"{pair.label} -> {pair.predicted}: {pair.count} ({pair.rate:.1%})"
                 for pair in score.top_confusions
             )
-            row = [_md_cell(arm_name), _md_cell(corpus), *recall_cells, confusions or "None"]
+            row = [
+                _md_cell(arm_name),
+                _md_cell(display_corpus),
+                *recall_cells,
+                confusions or "None",
+            ]
             lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines)
 

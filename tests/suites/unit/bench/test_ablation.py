@@ -1016,3 +1016,49 @@ def test_confusion_diagnostics_all_collapsed_case_and_cli_output(tmp_path: Path)
     assert "### Per-Class Recall & Top Confusions" in md
     assert "sad -> neutral: 15 (100.0%)" in md
     assert "| A | corpus-a | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | None |" in md
+
+
+def test_confusion_rate_uses_single_pooled_division() -> None:
+    corpus = "corpus-a"
+    labels = ("angry", "happy")
+    # 5 angry clips * 3 seeds = 15 pooled angry clips; 5 misclassified as happy => 5/15 == 1/3.
+    rows: list[Prediction] = []
+    for idx in range(5):
+        clip = DevClip(corpus, f"angry/{idx}", f"g{idx % 2}")
+        for seed in OUTER_SEEDS:
+            wrong = idx == 0 or (idx == 1 and seed in (42, 137))
+            rows.append(Prediction(clip, seed, "angry", {"happy" if wrong else "angry": 1.0}))
+    for idx in range(2):
+        clip = DevClip(corpus, f"happy/{idx}", f"g{idx % 2}")
+        for seed in OUTER_SEEDS:
+            rows.append(Prediction(clip, seed, "happy", {"happy": 1.0}))
+
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: labels})
+    report = compare_arms(rows, {"A": rows}, plan=plan)
+    (pair,) = report.baseline.corpora[corpus].top_confusions
+    assert pair.count == 5
+    assert pair.rate == 5 / 15
+
+
+def test_confusion_markdown_uses_corpus_aliases_and_final_payload_omits_compare_fields() -> None:
+    from ser._internal.bench.ablation_runner import _final_corpus_payload
+
+    baseline, candidate = _predictions()
+    diagnostic = [
+        replace(row, clip=replace(row.clip, corpus="diag-corpus"))
+        for row in baseline
+        if row.clip.corpus == "corpus-a"
+    ]
+    report = compare_arms(
+        baseline + diagnostic,
+        {"A": candidate + diagnostic},
+        plan=_DIAGNOSTIC_PLAN,
+    )
+    aliases = {role.corpus: role.name for role in _DIAGNOSTIC_PLAN.diagnostics}
+    markdown = format_confusion_diagnostics_markdown(report, corpus_aliases=aliases)
+    assert "| Baseline | diagnostic |" in markdown
+    assert "diag-corpus" not in markdown
+
+    final_payload = _final_corpus_payload(report.baseline.corpora["corpus-a"])
+    top_confusions = cast(list[dict[str, object]], final_payload["top_confusions"])
+    assert top_confusions == [{"label": "angry", "predicted": "happy", "mean_clips": 3.0}]
