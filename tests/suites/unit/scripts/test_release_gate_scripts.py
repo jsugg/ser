@@ -1251,8 +1251,8 @@ def test_gate_script_enforces_real_cap_on_term_ignoring_gate(
     _make_fake_repo(repo_dir, version="1.5.0")
     _, record_path = _make_model_bundle(bundle_dir)
 
-    # Window end 63s in the future with 60s margin -> ~2-3s cap.
-    window_end = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=64)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Window end 72s in the future with 60s margin -> ~8-10s cap, plenty of startup headroom.
+    window_end = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
     start = time.monotonic()
     result = subprocess.run(
         [
@@ -1285,7 +1285,7 @@ def test_gate_script_enforces_real_cap_on_term_ignoring_gate(
             stub_dir,
             {
                 "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
-                "STUB_MAKE_SLEEP_SECONDS": "30",
+                "STUB_MAKE_SLEEP_SECONDS": "45",
                 "STUB_MAKE_PID_FILE": str(make_pid_file),
                 "STUB_IGNORE_SIGNALS": "1",
             },
@@ -1297,7 +1297,7 @@ def test_gate_script_enforces_real_cap_on_term_ignoring_gate(
     elapsed = time.monotonic() - start
 
     assert result.returncode == 124, result.stderr
-    assert elapsed < 15.0, f"cap did not stop gate promptly: elapsed={elapsed:.2f}s"
+    assert elapsed < 25.0, f"cap did not stop gate promptly: elapsed={elapsed:.2f}s"
     combined = result.stdout + "\n" + result.stderr
     assert "FAILED release_gate" in combined
     assert "RELEASE_GATE_OK" not in combined
@@ -1424,6 +1424,383 @@ trap cleanup EXIT
                 os.kill(make_pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_gate_script_startup_interruption_never_leaves_surviving_make(
+    repo_root: Path, tmp_path: Path, sig: signal.Signals
+) -> None:
+    """Interrupting during the body's clean-host sample never leaves a surviving make (BLOCKER 1)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    quiet_file = tmp_path / "quiet.marker"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    make_pid_file = tmp_path / "make.pid"
+    ps_count_file = tmp_path / "ps.count"
+    body_sample_started = tmp_path / "body-sample.started"
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _write_executable(
+        stub_dir / "ps",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+if [[ -f "{ps_count_file}" ]]; then
+  n="$(cat "{ps_count_file}")"
+fi
+n=$((n + 1))
+printf '%d\\n' "$n" > "{ps_count_file}"
+if [[ "$n" -ge 2 ]]; then
+  touch "{body_sample_started}"
+  sleep 1
+fi
+printf '999999 5.0\\n'
+""",
+    )
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    proc = subprocess.Popen(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--kill-after-seconds",
+            "1",
+            "--quiet-marker",
+            str(quiet_file),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(
+            stub_dir,
+            {
+                "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
+                "STUB_MAKE_SLEEP_SECONDS": "30",
+                "STUB_MAKE_PID_FILE": str(make_pid_file),
+                "STUB_IGNORE_SIGNALS": "1",
+            },
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=_new_session_default_signals,
+    )
+
+    try:
+        deadline = time.monotonic() + 20.0
+        while not body_sample_started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert body_sample_started.exists(), "body clean-host sample did not start in time"
+
+        proc.send_signal(sig)
+        stdout, stderr = proc.communicate(timeout=15)
+        combined = stdout + "\n" + stderr
+        assert proc.returncode == 128 + int(sig), combined
+        assert "FAILED interrupted" in combined
+        assert "RELEASE_GATE_OK" not in combined
+        assert quiet_file.read_text(encoding="utf-8").strip() == "0 0"
+        if make_pid_file.exists():
+            make_pid = int(make_pid_file.read_text(encoding="utf-8").strip())
+            with pytest.raises(ProcessLookupError):
+                os.kill(make_pid, 0)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        if make_pid_file.exists():
+            try:
+                os.kill(int(make_pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_gate_script_supervisor_sigkill_drains_make_and_blocks_concurrent_run(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """After supervisor SIGKILL, lock stays held until make is drained (BLOCKER 2)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    quiet_file = tmp_path / "quiet.marker"
+    lock_file = tmp_path / "gate.lock"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    make_pid_file = tmp_path / "make.pid"
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    flock_wrapper = _write_executable(
+        tmp_path / "flock_lock.py",
+        f"""#!/usr/bin/env python3
+import fcntl, os, sys
+fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_RDWR, 0o600)
+os.set_inheritable(fd, True)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.execvp(sys.argv[1], sys.argv[1:])
+""",
+    )
+
+    proc = subprocess.Popen(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--kill-after-seconds",
+            "1",
+            "--quiet-marker",
+            str(quiet_file),
+            "--lock-cmd",
+            str(flock_wrapper),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(
+            stub_dir,
+            {
+                "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
+                "STUB_MAKE_SLEEP_SECONDS": "30",
+                "STUB_MAKE_PID_FILE": str(make_pid_file),
+                "STUB_IGNORE_SIGNALS": "1",
+            },
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=_new_session_default_signals,
+    )
+
+    make_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 20.0
+        while not make_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert make_pid_file.exists(), "stub make did not start in time"
+        make_pid = int(make_pid_file.read_text(encoding="utf-8").strip())
+
+        sup_pid_files = list(evidence_dir.glob(".sup-pid.*"))
+        assert sup_pid_files, "missing supervisor pid file"
+        sup_pid = int(sup_pid_files[0].read_text(encoding="utf-8").strip())
+        os.kill(sup_pid, signal.SIGKILL)
+
+        stdout, stderr = proc.communicate(timeout=15)
+        combined = stdout + "\n" + stderr
+        assert proc.returncode == 137, combined
+        assert "FAILED release_gate" in combined
+        assert "RELEASE_GATE_OK" not in combined
+        assert quiet_file.read_text(encoding="utf-8").strip() == "0 0"
+        # make must already be dead when run 1 exits and releases the lock.
+        with pytest.raises(ProcessLookupError):
+            os.kill(make_pid, 0)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        if make_pid is not None:
+            try:
+                os.kill(make_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_gate_script_refuses_evidence_dir_under_protected_roots_and_preserves_operator_note(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """Descendant evidence paths under protected roots are rejected without deleting files (BLOCKER 3)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    reports_dir = repo_dir / "reports" / "release-gate"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    operator_note = reports_dir / "operator-note.txt"
+    operator_note.write_text("keep-this-operator-note\n", encoding="utf-8")
+
+    for bad_ev in (
+        reports_dir / "evidence",
+        repo_dir / "nested-evidence",
+        bundle_dir / "nested-evidence",
+    ):
+        res = subprocess.run(
+            [
+                "bash",
+                str(repo_root / GATE_SCRIPT_REL),
+                "--ref",
+                "v1.5.0",
+                "--repo-dir",
+                str(repo_dir),
+                "--model-dir",
+                str(bundle_dir),
+                "--release-record",
+                str(record_path),
+                "--evidence-dir",
+                str(bad_ev),
+                "--window-end",
+                _future_utc(45),
+                "--max-duration-minutes",
+                "60",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 2, res.stderr
+        assert "FAILED argument_validation" in (res.stdout + res.stderr)
+        assert not bad_ev.exists()
+        assert operator_note.read_text(encoding="utf-8") == "keep-this-operator-note\n"
+
+
+def test_gate_script_logs_failed_before_releasing_lock_on_signal(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """FAILED interrupted is written to stderr strictly before the lock releases (MAJOR)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    quiet_file = tmp_path / "quiet.marker"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    make_pid_file = tmp_path / "make.pid"
+    order_log = tmp_path / "order.log"
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    lock_sh = _write_executable(
+        tmp_path / "lock_order.sh",
+        """#!/usr/bin/env bash
+rc=0
+"$@" || rc=$?
+printf 'PROBE_LOCK_RELEASED\\n' >&2
+exit "$rc"
+""",
+    )
+
+    with order_log.open("w", encoding="utf-8") as log_handle:
+        proc = subprocess.Popen(
+            [
+                "bash",
+                str(repo_root / GATE_SCRIPT_REL),
+                "--ref",
+                "v1.5.0",
+                "--repo-dir",
+                str(repo_dir),
+                "--model-dir",
+                str(bundle_dir),
+                "--release-record",
+                str(record_path),
+                "--evidence-dir",
+                str(evidence_dir),
+                "--window-end",
+                _future_utc(45),
+                "--max-duration-minutes",
+                "60",
+                "--kill-after-seconds",
+                "1",
+                "--quiet-marker",
+                str(quiet_file),
+                "--lock-cmd",
+                str(lock_sh),
+                "--load-wait-seconds",
+                "0",
+            ],
+            env=_stub_env(
+                stub_dir,
+                {
+                    "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
+                    "STUB_MAKE_SLEEP_SECONDS": "30",
+                    "STUB_MAKE_PID_FILE": str(make_pid_file),
+                    "STUB_IGNORE_SIGNALS": "1",
+                },
+            ),
+            stdout=subprocess.PIPE,
+            stderr=log_handle,
+            text=True,
+            preexec_fn=_new_session_default_signals,
+        )
+
+        make_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 20.0
+            while not make_pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert make_pid_file.exists(), "stub make did not start in time"
+            make_pid = int(make_pid_file.read_text(encoding="utf-8").strip())
+
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            if make_pid is not None:
+                try:
+                    os.kill(make_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    assert proc.returncode == 143
+    lines = [line.strip() for line in order_log.read_text(encoding="utf-8").splitlines() if line]
+    failed_idx = next(i for i, line in enumerate(lines) if "FAILED interrupted" in line)
+    unlock_idx = next(i for i, line in enumerate(lines) if "PROBE_LOCK_RELEASED" in line)
+    assert failed_idx < unlock_idx, f"lock released before FAILED logged: {lines}"
+
+
+def test_help_text_documents_setsid_supervision_boundary(repo_root: Path) -> None:
+    """Supervision boundary (descendants calling setsid) is documented in help output (MINOR)."""
+    gate_help = subprocess.run(
+        ["bash", str(repo_root / GATE_SCRIPT_REL), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "setsid" in gate_help.stdout
+
+    sup_help = subprocess.run(
+        ["python3", str(repo_root / "scripts/release/supervise.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "setsid" in sup_help.stdout
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])

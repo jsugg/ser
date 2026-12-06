@@ -4,8 +4,11 @@
 # Refuses to start if the window crosses any blocked UTC window or exceeds the hard time cap.
 # Process supervision (time cap, signal forwarding, process-group SIGTERM/SIGKILL, and waiting
 # until no process remains) is delegated to scripts/release/supervise.py.
+# Process-group boundary: wrappers and gated commands must remain in the supervised process
+# group; descendants calling setsid() leave the group and escape group supervision.
 # Any failing step or signal exits non-zero, prints "FAILED <step>", stops the gate process
-# group before releasing any lock or clearing the quiet marker, and never prints RELEASE_GATE_OK.
+# group before logging failure, releasing any lock, and clearing the quiet marker, and never
+# prints RELEASE_GATE_OK.
 #
 # Error-handling convention:
 # Bash disables `set -e` inside any function invoked on the left of `||`, `&&`, or `if`.
@@ -31,33 +34,124 @@ read_loadavg_1m() {
 }
 
 read_other_cpu_cores() {
+  local cancel_path="${1:-}"
   if [[ "${SER_RELEASE_OTHER_CPU_SOURCE:-auto}" != "ps" && -r /proc/stat ]]; then
     python3 -c '
-import pathlib, time
+import os, pathlib, sys, time
+cancel_path = sys.argv[1]
 def read_cpu():
     parts = pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]
     nums = [int(x) for x in parts]
     return sum(nums), nums[3] + (nums[4] if len(nums) > 4 else 0)
 t1, i1 = read_cpu()
-time.sleep(1.0)
+end = time.monotonic() + 1.0
+while time.monotonic() < end:
+    if cancel_path and os.path.exists(cancel_path):
+        sys.exit(143)
+    time.sleep(0.05)
 t2, i2 = read_cpu()
 dt_total = max(t2 - t1, 1)
 dt_busy = max((t2 - t1) - (i2 - i1), 0)
 cores = len([line for line in pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines() if line.startswith("cpu") and line[3:4].isdigit()])
 print(f"{(dt_busy / dt_total) * max(cores, 1):.4f}")
-' || return $?
+' "$cancel_path" || return $?
     return 0
   fi
   local self_pid="$$"
   ps -eo pid=,pcpu= | awk -v me="$self_pid" '$1 != me { sum += $2 } END { printf "%.4f\n", sum / 100.0 }' || return $?
 }
 
+drain_pgid() {
+  local pgid="$1"
+  local kill_after="${2:-15}"
+  [[ "$pgid" =~ ^[0-9]+$ ]] || return 0
+  kill -0 -- "-${pgid}" 2>/dev/null || return 0
+
+  kill -TERM -- "-${pgid}" 2>/dev/null || true
+  local deadline_steps
+  deadline_steps="$(awk -v s="$kill_after" 'BEGIN { n = int(s * 20); print (n > 0 ? n : 1) }')"
+  local waited=0
+  while kill -0 -- "-${pgid}" 2>/dev/null && [[ "$waited" -lt "$deadline_steps" ]]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+  if kill -0 -- "-${pgid}" 2>/dev/null; then
+    kill -KILL -- "-${pgid}" 2>/dev/null || true
+    local post=0
+    while kill -0 -- "-${pgid}" 2>/dev/null && [[ "$post" -lt 100 ]]; do
+      sleep 0.05
+      post=$((post + 1))
+    done
+  fi
+  return 0
+}
+
 # Internal entry point invoked inside --lock-cmd (or directly) so lock wrappers running
-# under /bin/sh (dash) do not need bash exported functions.
+# under /bin/sh (dash) do not need bash exported functions. Because this process runs
+# inside the lock, draining any orphaned gate process group and printing FAILED before
+# exiting guarantees: gate group gone -> FAILED logged -> lock released.
 if [[ "${1:-}" == "--internal-gate-body" ]]; then
+  printf '%d\n' "$$" > "$SER_GATE_BODY_STARTED_FILE"
+
+  body_log_interrupted_and_exit() {
+    local sig_name="$1"
+    local exit_code="$2"
+    if [[ -n "${SER_GATE_BODY_CHILD_PGID:-}" && -s "$SER_GATE_BODY_CHILD_PGID" ]]; then
+      local cpgid
+      cpgid="$(tr -d '[:space:]' < "$SER_GATE_BODY_CHILD_PGID" 2>/dev/null || true)"
+      if [[ -n "$cpgid" ]]; then
+        drain_pgid "$cpgid" "${SER_GATE_BODY_KILL_AFTER:-15}"
+      fi
+    fi
+    if [[ ! -e "$SER_GATE_BODY_FAILED_LOGGED" ]]; then
+      printf 'FAILED interrupted (step=release_gate signal=%s rc=%d)\n' "$sig_name" "$exit_code" >&2
+      printf '%s %d\n' "$sig_name" "$exit_code" > "$SER_GATE_BODY_FAILED_LOGGED"
+    fi
+    exit "$exit_code"
+  }
+
+  body_check_cancel() {
+    if [[ -e "$SER_GATE_BODY_CANCEL_FILE" ]]; then
+      local c_sig="TERM"
+      local c_rc="143"
+      read -r c_sig c_rc < "$SER_GATE_BODY_CANCEL_FILE" || true
+      [[ "$c_rc" =~ ^[0-9]+$ ]] || c_rc="143"
+      body_log_interrupted_and_exit "$c_sig" "$c_rc"
+    fi
+  }
+
+  # shellcheck disable=SC2329
+  body_on_signal() {
+    local sig_name="$1"
+    local exit_code="$2"
+    trap '' INT TERM HUP
+    if [[ ! -e "$SER_GATE_BODY_CANCEL_FILE" ]]; then
+      printf '%s %d\n' "$sig_name" "$exit_code" > "$SER_GATE_BODY_CANCEL_FILE"
+    fi
+    if [[ -n "${SER_GATE_BODY_SUPERVISOR_PID:-}" && -s "$SER_GATE_BODY_SUPERVISOR_PID" ]]; then
+      local spid
+      spid="$(tr -d '[:space:]' < "$SER_GATE_BODY_SUPERVISOR_PID" 2>/dev/null || true)"
+      if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
+        kill -TERM "$spid" 2>/dev/null || true
+        while kill -0 "$spid" 2>/dev/null; do
+          sleep 0.05
+        done
+      fi
+    fi
+    body_log_interrupted_and_exit "$sig_name" "$exit_code"
+  }
+  trap 'body_on_signal INT 130' INT
+  trap 'body_on_signal TERM 143' TERM
+  trap 'body_on_signal HUP 129' HUP
+
+  body_check_cancel
+
   now_exec="$(date -u +%s)"
   fresh_load_full="$(read_loadavg_full)"
-  fresh_other_cpu="$(read_other_cpu_cores)"
+  body_check_cancel
+  fresh_other_cpu=""
+  fresh_other_cpu="$(read_other_cpu_cores "$SER_GATE_BODY_CANCEL_FILE")" || body_check_cancel
+  body_check_cancel
 
   if [[ "${SER_GATE_BODY_ACQUIRE_DEADLINE_TS:-0}" -gt 0 && "$now_exec" -gt "$SER_GATE_BODY_ACQUIRE_DEADLINE_TS" ]]; then
     printf 'lock acquired after deadline (%s): abandoned\n' "$SER_GATE_BODY_ACQUIRE_DEADLINE_RAW" \
@@ -82,6 +176,8 @@ if [[ "${1:-}" == "--internal-gate-body" ]]; then
   } > "$SER_GATE_BODY_EVIDENCE_DIR/lock-acquired.txt"
   cp -p "$SER_GATE_BODY_EVIDENCE_DIR/lock-acquired.txt" "$SER_GATE_BODY_EVIDENCE_DIR/gate-started.txt"
 
+  body_check_cancel
+
   # The inner command appends make's real exit status to SER_GATE_BODY_MAKE_STATUS
   # from inside any --wrapper, while supervise.py enforces the hard cap and group cleanup
   # and appends its own exit status to SER_GATE_BODY_SUPERVISOR_STATUS.
@@ -104,8 +200,22 @@ if [[ "${1:-}" == "--internal-gate-body" ]]; then
       --kill-after "$SER_GATE_BODY_KILL_AFTER" \
       --status-file "$SER_GATE_BODY_SUPERVISOR_STATUS" \
       --pid-file "$SER_GATE_BODY_SUPERVISOR_PID" \
+      --child-pgid-file "$SER_GATE_BODY_CHILD_PGID" \
+      --cancel-file "$SER_GATE_BODY_CANCEL_FILE" \
       -- "${gate_cmd[@]}"
   ) > "$SER_GATE_BODY_EVIDENCE_DIR/release-gate.log" 2>&1 || gate_rc=$?
+
+  # If the supervisor itself was killed (e.g. SIGKILL -> 137) or any member of the gate
+  # process group survived, drain the group BEFORE releasing the lock.
+  if [[ -n "${SER_GATE_BODY_CHILD_PGID:-}" && -s "$SER_GATE_BODY_CHILD_PGID" ]]; then
+    cpgid="$(tr -d '[:space:]' < "$SER_GATE_BODY_CHILD_PGID" 2>/dev/null || true)"
+    if [[ -n "$cpgid" ]]; then
+      drain_pgid "$cpgid" "${SER_GATE_BODY_KILL_AFTER:-15}"
+    fi
+  fi
+
+  # If cancelled by signal, emit FAILED interrupted BEFORE releasing the lock.
+  body_check_cancel
 
   # Skip post-check if interrupted by a signal so the lock is released immediately.
   if [[ -n "${SER_GATE_BODY_POST_CHECK:-}" && "$gate_rc" -lt 128 ]]; then
@@ -131,7 +241,7 @@ Options (or corresponding environment variables):
   --repo-dir DIR                   Repository checkout directory (SER_RELEASE_REPO_DIR, default: .)
   --model-dir DIR                  Model bundle directory containing SHA256SUMS (SER_RELEASE_MODEL_DIR, required)
   --release-record PATH            Release record JSON path (SER_RELEASE_RECORD, default: <model-dir>/record.json)
-  --evidence-dir DIR               Evidence output directory; must be absent or empty (SER_RELEASE_EVIDENCE_DIR, required)
+  --evidence-dir DIR               Evidence output directory; must be absent or empty and outside protected roots (SER_RELEASE_EVIDENCE_DIR, required)
   --window-end UTC_ISO             UTC window end, e.g. 2026-12-31T05:57:00Z (SER_RELEASE_WINDOW_END, required)
   --window-start UTC_ISO           Optional UTC window start (SER_RELEASE_WINDOW_START)
   --max-duration-minutes MIN       Hard time cap in minutes (SER_RELEASE_MAX_DURATION_MINUTES, required)
@@ -154,6 +264,11 @@ Options (or corresponding environment variables):
   --skip-fetch                     Skip git fetch origin (SER_RELEASE_SKIP_FETCH=true)
   --dry-run                        Validate arguments, window, cap, and blocked windows; print plan and exit
   -h, --help                       Show this help message and exit
+
+Supervision limit:
+  Process supervision tracks the gate's process group via scripts/release/supervise.py.
+  Wrappers and gated commands must remain in the supervised process group; any descendant
+  that calls setsid() leaves the group and cannot be signalled or waited on.
 EOF
 }
 
@@ -198,6 +313,10 @@ supervisor_status_file=""
 make_status_file=""
 post_status_file=""
 supervisor_pid_file=""
+child_pgid_file=""
+cancel_flag_file=""
+body_started_file=""
+failed_logged_file=""
 gate_marker_file=""
 
 clear_quiet_marker() {
@@ -214,48 +333,86 @@ clear_quiet_marker() {
 
 cleanup_temp_files() {
   local f
-  for f in "$supervisor_status_file" "$make_status_file" "$post_status_file" "$supervisor_pid_file" "$gate_marker_file"; do
+  for f in \
+    "$supervisor_status_file" "$make_status_file" "$post_status_file" \
+    "$supervisor_pid_file" "$child_pgid_file" "$cancel_flag_file" \
+    "$body_started_file" "$failed_logged_file" "$gate_marker_file"; do
     if [[ -n "$f" && -e "$f" ]]; then
       rm -f "$f" || true
     fi
   done
 }
 
-stop_supervisor_only() {
-  if [[ -n "${supervisor_pid_file:-}" && -s "$supervisor_pid_file" ]]; then
-    local sup_pid
-    sup_pid="$(tr -d '[:space:]' < "$supervisor_pid_file" 2>/dev/null || true)"
-    if [[ "$sup_pid" =~ ^[0-9]+$ ]] && kill -0 "$sup_pid" 2>/dev/null; then
-      kill -TERM "$sup_pid" 2>/dev/null || true
-      while kill -0 "$sup_pid" 2>/dev/null; do
-        sleep 0.05
-      done
+write_cancel_flag() {
+  local sig_name="$1"
+  local exit_code="$2"
+  if [[ -n "${cancel_flag_file:-}" ]]; then
+    local tmp_cancel="${cancel_flag_file}.tmp.$$"
+    printf '%s %d\n' "$sig_name" "$exit_code" > "$tmp_cancel" 2>/dev/null || true
+    mv -f "$tmp_cancel" "$cancel_flag_file" 2>/dev/null || true
+  fi
+}
+
+drain_recorded_child_pgid() {
+  if [[ -n "${child_pgid_file:-}" && -s "$child_pgid_file" ]]; then
+    local cpgid
+    cpgid="$(tr -d '[:space:]' < "$child_pgid_file" 2>/dev/null || true)"
+    if [[ -n "$cpgid" ]]; then
+      drain_pgid "$cpgid" "$kill_after_seconds"
     fi
   fi
 }
 
-stop_active_child() {
-  if [[ -n "${active_child_pid:-}" ]]; then
-    # Give lock_cmd / gate body a brief moment to exit cleanly now that supervise.py exited.
-    local waited=0
-    while kill -0 "$active_child_pid" 2>/dev/null && [[ "$waited" -lt 40 ]]; do
-      sleep 0.05
-      waited=$((waited + 1))
-    done
-    if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
-      kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
-      local w2=0
-      while (kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null) && [[ "$w2" -lt 40 ]]; do
-        sleep 0.05
-        w2=$((w2 + 1))
-      done
-      if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
-        kill -KILL -- "-${active_child_pid}" 2>/dev/null || kill -KILL "$active_child_pid" 2>/dev/null || true
+stop_active_child_for_signal() {
+  if [[ -z "${active_child_pid:-}" ]]; then
+    drain_recorded_child_pgid
+    return 0
+  fi
+
+  # If the gate body has not started yet (e.g. lock_cmd is blocked waiting for flock,
+  # or we are in sleep during wait_window_start/clean_host_check), signal the child directly.
+  if [[ -z "${body_started_file:-}" || ! -e "$body_started_file" ]]; then
+    kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
+  elif [[ -n "${supervisor_pid_file:-}" && -s "$supervisor_pid_file" ]]; then
+    local spid
+    spid="$(tr -d '[:space:]' < "$supervisor_pid_file" 2>/dev/null || true)"
+    if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
+      kill -TERM "$spid" 2>/dev/null || true
+    fi
+  fi
+
+  # Wait up to kill_after + 6s for the gate body (which observes cancel_flag_file) to drain
+  # the gate group, log FAILED interrupted, and release the lock cleanly.
+  local max_steps
+  max_steps="$(awk -v s="$kill_after_seconds" 'BEGIN { print int((s + 6) * 20) }')"
+  local waited=0
+  while kill -0 "$active_child_pid" 2>/dev/null && [[ "$waited" -lt "$max_steps" ]]; do
+    # Re-check supervisor_pid_file in case supervise.py started right as signal arrived.
+    if [[ -n "${supervisor_pid_file:-}" && -s "$supervisor_pid_file" ]]; then
+      local spid2
+      spid2="$(tr -d '[:space:]' < "$supervisor_pid_file" 2>/dev/null || true)"
+      if [[ "$spid2" =~ ^[0-9]+$ ]] && kill -0 "$spid2" 2>/dev/null; then
+        kill -TERM "$spid2" 2>/dev/null || true
       fi
     fi
-    wait "$active_child_pid" 2>/dev/null || true
-    active_child_pid=""
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+
+  if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
+    kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
+    local w2=0
+    while (kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null) && [[ "$w2" -lt 40 ]]; do
+      sleep 0.05
+      w2=$((w2 + 1))
+    done
+    if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
+      kill -KILL -- "-${active_child_pid}" 2>/dev/null || kill -KILL "$active_child_pid" 2>/dev/null || true
+    fi
   fi
+  wait "$active_child_pid" 2>/dev/null || true
+  active_child_pid=""
+  drain_recorded_child_pgid
 }
 
 fail_step() {
@@ -272,18 +429,21 @@ fail_step() {
 }
 
 # Order on every signal path:
-#   1. gate process group gone (supervise.py exits)
-#   2. FAILED interrupted printed
-#   3. lock released (active_child_pid exits)
-#   4. quiet marker cleared
+#   1. cancel_flag_file written atomically
+#   2. gate process group drained (supervise.py + body)
+#   3. FAILED interrupted printed BEFORE lock release (inside --internal-gate-body when active)
+#   4. lock released (active_child_pid exits)
+#   5. quiet marker cleared
 on_signal() {
   local sig_name="$1"
   local exit_code="$2"
   trap '' INT TERM HUP
-  stop_supervisor_only
+  write_cancel_flag "$sig_name" "$exit_code"
+  stop_active_child_for_signal
   failed_reported="true"
-  printf 'FAILED interrupted (step=%s signal=%s rc=%d)\n' "$current_step" "$sig_name" "$exit_code" >&2
-  stop_active_child
+  if [[ -z "${failed_logged_file:-}" || ! -e "$failed_logged_file" ]]; then
+    printf 'FAILED interrupted (step=%s signal=%s rc=%d)\n' "$current_step" "$sig_name" "$exit_code" >&2
+  fi
   cleanup_temp_files
   clear_quiet_marker || true
   exit "$exit_code"
@@ -291,8 +451,7 @@ on_signal() {
 
 on_exit() {
   local rc=$?
-  stop_supervisor_only
-  stop_active_child
+  stop_active_child_for_signal
   cleanup_temp_files
   clear_quiet_marker || true
   if [[ "$rc" -ne 0 && "$failed_reported" != "true" ]]; then
@@ -604,12 +763,27 @@ fi
 [[ -d "$model_dir" ]] || fail_step "argument_validation" 2 "model directory does not exist: $model_dir"
 [[ -f "$release_record" ]] || fail_step "argument_validation" 2 "release record does not exist: $release_record"
 
+# Reject --evidence-dir equal to or beneath any protected root (model dir, release record dir,
+# repository checkout, or reports/release-gate) before creating or modifying anything.
 record_parent="$(dirname "$release_record")"
-if [[ "$evidence_dir" == "$model_dir" || "$evidence_dir_raw" -ef "$model_dir" || \
-      "$evidence_dir" == "$record_parent" || "$evidence_dir_raw" -ef "$record_parent" || \
-      "$evidence_dir" == "$repo_dir" || "$evidence_dir_raw" -ef "$repo_dir" ]]; then
-  fail_step "argument_validation" 2 "--evidence-dir must not overlap --model-dir, --release-record directory, or --repo-dir"
-fi
+overlap_msg="$(
+  python3 - "$evidence_dir" "$model_dir" "$record_parent" "$repo_dir" "$repo_dir/reports/release-gate" <<'PY'
+import pathlib
+import sys
+
+ev = pathlib.Path(sys.argv[1])
+roots = [
+    ("model directory", pathlib.Path(sys.argv[2])),
+    ("release record directory", pathlib.Path(sys.argv[3])),
+    ("repository checkout", pathlib.Path(sys.argv[4])),
+    ("reports/release-gate", pathlib.Path(sys.argv[5])),
+]
+for label, root in roots:
+    if ev == root or ev.is_relative_to(root):
+        print(f"--evidence-dir ({ev}) overlaps or lies inside {label} ({root})")
+        sys.exit(2)
+PY
+)" || fail_step "argument_validation" 2 "$overlap_msg"
 
 # Require --evidence-dir to be absent or empty; never delete pre-existing files.
 if [[ -e "$evidence_dir_raw" || -L "$evidence_dir_raw" ]]; then
@@ -734,14 +908,19 @@ if host_is_busy "$load_1m" "$other_cpu"; then
     "load1=${load_1m} (max=${max_load}), other_cpu=${other_cpu} (max=${max_other_cpu})"
 fi
 
-# Remove any stale reports/release-gate before invoking the gate so stale verdicts cannot be copied.
+# Prepare per-run coordination files inside evidence_dir without deleting anything in
+# reports/release-gate (stale files there are rejected by the gate_marker_file mtime check).
 current_step="prepare_gate"
-rm -rf "$repo_dir/reports/release-gate" || fail_step "prepare_gate" "$?"
 supervisor_status_file="$(mktemp "$evidence_dir/.sup-status.XXXXXX")" || fail_step "prepare_gate" "$?"
 make_status_file="$(mktemp "$evidence_dir/.make-status.XXXXXX")" || fail_step "prepare_gate" "$?"
 post_status_file="$(mktemp "$evidence_dir/.post-status.XXXXXX")" || fail_step "prepare_gate" "$?"
 supervisor_pid_file="$(mktemp "$evidence_dir/.sup-pid.XXXXXX")" || fail_step "prepare_gate" "$?"
+child_pgid_file="$(mktemp "$evidence_dir/.child-pgid.XXXXXX")" || fail_step "prepare_gate" "$?"
 gate_marker_file="$(mktemp "$evidence_dir/.gate-marker.XXXXXX")" || fail_step "prepare_gate" "$?"
+cancel_flag_file="${evidence_dir}/.gate-cancel.$$"
+body_started_file="${evidence_dir}/.body-started.$$"
+failed_logged_file="${evidence_dir}/.failed-logged.$$"
+rm -f "$cancel_flag_file" "$body_started_file" "$failed_logged_file" || fail_step "prepare_gate" "$?"
 
 current_step="release_gate"
 export SER_GATE_BODY_EVIDENCE_DIR="$evidence_dir"
@@ -758,6 +937,10 @@ export SER_GATE_BODY_SUPERVISE="$supervise_script"
 export SER_GATE_BODY_SUPERVISOR_STATUS="$supervisor_status_file"
 export SER_GATE_BODY_MAKE_STATUS="$make_status_file"
 export SER_GATE_BODY_SUPERVISOR_PID="$supervisor_pid_file"
+export SER_GATE_BODY_CHILD_PGID="$child_pgid_file"
+export SER_GATE_BODY_CANCEL_FILE="$cancel_flag_file"
+export SER_GATE_BODY_STARTED_FILE="$body_started_file"
+export SER_GATE_BODY_FAILED_LOGGED="$failed_logged_file"
 export SER_GATE_BODY_POST_STATUS="$post_status_file"
 export SER_GATE_BODY_POST_CHECK="$post_check_cmd"
 
@@ -776,6 +959,8 @@ else
   wait "$active_child_pid" || wrapper_rc=$?
   active_child_pid=""
 fi
+
+drain_recorded_child_pgid
 
 read_single_rc() {
   local path="$1"
@@ -799,10 +984,15 @@ PY
 
 sup_rc="$(read_single_rc "$supervisor_status_file")" || fail_step "release_gate" "$?"
 make_rc="$(read_single_rc "$make_status_file")" || fail_step "release_gate" "$?"
-rm -f "$supervisor_status_file" "$make_status_file" "$supervisor_pid_file"
+rm -f "$supervisor_status_file" "$make_status_file" "$supervisor_pid_file" \
+  "$child_pgid_file" "$cancel_flag_file" "$body_started_file" "$failed_logged_file"
 supervisor_status_file=""
 make_status_file=""
 supervisor_pid_file=""
+child_pgid_file=""
+cancel_flag_file=""
+body_started_file=""
+failed_logged_file=""
 
 if [[ "$sup_rc" =~ ^[0-9]+$ ]]; then
   printf '%s\n' "$sup_rc" > "$evidence_dir/gate.rc" || fail_step "release_gate" "$?"
@@ -811,13 +1001,20 @@ elif [[ "$make_rc" =~ ^[0-9]+$ ]]; then
 fi
 
 collect_best_effort_on_failure() {
-  if [[ -d "$repo_dir/reports/release-gate" ]]; then
-    local item
-    for item in "$repo_dir"/reports/release-gate/*; do
-      if [[ -f "$item" ]]; then
-        cp -p "$item" "$evidence_dir/" 2>/dev/null || true
-      fi
-    done
+  local reports_dir="$repo_dir/reports/release-gate"
+  if [[ -d "$reports_dir" && -n "${gate_marker_file:-}" && -e "$gate_marker_file" ]]; then
+    python3 - "$reports_dir" "$gate_marker_file" "$evidence_dir" <<'PY' 2>/dev/null || true
+import pathlib
+import shutil
+import sys
+
+reports_dir = pathlib.Path(sys.argv[1])
+marker_mtime_ns = pathlib.Path(sys.argv[2]).stat().st_mtime_ns
+evidence_dir = pathlib.Path(sys.argv[3])
+for entry in sorted(reports_dir.iterdir()):
+    if entry.is_file() and entry.stat().st_mtime_ns >= marker_mtime_ns:
+        shutil.copy2(entry, evidence_dir / entry.name)
+PY
   fi
   cp -p "$release_record" "$evidence_dir/record.json" 2>/dev/null || true
 }

@@ -272,3 +272,101 @@ time.sleep(30)
                 os.kill(child_pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_supervise_preserves_inherited_flock_fd_on_supervisor_sigkill(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """Child inherits outer flock FD so supervisor SIGKILL cannot silently drop the lock."""
+    lock_file = tmp_path / "outer.lock"
+    child_pid_file = tmp_path / "child.pid"
+    sup_pid_file = tmp_path / "sup.pid"
+
+    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    os.set_inheritable(lock_fd, True)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(repo_root / SUPERVISE_SCRIPT_REL),
+            "--cap-seconds",
+            "30",
+            "--kill-after",
+            "1",
+            "--pid-file",
+            str(sup_pid_file),
+            "--",
+            sys.executable,
+            "-c",
+            (
+                f"import os, pathlib, time; "
+                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+                f"time.sleep(30)"
+            ),
+        ],
+        close_fds=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    # Drop parent's copy of lock_fd so only supervisor + child hold it.
+    os.close(lock_fd)
+
+    child_pid: int | None = None
+    try:
+        child_pid = int(_wait_for_file(child_pid_file, timeout=10.0))
+        sup_pid = int(_wait_for_file(sup_pid_file, timeout=10.0))
+        os.kill(sup_pid, signal.SIGKILL)
+        proc.wait(timeout=10.0)
+
+        # Even after supervisor is dead, the orphaned child still holds the flock.
+        assert _pid_alive(child_pid)
+        with pytest.raises(BlockingIOError):
+            _assert_flock_free(lock_file)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if child_pid is not None and _pid_alive(child_pid):
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 5.0
+            while _pid_alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+    _assert_flock_free(lock_file)
+
+
+def test_supervise_cancel_file_prevents_spawn(repo_root: Path, tmp_path: Path) -> None:
+    """If --cancel-file already exists before spawn, the command is never started."""
+    cancel_file = tmp_path / "cancel.flag"
+    cancel_file.write_text("TERM 143\n", encoding="utf-8")
+    status_file = tmp_path / "status.rc"
+    ran_marker = tmp_path / "ran.txt"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / SUPERVISE_SCRIPT_REL),
+            "--cap-seconds",
+            "10",
+            "--cancel-file",
+            str(cancel_file),
+            "--status-file",
+            str(status_file),
+            "--",
+            sys.executable,
+            "-c",
+            f"import pathlib; pathlib.Path({str(ran_marker)!r}).write_text('ran')",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 143
+    assert status_file.read_text(encoding="utf-8").splitlines() == ["143"]
+    assert not ran_marker.exists()
