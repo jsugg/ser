@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .basis_global_emotions import build_basis_global_emotions_manifest_jsonl
 from .biic_podcast import (
     BIIC_PODCAST_CORPUS_ID,
     build_biic_podcast_manifest_jsonl,
@@ -12,6 +13,9 @@ from .crema_d import (
     build_crema_d_manifest_jsonl,
     build_crema_d_utterances,
 )
+from .emouerj import build_emouerj_manifest_jsonl
+from .emovome import build_emovome_manifest_jsonl
+from .meld import build_meld_manifest_jsonl
 from .mesd import build_mesd_manifest_jsonl
 from .msp_podcast import (
     MSP_PODCAST_CORPUS_ID,
@@ -68,6 +72,7 @@ __all__ = [
     "SPANISH_MEACORPUS_2023_CORPUS_ID",
     "build_asvp_esd_manifest_jsonl",
     "build_att_hack_manifest_jsonl",
+    "build_basis_global_emotions_manifest_jsonl",
     "build_biic_podcast_manifest_jsonl",
     "build_biic_podcast_utterances",
     "build_cafe_manifest_jsonl",
@@ -75,9 +80,12 @@ __all__ = [
     "build_crema_d_manifest_jsonl",
     "build_crema_d_utterances",
     "build_emodb_2_manifest_jsonl",
+    "build_emouerj_manifest_jsonl",
     "build_emov_db_manifest_jsonl",
+    "build_emovome_manifest_jsonl",
     "build_escorpus_pe_manifest_jsonl",
     "build_jl_corpus_manifest_jsonl",
+    "build_meld_manifest_jsonl",
     "build_mesd_manifest_jsonl",
     "build_msp_podcast_manifest_jsonl",
     "build_msp_podcast_utterances",

@@ -22,14 +22,25 @@ def load_accurate(request: BackendLoadRequest) -> EncoderBackend:
     with compiler_cache(request.compile_cache_root, worker=request.max_threads is not None):
         if request.max_threads is not None:
             configure_worker_runtime(request.max_threads)
-        encoder = WhisperBackend(
-            model_id=head.encoder_model_id,
-            max_chunk_seconds=head.max_chunk_seconds,
-            cache_dir=default_encoder_cache_dir(),
-            local_files_only=True,
-            device="cpu",
-            dtype="float32",
-        )
+        if head.layer_policy != "last":
+            encoder = WhisperBackend(
+                model_id=head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+                cache_dir=default_encoder_cache_dir(),
+                local_files_only=True,
+                device="cpu",
+                dtype="float32",
+                layer_policy=head.layer_policy,
+            )
+        else:
+            encoder = WhisperBackend(
+                model_id=head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+                cache_dir=default_encoder_cache_dir(),
+                local_files_only=True,
+                device="cpu",
+                dtype="float32",
+            )
         encoder.prepare_runtime()
         pooled_dim = encoder.feature_dim * 2
     if head.expected_feature_size != pooled_dim:

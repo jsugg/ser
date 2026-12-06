@@ -222,7 +222,7 @@ def _build_main_parser(settings: AppConfig) -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "Versioned dataset recipe JSON path or built-in 'research-v1'. "
+            "Versioned dataset recipe JSON path or built-in 'research-v1' / 'en-es-pt-v1'. "
             "Training audits and routes manifests before feature extraction."
         ),
     )

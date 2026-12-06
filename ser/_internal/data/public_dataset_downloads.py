@@ -25,6 +25,8 @@ from ser._internal.data import provider_dataset_preparation as provider_dataset_
 from ser._internal.data import provider_downloads as provider_download_helpers
 from ser._internal.data import zenodo_downloads as zenodo_download_helpers
 from ser._internal.data.catalog.public_datasets import (
+    EMOUERJ_ZENODO_ARCHIVE_KEY,
+    EMOUERJ_ZENODO_RECORD_ID,
     MESD_DEFAULT_VERSION,
     MESD_EXTRACT_DIR_NAME,
     MESD_MENDELEY_DATASET_ID,
@@ -495,6 +497,20 @@ def prepare_ravdess_from_zenodo(*, dataset_root: Path) -> AutoDownloadArtifacts:
         dataset_root=dataset_root,
         record_id=RAVDESS_ZENODO_RECORD_ID,
         file_key=RAVDESS_ZENODO_ARCHIVE_KEY,
+        source_manifest_file_name=DEFAULT_SOURCE_MANIFEST_FILE_NAME,
+        download_zenodo_archive=_download_zenodo_archive,
+        ensure_extracted_archive=_ensure_extracted_archive,
+        collect_wav_files=_collect_wav_files,
+        write_source_manifest=_write_source_manifest,
+    )
+
+
+def prepare_emouerj_from_zenodo(*, dataset_root: Path) -> AutoDownloadArtifacts:
+    """Downloads and extracts the Brazilian Portuguese emoUERJ archive from Zenodo."""
+    return zenodo_download_helpers.prepare_ravdess_from_zenodo(
+        dataset_root=dataset_root,
+        record_id=EMOUERJ_ZENODO_RECORD_ID,
+        file_key=EMOUERJ_ZENODO_ARCHIVE_KEY,
         source_manifest_file_name=DEFAULT_SOURCE_MANIFEST_FILE_NAME,
         download_zenodo_archive=_download_zenodo_archive,
         ensure_extracted_archive=_ensure_extracted_archive,

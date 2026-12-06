@@ -1347,6 +1347,12 @@ def publish_prepared_features(
     split_digest = current_split_digest(settings)
     quarantine_digest = _current_quarantine_digest()
     model_revision = _resolved_model_revision(backend_id=backend_id, model_id=model_id)
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    resolved_windowing_policy = dict(windowing_policy)
+    layer_policy = resolve_layer_selection_policy()
+    if backend_id in {MEDIUM_BACKEND_ID, ACCURATE_BACKEND_ID} and layer_policy.needs_hidden_states:
+        resolved_windowing_policy["encoder_layer_policy"] = layer_policy.policy_id
     plan = build_prepared_plan(
         settings=settings,
         readiness=readiness,
@@ -1370,7 +1376,7 @@ def publish_prepared_features(
             int(x_train.shape[1]),
         ),
         feature_dtype=str(np.asarray(x_train).dtype),
-        windowing_policy=windowing_policy,
+        windowing_policy=resolved_windowing_policy,
         noise_statistics=noise_statistics,
         payload_path=payload_path,
         package_version=_package_version(),
@@ -1421,6 +1427,16 @@ def validate_operation_plan(
         cache_keys=_cache_keys(settings, trusted_namespace),
         package_version=_package_version(),
     )
+    if backend_id in {MEDIUM_BACKEND_ID, ACCURATE_BACKEND_ID}:
+        from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+        plan_policy = str(plan.windowing_policy.get("encoder_layer_policy", "last"))
+        active_policy = resolve_layer_selection_policy().policy_id
+        if plan_policy != active_policy:
+            raise PreparedPlanError(
+                f"Prepared plan was built with encoder_layer_policy={plan_policy!r}, "
+                f"but active SER_ENCODER_LAYER_POLICY is {active_policy!r}."
+            )
     return plan
 
 

@@ -179,6 +179,11 @@ class EmbeddingCache:
             payload["segment_duration_seconds"] = round(float(duration_seconds), 6)
         if audio_form is not None:
             payload["audio_form"] = audio_form
+        from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+        layer_policy = resolve_layer_selection_policy()
+        if layer_policy.needs_hidden_states:
+            payload["encoder_layer_policy"] = layer_policy.policy_id
         serialized: str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 

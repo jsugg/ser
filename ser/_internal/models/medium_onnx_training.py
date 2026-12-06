@@ -199,6 +199,14 @@ def build_onnx_training_encoder(
     model_id: str, encoder: MediumOnnxEncoder, settings: AppConfig
 ) -> OnnxTrainingEncoder:
     """Loads the configured Int8 graph after verifying it against the pinned digest and size."""
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    layer_policy = resolve_layer_selection_policy()
+    if layer_policy.needs_hidden_states:
+        raise ValueError(
+            f"SER_ENCODER_LAYER_POLICY={layer_policy.policy_id!r} is not supported with "
+            "encoder_runtime=onnx_int8; the pinned Int8 ONNX graph emits the last layer only."
+        )
     loaded = load_verified_onnx_encoder(
         onnx_graph_path(settings),
         expected_sha256=encoder.onnx_sha256,

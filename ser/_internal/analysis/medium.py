@@ -53,6 +53,7 @@ def build_offline_xlsr_encoder(
     *,
     max_chunk_seconds: float = DEFAULT_MEDIUM_MAX_CHUNK_S,
     cache_dir: Path | None = None,
+    layer_policy: str = "last",
 ) -> XLSRBackend:
     """Adapts the shared verified encoder to the analyser's CPU and framing rules."""
     _require_medium_dependencies()
@@ -89,6 +90,7 @@ def build_offline_xlsr_encoder(
         dtype="float32",
         feature_extractor=extract_features,
         model=verified.model,
+        layer_policy=layer_policy,
     )
 
 
@@ -157,6 +159,14 @@ def _glibc_heap_trimmer() -> Callable[[], None] | None:
 
 
 def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    layer_policy = resolve_layer_selection_policy()
+    if layer_policy.needs_hidden_states:
+        raise _MediumOnnxRefused(
+            f"SER_ENCODER_LAYER_POLICY={layer_policy.policy_id!r} is not supported with "
+            "encoder_runtime=onnx_int8; the pinned Int8 ONNX graph emits the last layer only."
+        )
     runtime = request.encoder_runtime
     assert runtime is not None
     if (
@@ -220,10 +230,17 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
         if request.max_threads is not None:
             _configure_worker_runtime(request.max_threads)
         head = load_medium_head(request)
-        encoder = build_offline_xlsr_encoder(
-            head.encoder_model_id,
-            max_chunk_seconds=head.max_chunk_seconds,
-        )
+        if head.layer_policy != "last":
+            encoder = build_offline_xlsr_encoder(
+                head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+                layer_policy=head.layer_policy,
+            )
+        else:
+            encoder = build_offline_xlsr_encoder(
+                head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+            )
         encoder.prepare_runtime()
         pooled_dim = encoder.feature_dim * 2
     if head.expected_feature_size is not None and head.expected_feature_size != pooled_dim:

@@ -179,7 +179,10 @@ _PROFILES: dict[str, DatasetCapabilityProfile] = {
     ),
     "asvp-esd": DatasetCapabilityProfile(
         dataset_id="asvp-esd",
-        summary="Spanish emotional speech dataset packaged on Zenodo.",
+        summary=(
+            "Multilingual emotional speech dataset packaged on Zenodo "
+            "(Chinese, English, French, Russian/Other; no dedicated Spanish code)."
+        ),
         modalities=("audio",),
         label_schema="emotion_inferred_from_paths",
         has_label_mapping=True,
@@ -297,6 +300,85 @@ _PROFILES: dict[str, DatasetCapabilityProfile] = {
         mergeable_with_emotion_ontology=False,
         recommended_uses=("ssl_pretraining", "domain_adaptation"),
         notes=("Manual access and custom label pipeline are required.",),
+    ),
+    "emouerj": DatasetCapabilityProfile(
+        dataset_id="emouerj",
+        summary="Brazilian Portuguese acted emotional speech corpus (8 actors, 377 clips, CC BY 4.0).",
+        modalities=("audio",),
+        label_schema="emotion_4_class",
+        has_label_mapping=True,
+        supervised_ser_candidate=True,
+        ssl_candidate=True,
+        multimodal_candidate=False,
+        mergeable_with_emotion_ontology=True,
+        recommended_uses=(
+            "supervised_ser_training",
+            "cross_lingual_emotion_transfer",
+            "ssl_pretraining",
+        ),
+        notes=(
+            "Per-clip speaker IDs (m01-m04, w01-w04) encoded in filenames.",
+            "Covers 4 classes: happy, angry, sad, neutral.",
+        ),
+    ),
+    "basis-global-emotions": DatasetCapabilityProfile(
+        dataset_id="basis-global-emotions",
+        summary=(
+            "Multilingual steered emotional speech corpus (108 locales including EN, "
+            "9 Spanish locales, pt-BR, and pt-PT; cross-locale speaker IDs)."
+        ),
+        modalities=("audio", "metadata"),
+        label_schema="emotion_8_class_plus_styles",
+        has_label_mapping=True,
+        supervised_ser_candidate=True,
+        ssl_candidate=True,
+        multimodal_candidate=False,
+        mergeable_with_emotion_ontology=True,
+        recommended_uses=(
+            "supervised_ser_training",
+            "cross_lingual_emotion_transfer",
+            "cross_corpus_emotion_merge",
+        ),
+        notes=(
+            "Manually gated on Hugging Face under basis-data-license-1.0 (permissive for trained models).",
+            "Group splits by cross-locale speaker_id; filter delivery styles outside the 8-class ontology.",
+        ),
+    ),
+    "meld": DatasetCapabilityProfile(
+        dataset_id="meld",
+        summary="Natural conversational English multi-party dialogue emotion corpus (~13k utterances).",
+        modalities=("audio", "text", "metadata"),
+        label_schema="emotion_7_class",
+        has_label_mapping=True,
+        supervised_ser_candidate=True,
+        ssl_candidate=True,
+        multimodal_candidate=True,
+        mergeable_with_emotion_ontology=True,
+        recommended_uses=(
+            "supervised_ser_training",
+            "cross_corpus_emotion_merge",
+            "audio_text_emotion_fusion",
+        ),
+        notes=(
+            "Includes official train/dev/test splits, speaker names, dialogue IDs, and transcripts.",
+        ),
+    ),
+    "emovome": DatasetCapabilityProfile(
+        dataset_id="emovome",
+        summary="Natural Spanish WhatsApp voice-message emotion corpus (100 speakers, 7 expert emotions).",
+        modalities=("audio", "metadata"),
+        label_schema="emotion_7_class",
+        has_label_mapping=True,
+        supervised_ser_candidate=True,
+        ssl_candidate=True,
+        multimodal_candidate=False,
+        mergeable_with_emotion_ontology=True,
+        recommended_uses=(
+            "supervised_ser_training",
+            "cross_lingual_emotion_transfer",
+            "domain_adaptation",
+        ),
+        notes=("Raw audio requires academic-only institutional agreement via Zenodo 10694370.",),
     ),
 }
 

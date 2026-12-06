@@ -37,7 +37,12 @@ _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6, "mfcc_stats": 30}
 _READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
-_REQUIRED_EXTENSIONS = (*_READING_EXTENSIONS, "calibration", "encoder_runtime")
+_REQUIRED_EXTENSIONS = (
+    *_READING_EXTENSIONS,
+    "calibration",
+    "encoder_runtime",
+    "encoder_layer_policy",
+)
 _ENCODER_RUNTIME_SOURCE_FILES = (
     "config.json",
     "model.safetensors",
@@ -360,6 +365,7 @@ class EncoderSpec:
     expected_feature_dim: int
     frame_size_seconds: float
     frame_stride_seconds: float
+    layer_policy: str = "last"
 
 
 @dataclass(frozen=True)
@@ -611,7 +617,12 @@ def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
     stride = _frame_seconds(features.get("frame_stride_seconds"), profile)
     if stride > size:
         raise _invalid(f"{profile} frame layout")
-    return EncoderSpec(identifier, dimension, size, stride)
+    raw_layer_policy = features.get("encoder_layer_policy")
+    if raw_layer_policy is None:
+        layer_policy = "last"
+    else:
+        layer_policy = _text(raw_layer_policy, "encoder layer policy")
+    return EncoderSpec(identifier, dimension, size, stride, layer_policy=layer_policy)
 
 
 def verify_artifact(data: bytes) -> VerifiedArtifact:
@@ -678,6 +689,20 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
             manifest["encoder_runtime"],
             encoder_model_id=encoder_spec.model_id,
         )
+    if "encoder_layer_policy" in manifest:
+        if encoder_spec is None:
+            raise _invalid("encoder layer policy profile")
+        top_layer_policy = _text(manifest["encoder_layer_policy"], "encoder layer policy")
+        if top_layer_policy == "last" or top_layer_policy != encoder_spec.layer_policy:
+            raise _invalid("encoder layer policy")
+    elif encoder_spec is not None and encoder_spec.layer_policy != "last":
+        raise _invalid("encoder layer policy")
+    if (
+        encoder_runtime is not None
+        and encoder_spec is not None
+        and encoder_spec.layer_policy != "last"
+    ):
+        raise _invalid("encoder layer policy for onnx runtime")
     training_audio = _audio(features.get("training_audio"))
     if profile == "accurate" and training_audio != TrainingAudioForm(16000, 1, True):
         raise _invalid("accurate training audio")
@@ -818,6 +843,7 @@ def encode_model(
     reading_policy: ReadingPolicy = _NO_READING_POLICY,
     training_rows_sha256: str | None = None,
     encoder_runtime: EncoderRuntime | None = None,
+    encoder_layer_policy: str | None = None,
 ) -> bytes:
     """Converts a fitted estimator's numeric prediction state to safe bytes."""
     from sklearn.neural_network import MLPClassifier
@@ -870,7 +896,14 @@ def encode_model(
     if encoder_runtime is not None:
         if profile != "medium":
             raise _invalid("encoder runtime profile")
+        if encoder_layer_policy is not None and encoder_layer_policy != "last":
+            raise _invalid("encoder layer policy for onnx runtime")
         extensions["encoder_runtime"] = asdict(encoder_runtime)
+    if encoder_layer_policy is not None and encoder_layer_policy != "last":
+        if profile == "fast":
+            raise _invalid("fast encoder layer policy")
+        features["encoder_layer_policy"] = encoder_layer_policy
+        extensions["encoder_layer_policy"] = encoder_layer_policy
     if profile == "fast":
         if encoder_model_id is not None:
             raise _invalid("fast encoder model id")

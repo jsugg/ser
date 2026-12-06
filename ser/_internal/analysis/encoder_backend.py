@@ -51,12 +51,21 @@ class EncoderHead:
     window_size_seconds: float
     window_stride_seconds: float
     max_chunk_seconds: float
+    layer_policy: str = "last"
 
 
 def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: float) -> EncoderHead:
     spec = request.encoder_spec
     if request.artifact_format != "safe" or spec is None:
         raise ValueError("Encoder analysis requires a safe classifier with an encoder spec.")
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    active_layer_policy = resolve_layer_selection_policy().policy_id
+    if active_layer_policy != spec.layer_policy:
+        raise ValueError(
+            f"Model was trained with encoder layer policy {spec.layer_policy!r}, "
+            f"but runtime SER_ENCODER_LAYER_POLICY is {active_layer_policy!r}."
+        )
     labels = request.manifest.identity.labels
     scorer = load_classifier_payload(
         request.payload,
@@ -72,6 +81,7 @@ def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: fl
         spec.frame_size_seconds,
         spec.frame_stride_seconds,
         max_chunk_seconds,
+        layer_policy=spec.layer_policy,
     )
 
 

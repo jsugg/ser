@@ -587,12 +587,28 @@ def normalized_pcm_digest(path: Path, *, sample_id: str | None = None) -> str:
     return digest.hexdigest()
 
 
+def _layer_scoped_namespace(base: str) -> str:
+    """Appends a deterministic suffix to ``base`` only when a non-last layer policy is active."""
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    policy = resolve_layer_selection_policy()
+    if not policy.needs_hidden_states:
+        return base
+    suffix = hashlib.sha256(policy.policy_id.encode("utf-8")).hexdigest()[:12]
+    return f"{base}_layer_{suffix}"
+
+
 def medium_embedding_cache_name(settings: AppConfig) -> str:
-    """Returns the medium embedding namespace, bound to the Int8 graph digest when selected."""
+    """Returns the medium embedding namespace, bound to the Int8 graph digest or layer policy."""
     encoder = getattr(getattr(settings, "medium_training", None), "onnx_encoder", None)
     if encoder is None:
-        return PROFILE_CACHE_NAMESPACES["medium"]
+        return _layer_scoped_namespace(PROFILE_CACHE_NAMESPACES["medium"])
     return f"medium_embeddings_onnx_int8_{encoder.onnx_sha256}"
+
+
+def accurate_embedding_cache_name() -> str:
+    """Returns the accurate embedding namespace, scoped by encoder layer policy when non-last."""
+    return _layer_scoped_namespace(PROFILE_CACHE_NAMESPACES["accurate"])
 
 
 def expected_cache_namespace(settings: AppConfig) -> str:
@@ -600,6 +616,8 @@ def expected_cache_namespace(settings: AppConfig) -> str:
     profile = resolve_profile_name(settings)
     if profile == "medium":
         return medium_embedding_cache_name(settings)
+    if profile == "accurate":
+        return accurate_embedding_cache_name()
     return PROFILE_CACHE_NAMESPACES[profile]
 
 

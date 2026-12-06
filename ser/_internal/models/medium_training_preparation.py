@@ -133,11 +133,18 @@ def eligible_calibration_dev(
 def medium_embedding_cache(path: Path, *, dtype: str) -> EmbeddingCache:
     """The frame cache, or the pooled cache when ``SER_MEDIUM_POOLED_CACHE`` opts in.
 
-    Pooled entries are bound to the namespace (which carries the graph digest) and dtype.
+    Pooled entries are bound to the namespace (which carries the graph digest), dtype,
+    and active encoder layer policy.
     """
     if not pooled_cache_enabled():
         return EmbeddingCache(path)
-    return PooledFeatureCache(path, encoder_identity={"namespace": path.name, "dtype": dtype})
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    identity = {"namespace": path.name, "dtype": dtype}
+    layer_policy = resolve_layer_selection_policy()
+    if layer_policy.needs_hidden_states:
+        identity["encoder_layer_policy"] = layer_policy.policy_id
+    return PooledFeatureCache(path, encoder_identity=identity)
 
 
 def _pool_dev_example(
@@ -349,6 +356,20 @@ def persist_encoder_model(
     fitted = [sample for sample in train_utterances if sample.sample_id in fitted_ids]
     check_fitted_rows(train_windows, fitted_count, fitted)
     inventory = training_inventory_bytes(train_windows) if inventory_path else None
+    from ser._internal.models.training_orchestration import prepared_plan_for_operation
+    from ser._internal.repr.layer_selection import resolve_layer_selection_policy
+
+    active_plan = prepared_plan_for_operation(settings)
+    if active_plan is not None:
+        raw_plan_policy = active_plan.windowing_policy.get("encoder_layer_policy")
+        export_layer_policy = (
+            str(raw_plan_policy)
+            if isinstance(raw_plan_policy, str) and raw_plan_policy != "last"
+            else None
+        )
+    else:
+        layer_policy = resolve_layer_selection_policy()
+        export_layer_policy = layer_policy.policy_id if layer_policy.needs_hidden_states else None
     data = encode_model(
         model,
         model_id=encoder_model_id,
@@ -367,6 +388,7 @@ def persist_encoder_model(
             hashlib.sha256(inventory).hexdigest() if inventory is not None else None
         ),
         encoder_runtime=encoder_runtime,
+        encoder_layer_policy=export_layer_policy,
     )
     calibration = None
     if calibration_examples:
@@ -489,6 +511,7 @@ def run_medium_profile_training_from_prepared(
         build_grouped_evaluation_controls=build_grouped_evaluation_controls,
         build_training_report=report_with_calibration,
         persist_training_report=persist_training_report,
+        calibration_examples=calibration_examples,
     )
 
 

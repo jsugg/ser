@@ -99,6 +99,25 @@ def _load_utterances_for_settings(
             raise RuntimeError(
                 "Duplicate sample_id values across manifests: " + ", ".join(sorted(duplicates))
             )
+        from ser._internal.data.dataset_prepare import SUPPORTED_DATASETS
+
+        for utterance in utterances:
+            descriptor = SUPPORTED_DATASETS.get(utterance.corpus)
+            if descriptor is None:
+                continue
+            row_policy = (utterance.dataset_policy_id or "").strip()
+            row_license = (utterance.dataset_license_id or "").strip()
+            if (row_policy and row_policy != descriptor.policy_id) or (
+                row_license and row_license != descriptor.license_id
+            ):
+                raise ValueError(
+                    f"Manifest row {utterance.sample_id!r} for corpus {utterance.corpus!r} "
+                    f"carries stale policy/licence metadata ({row_policy!r}/{row_license!r}) "
+                    f"that conflicts with the current catalog "
+                    f"({descriptor.policy_id!r}/{descriptor.license_id!r}). "
+                    f"Regenerate the manifest with: "
+                    f"ser data download --dataset {utterance.corpus} --skip-download"
+                )
         if isinstance(dataset_recipe, str):
             recipe = load_dataset_recipe(dataset_recipe)
             report = audit_dataset_recipe(
