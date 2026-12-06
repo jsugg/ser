@@ -39,6 +39,13 @@ jobs:
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./scripts/ci_classify_changes.sh "$GITHUB_OUTPUT"
 
+      - name: Require a changelog entry for library changes
+        if: github.event_name == 'pull_request'
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/assemble_changelog.py --guard --base "$CI_BASE_SHA" --head "$CI_HEAD_SHA"
+
   code-quality:
     needs: [changes]
     if: needs.changes.outputs.run_full == 'true'

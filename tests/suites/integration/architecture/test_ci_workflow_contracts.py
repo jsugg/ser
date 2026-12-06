@@ -404,6 +404,32 @@ def test_ci_visibility_and_lock_controls_are_wired(repo_root: Path) -> None:
     )
 
 
+def test_changelog_fragments_are_checked_in_prepush_and_guarded_on_pull_requests(
+    repo_root: Path,
+) -> None:
+    """Fragments are validated by the pre-push stage CI runs, and library PRs need an entry."""
+    pre_commit = yaml.safe_load((repo_root / ".pre-commit-config.yaml").read_text("utf-8"))
+    hooks = [hook for repo in pre_commit["repos"] for hook in repo["hooks"]]
+    fragment_hook = next(hook for hook in hooks if hook["id"] == "changelog-fragments")
+    assert fragment_hook["entry"] == "python scripts/assemble_changelog.py --check"
+    assert fragment_hook["stages"] == ["pre-push"]
+    assert fragment_hook["always_run"] is True
+
+    workflow = _workflow(repo_root, "ci.yml")
+    assert "make prepush-check" in _run_commands(_job(workflow, "code-quality"))
+    changes = _job(workflow, "changes")
+    checkout = next(
+        step
+        for step in _steps(changes)
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert _as_mapping(checkout["with"], context="checkout with")["fetch-depth"] == 0
+    guard = _step_by_name(changes, "Require a changelog entry for library changes")
+    assert guard["if"] == "github.event_name == 'pull_request'"
+    assert "scripts/assemble_changelog.py --guard" in str(guard["run"])
+    assert '--base "$CI_BASE_SHA" --head "$CI_HEAD_SHA"' in str(guard["run"])
+
+
 def test_accurate_research_smokes_pass_github_token_to_torch_hub(repo_root: Path) -> None:
     """Accurate-research VAD should avoid unauthenticated `torch.hub` API rate limits."""
     expectations = (
