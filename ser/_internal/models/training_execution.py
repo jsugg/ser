@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, cast
+from typing import Any, Final, Literal, Protocol, TypeVar, cast
 
 import numpy as np
 from sklearn.neural_network import MLPClassifier
@@ -107,6 +107,10 @@ def execute_profile_training(
 
 type SampleWeightingMode = Literal["unweighted", "hierarchical"]
 type HeadTrainerMode = Literal["sklearn", "torch"]
+type TorchAuxTaskName = Literal["vad", "binary_affect"]
+
+TORCH_HEAD_AUX_TASKS_ENV: Final[str] = "SER_TORCH_HEAD_AUX_TASKS"
+_TORCH_AUX_TASK_ORDER: Final[tuple[TorchAuxTaskName, ...]] = ("vad", "binary_affect")
 
 
 def resolve_sample_weighting_mode() -> SampleWeightingMode:
@@ -123,6 +127,108 @@ def resolve_head_trainer_mode() -> HeadTrainerMode:
     if raw == "torch":
         return "torch"
     return "sklearn"
+
+
+def resolve_torch_head_aux_tasks() -> tuple[TorchAuxTaskName, ...]:
+    """Reads ``SER_TORCH_HEAD_AUX_TASKS``; unset disables, blank/unknown entries raise.
+
+    Returns the requested subset of ``vad,binary_affect`` in canonical order.
+    """
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
+    raw = os.getenv(TORCH_HEAD_AUX_TASKS_ENV)
+    if raw is None:
+        return ()
+    allowed = ",".join(_TORCH_AUX_TASK_ORDER)
+    tokens = [token.strip().lower() for token in raw.split(",")]
+    if not raw.strip() or any(not token for token in tokens):
+        raise TorchHeadConfigError(
+            f"{TORCH_HEAD_AUX_TASKS_ENV} must be a comma-separated subset of {allowed!r} "
+            f"when set, got {raw!r}."
+        )
+    unknown = sorted({token for token in tokens if token not in _TORCH_AUX_TASK_ORDER})
+    if unknown:
+        raise TorchHeadConfigError(
+            f"{TORCH_HEAD_AUX_TASKS_ENV} contains unknown task(s) {unknown!r}; "
+            f"expected a comma-separated subset of {allowed!r}."
+        )
+    requested = set(tokens)
+    return tuple(task for task in _TORCH_AUX_TASK_ORDER if task in requested)
+
+
+def build_torch_aux_targets(
+    *,
+    fit_meta: Sequence[object] | None,
+    train_utterances: Sequence[object] | None,
+    aux_tasks: Sequence[TorchAuxTaskName],
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Builds per-window auxiliary targets/masks aligned row-for-row to ``fit_meta``.
+
+    ``fit_meta`` must be the post-holdout fit rows so early-stop rows never carry aux targets.
+    ``vad`` -> float32 ``(n, 3)`` ``[valence, arousal, dominance]``; ``binary_affect`` -> float32
+    ``(n,)`` with ``neutral`` -> 0.0 and any other non-blank value -> 1.0. Masks flag rows whose
+    utterance carries the target.
+    """
+    from ser._internal.data.manifest import VadTarget
+
+    if not aux_tasks or not fit_meta:
+        return {}, {}
+    utterance_by_sample: dict[str, object] = {}
+    for utterance in train_utterances or ():
+        sample_id = getattr(utterance, "sample_id", None)
+        if isinstance(sample_id, str) and sample_id:
+            utterance_by_sample[sample_id] = utterance
+
+    n_rows = len(fit_meta)
+    vad_values = np.zeros((n_rows, 3), dtype=np.float32)
+    vad_mask = np.zeros(n_rows, dtype=np.bool_)
+    affect_values = np.zeros(n_rows, dtype=np.float32)
+    affect_mask = np.zeros(n_rows, dtype=np.bool_)
+    for row, meta in enumerate(fit_meta):
+        sample_id = getattr(meta, "sample_id", None)
+        if not isinstance(sample_id, str):
+            continue
+        utterance = utterance_by_sample.get(sample_id)
+        if utterance is None:
+            continue
+        vad = getattr(utterance, "vad", None)
+        if "vad" in aux_tasks and isinstance(vad, VadTarget):
+            try:
+                vad.validate()
+            except ValueError as err:
+                raise ValueError(
+                    f"Utterance {sample_id!r} has an invalid VAD target: {err}"
+                ) from err
+            vad_values[row] = (vad.valence, vad.arousal, vad.dominance)
+            vad_mask[row] = True
+        affect = getattr(utterance, "binary_affect", None)
+        if "binary_affect" in aux_tasks and isinstance(affect, str) and affect.strip():
+            affect_values[row] = 0.0 if affect.strip().lower() == "neutral" else 1.0
+            affect_mask[row] = True
+
+    targets: dict[str, np.ndarray] = {}
+    masks: dict[str, np.ndarray] = {}
+    if "vad" in aux_tasks:
+        targets["vad"], masks["vad"] = vad_values, vad_mask
+    if "binary_affect" in aux_tasks:
+        targets["binary_affect"], masks["binary_affect"] = affect_values, affect_mask
+    return targets, masks
+
+
+def _torch_aux_fields(
+    aux_tasks: Sequence[TorchAuxTaskName],
+    aux_masks: Mapping[str, np.ndarray],
+) -> dict[str, object]:
+    """Returns opt-in auxiliary-task report fields; empty when ``SER_TORCH_HEAD_AUX_TASKS`` unset."""
+    if not aux_tasks:
+        return {}
+    return {
+        "aux_tasks": list(aux_tasks),
+        "aux_target_windows": {
+            task: int(np.count_nonzero(aux_masks[task])) if task in aux_masks else 0
+            for task in aux_tasks
+        },
+    }
 
 
 def _float_env(name: str, default: float) -> float:
@@ -280,8 +386,9 @@ def _torch_head_report_controls(
     holdout_windows: int,
     fit_dtype: str | None = None,
     compact: bool = False,
+    aux_fields: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Builds Torch head controls for reports; preserves exact main keys when Wave 2 is off."""
+    """Builds Torch head controls for reports; preserves exact main keys when opt-ins are off."""
     if compact:
         controls: dict[str, object] = {
             "trainer": "torch",
@@ -310,14 +417,22 @@ def _torch_head_report_controls(
             controls["fit_windows"] = fit_windows
             controls["early_stop_holdout_windows"] = holdout_windows
         controls.update(_torch_wave2_fields(torch_cfg))
+    if aux_fields:
+        controls.update(aux_fields)
     return controls
 
 
-def _torch_wave2_provenance(torch_cfg: Any | None) -> dict[str, object]:
-    """Returns Wave 2 provenance block only when opt-in loss/distillation controls are active."""
-    if not _has_wave2_torch_options(torch_cfg):
-        return {}
-    return {"torch_head_training": _torch_wave2_fields(torch_cfg)}
+def _torch_wave2_provenance(
+    torch_cfg: Any | None,
+    aux_fields: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Returns the ``torch_head_training`` provenance block only when opt-in controls are active."""
+    block: dict[str, object] = (
+        _torch_wave2_fields(torch_cfg) if _has_wave2_torch_options(torch_cfg) else {}
+    )
+    if aux_fields:
+        block.update(aux_fields)
+    return {"torch_head_training": block} if block else {}
 
 
 def _compute_hierarchical_weights(
@@ -449,6 +564,8 @@ def execute_default_profile_training(
     x_dev: np.ndarray | None = None,
     y_dev: Sequence[str] | None = None,
     dev_sample_ids: Sequence[str] | None = None,
+    auxiliary_targets: Mapping[str, np.ndarray] | None = None,
+    auxiliary_masks: Mapping[str, np.ndarray] | None = None,
 ) -> ProfileTrainingExecution[_ModelT, _PersistedArtifactsT]:
     """Runs default fit/predict-string profile-training execution."""
 
@@ -468,6 +585,8 @@ def execute_default_profile_training(
                 x_dev=x_dev,
                 y_dev=y_dev,
                 dev_sample_ids=dev_sample_ids,
+                auxiliary_targets=auxiliary_targets,
+                auxiliary_masks=auxiliary_masks,
             )
             model.steps[:] = result.pipeline.steps
             return model
@@ -646,6 +765,7 @@ def run_medium_profile_training(
     weighting_mode = resolve_sample_weighting_mode()
     trainer_mode = resolve_head_trainer_mode()
     torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    aux_tasks = resolve_torch_head_aux_tasks() if trainer_mode == "torch" else ()
     x_fit: np.ndarray = prepared.x_train.astype(np.float32, copy=False)
     y_fit: Sequence[str] = prepared.y_train
     fit_meta: Sequence[object] | None = prepared.train_meta
@@ -659,6 +779,12 @@ def run_medium_profile_training(
             train_meta=prepared.train_meta,
             train_utterances=prepared.train_utterances,
         )
+    aux_targets, aux_masks = build_torch_aux_targets(
+        fit_meta=fit_meta,
+        train_utterances=prepared.train_utterances,
+        aux_tasks=aux_tasks,
+    )
+    aux_fields = _torch_aux_fields(aux_tasks, aux_masks)
     w_fit = (
         _compute_hierarchical_weights(fit_meta, y_fit) if weighting_mode == "hierarchical" else None
     )
@@ -677,6 +803,7 @@ def run_medium_profile_training(
                     fit_windows=int(x_fit.shape[0]),
                     holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
                     fit_dtype="float32",
+                    aux_fields=aux_fields,
                 )
             )
             return model
@@ -720,7 +847,7 @@ def run_medium_profile_training(
         **(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
-        **_torch_wave2_provenance(torch_cfg),
+        **_torch_wave2_provenance(torch_cfg, aux_fields),
     }
     execution = execute_default_profile_training(
         create_classifier=create_validated_classifier,
@@ -737,6 +864,8 @@ def run_medium_profile_training(
         x_dev=x_val,
         y_dev=y_val,
         dev_sample_ids=val_sample_ids,
+        auxiliary_targets=aux_targets or None,
+        auxiliary_masks=aux_masks or None,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
@@ -838,6 +967,7 @@ def run_accurate_profile_training(
     weighting_mode = resolve_sample_weighting_mode()
     trainer_mode = resolve_head_trainer_mode()
     torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
+    aux_tasks = resolve_torch_head_aux_tasks() if trainer_mode == "torch" else ()
     x_fit: np.ndarray = prepared.x_train
     y_fit: Sequence[str] = prepared.y_train
     fit_meta: Sequence[object] | None = prepared.train_meta
@@ -851,6 +981,12 @@ def run_accurate_profile_training(
             train_meta=prepared.train_meta,
             train_utterances=prepared.train_utterances,
         )
+    aux_targets, aux_masks = build_torch_aux_targets(
+        fit_meta=fit_meta,
+        train_utterances=prepared.train_utterances,
+        aux_tasks=aux_tasks,
+    )
+    aux_fields = _torch_aux_fields(aux_tasks, aux_masks)
     w_fit = (
         _compute_hierarchical_weights(fit_meta, y_fit) if weighting_mode == "hierarchical" else None
     )
@@ -866,7 +1002,7 @@ def run_accurate_profile_training(
         **(
             {"sample_weighting": effective_weighting} if effective_weighting != "unweighted" else {}
         ),
-        **_torch_wave2_provenance(torch_cfg),
+        **_torch_wave2_provenance(torch_cfg, aux_fields),
     }
     accurate_classifier_controls: dict[str, object] = {}
     if effective_weighting != "unweighted":
@@ -879,6 +1015,7 @@ def run_accurate_profile_training(
                 fit_windows=int(x_fit.shape[0]),
                 holdout_windows=int(x_val.shape[0]) if x_val is not None else 0,
                 compact=True,
+                aux_fields=aux_fields,
             )
         )
     execution = execute_default_profile_training(
@@ -896,6 +1033,8 @@ def run_accurate_profile_training(
         x_dev=x_val,
         y_dev=y_val,
         dev_sample_ids=val_sample_ids,
+        auxiliary_targets=aux_targets or None,
+        auxiliary_masks=aux_masks or None,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
