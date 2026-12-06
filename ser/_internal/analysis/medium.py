@@ -22,6 +22,7 @@ from ser._internal.repr.onnx_xlsr import (
     ONNX_MAX_CHUNK_SECONDS,
     OnnxGraphDigestMismatch,
     OnnxXLSRBackend,
+    PinnedOnnxGraph,
     load_verified_onnx_encoder,
     pinned_onnx_graph,
 )
@@ -159,8 +160,11 @@ def _glibc_heap_trimmer() -> Callable[[], None] | None:
     return trim
 
 
-def _require_onnx_layer_policy(request: BackendLoadRequest) -> None:
-    """Refuses graphs whose baked-in layer policy is not the one the model was trained with."""
+def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph | None:
+    """Returns the source-pinned graph the head must use, or refuses a head the source does not pin.
+
+    The head's recorded policy decides; ``SER_ENCODER_LAYER_POLICY`` can only agree with it.
+    """
     from ser._internal.repr.layer_selection import (
         LAYER_POLICY_ENV,
         resolve_layer_selection_policy,
@@ -169,29 +173,27 @@ def _require_onnx_layer_policy(request: BackendLoadRequest) -> None:
     spec = request.encoder_spec
     runtime = request.encoder_runtime
     assert spec is not None and runtime is not None
-    explicit = bool(os.environ.get(LAYER_POLICY_ENV, "").strip())
-    active = resolve_layer_selection_policy().policy_id
-    if explicit and active != spec.layer_policy:
-        raise _MediumOnnxRefused(
-            f"SER_ENCODER_LAYER_POLICY={active!r} does not match the model's encoder layer "
-            f"policy {spec.layer_policy!r}."
-        )
+    if os.environ.get(LAYER_POLICY_ENV, "").strip():
+        active = resolve_layer_selection_policy().policy_id
+        if active != spec.layer_policy:
+            raise _MediumOnnxRefused(
+                f"SER_ENCODER_LAYER_POLICY={active!r} does not match the model's encoder layer "
+                f"policy {spec.layer_policy!r}."
+            )
     if spec.layer_policy == "last":
-        return
+        return None
     repo_id, _, revision = spec.model_id.rpartition("@")
     pin = pinned_onnx_graph(repo_id, revision, layer_policy=spec.layer_policy)
     if pin is None:
-        if not explicit:
-            raise _MediumOnnxRefused(
-                f"No pinned Int8 ONNX graph exists for encoder layer policy "
-                f"{spec.layer_policy!r}; set SER_ENCODER_LAYER_POLICY to confirm it."
-            )
-        return
-    if runtime.onnx_sha256 != pin.sha256:
+        raise _MediumOnnxRefused(
+            f"No pinned Int8 ONNX graph exists for encoder layer policy {spec.layer_policy!r}."
+        )
+    if (runtime.onnx_sha256, runtime.onnx_size_bytes) != (pin.sha256, pin.size_bytes):
         raise _MediumOnnxRefused(
             f"The model's ONNX graph is not the pinned Int8 graph for encoder layer policy "
             f"{spec.layer_policy!r}."
         )
+    return pin
 
 
 def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
@@ -203,7 +205,9 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
         or request.encoder_spec is None
     ):
         raise _MediumOnnxRefused("The model declares an unsupported encoder runtime.")
-    _require_onnx_layer_policy(request)
+    pin = _pinned_onnx_graph_for_head(request)
+    expected_sha256 = runtime.onnx_sha256 if pin is None else pin.sha256
+    expected_size_bytes = runtime.onnx_size_bytes if pin is None else pin.size_bytes
     if request.onnx_path is None or request.onnx_threads is None:
         raise _MediumOnnxRefused("The medium ONNX encoder graph was not located.")
     if importlib.util.find_spec("onnxruntime") is None:
@@ -211,8 +215,8 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
     try:
         return load_verified_onnx_encoder(
             request.onnx_path,
-            expected_sha256=runtime.onnx_sha256,
-            expected_size_bytes=runtime.onnx_size_bytes,
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
             max_threads=request.onnx_threads,
             staging_dir=request.onnx_staging_dir,
             between_chunks=_glibc_heap_trimmer() if request.max_threads is not None else None,

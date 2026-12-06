@@ -7,7 +7,7 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -17,7 +17,9 @@ from tests.suites.unit.analysis._stand_ins import CANONICAL_RATE_HZ, tone
 from tests.suites.unit.models.test_safe_artifact import _ENCODER_RUNTIME_SOURCES, _fit
 
 import ser._internal.analysis.encoder_backend as encoder_backend
+import ser._internal.analysis.medium as medium_module
 from ser._internal.analysis.backend import BackendLoadRequest
+from ser._internal.analysis.errors import _MediumOnnxRefused
 from ser._internal.config.schema import MediumOnnxEncoder, default_profile_model_id
 from ser._internal.models.artifact_safe import (
     EncoderRuntime,
@@ -56,6 +58,12 @@ def _digest(graph: bytes) -> str:
     return hashlib.sha256(graph).hexdigest()
 
 
+def _layer_pins(
+    monkeypatch: pytest.MonkeyPatch, pins: dict[tuple[str, str, str], onnx_xlsr.PinnedOnnxGraph]
+) -> None:
+    monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_LAYER_GRAPHS", MappingProxyType(pins))
+
+
 @pytest.fixture(autouse=True)
 def _pins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SER_ENCODER_LAYER_POLICY", raising=False)
@@ -64,15 +72,16 @@ def _pins(monkeypatch: pytest.MonkeyPatch) -> None:
         (REPO_ID, REVISION),
         replace(PROJECT_PIN, sha256=_digest(GRAPH), size_bytes=len(GRAPH)),
     )
-    monkeypatch.setitem(
-        onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS,
-        (REPO_ID, REVISION, POLICY),
-        replace(
-            PROJECT_PIN,
-            sha256=_digest(LAYER_GRAPH),
-            size_bytes=len(LAYER_GRAPH),
-            layer_policy=POLICY,
-        ),
+    _layer_pins(
+        monkeypatch,
+        {
+            (REPO_ID, REVISION, POLICY): replace(
+                PROJECT_PIN,
+                sha256=_digest(LAYER_GRAPH),
+                size_bytes=len(LAYER_GRAPH),
+                layer_policy=POLICY,
+            )
+        },
     )
 
 
@@ -112,8 +121,9 @@ def test_the_lookup_helper_keeps_last_graphs_in_the_original_table() -> None:
 def test_a_pin_filed_under_the_wrong_policy_is_not_returned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setitem(
-        onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS, (REPO_ID, REVISION, "mean_all"), PROJECT_PIN
+    _layer_pins(
+        monkeypatch,
+        {**onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS, (REPO_ID, REVISION, "mean_all"): PROJECT_PIN},
     )
     assert onnx_xlsr.pinned_onnx_graph(REPO_ID, REVISION, layer_policy="mean_all") is None
 
@@ -289,14 +299,19 @@ def test_a_torch_head_still_needs_the_env_to_match_its_policy(
         encoder_backend.load_safe_encoder_head(request, max_chunk_seconds=10.0)
 
 
-@pytest.fixture
-def layer_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _stage_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes) -> Path:
     graph = tmp_path / "graph" / "medium-xlsr-int8.onnx"
-    graph.parent.mkdir()
-    graph.write_bytes(LAYER_GRAPH)
+    graph.parent.mkdir(exist_ok=True)
+    graph.write_bytes(content)
     monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", str(graph))
     monkeypatch.setitem(sys.modules, "onnxruntime", stand_in.fake_onnxruntime())
     monkeypatch.setattr(stand_in.FakeInferenceSession, "created", [])
+    return graph
+
+
+@pytest.fixture
+def layer_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    _stage_graph(tmp_path, monkeypatch, LAYER_GRAPH)
     return _layer_head(tmp_path, _runtime(LAYER_GRAPH))
 
 
@@ -309,16 +324,6 @@ def test_a_pinned_layer_graph_scores_without_any_env(layer_head: Path) -> None:
     assert session.loaded_bytes == LAYER_GRAPH
 
 
-def test_a_head_pointing_at_the_last_graph_is_refused_for_a_layer_policy(
-    tmp_path: Path, layer_head: Path
-) -> None:
-    head = _layer_head(tmp_path, _runtime(GRAPH))
-
-    with pytest.raises(AnalysisModelLoadError, match="not the pinned Int8 graph"):
-        UtteranceAnalyzer.load(profile="medium", model_path=head, config=INLINE)
-    assert not stand_in.FakeInferenceSession.created
-
-
 def test_an_explicit_conflicting_policy_is_refused_at_graph_load(
     layer_head: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -329,16 +334,121 @@ def test_an_explicit_conflicting_policy_is_refused_at_graph_load(
     assert not stand_in.FakeInferenceSession.created
 
 
-def test_an_unpinned_policy_needs_the_env_to_confirm_it(
-    layer_head: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("env", [None, POLICY], ids=["env-unset", "env-matches-head"])
+def test_an_unpinned_policy_is_refused_even_when_the_env_matches_the_head(
+    layer_head: Path, monkeypatch: pytest.MonkeyPatch, env: str | None
 ) -> None:
-    monkeypatch.delitem(onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS, (REPO_ID, REVISION, POLICY))
+    _layer_pins(monkeypatch, {})
+    if env is not None:
+        monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", env)
 
     with pytest.raises(AnalysisModelLoadError, match="No pinned Int8 ONNX graph"):
         UtteranceAnalyzer.load(profile="medium", model_path=layer_head, config=INLINE)
+    assert not stand_in.FakeInferenceSession.created
 
-    monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", POLICY)
-    with UtteranceAnalyzer.load(profile="medium", model_path=layer_head, config=INLINE):
-        pass
-    (session,) = stand_in.FakeInferenceSession.created
-    assert session.loaded_bytes == LAYER_GRAPH
+
+def _load_request(head: Path, graph: Path) -> BackendLoadRequest:
+    from ser._internal.analysis import artifact
+
+    manifest, opened = artifact.open_model(
+        head.read_bytes(), profile="medium", expected_sha256=None, allow_legacy_baseline=False
+    )
+    return BackendLoadRequest(
+        manifest.artifact_format,
+        opened.payload,
+        manifest,
+        None,
+        encoder_spec=opened.metadata.encoder_spec,
+        encoder_runtime=opened.metadata.encoder_runtime,
+        onnx_path=str(graph),
+        onnx_threads=1,
+    )
+
+
+def _refusal(request: BackendLoadRequest) -> str:
+    with pytest.raises(_MediumOnnxRefused) as refused:
+        medium_module.load_medium(request)
+    assert not stand_in.FakeInferenceSession.created
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("policy", [POLICY], ids=["layers"])
+def test_a_head_digest_that_differs_from_the_pin_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str | None
+) -> None:
+    forged = b"head and file agree on a graph the pin never approved"
+    graph = _stage_graph(tmp_path, monkeypatch, forged)
+    head = _layer_head(tmp_path, _runtime(forged), policy)
+
+    assert "not the pinned Int8 graph" in _refusal(_load_request(head, graph))
+
+
+@pytest.mark.parametrize("env", [None, POLICY], ids=["env-unset", "env-matches-head"])
+def test_a_non_default_head_carrying_the_last_graph_digest_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: str | None
+) -> None:
+    graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
+    head = _layer_head(tmp_path, _runtime(GRAPH), POLICY)
+    if env is not None:
+        monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", env)
+
+    message = _refusal(_load_request(head, graph))
+    assert POLICY in message and "not the pinned Int8 graph" in message
+
+
+@pytest.mark.parametrize("policy", [POLICY], ids=["layers"])
+def test_a_head_size_that_differs_from_the_pin_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str | None
+) -> None:
+    content = GRAPH if policy is None else LAYER_GRAPH
+    graph = _stage_graph(tmp_path, monkeypatch, content)
+    head = _layer_head(
+        tmp_path, replace(_runtime(content), onnx_size_bytes=len(content) + 1), policy
+    )
+
+    assert "not the pinned Int8 graph" in _refusal(_load_request(head, graph))
+
+
+def test_the_load_is_verified_against_the_pin_not_the_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = _stage_graph(tmp_path, monkeypatch, LAYER_GRAPH)
+    head = _layer_head(tmp_path, _runtime(LAYER_GRAPH))
+    expected: list[tuple[str, int]] = []
+    real = medium_module.load_verified_onnx_encoder
+
+    def spy(path: object, *, expected_sha256: str, expected_size_bytes: int, **kwargs: Any) -> Any:
+        expected.append((expected_sha256, expected_size_bytes))
+        return real(
+            path,  # type: ignore[arg-type]
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(medium_module, "load_verified_onnx_encoder", spy)
+    pin = onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS[(REPO_ID, REVISION, POLICY)]
+
+    medium_module.load_medium(_load_request(head, graph)).close()
+
+    assert expected == [(pin.sha256, pin.size_bytes)]
+
+
+@pytest.mark.parametrize("env", [None, "last", POLICY], ids=["env-unset", "env-last", "env-head"])
+def test_the_env_never_changes_which_pinned_graph_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: str | None
+) -> None:
+    graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
+    head = _layer_head(tmp_path, _runtime(GRAPH), None)
+    if env is not None:
+        monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", env)
+    request = _load_request(head, graph)
+
+    if env == POLICY:
+        with pytest.raises(ValueError, match="runtime SER_ENCODER_LAYER_POLICY"):
+            medium_module.load_medium(request)
+        assert not stand_in.FakeInferenceSession.created
+    else:
+        medium_module.load_medium(request).close()
+        (session,) = stand_in.FakeInferenceSession.created
+        assert session.loaded_bytes == GRAPH

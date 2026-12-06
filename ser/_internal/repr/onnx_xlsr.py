@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Protocol, cast
 
 import numpy as np
@@ -68,7 +69,9 @@ PINNED_ONNX_GRAPHS: Final[dict[tuple[str, str], PinnedOnnxGraph]] = {
 
 # Approved graphs exported with a non-default ``--layer-policy``, keyed by
 # ``(repo_id, revision, layer_policy)``; the ``last`` graphs stay in ``PINNED_ONNX_GRAPHS``.
-PINNED_ONNX_LAYER_GRAPHS: Final[dict[tuple[str, str, str], PinnedOnnxGraph]] = {}
+PINNED_ONNX_LAYER_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnxGraph]] = MappingProxyType(
+    {}
+)
 
 
 def pinned_onnx_graph(

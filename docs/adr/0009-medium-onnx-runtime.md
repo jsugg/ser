@@ -127,10 +127,13 @@ unchanged. The policy lives in the graph, so the digest selects it.
 `SER_ENCODER_LAYER_POLICY`. A `last` record must not carry `layer_policy`;
 any other policy must record exactly the pinned value, and a policy with no
 pinned graph is refused. A `.ser` head may combine `encoder_runtime` with a
-non-`last` `encoder_layer_policy`; both stay required extensions. At load, an
-explicit `SER_ENCODER_LAYER_POLICY` that differs from the head's is refused.
-When it is unset, the head's policy is accepted only if its graph digest equals
-the pinned graph for that policy.
+non-`last` `encoder_layer_policy`; both stay required extensions. At load, the
+head's recorded policy decides which pinned graph is required. An explicit
+`SER_ENCODER_LAYER_POLICY` that differs from the head's is refused; one that
+agrees, or none, changes nothing and never admits an unpinned graph. A head
+whose policy has no pinned graph, or whose digest or size differs from that
+pin, is refused, and the loader verifies the graph against the pin, not the
+head's record.
 
 ## Implementation plan
 
