@@ -1,0 +1,38 @@
+{
+  "$id": "ser.bench.training-inventory/v2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "audio_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?!\\n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sample_id": {
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f])(?=.*\\S).+$(?!\\n)",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema": {
+      "const": "ser.bench.training-inventory/v2"
+    },
+    "stage": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "stage",
+    "sample_id",
+    "audio_sha256"
+  ],
+  "title": "One line of a staged training inventory",
+  "type": "object"
+}

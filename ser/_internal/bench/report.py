@@ -563,13 +563,20 @@ def _language_result(scored: Sequence[_Scored], block: Sequence[LanguageFlag]) -
 
 
 def _report_model(card: LoadedModelCard, assessment: ProvenanceAssessment) -> ReportModel:
-    return {
+    result: ReportModel = {
         **model_identity(card),
         "provenance": assessment.level,
         "distribution": card.card["distribution"],
         "card_sha256": card.card_sha256,
         "training_inventory_sha256": card.inventory_sha256,
     }
+    if assessment.qualifier is not None:
+        result["provenance_qualifier"] = assessment.qualifier
+    if assessment.reason is not None:
+        result["provenance_reason"] = assessment.reason
+    if assessment.test_overlap_rows:
+        result["provenance_test_overlap_rows"] = assessment.test_overlap_rows
+    return result
 
 
 def _rates_fed(inputs: ScoringInputs, configuration: Configuration) -> list[int]:

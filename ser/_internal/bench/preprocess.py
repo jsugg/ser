@@ -91,7 +91,9 @@ def check_environment(preprocessing: Preprocessing) -> None:
             raise EnvironmentMismatchError()
 
 
-def decode_mono(path: Path | BinaryIO, segment: Segment | None, decoder: Decoder) -> DecodedAudio:
+def decode_mono(
+    path: Path | BinaryIO, segment: Segment | None, decoder: Decoder | None = None
+) -> DecodedAudio:
     """Steps 1 to 3: decode, cut ``[start, end)``, mean of channels, all in float64.
 
     ``path`` is a file or the bytes of one already read, as the run passes the bytes
@@ -107,7 +109,7 @@ def decode_mono(path: Path | BinaryIO, segment: Segment | None, decoder: Decoder
     """
     import soundfile
 
-    options: dict[str, Any] = dict(decoder["options"])
+    options: dict[str, Any] = dict(DECODER_OPTIONS if decoder is None else decoder["options"])
     try:
         frames, rate = soundfile.read(path, **options)
     except (OSError, RuntimeError, ValueError):
@@ -133,12 +135,12 @@ def decode_mono(path: Path | BinaryIO, segment: Segment | None, decoder: Decoder
     return DecodedAudio(mono, int(rate))
 
 
-def resample_16k(audio: DecodedAudio, resampler: Resampler) -> NDArray[np.float64]:
+def resample_16k(audio: DecodedAudio, resampler: Resampler | None = None) -> NDArray[np.float64]:
     """Step 4 with every pinned option; a 16 kHz input is returned unchanged."""
     if audio.sample_rate_hz == TARGET_SAMPLE_RATE_HZ:
         return audio.samples
     librosa = import_numerical("librosa")
-    options: dict[str, Any] = dict(resampler["options"])
+    options: dict[str, Any] = dict(RESAMPLER_OPTIONS if resampler is None else resampler["options"])
     resampled: NDArray[np.float64] = librosa.resample(
         audio.samples, orig_sr=audio.sample_rate_hz, target_sr=TARGET_SAMPLE_RATE_HZ, **options
     )

@@ -41,6 +41,7 @@ SCHEMA_FILES: Final[dict[SchemaId, str]] = {
     "ser.bench.selection-plan/v1": "selection-plan.schema.json",
     "ser.bench.split-ledger/v1": "split-ledger.schema.json",
     "ser.bench.training-inventory/v1": "training-inventory.schema.json",
+    "ser.bench.training-inventory/v2": "staged-training-inventory.schema.json",
 }
 """For a JSON Lines file the schema describes one line. ``predictions`` describes both
 line kinds: the header (``schema`` present) and a row (``schema`` absent)."""
@@ -62,7 +63,7 @@ def schema_uri(schema_id: SchemaId) -> str:
 
 
 def load_schema(schema_id: SchemaId) -> Mapping[str, object]:
-    """The schema document for ``schema_id`` exactly as read from package data.
+    """The packaged schema document for ``schema_id``.
 
     Its ``$id`` is ``schema_uri(schema_id)``; files are written canonically
     (``canonical_json.dumps_document``).
@@ -134,6 +135,8 @@ def _load(schema_id: SchemaId) -> _Schema:
     errors = _form_errors(schema, "")
     if errors:
         raise ValueError(f"{schema_id}: schema outside the supported subset: {errors}")
+    if schema.get("$id") == schema_id:
+        return {**schema, "$id": schema_uri(schema_id)}
     if schema.get("$id") != schema_uri(schema_id):
         raise ValueError(f"{schema_id}: $id does not match")
     return schema

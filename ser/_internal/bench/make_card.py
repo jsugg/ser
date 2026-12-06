@@ -11,10 +11,19 @@ from pathlib import Path
 
 from ser._internal.analysis.artifact import read_model_file
 from ser._internal.bench import canonical_json, schemas
-from ser._internal.bench.contracts import REFERENCE_LABEL_SET_ID, REFERENCE_LABELS
+from ser._internal.bench.contracts import (
+    CALIBRATION_ROWS_NOT_RECORDED,
+    REFERENCE_LABEL_SET_ID,
+    REFERENCE_LABELS,
+    TrainingInventoryEntry,
+)
 from ser._internal.bench.errors import BenchError, ModelCardError, OutputExistsError
 from ser._internal.bench.observe import refuse_reading_policy
-from ser._internal.bench.provenance import load_model_card
+from ser._internal.bench.provenance import (
+    load_model_card,
+    read_training_inventory,
+    uses_staged_inventory,
+)
 from ser._internal.models.artifact_safe import verify_artifact
 from ser.api import AnalysisError, UtteranceAnalyzer
 from ser.config import reload_settings
@@ -58,6 +67,7 @@ def make_model_card(
     refuse_reading_policy(manifest)
     if manifest.artifact_format != "safe" or manifest.provenance is None:
         raise ModelCardError("comparator_invalid")
+    entries: tuple[TrainingInventoryEntry, ...] = ()
     if inventory_path is None:
         inventory_ref = None
         level = "unknown"
@@ -82,6 +92,7 @@ def make_model_card(
                 "model_card_invalid",
                 "training inventory digest does not match model training_rows_sha256",
             )
+        entries = read_training_inventory(inventory_data)
         inventory_ref = {"path": inventory_rel, "sha256": digest}
         level = "verified"
 
@@ -95,18 +106,25 @@ def make_model_card(
         if sorted(labels) == sorted(REFERENCE_LABELS)
         else f"labels-{labels_hash}-{len(labels)}-v1"
     )
-    provenance = {
+    staged = uses_staged_inventory(entries)
+    stages = sorted({entry["stage"] for entry in entries}) if staged else ["fit"]
+    provenance: dict[str, object] = {
         "level": level,
         "inventory": inventory_ref,
         "publisher_list": None,
         "stages": (
-            [{"name": "fit", "source_collections": [], "all_rows_known": False}]
+            [
+                {"name": stage, "source_collections": [], "all_rows_known": staged}
+                for stage in stages
+            ]
             if inventory_ref
             else []
         ),
         "named": sorted({record.name for record in manifest.provenance.datasets}),
         "calibrator_sha256": None,
     }
+    if inventory_ref is not None and not staged:
+        provenance["qualifier"] = CALIBRATION_ROWS_NOT_RECORDED
     model_slug = (
         re.sub(r"[^a-z0-9]+", "-", manifest.identity.model_id.lower()).strip("-") or "model"
     )

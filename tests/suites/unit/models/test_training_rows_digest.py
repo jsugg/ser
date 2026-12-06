@@ -430,8 +430,66 @@ def test_early_stopping_inventory_keeps_the_seeded_weights(
     with_inventory = verify_artifact(train_and_export(tmp_path / "with.ser"))
     provenance = with_inventory.manifest["provenance"]
     assert isinstance(provenance, dict)
-    assert provenance.pop("training_rows_sha256") == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    assert (
+        provenance.pop("training_rows_sha256") == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    )
     assert _frame(with_inventory.manifest, with_inventory.payload) == without_inventory
     records = [json.loads(line) for line in inventory.read_bytes().splitlines()]
     assert {row["sample_id"] for row in records if row["stage"] == "early_stop"} == expected
     assert {row["sample_id"] for row in records if row["stage"] == "fit"} == set(ids)
+
+
+def test_torch_validation_rows_keep_their_own_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.heads.torch_trainer import TorchHeadTrainConfig
+    from ser._internal.models.medium_training_preparation import persist_encoder_model
+    from ser._internal.models.training_execution import execute_default_profile_training
+    from ser._internal.models.training_support import create_classifier
+    from ser._internal.models.training_types import TrainingEvaluation
+
+    monkeypatch.setenv("SER_HEAD_TRAINER", "torch")
+    inventory = tmp_path / "rows.jsonl"
+    monkeypatch.setenv(VARIABLE, str(inventory))
+    settings = AppConfig(
+        emotions={"01": "calm", "02": "sad"},
+        models=ModelsConfig(folder=tmp_path, model_cache_dir=tmp_path / "cache"),
+    )
+    vectors = np.random.default_rng(3).normal(size=(12, 16))
+    ids = [f"ravdess:{index}.wav" for index in range(10)]
+
+    def persist(model: object, _metadata: dict[str, object]) -> Path:
+        path, _ = persist_encoder_model(
+            model,
+            settings=settings,
+            encoder_model_id=default_profile_model_id("accurate"),
+            train_windows=ids,
+            fitted_count=len(ids),
+            train_utterances=_fit_rows(ids),
+            split_digest="a" * 64,
+            profile="accurate",
+        )
+        return path
+
+    execute_default_profile_training(
+        create_classifier=lambda: create_classifier(settings),
+        x_train=vectors[:8],
+        y_train=["calm", "sad"] * 4,
+        x_test=vectors[-2:],
+        y_test=["calm", "sad"],
+        test_meta=[],
+        min_support=1,
+        evaluate_predictions=lambda **_kwargs: TrainingEvaluation(1.0, 1.0, 1.0, {}),
+        attach_grouped_metrics=lambda **kwargs: kwargs["ser_metrics"],
+        build_model_artifact=lambda _model: {},
+        extract_artifact_metadata=lambda _artifact: {},
+        persist_model_artifacts=persist,
+        torch_head_config=TorchHeadTrainConfig(hidden_dims=(3,), max_epochs=2),
+        x_dev=vectors[8:10],
+        y_dev=["calm", "sad"],
+        dev_sample_ids=ids[-2:],
+    )
+    records = [json.loads(line) for line in inventory.read_bytes().splitlines()]
+    assert {row["sample_id"] for row in records if row["stage"] == "fit"} == set(ids[:8])
+    assert {row["sample_id"] for row in records if row["stage"] == "early_stop"} == set(ids[-2:])

@@ -85,18 +85,18 @@ directly to `ser bench eval-policy`.
 
 ## A verified model
 
-A card reaches provenance level `verified` only when the model file itself records the list of rows it was
-trained on, and the card's inventory is that list:
+Set `SER_TRAINING_INVENTORY_FILE` to a path before training a fast, medium or accurate model.
+Training writes a JSON Lines inventory with one record per utterance and stage. The model file records
+the inventory's SHA-256. Stages include fitting, early stopping and calibration when used.
 
-1. Train a `fast` model on a dataset manifest whose rows carry the bundle's `sample_id`s, with
-   `SER_TRAINING_INVENTORY_FILE` set to a path: `ser --train` writes the inventory of the rows it fitted there and
-   records its SHA-256 in the model file.
-2. Name that inventory in the card (`provenance.inventory`, with its SHA-256), unchanged: the same rows in the same
-   order. Set `provenance.level` to `verified` and list the stage `fit`.
+Pass that inventory to `ser bench make-card --inventory`. At benchmark time, the run checks the digest
+and verifies the inventory when every row has a bundle sample ID or a normalized audio hash, and no
+row matches a test row by ID or hash. Outside rows can be verified using hashes from the same audio
+normalization used by the bundle's split ledger. The report includes the number of overlapping inventory
+rows and gives a reason when a row lacks a usable identity.
 
-The run reads the digest from the file whose SHA-256 the card pins. The level stays `declared` (or `unknown` without
-a publisher list) when the file records no digest, the inventory differs from the recorded list, or an entry is not a
-row of the bundle's identity ledger.
+Older fit-only inventories retain their previous verdict. Cards generated from them and benchmark reports
+carry the qualifier `calibration_rows_not_recorded`.
 
 ## Output
 

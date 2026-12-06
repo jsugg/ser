@@ -261,7 +261,9 @@ def test_a_card_names_the_training_datasets_so_a_fitted_test_only_dataset_overla
     assert ("synth-alpha" in assessed.test_overlap) is not with_inventory
 
 
-@pytest.mark.parametrize("identity", ["sample_id", "audio_sha256", "outside", "unidentified"])
+@pytest.mark.parametrize(
+    "identity", ["sample_id", "audio_sha256", "both", "outside", "unidentified"]
+)
 def test_encoder_inventory_checks_calibration_against_benchmark_test(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: str
 ) -> None:
@@ -283,9 +285,15 @@ def test_encoder_inventory_checks_calibration_against_benchmark_test(
     training_audio = tmp_path / "train.wav"
     training_audio.write_bytes(train.audio)
     calibration_audio = tmp_path / "dev.wav"
-    if identity == "outside":
+    segment_start = segment_duration = None
+    if identity in ("outside", "sample_id"):
         calibration_audio.write_bytes(synth.wav_bytes([synth.noise(317)]))
-    elif identity != "unidentified":
+    elif identity == "audio_sha256":
+        samples, rate = synth.decode_mono(test.audio)
+        padding = np.zeros(rate // 2)
+        calibration_audio.write_bytes(synth.wav_bytes([np.concatenate([padding, samples])], rate))
+        segment_start, segment_duration = 0.5, len(samples) / rate
+    elif identity == "both":
         calibration_audio.write_bytes(test.audio)
     fit = Utterance(
         1,
@@ -296,10 +304,12 @@ def test_encoder_inventory_checks_calibration_against_benchmark_test(
     )
     dev = Utterance(
         1,
-        test.sample_id if identity == "sample_id" else "outside:dev.wav",
+        test.sample_id if identity in ("sample_id", "both") else "outside:dev.wav",
         "ravdess",
         calibration_audio,
         "sad",
+        start_seconds=segment_start,
+        duration_seconds=segment_duration,
     )
     settings = AppConfig(
         emotions={"01": "happy", "02": "sad"},
@@ -329,7 +339,7 @@ def test_encoder_inventory_checks_calibration_against_benchmark_test(
     artifact = verify_artifact(model_path.read_bytes())
     loaded = replace(loaded, artifact_training_rows_sha256=artifact.training_rows_sha256)
     assessment = assess_provenance(loaded, bundle)
-    if identity in ("sample_id", "audio_sha256"):
+    if identity in ("sample_id", "audio_sha256", "both"):
         assert assessment.level == "unknown"
         assert assessment.test_overlap == frozenset({"synth-alpha"})
         assert assessment.test_overlap_rows == 1
@@ -342,3 +352,6 @@ def test_encoder_inventory_checks_calibration_against_benchmark_test(
         assert assessment.reason == "1 inventory row(s) lack a usable identity"
     assert loaded.inventory is not None
     assert {entry["stage"] for entry in loaded.inventory} == {"fit", "calibrate"}
+    if identity == "audio_sha256":
+        entry = next(entry for entry in loaded.inventory if entry["stage"] == "calibrate")
+        assert entry["audio_sha256"] == synth.pcm16k_sha256(test.audio, test.segment)
