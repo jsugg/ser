@@ -416,18 +416,42 @@ def test_changelog_fragments_are_checked_in_prepush_and_guarded_on_pull_requests
     assert fragment_hook["always_run"] is True
 
     workflow = _workflow(repo_root, "ci.yml")
-    assert "make prepush-check" in _run_commands(_job(workflow, "code-quality"))
-    changes = _job(workflow, "changes")
+    code_quality = _job(workflow, "code-quality")
+    assert "make prepush-check" in _run_commands(code_quality)
     checkout = next(
         step
-        for step in _steps(changes)
+        for step in _steps(code_quality)
         if str(step.get("uses", "")).startswith("actions/checkout@")
     )
     assert _as_mapping(checkout["with"], context="checkout with")["fetch-depth"] == 0
-    guard = _step_by_name(changes, "Require a changelog entry for library changes")
+    guard = _step_by_name(code_quality, "Require a changelog entry for library changes")
     assert guard["if"] == "github.event_name == 'pull_request'"
     assert "scripts/assemble_changelog.py --guard" in str(guard["run"])
     assert '--base "$CI_BASE_SHA" --head "$CI_HEAD_SHA"' in str(guard["run"])
+
+
+def test_changelog_guard_failure_does_not_skip_test_jobs(repo_root: Path) -> None:
+    """A missing changelog entry must not hide test results: no test job waits on the guard."""
+    jobs = _jobs(_workflow(repo_root, "ci.yml"))
+    guard_name = "Require a changelog entry for library changes"
+    guard_jobs = {
+        job_id
+        for job_id, job in jobs.items()
+        if any(
+            step.get("name") == guard_name
+            for step in _steps(_as_mapping(job, context=f"job {job_id}"))
+        )
+    }
+    assert guard_jobs == {"code-quality"}
+
+    def upstream(job_id: str) -> set[str]:
+        direct = _needs(_as_mapping(jobs[job_id], context=f"job {job_id}"))
+        return direct.union(*(upstream(need) for need in direct))
+
+    for job_id in ("tests", "coverage", "contract-gates", "build"):
+        assert not guard_jobs & upstream(job_id), f"{job_id} waits on the changelog guard"
+        condition = str(_as_mapping(jobs[job_id], context=f"job {job_id}").get("if", ""))
+        assert "code-quality" not in condition
 
 
 def test_accurate_research_smokes_pass_github_token_to_torch_hub(repo_root: Path) -> None:

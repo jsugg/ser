@@ -2,7 +2,7 @@
 
 Each pull request that changes what users see adds one file here instead of editing `CHANGELOG.md`.
 
-- Name: `<short-slug>.<category>.md`, slug in lowercase letters, digits and hyphens, category one of `added`, `changed`, `fixed`, `removed`.
+- Name: `<slug>.<category>.md`; slug of lowercase letters, digits and single hyphens; category `added`, `changed`, `fixed` or `removed`. Valid: `fix-wav-decoding.fixed.md`. Invalid: `Fix_WAV.fixed.md`.
 - Content: one or more `- ` bullets in plain words saying what changed for a user; wrap long bullets with an indented line.
 - Check: `python scripts/assemble_changelog.py --check` (runs in the pre-push gate and CI).
 - Preview the result: `python scripts/assemble_changelog.py --preview`.

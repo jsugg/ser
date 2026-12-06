@@ -78,14 +78,17 @@ byte-for-byte from the shared source and pinned by a digest test; re-vendor it, 
 Do not edit `CHANGELOG.md` for a change; add a fragment file to `changelog.d/` instead, so parallel
 pull requests do not conflict. Format and commands: [changelog.d/README.md](changelog.d/README.md).
 
-- `changelog.d/<short-slug>.<category>.md`, category `added`, `changed`, `fixed` or `removed`,
-  holding `- ` bullets that say what changed for a user.
+- `changelog.d/<slug>.<category>.md`, slug of lowercase letters, digits and single hyphens,
+  category `added`, `changed`, `fixed` or `removed`, holding `- ` bullets that say what changed for
+  a user.
 - The pre-push stage (and so CI `code-quality`) runs `python scripts/assemble_changelog.py --check`.
-- CI `changes` fails a pull request that changes `ser/` without adding a fragment or editing
-  `CHANGELOG.md`. For a change users cannot see (an internal refactor, a test-only fix inside
-  `ser/`), put a line reading `skip-changelog` in one of the pull request's commit messages. A
-  commit line rather than a label or the PR body because a push re-runs CI while label and body
-  edits do not, and the opt-out stays with the change in git history.
+- CI `code-quality` fails a pull request that changes `ser/` without adding a fragment or editing
+  `CHANGELOG.md`; the test jobs do not wait on it and still report. To opt out, put a line reading
+  `skip-changelog` in one of the pull request's commit messages. A commit line rather than a label
+  or the PR body because a push re-runs CI while label and body edits do not.
+- `skip-changelog` is legitimate only for changes with no user-visible effect (tests only, CI
+  only, an internal refactor with identical behaviour); a reviewer may refuse it and ask for a
+  fragment.
 - Releases run `python scripts/assemble_changelog.py --release X.Y.Z --date YYYY-MM-DD`, which
   moves the unreleased entries and the fragments under the new version and deletes the fragments.
 
@@ -106,8 +109,8 @@ Default CI is defined in `.github/workflows/ci.yml`.
 It runs on pull requests, pushes to `main`, and a weekly scheduled sweep every Monday at `06:00 UTC`.
 
 Quality and validation lanes:
-- `changes`: classifies pull requests so docs-only PRs can skip heavy jobs while `push` to `main` still runs the full pipeline, and requires a changelog entry for pull requests that change `ser/` (see [Changelog](#changelog)).
-- `code-quality`: runs pre-push stage hooks (ruff/black/isort/mypy/pyright), with formatter hooks in check-only mode.
+- `changes`: classifies pull requests so docs-only PRs can skip heavy jobs while `push` to `main` still runs the full pipeline.
+- `code-quality`: runs pre-push stage hooks (ruff/black/isort/mypy/pyright), with formatter hooks in check-only mode, and requires a changelog entry for pull requests that change `ser/` (see [Changelog](#changelog)).
 - `resolve`: validates lock/extras resolution for Python 3.12 and 3.13.
 - `tests`: runs pytest matrix on Python 3.12 and 3.13.
 - `coverage`: enforces the branch coverage threshold and uploads XML/HTML reports.

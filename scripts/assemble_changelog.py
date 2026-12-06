@@ -79,10 +79,12 @@ def _attribution_checker() -> Callable[[str, str], list[object]]:
 def validate_fragment_name(name: str) -> str | None:
     """Returns a problem description for a bad fragment file name, else None."""
     match = NAME_RE.match(name)
-    if match is None:
-        return f"{name}: name must be <short-slug>.<category>.md with a lowercase hyphenated slug"
-    if match.group("category") not in CATEGORIES:
-        return f"{name}: category must be one of {', '.join(CATEGORIES)}"
+    if match is None or match.group("category") not in CATEGORIES:
+        return (
+            f"'{name}': fragment names are <slug>.<category>.md, slug of lowercase letters, "
+            "digits and single hyphens, category added, changed, fixed or removed "
+            "(fix-wav-decoding.fixed.md, not Fix_WAV.fixed.md)"
+        )
     return None
 
 

@@ -130,7 +130,9 @@ def test_valid_fragment_names_are_accepted(assembler: _Assembler, name: str) -> 
 def test_invalid_fragment_names_are_rejected(assembler: _Assembler, name: str) -> None:
     problem = assembler.validate_fragment_name(name)
     assert problem is not None
-    assert name in problem
+    assert f"'{name}'" in problem
+    assert "slug of lowercase letters, digits and single hyphens" in problem
+    assert "added, changed, fixed or removed" in problem
 
 
 def test_check_passes_for_valid_fragments_and_is_idempotent(
