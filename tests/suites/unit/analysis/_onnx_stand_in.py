@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import importlib.abc
 import importlib.machinery
+import importlib.util
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ser._internal.analysis.backend import AnalysisBackend, BackendLoadRequest
 
+if TYPE_CHECKING:
+    import pytest
+
 HIDDEN_SIZE = 1024
 FORBIDDEN = ("torch", "transformers")
+TELEMETRY_ENV = "ORT_DISABLE_TELEMETRY"
 
 
 class FakeSessionOptions:
@@ -74,6 +81,43 @@ def fake_onnxruntime() -> ModuleType:
     module.SessionOptions = FakeSessionOptions  # type: ignore[attr-defined]
     module.InferenceSession = FakeInferenceSession  # type: ignore[attr-defined]
     return module
+
+
+class TelemetryImportProbe(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def __init__(self, expected: str = "1") -> None:
+        self.expected = expected
+
+    def find_spec(
+        self, fullname: str, path: object = None, target: object = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if fullname == "onnxruntime":
+            return importlib.util.spec_from_loader(fullname, self)
+        return None
+
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType:
+        return fake_onnxruntime()
+
+    def exec_module(self, module: ModuleType) -> None:
+        assert os.environ.get(TELEMETRY_ENV) == self.expected, "ONNX Runtime read the wrong flag"
+
+
+def check_onnxruntime_import(patch: pytest.MonkeyPatch, *, configured: str | None = None) -> None:
+    patch.setenv(TELEMETRY_ENV, "0" if configured is None else configured)
+    if configured is None:
+        patch.delenv(TELEMETRY_ENV)
+    patch.setitem(sys.modules, "onnxruntime", fake_onnxruntime())
+    patch.delitem(sys.modules, "onnxruntime")
+    expected = "1" if configured is None else configured
+    patch.setattr(sys, "meta_path", [TelemetryImportProbe(expected), *sys.meta_path])
+
+
+def load_with_checked_onnxruntime(request: BackendLoadRequest) -> AnalysisBackend:
+    os.environ.pop(TELEMETRY_ENV, None)
+    assert "onnxruntime" not in sys.modules
+    sys.meta_path.insert(0, TelemetryImportProbe())
+    from ser._internal.analysis.medium import load_medium
+
+    return load_medium(request)
 
 
 class ImportBlocker(importlib.abc.MetaPathFinder):

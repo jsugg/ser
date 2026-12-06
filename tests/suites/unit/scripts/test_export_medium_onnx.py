@@ -62,6 +62,8 @@ class _ExporterModule(Protocol):
 
     def main(self, argv: Sequence[str] | None = None) -> int: ...
 
+    def _load_exporter_modules(self) -> object: ...
+
 
 @dataclass
 class _FakeExportHarness:
@@ -439,6 +441,18 @@ def test_import_succeeds_without_heavy_exporter_dependencies(
     loaded = _load_script_module(monkeypatch, "export_medium_onnx_no_deps")
     assert loaded.ONNX_FILENAME == "medium-xlsr-int8.onnx"
     assert loaded.RECORD_FILENAME == "export-record.json"
+
+
+def test_export_validation_import_sets_telemetry_flag(
+    exporter: _ExporterModule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.suites.unit.analysis import _onnx_stand_in as stand_in
+
+    stand_in.check_onnxruntime_import(monkeypatch)
+    for name in ("torch", "transformers", "onnx", "onnxruntime.quantization"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+
+    exporter._load_exporter_modules()
 
 
 def test_missing_onnx_dependency_fails_cleanly_without_touching_out(

@@ -46,6 +46,12 @@ local file at the path in `SER_MEDIUM_ONNX_PATH`, or by default at
 size and SHA-256 against the head's pin and refuses a missing or mismatched graph. `ser doctor --json`
 reports `medium-onnx runtime dependencies: available.` once ONNX Runtime is installed.
 
+Some ONNX Runtime builds enable built-in usage telemetry by default and can contact the runtime
+vendor's telemetry collector shortly after import. SER releases after 1.5.0 set
+`ORT_DISABLE_TELEMETRY=1` before SER first imports the runtime in each process, when the variable
+is unset. SER preserves values you set. If your application imports ONNX Runtime before SER does,
+set `ORT_DISABLE_TELEMETRY=1` before that import.
+
 ## Getting the medium ONNX graph
 
 From the repository root at the revision you deploy, use Python 3.12 with network access. The

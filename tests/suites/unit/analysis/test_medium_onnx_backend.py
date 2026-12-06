@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import os
 import platform
+import subprocess
 import sys
 import tempfile
 import time
@@ -134,6 +135,53 @@ def test_onnx_head_scores_identically_in_worker(
     worker = _analyze(onnx_head, WORKER)
     assert worker["status"] == "ok"
     assert without_timing(cast(Any, worker)) == without_timing(cast(Any, inline))
+
+
+@pytest.mark.parametrize("configured", [None, "0", ""])
+def test_inline_onnx_import_sets_default_telemetry_flag(
+    onnx_head: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None
+) -> None:
+    stand_in.check_onnxruntime_import(monkeypatch, configured=configured)
+    assert _analyze(onnx_head, INLINE, seconds=3)["status"] == "ok"
+
+
+def test_worker_sets_telemetry_flag_with_scrubbed_environment(
+    onnx_head: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(stand_in.TELEMETRY_ENV, "0")
+    monkeypatch.setattr(
+        backend_module,
+        "backend_loaders",
+        lambda: {"medium": stand_in.load_with_checked_onnxruntime},
+    )
+    assert _analyze(onnx_head, WORKER, seconds=3)["status"] == "ok"
+    assert os.environ[stand_in.TELEMETRY_ENV] == "0"
+
+
+def test_host_import_warns_once_with_unset_telemetry_flag(onnx_head: Path) -> None:
+    environment = dict(os.environ)
+    environment.pop(stand_in.TELEMETRY_ENV, None)
+    script = """
+import sys
+from pathlib import Path
+
+from tests.suites.unit.analysis._onnx_stand_in import fake_onnxruntime
+
+from ser._internal.repr.onnx_xlsr import _create_onnx_session
+
+sys.modules["onnxruntime"] = fake_onnxruntime()
+for _ in range(2):
+    _create_onnx_session(Path(sys.argv[1]), max_threads=1)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(onnx_head)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    assert result.stderr.count("ORT_DISABLE_TELEMETRY=1") == 1, result.stderr
 
 
 @pytest.mark.skipif(

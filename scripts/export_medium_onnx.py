@@ -42,6 +42,7 @@ from ser._internal.repr.layer_selection import (  # noqa: E402
     LayerSelectionPolicy,
     parse_layer_selection_policy,
 )
+from ser._internal.runtime.onnx_runtime import import_onnxruntime  # noqa: E402
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE  # noqa: E402
 
 DEFAULT_SOURCE_REPO: Final[str] = "facebook/wav2vec2-xls-r-300m"
@@ -157,7 +158,10 @@ def _load_exporter_modules() -> _ExporterModules:
         "onnxruntime.quantization",
     ):
         try:
-            loaded[module_name] = importlib.import_module(module_name)
+            if module_name.startswith("onnxruntime"):
+                loaded[module_name] = import_onnxruntime(module_name)
+            else:
+                loaded[module_name] = importlib.import_module(module_name)
         except ModuleNotFoundError:
             missing.append(module_name)
     if missing:

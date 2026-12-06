@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from ser._internal.runtime.onnx_runtime import import_onnxruntime
 from ser._internal.runtime.phase_contract import PHASE_TRANSCRIPTION
 from ser._internal.transcript.backends.base import (
     BackendRuntimeRequest,
@@ -245,6 +246,8 @@ class FasterWhisperAdapter(TranscriptionBackendAdapter):
             )
         raw_transcribe_result: object
         try:
+            if runtime_request.use_vad:
+                import_onnxruntime()
             with scoped_dependency_log_policy(
                 policy=_FASTER_WHISPER_INFO_POLICY,
                 context=DependencyPolicyContext(
