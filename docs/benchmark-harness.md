@@ -44,9 +44,11 @@ give the same bytes.
 
 Build a manifest with `train`, `dev` and `test` splits using rows from the bundle's `train`
 and `dev` ledger partitions only; never include rows from the bundle's `test` partition.
-Omitting a `dev` split in a two-split (`train`/`test`) manifest causes `fast` training to carve
-a development split out of `train` (`manifest_split+dev`) and emit a warning. Set
-`DATASET_FOLDER` so the manifest paths resolve within the bundle's `audio/` directory, and set
+Omitting a `dev` split or leaving any row unassigned causes training to move declared `train`
+clips into `dev` and emit a warning. Select the manifest with `SER_DATASET_MANIFESTS`, and
+write each row's `audio_path` as an absolute path or a path relative to the manifest file
+pointing into the bundle's `audio/` directory. Set `DATASET_FOLDER` to the bundle's `audio/`
+directory (or bundle root) so the audio files sit under an allowed media root, and set
 `SER_TRAINING_INVENTORY_FILE` to an inventory path. This lets `ser --train` record the rows it
 actually fitted and lets the model card reach provenance level `verified`.
 

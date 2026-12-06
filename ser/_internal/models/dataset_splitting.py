@@ -592,30 +592,39 @@ def _split_utterances_three_way(
         settings=dev_settings,
         logger=logger,
     )
-    if (
-        resolve_profile_name(settings) == "fast"
-        and metadata.split_strategy == "manifest_split"
-        and _should_warn_manifest_dev_carve()
-    ):
+    split_strategy = f"{metadata.split_strategy}+dev"
+    moved_train_rows = [item for item in dev if item.split == "train"]
+    if moved_train_rows and _should_warn_manifest_dev_carve():
+        declared_train_total = sum(1 for item in samples if item.split == "train")
+        group_count = 0
         if dev_metadata.speaker_grouped:
-            group_count = dev_metadata.test_unique_speakers
+            is_fast = resolve_profile_name(settings) == "fast"
+            moved_groups = {
+                _fast_speaker(item) if is_fast else resolve_corpus_scoped_speaker_id(item)
+                for item in moved_train_rows
+            }
+            moved_groups.discard(None)
+            group_count = len(moved_groups)
+        if group_count > 0:
             group_word = "group" if group_count == 1 else "groups"
             logger.warning(
-                "Training manifest has no dev split (manifest_split+dev): moved %d of %d "
-                "train clips (%d speaker %s) to dev. Supply an explicit dev split in the "
-                "manifest to keep all train clips for training.",
-                len(dev),
-                len(initial_train),
+                "Training split (%s) moved %d of %d declared train clips (%d speaker %s) "
+                "to dev. Supply an explicit dev split and assign every manifest row to "
+                "train, dev, or test to keep all declared train clips for training.",
+                split_strategy,
+                len(moved_train_rows),
+                declared_train_total,
                 group_count,
                 group_word,
             )
         else:
             logger.warning(
-                "Training manifest has no dev split (manifest_split+dev): moved %d of %d "
-                "train clips to dev. Supply an explicit dev split in the manifest to keep "
-                "all train clips for training.",
-                len(dev),
-                len(initial_train),
+                "Training split (%s) moved %d of %d declared train clips to dev. "
+                "Supply an explicit dev split and assign every manifest row to "
+                "train, dev, or test to keep all declared train clips for training.",
+                split_strategy,
+                len(moved_train_rows),
+                declared_train_total,
             )
     return (
         train,
@@ -623,7 +632,7 @@ def _split_utterances_three_way(
         test,
         replace(
             metadata,
-            split_strategy=f"{metadata.split_strategy}+dev",
+            split_strategy=split_strategy,
             speaker_overlap_count=max(
                 metadata.speaker_overlap_count,
                 dev_metadata.speaker_overlap_count,

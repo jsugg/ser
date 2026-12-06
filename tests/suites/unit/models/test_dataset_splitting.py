@@ -145,17 +145,28 @@ def _two_split_manifest_samples() -> list[Utterance]:
     return samples
 
 
+def _profile_flags(profile: str) -> RuntimeFlags:
+    if profile == "fast":
+        return RuntimeFlags(medium_profile=False, accurate_profile=False)
+    if profile == "medium":
+        return RuntimeFlags(medium_profile=True, accurate_profile=False)
+    if profile == "accurate":
+        return RuntimeFlags(medium_profile=False, accurate_profile=True)
+    raise ValueError(f"Unsupported test profile: {profile!r}")
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
 def test_manifest_split_warns_when_training_rows_are_carved_into_dev(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, profile: str
 ) -> None:
     """Two-split manifests disclose how many clips and groups moved from train to dev."""
     samples = _two_split_manifest_samples()
-    fast_settings = replace(_settings(tmp_path), runtime_flags=RuntimeFlags(medium_profile=False))
+    profile_settings = replace(_settings(tmp_path), runtime_flags=_profile_flags(profile))
 
     with caplog.at_level(logging.WARNING):
         train, dev, test, metadata = split_utterances_three_way(
             samples=samples,
-            settings=fast_settings,
+            settings=profile_settings,
             logger=logger,
         )
 
@@ -169,9 +180,42 @@ def test_manifest_split_warns_when_training_rows_are_carved_into_dev(
     assert len(warning_records) == 1
     message = warning_records[0].getMessage()
     assert "manifest_split+dev" in message
-    assert f"{len(dev)} of 16 train clips" in message
+    assert f"{len(dev)} of 16 declared train clips" in message
     assert f"{len(dev_groups)} speaker {group_word}" in message
     assert "dev split" in message
+    assert "assign every manifest row" in message
+
+
+@pytest.mark.parametrize("profile", ["fast", "medium", "accurate"])
+def test_partial_assignment_manifest_warns_when_declared_train_rows_move_to_dev(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, profile: str
+) -> None:
+    """Partially assigned manifests warn when fallback splitting moves declared train rows."""
+    samples = [
+        replace(item, split=None) if index >= 18 else item
+        for index, item in enumerate(_two_split_manifest_samples())
+    ]
+    profile_settings = replace(_settings(tmp_path), runtime_flags=_profile_flags(profile))
+
+    with caplog.at_level(logging.WARNING):
+        _, dev, _, metadata = split_utterances_three_way(
+            samples=samples,
+            settings=profile_settings,
+            logger=logger,
+        )
+
+    moved_train = [item for item in dev if item.split == "train"]
+    assert moved_train
+    moved_groups = {item.speaker_id for item in moved_train}
+    group_word = "group" if len(moved_groups) == 1 else "groups"
+    warning_records = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warning_records) == 1
+    message = warning_records[0].getMessage()
+    assert metadata.split_strategy in message
+    assert f"{len(moved_train)} of 16 declared train clips" in message
+    assert f"{len(moved_groups)} speaker {group_word}" in message
+    assert "dev split" in message
+    assert "assign every manifest row" in message
 
 
 def test_manifest_three_way_split_does_not_warn_when_dev_is_present(
