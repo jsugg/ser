@@ -3,16 +3,54 @@
 from __future__ import annotations
 
 import csv
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ser._internal.data.catalog.public_datasets import CsvManifestSpec
-from ser._internal.data.manifest import SplitName, Utterance
+from ser._internal.data.manifest import (
+    MANIFEST_SCHEMA_VERSION,
+    SplitName,
+    TargetAnnotation,
+    Utterance,
+    VadTarget,
+)
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology, remap_label
 from ser._internal.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class CsvAuxiliaryTargets:
+    """Exact non-categorical targets one CSV row carries from its source.
+
+    ``primary_label_allowed=False`` keeps auxiliary targets out of the primary ontology.
+    """
+
+    vad: VadTarget | None = None
+    binary_affect: str | None = None
+    primary_label_allowed: bool = True
+    source: str | None = None
+
+
+type CsvAuxiliaryTargetResolver = Callable[[str, str], CsvAuxiliaryTargets]
+"""Maps ``(file_name, lower-cased raw label)`` to the row's exact auxiliary targets."""
+
+_NO_AUXILIARY_TARGETS = CsvAuxiliaryTargets()
+
+
+def _auxiliary_annotations(targets: CsvAuxiliaryTargets) -> tuple[TargetAnnotation, ...]:
+    if targets.source is None:
+        return ()
+    annotations: list[TargetAnnotation] = []
+    if targets.vad is not None:
+        annotations.append(TargetAnnotation("vad", targets.source))
+    if targets.binary_affect is not None:
+        annotations.append(TargetAnnotation("binary_affect", targets.source))
+    return tuple(annotations)
 
 
 def _normalize_split(value: str | None) -> SplitName | None:
@@ -67,6 +105,7 @@ def _build_csv_labeled_utterances(
     default_language: str,
     max_failed_file_ratio: float,
     spec: CsvManifestSpec,
+    resolve_auxiliary_targets: CsvAuxiliaryTargetResolver | None = None,
 ) -> list[Utterance] | None:
     if not labels_csv_path.is_file():
         logger.warning("%s labels CSV not found: %s", spec.corpus_id, labels_csv_path)
@@ -96,13 +135,23 @@ def _build_csv_labeled_utterances(
                 or row.get("class")
                 or ""
             ).strip()
-            if not raw_label:
+            normalized_raw = raw_label.lower()
+            auxiliary = (
+                resolve_auxiliary_targets(file_name, normalized_raw)
+                if resolve_auxiliary_targets is not None
+                else _NO_AUXILIARY_TARGETS
+            )
+            has_auxiliary = auxiliary.vad is not None or auxiliary.binary_affect is not None
+            if not raw_label and not has_auxiliary:
                 parse_errors.append(f"Row {index}: missing emotion for {file_name}")
                 continue
-            normalized_raw = raw_label.lower()
             mapped_raw = spec.label_mapping.get(normalized_raw, normalized_raw)
-            mapped_label = remap_label(raw_label=mapped_raw, mapping=None, ontology=ontology)
-            if mapped_label is None:
+            mapped_label = (
+                remap_label(raw_label=mapped_raw, mapping=None, ontology=ontology)
+                if auxiliary.primary_label_allowed
+                else None
+            )
+            if mapped_label is None and not has_auxiliary:
                 continue
 
             split = _normalize_split(
@@ -111,6 +160,8 @@ def _build_csv_labeled_utterances(
                 or row.get("subset")
                 or row.get("partition")
             )
+            if split is None and has_auxiliary and mapped_label is None:
+                split = "train"
             start_seconds = _read_optional_float(
                 row,
                 "start_seconds",
@@ -156,12 +207,15 @@ def _build_csv_labeled_utterances(
             )
             utterances.append(
                 Utterance(
-                    schema_version=1,
+                    schema_version=MANIFEST_SCHEMA_VERSION if has_auxiliary else 1,
                     sample_id=sample_id,
                     corpus=spec.corpus_id,
                     audio_path=(base_dir / file_name).expanduser(),
                     label=mapped_label,
-                    raw_label=raw_label,
+                    raw_label=(raw_label or None) if auxiliary.vad is None else None,
+                    vad=auxiliary.vad,
+                    binary_affect=auxiliary.binary_affect,
+                    annotations=_auxiliary_annotations(auxiliary),
                     speaker_id=speaker_id,
                     language=language,
                     split=split,
@@ -195,8 +249,11 @@ def _build_csv_labeled_utterances(
     if not utterances:
         logger.warning("No labeled audio samples matched configured emotions.")
         return None
-    labels = [utterance.label for utterance in utterances]
-    if len(set(labels)) < 2:
+    labels = {utterance.label for utterance in utterances if utterance.label is not None}
+    has_auxiliary_rows = any(
+        utterance.vad is not None or utterance.binary_affect is not None for utterance in utterances
+    )
+    if len(labels) < 2 and not has_auxiliary_rows:
         logger.warning("At least two emotion classes are required to train the model.")
         return None
     return utterances
@@ -212,6 +269,7 @@ def build_csv_labeled_manifest_jsonl(
     max_failed_file_ratio: float,
     output_path: Path,
     spec: CsvManifestSpec,
+    resolve_auxiliary_targets: CsvAuxiliaryTargetResolver | None = None,
 ) -> list[Utterance] | None:
     """Build utterances and persist a JSONL manifest for a CSV-labeled dataset."""
 
@@ -223,6 +281,7 @@ def build_csv_labeled_manifest_jsonl(
         default_language=default_language,
         max_failed_file_ratio=max_failed_file_ratio,
         spec=spec,
+        resolve_auxiliary_targets=resolve_auxiliary_targets,
     )
     if utterances is None:
         return None

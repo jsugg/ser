@@ -15,6 +15,7 @@ from ser._internal.models.accurate_feature_dataset import encode_accurate_sequen
 from ser._internal.models.accurate_training_execution import (
     PreparedAccurateTrainingRunner,
 )
+from ser._internal.models.auxiliary_only_preparation import prepare_auxiliary_only_features
 from ser._internal.models.dataset_splitting import (
     MediumSplitMetadata,
     medium_split_metadata_from_mapping,
@@ -64,6 +65,13 @@ class ResolveRuntimeSelectorsForBackend(Protocol):
 
 type BuildAccurateFeatureDatasetForBackend = Callable[..., tuple[np.ndarray, list[str], list[Any]]]
 type TrainAccurateProfileModelCallable = Callable[..., None]
+
+
+def _accurate_auxiliary_features(
+    built: tuple[np.ndarray, list[str], Sequence[_MetaT]],
+) -> tuple[np.ndarray, Sequence[object]]:
+    features, _labels, window_meta = built
+    return features, list(window_meta)
 
 
 def train_accurate_whisper_profile_model(
@@ -294,6 +302,21 @@ def train_accurate_whisper_profile_model(
         return
     if calibration_examples:
         canonical_prepared = replace(canonical_prepared, calibration_examples=calibration_examples)
+    auxiliary_only = prepare_auxiliary_only_features(
+        plan_active=plan is not None,
+        ensure_consents=lambda rows: ensure_dataset_consents_for_training(utterances=rows),
+        build_features=lambda rows: _accurate_auxiliary_features(
+            build_feature_dataset(
+                utterances=rows,
+                backend=get_backend(resolved_model_id, resolved_device, resolved_dtype),
+                cache=EmbeddingCache(settings.tmp_folder / resolved_cache_name),
+                model_id=resolved_model_id,
+            )
+        ),
+        logger=logger,
+    )
+    if auxiliary_only is not None:
+        canonical_prepared = replace(canonical_prepared, auxiliary_only=auxiliary_only)
     run_prepared_training(canonical_prepared, utterances, settings)
 
 
@@ -463,6 +486,32 @@ def train_accurate_research_profile_model(
             y_train=filtered_y,
             train_meta=filtered_meta,
         )
+    auxiliary_only = prepare_auxiliary_only_features(
+        plan_active=plan is not None,
+        ensure_consents=lambda rows: ensure_dataset_consents_for_training(utterances=rows),
+        build_features=lambda rows: _accurate_auxiliary_features(
+            build_feature_dataset(
+                utterances=rows,
+                backend=cast(
+                    Emotion2VecBackend,
+                    reuse_checked_backend(
+                        backend_id=ACCURATE_RESEARCH_BACKEND_ID,
+                        model_id=resolved_model_id,
+                        device=resolved_device,
+                        dtype=resolved_dtype,
+                        build=lambda: build_backend(
+                            resolved_model_id, resolved_device, resolved_dtype, settings
+                        ),
+                    ),
+                ),
+                cache=EmbeddingCache(settings.tmp_folder / embedding_cache_name),
+                model_id=resolved_model_id,
+            )
+        ),
+        logger=logger,
+    )
+    if auxiliary_only is not None:
+        prepared = replace(prepared, auxiliary_only=auxiliary_only)
     run_prepared_training(prepared, utterances, settings)
 
 

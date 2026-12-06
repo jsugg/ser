@@ -337,10 +337,10 @@ def prepare_escorpus_pe_from_zenodo(
     download_zenodo_archive: DownloadZenodoArchive,
     ensure_extracted_archive: EnsureExtractedArchive,
     generate_labels_from_audio_tree: GenerateLabelsFromAudioTree,
-    infer_escorpus_pe_label: Callable[[Path], str | None],
+    resolve_manifest_label: Callable[[Path], str | None],
     write_source_manifest: Callable[..., None],
 ) -> AutoDownloadArtifacts:
-    """Downloads ESCorpus-PE and generates deterministic weak labels."""
+    """Downloads ESCorpus-PE and builds its source index."""
     root = dataset_root.expanduser()
     root.mkdir(parents=True, exist_ok=True)
     archive_path = download_zenodo_archive(
@@ -355,7 +355,7 @@ def prepare_escorpus_pe_from_zenodo(
         dataset_root=root,
         search_root=extract_root,
         labels_csv_path=labels_csv_path,
-        resolver=infer_escorpus_pe_label,
+        resolver=resolve_manifest_label,
     )
     source_manifest_path = root / source_manifest_file_name
     write_source_manifest(
