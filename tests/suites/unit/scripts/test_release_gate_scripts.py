@@ -18,6 +18,12 @@ SETUP_SCRIPT_REL = Path("scripts/release/setup_reference_host.sh")
 GATE_SCRIPT_REL = Path("scripts/release/run_release_gate.sh")
 
 
+def _new_session_default_signals() -> None:
+    os.setsid()
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 def _future_utc(minutes: int = 45) -> str:
     return (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -226,8 +232,14 @@ mkdir -p reports/release-gate
 printf '{"passed": true, "clean_host": true}\\n' > reports/release-gate/u7.json
 printf '{"passed": true, "clean_host": true}\\n' > reports/release-gate/u8.json
 printf 'u7 ok\\n' > reports/release-gate/u7.log
+if [[ "${STUB_OLD_MTIME:-}" == "1" ]]; then
+  touch -t 202001010000 reports/release-gate/u7.json
+fi
 if [[ "${STUB_PLANT_SUBDIR:-}" == "1" ]]; then
   mkdir -p reports/release-gate/nested_dir
+fi
+if [[ "${STUB_IGNORE_SIGNALS:-}" == "1" ]]; then
+  trap '' TERM INT HUP
 fi
 if [[ "${STUB_MAKE_SLEEP_SECONDS:-0}" != "0" ]]; then
   if [[ -n "${STUB_MAKE_PID_FILE:-}" ]]; then
@@ -235,27 +247,15 @@ if [[ "${STUB_MAKE_SLEEP_SECONDS:-0}" != "0" ]]; then
   fi
   sleep "${STUB_MAKE_SLEEP_SECONDS}"
 fi
+if [[ -n "${STUB_FAIL_FIRST_MARKER:-}" && ! -e "${STUB_FAIL_FIRST_MARKER}" ]]; then
+  touch "${STUB_FAIL_FIRST_MARKER}"
+  exit 24
+fi
 if [[ "${STUB_FAIL_STEP:-}" == "release_gate" ]]; then
   printf 'stub make test-release-gate failure\\n' >&2
   exit 24
 fi
 printf 'make %s ok\\n' "$*"
-""",
-    )
-
-    _write_executable(
-        stub_dir / "timeout",
-        """#!/usr/bin/env bash
-set -euo pipefail
-while [[ "${1:-}" == --* || "${1:-}" == -* ]]; do
-  if [[ "$1" == "-s" ]]; then
-    shift 2
-  else
-    shift 1
-  fi
-done
-shift 1
-exec "$@"
 """,
     )
 
@@ -410,7 +410,7 @@ def test_setup_script_sigterm_emits_failed_interrupted(repo_root: Path, tmp_path
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        preexec_fn=_new_session_default_signals,
     )
     try:
         deadline = time.monotonic() + 30.0
@@ -966,14 +966,467 @@ def test_gate_script_injected_step_failure_exits_nonzero_and_clears_quiet_marker
     assert f"FAILED {failing_step}" in combined
     assert "RELEASE_GATE_OK" not in combined
     assert quiet_file.read_text(encoding="utf-8").strip() == "0 0"
-    if failing_step != "write_manifest":
-        assert not (evidence_dir / "SHA256SUMS").exists()
+    assert not (evidence_dir / "SHA256SUMS").exists()
     if failing_step == "clean_host_check":
         not_started = (evidence_dir / "not-started.txt").read_text(encoding="utf-8")
         assert "busy-worker" in not_started
 
 
-@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_gate_script_fails_when_cp_verdict_fails(repo_root: Path, tmp_path: Path) -> None:
+    """Fails if cp of a verdict file in collect_evidence is unchecked (seed S1)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    quiet_file = tmp_path / "quiet.marker"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _write_executable(
+        stub_dir / "cp",
+        """#!/usr/bin/env bash
+if [[ "$*" == *"u7.json"* ]]; then
+  printf 'stub cp failure on u7.json\\n' >&2
+  exit 1
+fi
+exec /bin/cp "$@"
+""",
+    )
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--quiet-marker",
+            str(quiet_file),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(stub_dir, {"SER_RELEASE_LOADAVG_FILE": str(loadavg_file)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    combined = result.stdout + "\n" + result.stderr
+    assert "FAILED collect_evidence" in combined
+    assert "RELEASE_GATE_OK" not in combined
+    assert not (evidence_dir / "SHA256SUMS").exists()
+    assert quiet_file.read_text(encoding="utf-8").strip() == "0 0"
+
+
+def test_gate_script_rejects_verdict_with_old_mtime(repo_root: Path, tmp_path: Path) -> None:
+    """Fails if collect_evidence skips the stale-verdict mtime check (seed S7)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(
+            stub_dir,
+            {"SER_RELEASE_LOADAVG_FILE": str(loadavg_file), "STUB_OLD_MTIME": "1"},
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    combined = result.stdout + "\n" + result.stderr
+    assert "FAILED collect_evidence" in combined
+    assert "RELEASE_GATE_OK" not in combined
+    assert not (evidence_dir / "SHA256SUMS").exists()
+
+
+def test_gate_script_refuses_symlink_evidence_dir_and_non_empty_evidence_dir(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    ev_symlink = tmp_path / "ev-link"
+    ev_symlink.symlink_to(bundle_dir)
+    res_symlink = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(ev_symlink),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_symlink.returncode != 0
+    assert "FAILED argument_validation" in (res_symlink.stdout + res_symlink.stderr)
+    assert record_path.is_file()
+    assert (bundle_dir / "SHA256SUMS").is_file()
+
+    non_empty = tmp_path / "existing-ev"
+    non_empty.mkdir()
+    sentinel = non_empty / "keep.txt"
+    sentinel.write_text("do-not-delete\n", encoding="utf-8")
+    res_non_empty = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(non_empty),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_non_empty.returncode != 0
+    assert "FAILED argument_validation" in (res_non_empty.stdout + res_non_empty.stderr)
+    assert sentinel.read_text(encoding="utf-8") == "do-not-delete\n"
+
+
+def test_gate_script_works_with_bin_sh_lock_wrapper_and_rejects_double_run_wrapper(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    sh_lock = _write_executable(tmp_path / "sh_lock.sh", '#!/bin/sh\nexec "$@"\n')
+    ev_ok = tmp_path / "ev-sh-lock"
+    res_ok = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(ev_ok),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--lock-cmd",
+            str(sh_lock),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(stub_dir, {"SER_RELEASE_LOADAVG_FILE": str(loadavg_file)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert "RELEASE_GATE_OK " in res_ok.stdout
+
+    double_wrapper = _write_executable(
+        tmp_path / "double_wrapper.sh", '#!/usr/bin/env bash\n"$@" || true\n"$@"\n'
+    )
+    ev_double = tmp_path / "ev-double"
+    res_double = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(ev_double),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--wrapper",
+            str(double_wrapper),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(
+            stub_dir,
+            {
+                "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
+                "STUB_FAIL_FIRST_MARKER": str(tmp_path / "failed-once"),
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_double.returncode != 0
+    assert "FAILED release_gate" in (res_double.stdout + res_double.stderr)
+    assert "RELEASE_GATE_OK" not in res_double.stdout
+
+
+def test_gate_script_enforces_real_cap_on_term_ignoring_gate(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """Real supervisor enforces cap + kill-after on a TERM-ignoring make (BLOCKER A & B)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    quiet_file = tmp_path / "quiet.marker"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    make_pid_file = tmp_path / "make.pid"
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    # Window end 63s in the future with 60s margin -> ~2-3s cap.
+    window_end = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=64)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start = time.monotonic()
+    result = subprocess.run(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--window-end",
+            window_end,
+            "--release-margin-seconds",
+            "60",
+            "--max-duration-minutes",
+            "2",
+            "--kill-after-seconds",
+            "1",
+            "--quiet-marker",
+            str(quiet_file),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(
+            stub_dir,
+            {
+                "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
+                "STUB_MAKE_SLEEP_SECONDS": "30",
+                "STUB_MAKE_PID_FILE": str(make_pid_file),
+                "STUB_IGNORE_SIGNALS": "1",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode == 124, result.stderr
+    assert elapsed < 15.0, f"cap did not stop gate promptly: elapsed={elapsed:.2f}s"
+    combined = result.stdout + "\n" + result.stderr
+    assert "FAILED release_gate" in combined
+    assert "RELEASE_GATE_OK" not in combined
+    assert quiet_file.read_text(encoding="utf-8").strip() == "0 0"
+    make_pid = int(make_pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(make_pid, 0)
+
+
+def test_gate_script_signal_keeps_quiet_armed_until_term_ignoring_gate_is_dead(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """Polls quiet marker while TERM-ignoring child is still alive (BLOCKER B & seed S6)."""
+    repo_dir = tmp_path / "repo"
+    bundle_dir = tmp_path / "bundle"
+    evidence_dir = tmp_path / "evidence"
+    quiet_file = tmp_path / "quiet.marker"
+    loadavg_file = tmp_path / "loadavg"
+    loadavg_file.write_text("0.20 0.20 0.20 1/100 1234\n", encoding="utf-8")
+    make_pid_file = tmp_path / "make.pid"
+    lock_held_file = tmp_path / "lock.held"
+    stub_dir = _make_stub_bin(tmp_path / "bin")
+    _make_fake_repo(repo_dir, version="1.5.0")
+    _, record_path = _make_model_bundle(bundle_dir)
+
+    lock_sh = _write_executable(
+        tmp_path / "lock_hold.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+touch "{lock_held_file}"
+cleanup() {{ rm -f "{lock_held_file}"; }}
+trap cleanup EXIT
+"$@"
+""",
+    )
+
+    proc = subprocess.Popen(
+        [
+            "bash",
+            str(repo_root / GATE_SCRIPT_REL),
+            "--ref",
+            "v1.5.0",
+            "--repo-dir",
+            str(repo_dir),
+            "--model-dir",
+            str(bundle_dir),
+            "--release-record",
+            str(record_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--window-end",
+            _future_utc(45),
+            "--max-duration-minutes",
+            "60",
+            "--kill-after-seconds",
+            "1.5",
+            "--quiet-marker",
+            str(quiet_file),
+            "--lock-cmd",
+            str(lock_sh),
+            "--load-wait-seconds",
+            "0",
+        ],
+        env=_stub_env(
+            stub_dir,
+            {
+                "SER_RELEASE_LOADAVG_FILE": str(loadavg_file),
+                "STUB_MAKE_SLEEP_SECONDS": "30",
+                "STUB_MAKE_PID_FILE": str(make_pid_file),
+                "STUB_IGNORE_SIGNALS": "1",
+            },
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=_new_session_default_signals,
+    )
+
+    make_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 30.0
+        while not make_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert make_pid_file.exists(), "stub make did not start in time"
+        make_pid = int(make_pid_file.read_text(encoding="utf-8").strip())
+
+        proc.send_signal(signal.SIGTERM)
+
+        # Poll while make is still alive during the 1.5s kill-after grace period:
+        # quiet marker must NOT be cleared to "0 0" while make is alive!
+        observed_alive_with_armed_quiet = False
+        poll_end = time.monotonic() + 10.0
+        while proc.poll() is None and time.monotonic() < poll_end:
+            try:
+                os.kill(make_pid, 0)
+                make_alive = True
+            except ProcessLookupError:
+                make_alive = False
+            if make_alive:
+                quiet_val = quiet_file.read_text(encoding="utf-8").strip()
+                assert quiet_val != "0 0", "quiet marker was cleared while gate was still alive!"
+                observed_alive_with_armed_quiet = True
+            time.sleep(0.05)
+
+        stdout, stderr = proc.communicate(timeout=15)
+        combined = stdout + "\n" + stderr
+        assert observed_alive_with_armed_quiet
+        assert proc.returncode == 143, combined
+        assert "FAILED interrupted" in combined
+        assert "RELEASE_GATE_OK" not in combined
+        assert quiet_file.read_text(encoding="utf-8").strip() == "0 0"
+        assert not lock_held_file.exists()
+        with pytest.raises(ProcessLookupError):
+            os.kill(make_pid, 0)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        if make_pid is not None:
+            try:
+                os.kill(make_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 @pytest.mark.parametrize("target", ["pid", "pgrp"])
 @pytest.mark.parametrize("with_lock", [False, True])
 def test_gate_script_signals_mid_gate_stop_child_free_lock_and_emit_failed(
@@ -1008,6 +1461,8 @@ def test_gate_script_signals_mid_gate_stop_child_free_lock_and_emit_failed(
         _future_utc(45),
         "--max-duration-minutes",
         "60",
+        "--kill-after-seconds",
+        "1",
         "--quiet-marker",
         str(quiet_file),
         "--load-wait-seconds",
@@ -1039,7 +1494,7 @@ trap cleanup EXIT
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        preexec_fn=_new_session_default_signals,
     )
 
     make_pid: int | None = None
@@ -1057,7 +1512,7 @@ trap cleanup EXIT
 
         stdout, stderr = proc.communicate(timeout=20)
         combined = stdout + "\n" + stderr
-        expected_rc = 130 if sig == signal.SIGINT else 143
+        expected_rc = 128 + int(sig)
         assert proc.returncode == expected_rc, combined
         assert "FAILED interrupted" in combined
         assert "RELEASE_GATE_OK" not in combined

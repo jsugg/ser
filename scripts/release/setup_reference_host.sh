@@ -67,11 +67,11 @@ terminate_active_child() {
   if [[ -n "${active_child_pid:-}" ]]; then
     kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
     local waited=0
-    while kill -0 "$active_child_pid" 2>/dev/null && [[ "$waited" -lt 50 ]]; do
-      python3 -c 'import time; time.sleep(0.1)' 2>/dev/null || sleep 1
+    while (kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null) && [[ "$waited" -lt 50 ]]; do
+      sleep 0.1
       waited=$((waited + 1))
     done
-    if kill -0 "$active_child_pid" 2>/dev/null; then
+    if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
       kill -KILL -- "-${active_child_pid}" 2>/dev/null || kill -KILL "$active_child_pid" 2>/dev/null || true
     fi
     wait "$active_child_pid" 2>/dev/null || true

@@ -2,14 +2,121 @@
 # Run the SER release gate (make test-release-gate) within a bounded UTC window on a clean host.
 # Every input is supplied via CLI flags or SER_RELEASE_* environment variables.
 # Refuses to start if the window crosses any blocked UTC window or exceeds the hard time cap.
-# Any failing step or signal exits non-zero, prints "FAILED <step>", stops any running gate
-# process group before clearing the quiet marker, and never prints RELEASE_GATE_OK.
+# Process supervision (time cap, signal forwarding, process-group SIGTERM/SIGKILL, and waiting
+# until no process remains) is delegated to scripts/release/supervise.py.
+# Any failing step or signal exits non-zero, prints "FAILED <step>", stops the gate process
+# group before releasing any lock or clearing the quiet marker, and never prints RELEASE_GATE_OK.
 #
 # Error-handling convention:
 # Bash disables `set -e` inside any function invoked on the left of `||`, `&&`, or `if`.
 # Never rely on `set -e` inside helper functions; every command whose failure matters checks
 # its own exit status explicitly with `|| return $?` or `|| fail_step`.
 set -euo pipefail
+
+read_loadavg_full() {
+  local load_file="${SER_RELEASE_LOADAVG_FILE:-/proc/loadavg}"
+  if [[ -r "$load_file" ]]; then
+    cut -d' ' -f1-3 "$load_file" || return $?
+  elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -n vm.loadavg | awk '{print $2, $3, $4}' || return $?
+  else
+    printf '0.0 0.0 0.0\n'
+  fi
+}
+
+read_loadavg_1m() {
+  local full
+  full="$(read_loadavg_full)" || return $?
+  printf '%s\n' "$full" | awk '{print $1}'
+}
+
+read_other_cpu_cores() {
+  if [[ "${SER_RELEASE_OTHER_CPU_SOURCE:-auto}" != "ps" && -r /proc/stat ]]; then
+    python3 -c '
+import pathlib, time
+def read_cpu():
+    parts = pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]
+    nums = [int(x) for x in parts]
+    return sum(nums), nums[3] + (nums[4] if len(nums) > 4 else 0)
+t1, i1 = read_cpu()
+time.sleep(1.0)
+t2, i2 = read_cpu()
+dt_total = max(t2 - t1, 1)
+dt_busy = max((t2 - t1) - (i2 - i1), 0)
+cores = len([line for line in pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines() if line.startswith("cpu") and line[3:4].isdigit()])
+print(f"{(dt_busy / dt_total) * max(cores, 1):.4f}")
+' || return $?
+    return 0
+  fi
+  local self_pid="$$"
+  ps -eo pid=,pcpu= | awk -v me="$self_pid" '$1 != me { sum += $2 } END { printf "%.4f\n", sum / 100.0 }' || return $?
+}
+
+# Internal entry point invoked inside --lock-cmd (or directly) so lock wrappers running
+# under /bin/sh (dash) do not need bash exported functions.
+if [[ "${1:-}" == "--internal-gate-body" ]]; then
+  now_exec="$(date -u +%s)"
+  fresh_load_full="$(read_loadavg_full)"
+  fresh_other_cpu="$(read_other_cpu_cores)"
+
+  if [[ "${SER_GATE_BODY_ACQUIRE_DEADLINE_TS:-0}" -gt 0 && "$now_exec" -gt "$SER_GATE_BODY_ACQUIRE_DEADLINE_TS" ]]; then
+    printf 'lock acquired after deadline (%s): abandoned\n' "$SER_GATE_BODY_ACQUIRE_DEADLINE_RAW" \
+      > "$SER_GATE_BODY_EVIDENCE_DIR/not-started.txt" || true
+    exit 4
+  fi
+
+  remaining_s=$(( SER_GATE_BODY_WINDOW_END_TS - now_exec - SER_GATE_BODY_MARGIN_S ))
+  cap_limit_s=$(( SER_GATE_BODY_MAX_DUR_MIN * 60 ))
+  cap_s="$remaining_s"
+  if [[ "$cap_s" -gt "$cap_limit_s" ]]; then
+    cap_s="$cap_limit_s"
+  fi
+  if [[ "$cap_s" -le 0 ]]; then
+    printf 'no time remaining before window end\n' > "$SER_GATE_BODY_EVIDENCE_DIR/not-started.txt" || true
+    exit 5
+  fi
+
+  {
+    date -u +%FT%TZ
+    printf 'load=%s other_cpu=%s cap=%ss\n' "$fresh_load_full" "$fresh_other_cpu" "$cap_s"
+  } > "$SER_GATE_BODY_EVIDENCE_DIR/lock-acquired.txt"
+  cp -p "$SER_GATE_BODY_EVIDENCE_DIR/lock-acquired.txt" "$SER_GATE_BODY_EVIDENCE_DIR/gate-started.txt"
+
+  # The inner command appends make's real exit status to SER_GATE_BODY_MAKE_STATUS
+  # from inside any --wrapper, while supervise.py enforces the hard cap and group cleanup
+  # and appends its own exit status to SER_GATE_BODY_SUPERVISOR_STATUS.
+  # shellcheck disable=SC2016
+  inner_cmd=(
+    bash -c 'rc=0; make test-release-gate "RELEASE_RECORD=$1" || rc=$?; printf "%d\n" "$rc" >> "$2"; exit "$rc"'
+    _ "$SER_GATE_BODY_RELEASE_RECORD" "$SER_GATE_BODY_MAKE_STATUS"
+  )
+  gate_cmd=()
+  if [[ -n "${SER_GATE_BODY_WRAPPER:-}" ]]; then
+    gate_cmd+=("$SER_GATE_BODY_WRAPPER")
+  fi
+  gate_cmd+=("${inner_cmd[@]}")
+
+  gate_rc=0
+  (
+    cd "$SER_GATE_BODY_REPO_DIR" || exit 1
+    UV_OFFLINE=1 python3 "$SER_GATE_BODY_SUPERVISE" \
+      --cap-seconds "$cap_s" \
+      --kill-after "$SER_GATE_BODY_KILL_AFTER" \
+      --status-file "$SER_GATE_BODY_SUPERVISOR_STATUS" \
+      --pid-file "$SER_GATE_BODY_SUPERVISOR_PID" \
+      -- "${gate_cmd[@]}"
+  ) > "$SER_GATE_BODY_EVIDENCE_DIR/release-gate.log" 2>&1 || gate_rc=$?
+
+  # Skip post-check if interrupted by a signal so the lock is released immediately.
+  if [[ -n "${SER_GATE_BODY_POST_CHECK:-}" && "$gate_rc" -lt 128 ]]; then
+    post_rc=0
+    bash -c "$SER_GATE_BODY_POST_CHECK" > "$SER_GATE_BODY_EVIDENCE_DIR/post-check.log" 2>&1 || post_rc=$?
+    printf '%d\n' "$post_rc" >> "$SER_GATE_BODY_POST_STATUS"
+  fi
+
+  date -u +%FT%TZ > "$SER_GATE_BODY_EVIDENCE_DIR/gate-finished.txt"
+  exit "$gate_rc"
+fi
 
 usage() {
   cat <<'EOF'
@@ -24,10 +131,11 @@ Options (or corresponding environment variables):
   --repo-dir DIR                   Repository checkout directory (SER_RELEASE_REPO_DIR, default: .)
   --model-dir DIR                  Model bundle directory containing SHA256SUMS (SER_RELEASE_MODEL_DIR, required)
   --release-record PATH            Release record JSON path (SER_RELEASE_RECORD, default: <model-dir>/record.json)
-  --evidence-dir DIR               Evidence output directory (SER_RELEASE_EVIDENCE_DIR, required)
+  --evidence-dir DIR               Evidence output directory; must be absent or empty (SER_RELEASE_EVIDENCE_DIR, required)
   --window-end UTC_ISO             UTC window end, e.g. 2026-12-31T05:57:00Z (SER_RELEASE_WINDOW_END, required)
   --window-start UTC_ISO           Optional UTC window start (SER_RELEASE_WINDOW_START)
   --max-duration-minutes MIN       Hard time cap in minutes (SER_RELEASE_MAX_DURATION_MINUTES, required)
+  --kill-after-seconds SEC         Grace period between SIGTERM and SIGKILL on cap/signal (SER_RELEASE_KILL_AFTER_SECONDS, default: 15)
   --avoid HH:MM-HH:MM              Blocked UTC window, repeatable (SER_RELEASE_AVOID_WINDOWS, comma-separated)
   --expected-version VER           Optional expected version in pyproject.toml (SER_RELEASE_EXPECTED_VERSION)
   --quiet-marker PATH              Optional quiet-marker file written before start and cleared to "0 0" on exit (SER_RELEASE_QUIET_MARKER)
@@ -49,6 +157,10 @@ Options (or corresponding environment variables):
 EOF
 }
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+self_script="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
+supervise_script="${script_dir}/supervise.py"
+
 ref="${SER_RELEASE_REF:-}"
 repo_dir="${SER_RELEASE_REPO_DIR:-.}"
 model_dir="${SER_RELEASE_MODEL_DIR:-}"
@@ -57,6 +169,7 @@ evidence_dir="${SER_RELEASE_EVIDENCE_DIR:-}"
 window_end="${SER_RELEASE_WINDOW_END:-}"
 window_start="${SER_RELEASE_WINDOW_START:-}"
 max_duration_minutes="${SER_RELEASE_MAX_DURATION_MINUTES:-}"
+kill_after_seconds="${SER_RELEASE_KILL_AFTER_SECONDS:-15}"
 expected_version="${SER_RELEASE_EXPECTED_VERSION:-}"
 quiet_marker="${SER_RELEASE_QUIET_MARKER:-}"
 max_load="${SER_RELEASE_MAX_LOAD:-1.0}"
@@ -81,8 +194,10 @@ current_step="argument_validation"
 failed_reported="false"
 quiet_marker_armed="false"
 active_child_pid=""
-gate_status_file=""
+supervisor_status_file=""
+make_status_file=""
 post_status_file=""
+supervisor_pid_file=""
 gate_marker_file=""
 
 clear_quiet_marker() {
@@ -98,28 +213,45 @@ clear_quiet_marker() {
 }
 
 cleanup_temp_files() {
-  if [[ -n "$gate_status_file" && -e "$gate_status_file" ]]; then
-    rm -f "$gate_status_file" || true
-  fi
-  if [[ -n "$post_status_file" && -e "$post_status_file" ]]; then
-    rm -f "$post_status_file" || true
-  fi
-  if [[ -n "$gate_marker_file" && -e "$gate_marker_file" ]]; then
-    rm -f "$gate_marker_file" || true
+  local f
+  for f in "$supervisor_status_file" "$make_status_file" "$post_status_file" "$supervisor_pid_file" "$gate_marker_file"; do
+    if [[ -n "$f" && -e "$f" ]]; then
+      rm -f "$f" || true
+    fi
+  done
+}
+
+stop_supervisor_only() {
+  if [[ -n "${supervisor_pid_file:-}" && -s "$supervisor_pid_file" ]]; then
+    local sup_pid
+    sup_pid="$(tr -d '[:space:]' < "$supervisor_pid_file" 2>/dev/null || true)"
+    if [[ "$sup_pid" =~ ^[0-9]+$ ]] && kill -0 "$sup_pid" 2>/dev/null; then
+      kill -TERM "$sup_pid" 2>/dev/null || true
+      while kill -0 "$sup_pid" 2>/dev/null; do
+        sleep 0.05
+      done
+    fi
   fi
 }
 
-terminate_active_child() {
+stop_active_child() {
   if [[ -n "${active_child_pid:-}" ]]; then
-    # Signal the child's entire process group (pgid == active_child_pid from os.setsid()).
-    kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
+    # Give lock_cmd / gate body a brief moment to exit cleanly now that supervise.py exited.
     local waited=0
-    while kill -0 "$active_child_pid" 2>/dev/null && [[ "$waited" -lt 50 ]]; do
-      python3 -c 'import time; time.sleep(0.1)' 2>/dev/null || sleep 1
+    while kill -0 "$active_child_pid" 2>/dev/null && [[ "$waited" -lt 40 ]]; do
+      sleep 0.05
       waited=$((waited + 1))
     done
-    if kill -0 "$active_child_pid" 2>/dev/null; then
-      kill -KILL -- "-${active_child_pid}" 2>/dev/null || kill -KILL "$active_child_pid" 2>/dev/null || true
+    if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
+      kill -TERM -- "-${active_child_pid}" 2>/dev/null || kill -TERM "$active_child_pid" 2>/dev/null || true
+      local w2=0
+      while (kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null) && [[ "$w2" -lt 40 ]]; do
+        sleep 0.05
+        w2=$((w2 + 1))
+      done
+      if kill -0 -- "-${active_child_pid}" 2>/dev/null || kill -0 "$active_child_pid" 2>/dev/null; then
+        kill -KILL -- "-${active_child_pid}" 2>/dev/null || kill -KILL "$active_child_pid" 2>/dev/null || true
+      fi
     fi
     wait "$active_child_pid" 2>/dev/null || true
     active_child_pid=""
@@ -139,21 +271,28 @@ fail_step() {
   exit "$rc"
 }
 
+# Order on every signal path:
+#   1. gate process group gone (supervise.py exits)
+#   2. FAILED interrupted printed
+#   3. lock released (active_child_pid exits)
+#   4. quiet marker cleared
 on_signal() {
   local sig_name="$1"
   local exit_code="$2"
   trap '' INT TERM HUP
-  terminate_active_child
-  cleanup_temp_files
+  stop_supervisor_only
   failed_reported="true"
   printf 'FAILED interrupted (step=%s signal=%s rc=%d)\n' "$current_step" "$sig_name" "$exit_code" >&2
+  stop_active_child
+  cleanup_temp_files
   clear_quiet_marker || true
   exit "$exit_code"
 }
 
 on_exit() {
   local rc=$?
-  terminate_active_child
+  stop_supervisor_only
+  stop_active_child
   cleanup_temp_files
   clear_quiet_marker || true
   if [[ "$rc" -ne 0 && "$failed_reported" != "true" ]]; then
@@ -165,8 +304,8 @@ trap 'on_signal TERM 143' TERM
 trap 'on_signal HUP 129' HUP
 trap on_exit EXIT
 
-resolve_abs_path() {
-  python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1" || return $?
+resolve_real_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" || return $?
 }
 
 while [[ $# -gt 0 ]]; do
@@ -209,6 +348,11 @@ while [[ $# -gt 0 ]]; do
     --max-duration-minutes)
       [[ $# -ge 2 ]] || fail_step "argument_validation" 2 "--max-duration-minutes requires a value"
       max_duration_minutes="$2"
+      shift 2
+      ;;
+    --kill-after-seconds)
+      [[ $# -ge 2 ]] || fail_step "argument_validation" 2 "--kill-after-seconds requires a value"
+      kill_after_seconds="$2"
       shift 2
       ;;
     --avoid)
@@ -305,6 +449,7 @@ if [[ -n "$now_utc_override" && "$dry_run" != "true" ]]; then
 fi
 
 [[ "$max_duration_minutes" =~ ^[1-9][0-9]*$ ]] || fail_step "argument_validation" 2 "--max-duration-minutes must be a positive integer, got: $max_duration_minutes"
+[[ "$kill_after_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail_step "argument_validation" 2 "--kill-after-seconds must be a non-negative number, got: $kill_after_seconds"
 [[ "$load_wait_seconds" =~ ^[0-9]+$ ]] || fail_step "argument_validation" 2 "--load-wait-seconds must be a non-negative integer"
 [[ "$load_poll_seconds" =~ ^[1-9][0-9]*$ ]] || fail_step "argument_validation" 2 "--load-poll-seconds must be a positive integer"
 [[ "$release_margin_seconds" =~ ^[0-9]+$ ]] || fail_step "argument_validation" 2 "--release-margin-seconds must be a non-negative integer"
@@ -428,6 +573,7 @@ effective_start_epoch: ${effective_start_ts}
 window_end: ${window_end} (epoch ${window_end_ts})
 max_duration_minutes: ${max_duration_minutes}
 planned_timeout_seconds: ${planned_timeout_s}
+kill_after_seconds: ${kill_after_seconds}
 avoid_windows_utc: ${avoid_display}
 quiet_marker: ${quiet_marker:-<none>}
 max_load: ${max_load}
@@ -444,20 +590,37 @@ EOF
 fi
 
 current_step="argument_validation"
-repo_dir="$(resolve_abs_path "$repo_dir")" || fail_step "argument_validation" "$?" "cannot resolve --repo-dir"
-model_dir="$(resolve_abs_path "$model_dir")" || fail_step "argument_validation" "$?" "cannot resolve --model-dir"
-release_record="$(resolve_abs_path "$release_record")" || fail_step "argument_validation" "$?" "cannot resolve --release-record"
-evidence_dir="$(resolve_abs_path "$evidence_dir")" || fail_step "argument_validation" "$?" "cannot resolve --evidence-dir"
+[[ -f "$supervise_script" ]] || fail_step "argument_validation" 2 "missing supervisor script: $supervise_script"
+repo_dir="$(resolve_real_path "$repo_dir")" || fail_step "argument_validation" "$?" "cannot resolve --repo-dir"
+model_dir="$(resolve_real_path "$model_dir")" || fail_step "argument_validation" "$?" "cannot resolve --model-dir"
+release_record="$(resolve_real_path "$release_record")" || fail_step "argument_validation" "$?" "cannot resolve --release-record"
+evidence_dir_raw="$evidence_dir"
+evidence_dir="$(resolve_real_path "$evidence_dir_raw")" || fail_step "argument_validation" "$?" "cannot resolve --evidence-dir"
 if [[ -n "$quiet_marker" ]]; then
-  quiet_marker="$(resolve_abs_path "$quiet_marker")" || fail_step "argument_validation" "$?" "cannot resolve --quiet-marker"
+  quiet_marker="$(resolve_real_path "$quiet_marker")" || fail_step "argument_validation" "$?" "cannot resolve --quiet-marker"
 fi
 
 [[ -d "$repo_dir" ]] || fail_step "argument_validation" 2 "repo directory does not exist: $repo_dir"
 [[ -d "$model_dir" ]] || fail_step "argument_validation" 2 "model directory does not exist: $model_dir"
 [[ -f "$release_record" ]] || fail_step "argument_validation" 2 "release record does not exist: $release_record"
 
-if [[ "$evidence_dir" == "$model_dir" || "$(dirname "$release_record")" == "$evidence_dir" ]]; then
-  fail_step "argument_validation" 2 "--evidence-dir must not equal --model-dir or contain --release-record"
+record_parent="$(dirname "$release_record")"
+if [[ "$evidence_dir" == "$model_dir" || "$evidence_dir_raw" -ef "$model_dir" || \
+      "$evidence_dir" == "$record_parent" || "$evidence_dir_raw" -ef "$record_parent" || \
+      "$evidence_dir" == "$repo_dir" || "$evidence_dir_raw" -ef "$repo_dir" ]]; then
+  fail_step "argument_validation" 2 "--evidence-dir must not overlap --model-dir, --release-record directory, or --repo-dir"
+fi
+
+# Require --evidence-dir to be absent or empty; never delete pre-existing files.
+if [[ -e "$evidence_dir_raw" || -L "$evidence_dir_raw" ]]; then
+  if [[ ! -d "$evidence_dir" ]]; then
+    fail_step "argument_validation" 2 "--evidence-dir exists and is not a directory: $evidence_dir_raw"
+  fi
+  if [[ -n "$(ls -A "$evidence_dir")" ]]; then
+    fail_step "argument_validation" 2 "--evidence-dir must be absent or empty: $evidence_dir_raw"
+  fi
+else
+  mkdir -p "$evidence_dir" || fail_step "argument_validation" "$?" "cannot create evidence directory"
 fi
 
 if [[ -n "$lock_cmd" ]]; then
@@ -466,9 +629,6 @@ fi
 if [[ -n "$wrapper_cmd" ]]; then
   command -v "$wrapper_cmd" >/dev/null 2>&1 || [[ -x "$wrapper_cmd" ]] || fail_step "argument_validation" 2 "--wrapper is not an executable: $wrapper_cmd"
 fi
-
-mkdir -p "$evidence_dir" || fail_step "argument_validation" "$?" "cannot create evidence directory"
-rm -f "$evidence_dir"/*.json "$evidence_dir"/*.log "$evidence_dir"/*.txt "$evidence_dir"/*.rc "$evidence_dir/SHA256SUMS" || fail_step "argument_validation" "$?" "cannot clean evidence directory"
 
 if [[ -n "$quiet_marker" ]]; then
   mkdir -p "$(dirname "$quiet_marker")" || fail_step "argument_validation" "$?" "cannot create quiet-marker directory"
@@ -542,45 +702,6 @@ if [[ "$current_now" -lt "$effective_start_ts" ]]; then
   active_child_pid=""
 fi
 
-read_loadavg_full() {
-  local load_file="${SER_RELEASE_LOADAVG_FILE:-/proc/loadavg}"
-  if [[ -r "$load_file" ]]; then
-    cut -d' ' -f1-3 "$load_file" || return $?
-  elif command -v sysctl >/dev/null 2>&1; then
-    sysctl -n vm.loadavg | awk '{print $2, $3, $4}' || return $?
-  else
-    printf '0.0 0.0 0.0\n'
-  fi
-}
-
-read_loadavg_1m() {
-  local full
-  full="$(read_loadavg_full)" || return $?
-  printf '%s\n' "$full" | awk '{print $1}'
-}
-
-read_other_cpu_cores() {
-  if [[ "${SER_RELEASE_OTHER_CPU_SOURCE:-auto}" != "ps" && -r /proc/stat ]]; then
-    python3 -c '
-import pathlib, time
-def read_cpu():
-    parts = pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]
-    nums = [int(x) for x in parts]
-    return sum(nums), nums[3] + (nums[4] if len(nums) > 4 else 0)
-t1, i1 = read_cpu()
-time.sleep(1.0)
-t2, i2 = read_cpu()
-dt_total = max(t2 - t1, 1)
-dt_busy = max((t2 - t1) - (i2 - i1), 0)
-cores = len([line for line in pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines() if line.startswith("cpu") and line[3:4].isdigit()])
-print(f"{(dt_busy / dt_total) * max(cores, 1):.4f}")
-' || return $?
-    return 0
-  fi
-  local self_pid="$$"
-  ps -eo pid=,pcpu= | awk -v me="$self_pid" '$1 != me { sum += $2 } END { printf "%.4f\n", sum / 100.0 }' || return $?
-}
-
 host_is_busy() {
   local load_1m="$1"
   local other_cpu="$2"
@@ -613,130 +734,81 @@ if host_is_busy "$load_1m" "$other_cpu"; then
     "load1=${load_1m} (max=${max_load}), other_cpu=${other_cpu} (max=${max_other_cpu})"
 fi
 
-run_with_timeout() {
-  local cap_s="$1"
-  shift
-  if command -v timeout >/dev/null 2>&1; then
-    if timeout --help 2>&1 | grep -q -- '--foreground'; then
-      timeout --foreground -s INT "$cap_s" "$@"
-    else
-      timeout -s INT "$cap_s" "$@"
-    fi
-  else
-    python3 -c '
-import signal, subprocess, sys
-cap_s = int(sys.argv[1])
-proc = subprocess.Popen(sys.argv[2:])
-try:
-    sys.exit(proc.wait(timeout=cap_s))
-except subprocess.TimeoutExpired:
-    proc.send_signal(signal.SIGINT)
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    sys.exit(124)
-' "$cap_s" "$@"
-  fi
-}
-
-execute_gate_body() {
-  local now_exec
-  now_exec="$(date -u +%s)" || return $?
-
-  local fresh_load_full
-  fresh_load_full="$(read_loadavg_full)" || return $?
-  local fresh_other_cpu
-  fresh_other_cpu="$(read_other_cpu_cores)" || return $?
-
-  if [[ "$acquire_deadline_ts" -gt 0 && "$now_exec" -gt "$acquire_deadline_ts" ]]; then
-    printf 'lock acquired after deadline (%s): abandoned\n' "$lock_acquire_deadline" > "$evidence_dir/not-started.txt" || true
-    return 4
-  fi
-
-  local remaining_s=$(( window_end_ts - now_exec - release_margin_seconds ))
-  local cap_limit_s=$(( max_duration_minutes * 60 ))
-  local cap_s="$remaining_s"
-  if [[ "$cap_s" -gt "$cap_limit_s" ]]; then
-    cap_s="$cap_limit_s"
-  fi
-  if [[ "$cap_s" -le 0 ]]; then
-    printf 'no time remaining before window end\n' > "$evidence_dir/not-started.txt" || true
-    return 5
-  fi
-
-  {
-    date -u +%FT%TZ
-    printf 'load=%s other_cpu=%s cap=%ss\n' "$fresh_load_full" "$fresh_other_cpu" "$cap_s"
-  } > "$evidence_dir/lock-acquired.txt" || return $?
-  cp -p "$evidence_dir/lock-acquired.txt" "$evidence_dir/gate-started.txt" || return $?
-
-  # The gate writes its own exit status to gate_status_file from inside any wrapper/lock,
-  # so a no-op or status-swallowing wrapper cannot fake a passing run.
-  # shellcheck disable=SC2016
-  local -a inner_cmd=(
-    bash -c 'rc=0; make test-release-gate "RELEASE_RECORD=$1" || rc=$?; printf "%d\n" "$rc" > "$2"; exit "$rc"'
-    _ "$release_record" "$gate_status_file"
-  )
-  local -a gate_cmd=()
-  if [[ -n "$wrapper_cmd" ]]; then
-    gate_cmd+=("$wrapper_cmd")
-  fi
-  gate_cmd+=("${inner_cmd[@]}")
-
-  local gate_rc=0
-  (
-    cd "$repo_dir" || exit 1
-    UV_OFFLINE=1 run_with_timeout "$cap_s" "${gate_cmd[@]}"
-  ) > "$evidence_dir/release-gate.log" 2>&1 || gate_rc=$?
-
-  if [[ -n "$post_check_cmd" ]]; then
-    local post_rc=0
-    bash -c "$post_check_cmd" > "$evidence_dir/post-check.log" 2>&1 || post_rc=$?
-    printf '%d\n' "$post_rc" > "$post_status_file" || return $?
-  fi
-
-  date -u +%FT%TZ > "$evidence_dir/gate-finished.txt" || return $?
-  return "$gate_rc"
-}
-
 # Remove any stale reports/release-gate before invoking the gate so stale verdicts cannot be copied.
 current_step="prepare_gate"
 rm -rf "$repo_dir/reports/release-gate" || fail_step "prepare_gate" "$?"
-gate_status_file="$(mktemp "$evidence_dir/.gate-status.XXXXXX")" || fail_step "prepare_gate" "$?"
+supervisor_status_file="$(mktemp "$evidence_dir/.sup-status.XXXXXX")" || fail_step "prepare_gate" "$?"
+make_status_file="$(mktemp "$evidence_dir/.make-status.XXXXXX")" || fail_step "prepare_gate" "$?"
 post_status_file="$(mktemp "$evidence_dir/.post-status.XXXXXX")" || fail_step "prepare_gate" "$?"
+supervisor_pid_file="$(mktemp "$evidence_dir/.sup-pid.XXXXXX")" || fail_step "prepare_gate" "$?"
 gate_marker_file="$(mktemp "$evidence_dir/.gate-marker.XXXXXX")" || fail_step "prepare_gate" "$?"
 
 current_step="release_gate"
-export evidence_dir repo_dir release_record wrapper_cmd window_end_ts max_duration_minutes \
-  release_margin_seconds acquire_deadline_ts lock_acquire_deadline gate_status_file \
-  post_status_file post_check_cmd
-export -f read_loadavg_full read_loadavg_1m read_other_cpu_cores run_with_timeout execute_gate_body
+export SER_GATE_BODY_EVIDENCE_DIR="$evidence_dir"
+export SER_GATE_BODY_REPO_DIR="$repo_dir"
+export SER_GATE_BODY_RELEASE_RECORD="$release_record"
+export SER_GATE_BODY_WRAPPER="$wrapper_cmd"
+export SER_GATE_BODY_WINDOW_END_TS="$window_end_ts"
+export SER_GATE_BODY_MAX_DUR_MIN="$max_duration_minutes"
+export SER_GATE_BODY_MARGIN_S="$release_margin_seconds"
+export SER_GATE_BODY_KILL_AFTER="$kill_after_seconds"
+export SER_GATE_BODY_ACQUIRE_DEADLINE_TS="$acquire_deadline_ts"
+export SER_GATE_BODY_ACQUIRE_DEADLINE_RAW="$lock_acquire_deadline"
+export SER_GATE_BODY_SUPERVISE="$supervise_script"
+export SER_GATE_BODY_SUPERVISOR_STATUS="$supervisor_status_file"
+export SER_GATE_BODY_MAKE_STATUS="$make_status_file"
+export SER_GATE_BODY_SUPERVISOR_PID="$supervisor_pid_file"
+export SER_GATE_BODY_POST_STATUS="$post_status_file"
+export SER_GATE_BODY_POST_CHECK="$post_check_cmd"
 
 wrapper_rc=0
 if [[ -n "$lock_cmd" ]]; then
   date -u +%FT%TZ > "$evidence_dir/requested-lock.txt" || fail_step "release_gate" "$?"
   python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-    "$lock_cmd" bash -c 'execute_gate_body' &
+    "$lock_cmd" bash "$self_script" --internal-gate-body &
   active_child_pid=$!
   wait "$active_child_pid" || wrapper_rc=$?
   active_child_pid=""
 else
   python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-    bash -c 'execute_gate_body' &
+    bash "$self_script" --internal-gate-body &
   active_child_pid=$!
   wait "$active_child_pid" || wrapper_rc=$?
   active_child_pid=""
 fi
 
-recorded_gate_rc=""
-if [[ -s "$gate_status_file" ]]; then
-  recorded_gate_rc="$(tr -d '[:space:]' < "$gate_status_file")"
-  printf '%s\n' "$recorded_gate_rc" > "$evidence_dir/gate.rc" || true
+read_single_rc() {
+  local path="$1"
+  python3 - "$path" <<'PY' || return $?
+import pathlib
+import sys
+
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    print("missing")
+    sys.exit(0)
+lines = [line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+if len(lines) == 0:
+    print("missing")
+elif len(lines) > 1:
+    print(f"multiple:{','.join(lines)}")
+else:
+    print(lines[0])
+PY
+}
+
+sup_rc="$(read_single_rc "$supervisor_status_file")" || fail_step "release_gate" "$?"
+make_rc="$(read_single_rc "$make_status_file")" || fail_step "release_gate" "$?"
+rm -f "$supervisor_status_file" "$make_status_file" "$supervisor_pid_file"
+supervisor_status_file=""
+make_status_file=""
+supervisor_pid_file=""
+
+if [[ "$sup_rc" =~ ^[0-9]+$ ]]; then
+  printf '%s\n' "$sup_rc" > "$evidence_dir/gate.rc" || fail_step "release_gate" "$?"
+elif [[ "$make_rc" =~ ^[0-9]+$ ]]; then
+  printf '%s\n' "$make_rc" > "$evidence_dir/gate.rc" || fail_step "release_gate" "$?"
 fi
-rm -f "$gate_status_file"
-gate_status_file=""
 
 collect_best_effort_on_failure() {
   if [[ -d "$repo_dir/reports/release-gate" ]]; then
@@ -750,28 +822,31 @@ collect_best_effort_on_failure() {
   cp -p "$release_record" "$evidence_dir/record.json" 2>/dev/null || true
 }
 
-if [[ "$wrapper_rc" -ne 0 || ! "$recorded_gate_rc" =~ ^[0-9]+$ || "$recorded_gate_rc" -ne 0 || ! -s "$evidence_dir/gate-finished.txt" ]]; then
+if [[ "$wrapper_rc" -ne 0 || "$sup_rc" != "0" || "$make_rc" != "0" || ! -s "$evidence_dir/gate-finished.txt" ]]; then
   collect_best_effort_on_failure
   final_gate_rc="$wrapper_rc"
-  if [[ "$recorded_gate_rc" =~ ^[0-9]+$ && "$recorded_gate_rc" -ne 0 ]]; then
-    final_gate_rc="$recorded_gate_rc"
+  if [[ "$sup_rc" =~ ^[0-9]+$ && "$sup_rc" -ne 0 ]]; then
+    final_gate_rc="$sup_rc"
+  elif [[ "$make_rc" =~ ^[0-9]+$ && "$make_rc" -ne 0 ]]; then
+    final_gate_rc="$make_rc"
   elif [[ "$final_gate_rc" -eq 0 ]]; then
     final_gate_rc=1
   fi
-  fail_step "release_gate" "$final_gate_rc" "gate did not succeed (wrapper_rc=${wrapper_rc}, recorded_rc=${recorded_gate_rc:-missing}; see $evidence_dir/release-gate.log)"
+  fail_step "release_gate" "$final_gate_rc" \
+    "gate did not succeed (wrapper_rc=${wrapper_rc}, supervisor_rc=${sup_rc}, make_rc=${make_rc}; see $evidence_dir/release-gate.log)"
 fi
 
 if [[ -n "$post_check_cmd" ]]; then
   current_step="post_check"
-  recorded_post_rc=""
-  if [[ -s "$post_status_file" ]]; then
-    recorded_post_rc="$(tr -d '[:space:]' < "$post_status_file")"
-  fi
+  recorded_post_rc="$(read_single_rc "$post_status_file")" || fail_step "post_check" "$?"
   rm -f "$post_status_file"
   post_status_file=""
-  if [[ ! "$recorded_post_rc" =~ ^[0-9]+$ || "$recorded_post_rc" -ne 0 ]]; then
+  if [[ "$recorded_post_rc" != "0" ]]; then
     collect_best_effort_on_failure
-    fail_step "post_check" "${recorded_post_rc:-1}" "see $evidence_dir/post-check.log"
+    if [[ "$recorded_post_rc" =~ ^[0-9]+$ && "$recorded_post_rc" -ne 0 ]]; then
+      fail_step "post_check" "$recorded_post_rc" "see $evidence_dir/post-check.log"
+    fi
+    fail_step "post_check" 1 "post-check did not succeed (rc=${recorded_post_rc}; see $evidence_dir/post-check.log)"
   fi
 else
   rm -f "$post_status_file"
@@ -815,12 +890,15 @@ current_step="clear_quiet_marker"
 clear_quiet_marker || fail_step "clear_quiet_marker" "$?"
 
 write_manifest_fn() {
-  python3 - "$evidence_dir" <<'PY' || return $?
+  local tmp_manifest="$evidence_dir/.SHA256SUMS.tmp"
+  rm -f "$tmp_manifest" || return $?
+  python3 - "$evidence_dir" "$tmp_manifest" <<'PY' || return $?
 import hashlib
 import pathlib
 import sys
 
 evidence_dir = pathlib.Path(sys.argv[1]).resolve()
+tmp_manifest = pathlib.Path(sys.argv[2])
 entries = []
 for path in sorted(evidence_dir.iterdir()):
     if not path.is_file() or path.name == "SHA256SUMS" or path.name.startswith("."):
@@ -829,17 +907,23 @@ for path in sorted(evidence_dir.iterdir()):
     entries.append(f"{digest}  {path.name}")
 if not entries:
     raise SystemExit("no evidence files found to hash")
-(evidence_dir / "SHA256SUMS").write_text("\n".join(entries) + "\n", encoding="utf-8")
+tmp_manifest.write_text("\n".join(entries) + "\n", encoding="utf-8")
 PY
+  local verify_rc=0
   (
     cd "$evidence_dir" || exit 1
     if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum -c SHA256SUMS >/dev/null || exit $?
+      sha256sum -c .SHA256SUMS.tmp >/dev/null || exit $?
     else
-      shasum -a 256 -c SHA256SUMS >/dev/null || exit $?
+      shasum -a 256 -c .SHA256SUMS.tmp >/dev/null || exit $?
     fi
-  ) || return $?
-  [[ -s "$evidence_dir/SHA256SUMS" ]] || return 1
+  ) || verify_rc=$?
+  if [[ "$verify_rc" -ne 0 ]]; then
+    rm -f "$tmp_manifest" || true
+    return "$verify_rc"
+  fi
+  [[ -s "$tmp_manifest" ]] || { rm -f "$tmp_manifest" || true; return 1; }
+  mv -f "$tmp_manifest" "$evidence_dir/SHA256SUMS" || return $?
   return 0
 }
 run_step "write_manifest" write_manifest_fn
