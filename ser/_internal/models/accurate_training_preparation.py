@@ -37,6 +37,7 @@ from ser._internal.models.training_orchestration import (
     prepare_until_quarantine_stable,
     publish_prepared_features,
     read_prepared_feature_payload,
+    resolve_pooling_strategy_for_profile,
     reuse_checked_backend,
     training_meta_sample_ids,
     validate_operation_plan,
@@ -114,6 +115,7 @@ def train_accurate_whisper_profile_model(
     state = current_training_state()
     prepare_only = state.operation.mode is TrainingMode.PREPARE_ONLY
     calibration_enabled = encoder_calibration_enabled("accurate")
+    pooling_strategy = resolve_pooling_strategy_for_profile("accurate")
 
     def get_backend(model_id: str, device: str, dtype: str) -> WhisperBackend:
         return cast(
@@ -246,6 +248,7 @@ def train_accurate_whisper_profile_model(
                             logger=logger,
                         ),
                         settings.accurate_runtime,
+                        pooling_strategy=pooling_strategy,
                     )
                     for sample in dev
                 )
@@ -295,7 +298,7 @@ def train_accurate_whisper_profile_model(
             windowing_policy={
                 "pool_window_size_seconds": settings.accurate_runtime.pool_window_size_seconds,
                 "pool_window_stride_seconds": settings.accurate_runtime.pool_window_stride_seconds,
-                "pooling_strategy": "mean_std",
+                "pooling_strategy": pooling_strategy,
             },
             noise_statistics={},
         )
@@ -462,7 +465,7 @@ def train_accurate_research_profile_model(
                 "pool_window_stride_seconds": (
                     settings.accurate_research_runtime.pool_window_stride_seconds
                 ),
-                "pooling_strategy": "mean_std",
+                "pooling_strategy": resolve_pooling_strategy_for_profile("accurate-research"),
             },
             noise_statistics={},
         )

@@ -26,6 +26,7 @@ import ser._internal.models.training_readiness as _training_readiness
 import ser._internal.models.training_reporting as _training_reporting
 import ser._internal.models.training_support as _training_support
 from ser._internal.features.feature_extractor import fast_feature_contract
+from ser._internal.pool import POOLING_STRATEGIES, resolve_pooling_strategy
 from ser._internal.runtime.environment_plan import build_runtime_environment_plan
 from ser._internal.runtime.process_env import temporary_process_env
 from ser._internal.utils.feature_version import PORTABLE_FEATURE_VERSION
@@ -153,6 +154,9 @@ def train_medium_model(*, settings: AppConfig) -> None:
     ):
         return
 
+    pooling_strategy = resolve_pooling_strategy()
+    pool_features = POOLING_STRATEGIES[pooling_strategy][0]
+
     _medium_training_preparation.train_medium_profile_entrypoint(
         settings=settings,
         logger=logger,
@@ -192,9 +196,11 @@ def train_medium_model(*, settings: AppConfig) -> None:
                 _medium_noise_controls.apply_medium_noise_controls,
                 min_window_std=settings.medium_training.min_window_std,
                 max_windows_per_clip=settings.medium_training.max_windows_per_clip,
+                pooling_strategy=pooling_strategy,
             ),
             merge_noise_stats=_medium_noise_controls.merge_medium_noise_stats,
             window_meta_factory=_training_support.WindowMeta,
+            pool_features=pool_features,
         ),
         create_classifier=partial(
             _training_support.create_classifier, settings, early_stopping=True
@@ -219,7 +225,7 @@ def train_medium_model(*, settings: AppConfig) -> None:
         profile_label="Medium",
         backend_id=_profile_runtime.MEDIUM_BACKEND_ID,
         profile_id=_profile_runtime.MEDIUM_PROFILE_ID,
-        pooling_strategy=_profile_runtime.MEDIUM_POOLING_STRATEGY,
+        pooling_strategy=pooling_strategy,
     )
 
 
@@ -248,6 +254,9 @@ def train_accurate_model(*, settings: AppConfig) -> None:
         is _training_readiness.TrainingMode.DRY_RUN
     ):
         return
+
+    pooling_strategy = resolve_pooling_strategy()
+    pool_features = POOLING_STRATEGIES[pooling_strategy][0]
 
     _accurate_training_preparation.train_accurate_whisper_profile_entrypoint(
         settings=settings,
@@ -282,6 +291,7 @@ def train_accurate_model(*, settings: AppConfig) -> None:
             accurate_research_backend_id=_profile_runtime.ACCURATE_RESEARCH_BACKEND_ID,
             logger=logger,
             window_meta_factory=_training_support.WindowMeta,
+            pool_features=pool_features,
         ),
         run_prepared_accurate_profile_training=(
             _accurate_training_execution.build_prepared_accurate_profile_training_runner(
