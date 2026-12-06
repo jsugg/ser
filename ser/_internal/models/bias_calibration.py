@@ -129,7 +129,7 @@ def _solve_lbfgsb(
 
     if not np.all(np.isfinite(candidate)) or not np.all(np.isfinite(grad)):
         raise ValueError("Class bias optimization produced non-finite offsets or gradients.")
-    if grad_inf > _OPTIMALITY_GRAD_TOL:
+    if not result.success or grad_inf > _OPTIMALITY_GRAD_TOL:
         raise ValueError(
             "Class bias optimization failed to converge "
             f"(success={result.success}, max|grad|={grad_inf:.3e}, message={result.message!r})."
