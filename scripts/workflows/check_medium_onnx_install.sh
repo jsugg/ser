@@ -17,7 +17,7 @@ work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
 
 export ORT_DISABLE_TELEMETRY=1
-probe_prefix=()
+probe_prefix=(env)
 if command -v unshare >/dev/null && unshare -rn true 2>/dev/null; then
   probe_prefix=(unshare -rn)
 fi
@@ -28,7 +28,7 @@ if command -v strace >/dev/null &&
   "${probe_prefix[@]}" strace "${trace_options[@]}" -o /dev/null true 2>/dev/null; then
   probe_prefix+=(strace "${trace_options[@]}" -o "$trace_log")
 fi
-if [[ ${#probe_prefix[@]} -gt 0 ]]; then
+if [[ ${#probe_prefix[@]} -gt 1 ]]; then
   probe_prefix+=(env -u ORT_DISABLE_TELEMETRY)
 elif [[ ${CI:-} == true ]]; then
   echo "No usable network sandbox for the medium-onnx install check. Enable strace or unshare -rn." >&2
