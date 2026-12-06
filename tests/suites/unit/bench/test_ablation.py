@@ -17,12 +17,14 @@ import pytest
 
 from ser._internal.bench.ablation import (
     OUTER_SEEDS,
+    ConfusionPair,
     DevClip,
     DiagnosticRole,
     MetricComparison,
     Prediction,
     ScoringPlan,
     compare_arms,
+    format_confusion_diagnostics_markdown,
     parse_clip,
     partition_dev,
     promotion_failures,
@@ -826,3 +828,237 @@ def test_frozen_torch_arm_settings(
     )
     assert (config.seed, config.max_epochs, config.patience) == (137, 80, 12)
     assert (config.distill_temperature, config.distill_alpha) == (2.0, 0.5)
+
+
+def test_confusion_diagnostics_exact_recall_counts_rates_and_ordering() -> None:
+    corpus = "corpus-a"
+    labels = ("angry", "disgust", "fearful", "happy", "sad")
+    # Per (true_label, clip_index): predicted label for each seed in OUTER_SEEDS (42, 137, 2026).
+    schedule: dict[tuple[str, int], tuple[str, str, str]] = {
+        ("angry", 0): ("happy", "happy", "happy"),
+        ("angry", 1): ("angry", "angry", "sad"),
+        ("disgust", 0): ("angry", "angry", "angry"),
+        ("disgust", 1): ("happy", "happy", "sad"),
+        ("fearful", 0): ("sad", "sad", "sad"),
+        ("fearful", 1): ("sad", "fearful", "fearful"),
+        ("happy", 0): ("happy", "happy", "happy"),
+        ("happy", 1): ("angry", "angry", "happy"),
+        ("sad", 0): ("angry", "sad", "sad"),
+        ("sad", 1): ("sad", "sad", "sad"),
+    }
+    baseline = [
+        Prediction(
+            DevClip(corpus, f"{truth}/{idx}", f"g{idx}"),
+            seed,
+            truth,
+            {predicted: 1.0},
+        )
+        for (truth, idx), preds in schedule.items()
+        for seed, predicted in zip(OUTER_SEEDS, preds, strict=True)
+    ]
+    candidate = [Prediction(row.clip, row.seed, row.label, {row.label: 1.0}) for row in baseline]
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: labels})
+    report = compare_arms(baseline, {"A": candidate}, plan=plan)
+
+    breakdown = report.baseline.corpora[corpus]
+    assert breakdown.recall == pytest.approx(
+        {
+            "angry": 1 / 3,
+            "disgust": 0.0,
+            "fearful": 1 / 3,
+            "happy": 2 / 3,
+            "sad": 5 / 6,
+        }
+    )
+    expected_top5 = (
+        ConfusionPair("fearful", "sad", 4 / 3, count=4, rate=4 / 6),
+        ConfusionPair("angry", "happy", 1.0, count=3, rate=3 / 6),
+        ConfusionPair("disgust", "angry", 1.0, count=3, rate=3 / 6),
+        ConfusionPair("disgust", "happy", 2 / 3, count=2, rate=2 / 6),
+        ConfusionPair("happy", "angry", 2 / 3, count=2, rate=2 / 6),
+    )
+    assert len(breakdown.top_confusions) == 5
+    for actual, expected in zip(breakdown.top_confusions, expected_top5, strict=True):
+        assert (actual.label, actual.predicted, actual.count) == (
+            expected.label,
+            expected.predicted,
+            expected.count,
+        )
+        assert actual.mean_clips == pytest.approx(expected.mean_clips)
+        assert actual.rate == pytest.approx(expected.rate)
+
+    markdown = format_confusion_diagnostics_markdown(report)
+    assert "### Per-Class Recall & Top Confusions" in markdown
+    assert "fearful -> sad: 4 (66.7%)" in markdown
+    assert "angry -> happy: 3 (50.0%)" in markdown
+    assert "disgust -> angry: 3 (50.0%)" in markdown
+    assert "disgust -> happy: 2 (33.3%)" in markdown
+    assert "happy -> angry: 2 (33.3%)" in markdown
+    assert "sad -> angry" not in markdown
+
+
+def test_confusion_diagnostics_zero_confusion_case() -> None:
+    corpus = "corpus-a"
+    labels = ("angry", "disgust", "fearful", "happy", "sad")
+    rows = [
+        Prediction(DevClip(corpus, f"{label}/{idx}", f"g{idx}"), seed, label, {label: 1.0})
+        for label in labels
+        for idx in range(2)
+        for seed in OUTER_SEEDS
+    ]
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: labels})
+    report = compare_arms(rows, {"A": rows}, plan=plan)
+
+    for breakdown in (report.baseline.corpora[corpus], report.arms["A"].breakdown.corpora[corpus]):
+        assert breakdown.recall == dict.fromkeys(labels, 1.0)
+        assert breakdown.top_confusions == ()
+
+    markdown = format_confusion_diagnostics_markdown(report)
+    assert "### Per-Class Recall & Top Confusions" in markdown
+    assert "| Baseline | corpus-a | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | None |" in markdown
+
+
+def test_confusion_diagnostics_all_collapsed_case_and_cli_output(tmp_path: Path) -> None:
+    corpus = "corpus-a"
+    labels = ("angry", "disgust", "fearful", "happy", "neutral", "sad")
+    counts_by_label = {
+        "sad": 5,
+        "angry": 4,
+        "fearful": 3,
+        "disgust": 3,
+        "happy": 2,
+        "neutral": 2,
+    }
+    collapsed: list[Prediction] = []
+    perfect: list[Prediction] = []
+    for label, n_clips in counts_by_label.items():
+        for idx in range(n_clips):
+            clip = DevClip(corpus, f"{label}/{idx}", f"g{idx % 2}")
+            for seed in OUTER_SEEDS:
+                collapsed.append(Prediction(clip, seed, label, {"neutral": 1.0}))
+                perfect.append(Prediction(clip, seed, label, {label: 1.0}))
+
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: labels})
+    report = compare_arms(collapsed, {"A": perfect}, plan=plan)
+
+    base = report.baseline.corpora[corpus]
+    assert base.recall == {
+        "angry": 0.0,
+        "disgust": 0.0,
+        "fearful": 0.0,
+        "happy": 0.0,
+        "neutral": 1.0,
+        "sad": 0.0,
+    }
+    assert base.top_confusions == (
+        ConfusionPair("sad", "neutral", 5.0, count=15, rate=1.0),
+        ConfusionPair("angry", "neutral", 4.0, count=12, rate=1.0),
+        ConfusionPair("disgust", "neutral", 3.0, count=9, rate=1.0),
+        ConfusionPair("fearful", "neutral", 3.0, count=9, rate=1.0),
+        ConfusionPair("happy", "neutral", 2.0, count=6, rate=1.0),
+    )
+    assert report.arms["A"].breakdown.corpora[corpus].recall == dict.fromkeys(labels, 1.0)
+    assert report.arms["A"].breakdown.corpora[corpus].top_confusions == ()
+
+    def write_jsonl(path: Path, rows: list[Prediction]) -> None:
+        path.write_text(
+            "".join(
+                json.dumps(
+                    asdict(row.clip)
+                    | {key: value for key, value in asdict(row).items() if key != "clip"}
+                )
+                + "\n"
+                for row in rows
+            ),
+            encoding="utf-8",
+        )
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(asdict(plan)), encoding="utf-8")
+    base_path, cand_path = tmp_path / "baseline.jsonl", tmp_path / "cand.jsonl"
+    write_jsonl(base_path, collapsed)
+    write_jsonl(cand_path, perfect)
+    md_path, json_path = tmp_path / "report.md", tmp_path / "report.json"
+
+    assert (
+        main(
+            [
+                "compare",
+                "--plan",
+                str(plan_path),
+                "--baseline",
+                str(base_path),
+                "--candidate",
+                "A",
+                str(cand_path),
+                "--markdown-out",
+                str(md_path),
+                "--json-out",
+                str(json_path),
+            ]
+        )
+        == 0
+    )
+
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["winner"] == "A"
+    json_top = payload["baseline"]["corpora"][corpus]["top_confusions"]
+    assert json_top == [
+        {"label": "sad", "predicted": "neutral", "mean_clips": 5.0, "count": 15, "rate": 1.0},
+        {"label": "angry", "predicted": "neutral", "mean_clips": 4.0, "count": 12, "rate": 1.0},
+        {"label": "disgust", "predicted": "neutral", "mean_clips": 3.0, "count": 9, "rate": 1.0},
+        {"label": "fearful", "predicted": "neutral", "mean_clips": 3.0, "count": 9, "rate": 1.0},
+        {"label": "happy", "predicted": "neutral", "mean_clips": 2.0, "count": 6, "rate": 1.0},
+    ]
+    md = md_path.read_text(encoding="utf-8")
+    assert "### Baseline" in md
+    assert "### A" in md
+    assert "### Per-Class Recall & Top Confusions" in md
+    assert "sad -> neutral: 15 (100.0%)" in md
+    assert "| A | corpus-a | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | None |" in md
+
+
+def test_confusion_rate_uses_single_pooled_division() -> None:
+    corpus = "corpus-a"
+    labels = ("angry", "happy")
+    # 5 angry clips * 3 seeds = 15 pooled angry clips; 5 misclassified as happy => 5/15 == 1/3.
+    rows: list[Prediction] = []
+    for idx in range(5):
+        clip = DevClip(corpus, f"angry/{idx}", f"g{idx % 2}")
+        for seed in OUTER_SEEDS:
+            wrong = idx == 0 or (idx == 1 and seed in (42, 137))
+            rows.append(Prediction(clip, seed, "angry", {"happy" if wrong else "angry": 1.0}))
+    for idx in range(2):
+        clip = DevClip(corpus, f"happy/{idx}", f"g{idx % 2}")
+        for seed in OUTER_SEEDS:
+            rows.append(Prediction(clip, seed, "happy", {"happy": 1.0}))
+
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: labels})
+    report = compare_arms(rows, {"A": rows}, plan=plan)
+    (pair,) = report.baseline.corpora[corpus].top_confusions
+    assert pair.count == 5
+    assert pair.rate == 5 / 15
+
+
+def test_confusion_markdown_uses_corpus_aliases_and_final_payload_omits_compare_fields() -> None:
+    from ser._internal.bench.ablation_runner import _final_corpus_payload
+
+    baseline, candidate = _predictions()
+    diagnostic = [
+        replace(row, clip=replace(row.clip, corpus="diag-corpus"))
+        for row in baseline
+        if row.clip.corpus == "corpus-a"
+    ]
+    report = compare_arms(
+        baseline + diagnostic,
+        {"A": candidate + diagnostic},
+        plan=_DIAGNOSTIC_PLAN,
+    )
+    aliases = {role.corpus: role.name for role in _DIAGNOSTIC_PLAN.diagnostics}
+    markdown = format_confusion_diagnostics_markdown(report, corpus_aliases=aliases)
+    assert "| Baseline | diagnostic |" in markdown
+    assert "diag-corpus" not in markdown
+
+    final_payload = _final_corpus_payload(report.baseline.corpora["corpus-a"])
+    top_confusions = cast(list[dict[str, object]], final_payload["top_confusions"])
+    assert top_confusions == [{"label": "angry", "predicted": "happy", "mean_clips": 3.0}]
