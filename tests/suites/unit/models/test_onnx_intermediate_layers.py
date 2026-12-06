@@ -45,6 +45,7 @@ MODEL_ID = default_profile_model_id("medium")
 REPO_ID, _, REVISION = MODEL_ID.rpartition("@")
 PINNED = PINNED_FILE_SHA256[(REPO_ID, REVISION)]
 PROJECT_PIN = onnx_xlsr.PINNED_ONNX_GRAPHS[(REPO_ID, REVISION)]
+KNOWN_PINS = dict(onnx_xlsr.PINNED_ONNX_GRAPHS)
 QUANTIZATION = {
     "op_types_to_quantize": ["MatMul", "Gemm"],
     "per_channel": False,
@@ -207,11 +208,16 @@ def _runtime(graph: bytes) -> EncoderRuntime:
     )
 
 
-def _layer_head(tmp_path: Path, runtime: EncoderRuntime, policy: str | None = POLICY) -> Path:
+def _layer_head(
+    tmp_path: Path,
+    runtime: EncoderRuntime,
+    policy: str | None = POLICY,
+    encoder_model_id: str = MODEL_ID,
+) -> Path:
     data = encode_model(
         _fit(2 * stand_in.HIDDEN_SIZE),
         model_id="medium-onnx-layers-fixture",
-        encoder_model_id=MODEL_ID,
+        encoder_model_id=encoder_model_id,
         pooling_strategy="mean_std",
         frame_size_seconds=1.0,
         frame_stride_seconds=0.5,
@@ -372,7 +378,64 @@ def _refusal(request: BackendLoadRequest) -> str:
     return str(refused.value)
 
 
-@pytest.mark.parametrize("policy", [POLICY], ids=["layers"])
+@pytest.mark.parametrize("env", [None, "last"], ids=["env-unset", "env-matches-head"])
+def test_an_unpinned_last_graph_is_refused_even_when_the_env_matches_the_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: str | None
+) -> None:
+    graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
+    head = _layer_head(tmp_path, _runtime(GRAPH), None)
+    monkeypatch.delitem(onnx_xlsr.PINNED_ONNX_GRAPHS, (REPO_ID, REVISION))
+    if env is not None:
+        monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", env)
+
+    assert "'last'" in _refusal(_load_request(head, graph))
+
+
+class _Reached(Exception):
+    pass
+
+
+def _reach_the_loader(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
+    expected: list[tuple[str, int]] = []
+
+    def stop(_path: object, *, expected_sha256: str, expected_size_bytes: int, **_: Any) -> Any:
+        expected.append((expected_sha256, expected_size_bytes))
+        raise _Reached
+
+    monkeypatch.setattr(medium_module, "load_verified_onnx_encoder", stop)
+    return expected
+
+
+@pytest.mark.parametrize("known", sorted(KNOWN_PINS), ids=lambda key: key[1][:8])
+def test_every_known_pin_is_accepted_for_its_own_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known: tuple[str, str]
+) -> None:
+    monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_GRAPHS", dict(KNOWN_PINS))
+    pin = KNOWN_PINS[known]
+    graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
+    runtime = replace(_runtime(GRAPH), onnx_sha256=pin.sha256, onnx_size_bytes=pin.size_bytes)
+    head = _layer_head(tmp_path, runtime, None, encoder_model_id="@".join(known))
+    expected = _reach_the_loader(monkeypatch)
+
+    with pytest.raises(_Reached):
+        medium_module.load_medium(_load_request(head, graph))
+
+    assert expected == [(pin.sha256, pin.size_bytes)]
+
+
+def test_a_head_naming_an_unknown_digest_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_GRAPHS", dict(KNOWN_PINS))
+    graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
+    head = _layer_head(tmp_path, _runtime(GRAPH), None)
+    expected = _reach_the_loader(monkeypatch)
+
+    assert "not the pinned Int8 graph" in _refusal(_load_request(head, graph))
+    assert not expected
+
+
+@pytest.mark.parametrize("policy", [None, POLICY], ids=["last", "layers"])
 def test_a_head_digest_that_differs_from_the_pin_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str | None
 ) -> None:
@@ -396,7 +459,7 @@ def test_a_non_default_head_carrying_the_last_graph_digest_is_refused(
     assert POLICY in message and "not the pinned Int8 graph" in message
 
 
-@pytest.mark.parametrize("policy", [POLICY], ids=["layers"])
+@pytest.mark.parametrize("policy", [None, POLICY], ids=["last", "layers"])
 def test_a_head_size_that_differs_from_the_pin_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str | None
 ) -> None:

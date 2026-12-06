@@ -160,7 +160,7 @@ def _glibc_heap_trimmer() -> Callable[[], None] | None:
     return trim
 
 
-def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph | None:
+def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph:
     """Returns the source-pinned graph the head must use, or refuses a head the source does not pin.
 
     The head's recorded policy decides; ``SER_ENCODER_LAYER_POLICY`` can only agree with it.
@@ -180,8 +180,6 @@ def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph 
                 f"SER_ENCODER_LAYER_POLICY={active!r} does not match the model's encoder layer "
                 f"policy {spec.layer_policy!r}."
             )
-    if spec.layer_policy == "last":
-        return None
     repo_id, _, revision = spec.model_id.rpartition("@")
     pin = pinned_onnx_graph(repo_id, revision, layer_policy=spec.layer_policy)
     if pin is None:
@@ -206,8 +204,6 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
     ):
         raise _MediumOnnxRefused("The model declares an unsupported encoder runtime.")
     pin = _pinned_onnx_graph_for_head(request)
-    expected_sha256 = runtime.onnx_sha256 if pin is None else pin.sha256
-    expected_size_bytes = runtime.onnx_size_bytes if pin is None else pin.size_bytes
     if request.onnx_path is None or request.onnx_threads is None:
         raise _MediumOnnxRefused("The medium ONNX encoder graph was not located.")
     if importlib.util.find_spec("onnxruntime") is None:
@@ -215,8 +211,8 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
     try:
         return load_verified_onnx_encoder(
             request.onnx_path,
-            expected_sha256=expected_sha256,
-            expected_size_bytes=expected_size_bytes,
+            expected_sha256=pin.sha256,
+            expected_size_bytes=pin.size_bytes,
             max_threads=request.onnx_threads,
             staging_dir=request.onnx_staging_dir,
             between_chunks=_glibc_heap_trimmer() if request.max_threads is not None else None,
