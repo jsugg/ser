@@ -10,6 +10,7 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 
+import numpy as np
 import pytest
 from tests.suites.unit.analysis import _onnx_stand_in as stand_in
 from tests.suites.unit.analysis._contract import INLINE
@@ -18,9 +19,11 @@ from tests.suites.unit.models.test_safe_artifact import _ENCODER_RUNTIME_SOURCES
 
 import ser._internal.analysis.encoder_backend as encoder_backend
 import ser._internal.analysis.medium as medium_module
+import ser._internal.models.medium_onnx_training as training_module
 from ser._internal.analysis.backend import BackendLoadRequest
 from ser._internal.analysis.errors import _MediumOnnxRefused
 from ser._internal.config.schema import MediumOnnxEncoder, default_profile_model_id
+from ser._internal.models import profile_runtime
 from ser._internal.models.artifact_safe import (
     EncoderRuntime,
     EncoderSpec,
@@ -65,13 +68,18 @@ def _layer_pins(
     monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_LAYER_GRAPHS", MappingProxyType(pins))
 
 
+def _last_pins(
+    monkeypatch: pytest.MonkeyPatch, pins: dict[tuple[str, str], onnx_xlsr.PinnedOnnxGraph]
+) -> None:
+    monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_GRAPHS", MappingProxyType(pins))
+
+
 @pytest.fixture(autouse=True)
 def _pins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SER_ENCODER_LAYER_POLICY", raising=False)
-    monkeypatch.setitem(
-        onnx_xlsr.PINNED_ONNX_GRAPHS,
-        (REPO_ID, REVISION),
-        replace(PROJECT_PIN, sha256=_digest(GRAPH), size_bytes=len(GRAPH)),
+    _last_pins(
+        monkeypatch,
+        {(REPO_ID, REVISION): replace(PROJECT_PIN, sha256=_digest(GRAPH), size_bytes=len(GRAPH))},
     )
     _layer_pins(
         monkeypatch,
@@ -198,6 +206,141 @@ def test_training_refuses_a_graph_whose_policy_differs_from_the_active_one(
     monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", "layers:8,9")
     with pytest.raises(ValueError, match=r"'layers:8,9'.*layer policy 'layers:12,13'"):
         build_onnx_training_encoder(MODEL_ID, encoder, settings)
+
+
+UNPINNED = b"caller-built graph the source never pinned"
+UNPINNED_POLICY = "layers:8,9"
+
+
+def _caller_record(graph: bytes, policy: str, **overrides: object) -> MediumOnnxEncoder:
+    fields: dict[str, object] = {
+        "onnx_sha256": _digest(graph),
+        "onnx_size_bytes": len(graph),
+        "source_sha256": tuple(sorted(PINNED.items())),
+        "opset_version": 17,
+        "quantization_options": PROJECT_PIN.quantization_options,
+        "layer_policy": policy,
+        **overrides,
+    }
+    return MediumOnnxEncoder(**fields)  # type: ignore[arg-type]
+
+
+def _training_loads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
+    expected: list[tuple[str, int]] = []
+    real = training_module.load_verified_onnx_encoder
+
+    def spy(path: Path, *, expected_sha256: str, expected_size_bytes: int, **kwargs: Any) -> Any:
+        expected.append((expected_sha256, expected_size_bytes))
+        return real(
+            path,
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(training_module, "load_verified_onnx_encoder", spy)
+    return expected
+
+
+def _select_policy(monkeypatch: pytest.MonkeyPatch, policy: str) -> None:
+    if policy != "last":
+        monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", policy)
+
+
+def _build_through_api_seam(
+    monkeypatch: pytest.MonkeyPatch, encoder: MediumOnnxEncoder, via_runtime: bool
+) -> Any:
+    settings = reload_settings()
+    if not via_runtime:
+        return build_onnx_training_encoder(MODEL_ID, encoder, settings)
+    # ``ser.api.train(settings=...)`` hands the caller's record to this factory unchanged.
+    monkeypatch.setattr(profile_runtime, "selected_onnx_encoder", lambda _settings: encoder)
+    return profile_runtime.build_medium_backend_for_settings(MODEL_ID, "cpu", "onnx-int8", settings)
+
+
+@pytest.mark.parametrize("via_runtime", [False, True], ids=["builder", "api-factory"])
+@pytest.mark.parametrize(
+    "policy",
+    ["last", POLICY, UNPINNED_POLICY],
+    ids=["default-last", "layers-without-a-pin", "layers-never-pinned"],
+)
+def test_training_refuses_a_caller_built_graph_the_source_does_not_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, via_runtime: bool
+) -> None:
+    _stage_graph(tmp_path, monkeypatch, UNPINNED)
+    _last_pins(monkeypatch, {})
+    _layer_pins(monkeypatch, {})
+    _select_policy(monkeypatch, policy)
+    loads = _training_loads(monkeypatch)
+
+    with pytest.raises(ValueError, match="No pinned Int8 ONNX graph"):
+        _build_through_api_seam(monkeypatch, _caller_record(UNPINNED, policy), via_runtime)
+
+    assert not loads
+    assert not stand_in.FakeInferenceSession.created
+
+
+@pytest.mark.parametrize("via_runtime", [False, True], ids=["builder", "api-factory"])
+@pytest.mark.parametrize("policy", ["last", POLICY])
+@pytest.mark.parametrize("field", ["onnx_sha256", "onnx_size_bytes"])
+def test_training_refuses_a_caller_record_that_differs_from_the_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, field: str, via_runtime: bool
+) -> None:
+    pinned_graph = GRAPH if policy == "last" else LAYER_GRAPH
+    _stage_graph(tmp_path, monkeypatch, UNPINNED)
+    _select_policy(monkeypatch, policy)
+    loads = _training_loads(monkeypatch)
+    forged = {"onnx_sha256": _digest(UNPINNED), "onnx_size_bytes": len(UNPINNED)}
+    record = _caller_record(pinned_graph, policy, **{field: forged[field]})
+
+    with pytest.raises(ValueError, match="does not match the pinned Int8"):
+        _build_through_api_seam(monkeypatch, record, via_runtime)
+
+    assert not loads
+    assert not stand_in.FakeInferenceSession.created
+
+
+@pytest.mark.parametrize("policy", ["last", POLICY])
+def test_training_refuses_a_record_whose_policy_differs_from_the_active_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    graph = GRAPH if policy == "last" else LAYER_GRAPH
+    _stage_graph(tmp_path, monkeypatch, graph)
+    _select_policy(monkeypatch, "last" if policy != "last" else POLICY)
+    loads = _training_loads(monkeypatch)
+
+    with pytest.raises(ValueError, match="does not match the pinned"):
+        build_onnx_training_encoder(MODEL_ID, _caller_record(graph, policy), reload_settings())
+
+    assert not loads
+
+
+@pytest.mark.parametrize("via_runtime", [False, True], ids=["builder", "api-factory"])
+@pytest.mark.parametrize("policy", ["last", POLICY])
+def test_training_on_the_pinned_graph_loads_the_pin_and_encodes_identically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, via_runtime: bool
+) -> None:
+    graph_bytes = GRAPH if policy == "last" else LAYER_GRAPH
+    graph = _stage_graph(tmp_path, monkeypatch, graph_bytes)
+    _select_policy(monkeypatch, policy)
+    pin = onnx_xlsr.pinned_onnx_graph(REPO_ID, REVISION, layer_policy=policy)
+    assert pin is not None
+    loads = _training_loads(monkeypatch)
+    audio = np.asarray(tone(3.0), dtype=np.float32)
+    reference = onnx_xlsr.load_verified_onnx_encoder(
+        graph, expected_sha256=pin.sha256, expected_size_bytes=pin.size_bytes, max_threads=1
+    )
+    expected = reference.encode_sequence(audio, CANONICAL_RATE_HZ)
+    reference.close()
+
+    built = _build_through_api_seam(monkeypatch, _caller_record(graph_bytes, policy), via_runtime)
+    actual = built.encode_sequence(audio, CANONICAL_RATE_HZ)
+    built.close()
+
+    assert loads == [(pin.sha256, pin.size_bytes)]
+    assert actual.embeddings.tobytes() == expected.embeddings.tobytes()
+    assert actual.frame_start_seconds.tobytes() == expected.frame_start_seconds.tobytes()
+    assert actual.frame_end_seconds.tobytes() == expected.frame_end_seconds.tobytes()
 
 
 def _runtime(graph: bytes) -> EncoderRuntime:
@@ -384,7 +527,7 @@ def test_an_unpinned_last_graph_is_refused_even_when_the_env_matches_the_head(
 ) -> None:
     graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
     head = _layer_head(tmp_path, _runtime(GRAPH), None)
-    monkeypatch.delitem(onnx_xlsr.PINNED_ONNX_GRAPHS, (REPO_ID, REVISION))
+    _last_pins(monkeypatch, {})
     if env is not None:
         monkeypatch.setenv("SER_ENCODER_LAYER_POLICY", env)
 
@@ -410,7 +553,7 @@ def _reach_the_loader(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
 def test_every_known_pin_is_accepted_for_its_own_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known: tuple[str, str]
 ) -> None:
-    monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_GRAPHS", dict(KNOWN_PINS))
+    _last_pins(monkeypatch, dict(KNOWN_PINS))
     pin = KNOWN_PINS[known]
     graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
     runtime = replace(_runtime(GRAPH), onnx_sha256=pin.sha256, onnx_size_bytes=pin.size_bytes)
@@ -426,7 +569,7 @@ def test_every_known_pin_is_accepted_for_its_own_head(
 def test_a_head_naming_an_unknown_digest_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(onnx_xlsr, "PINNED_ONNX_GRAPHS", dict(KNOWN_PINS))
+    _last_pins(monkeypatch, dict(KNOWN_PINS))
     graph = _stage_graph(tmp_path, monkeypatch, GRAPH)
     head = _layer_head(tmp_path, _runtime(GRAPH), None)
     expected = _reach_the_loader(monkeypatch)

@@ -51,20 +51,24 @@ class PinnedOnnxGraph:
 
 # scripts/export_medium_onnx.py output for the ADR 0008 checkpoint; two independent exports
 # on lex produced these bytes.
-PINNED_ONNX_GRAPHS: Final[dict[tuple[str, str], PinnedOnnxGraph]] = {
-    ("facebook/wav2vec2-xls-r-300m", "13c621bf60edceade45b15915ef17bfbe73e4979"): PinnedOnnxGraph(
-        sha256="fe9137fac2d62dc0bf17ba54e932b162fd621f9133ab3795821472c07326ba35",
-        size_bytes=354_940_738,
-        opset_version=17,
-        quantization_options=(
-            ("op_types_to_quantize", ("MatMul", "Gemm")),
-            ("per_channel", False),
-            ("reduce_range", False),
-            ("use_external_data_format", False),
-            ("weight_type", "QInt8"),
+PINNED_ONNX_GRAPHS: Final[Mapping[tuple[str, str], PinnedOnnxGraph]] = MappingProxyType(
+    {
+        ("facebook/wav2vec2-xls-r-300m", "13c621bf60edceade45b15915ef17bfbe73e4979"): (
+            PinnedOnnxGraph(
+                sha256="fe9137fac2d62dc0bf17ba54e932b162fd621f9133ab3795821472c07326ba35",
+                size_bytes=354_940_738,
+                opset_version=17,
+                quantization_options=(
+                    ("op_types_to_quantize", ("MatMul", "Gemm")),
+                    ("per_channel", False),
+                    ("reduce_range", False),
+                    ("use_external_data_format", False),
+                    ("weight_type", "QInt8"),
+                ),
+            )
         ),
-    ),
-}
+    }
+)
 
 
 # Approved graphs exported with a non-default ``--layer-policy``, keyed by
@@ -84,6 +88,26 @@ def pinned_onnx_graph(
         graph = PINNED_ONNX_LAYER_GRAPHS.get((repo_id, revision, layer_policy))
     if graph is None or graph.layer_policy != layer_policy:
         return None
+    return graph
+
+
+class OnnxGraphNotPinned(ValueError):
+    """The source pins no Int8 graph for this checkpoint and encoder layer policy."""
+
+
+def require_pinned_onnx_graph(model_id: str, *, layer_policy: str) -> PinnedOnnxGraph:
+    """Returns the source-pinned graph for ``model_id`` (``repo@revision``) and layer policy.
+
+    Every path that opens an ONNX session, for training or analysis, takes the expected digest
+    and size from this pin and never from a caller-supplied record.
+    """
+    repo_id, _, revision = model_id.rpartition("@")
+    graph = pinned_onnx_graph(repo_id, revision, layer_policy=layer_policy)
+    if graph is None:
+        raise OnnxGraphNotPinned(
+            f"No pinned Int8 ONNX graph exists for encoder layer policy {layer_policy!r} "
+            f"and {model_id}."
+        )
     return graph
 
 

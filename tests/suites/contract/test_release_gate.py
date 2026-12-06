@@ -19,6 +19,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 import pytest
@@ -688,7 +689,10 @@ def test_the_release_record_checks_the_graph_against_both_pins(
         sha256="0" * 64 if mismatch == "digest" else str(details["sha256"]),
         size_bytes=graph.size_bytes + 1 if mismatch == "size" else cast(int, details["size_bytes"]),
     )
-    monkeypatch.setitem(PINNED_ONNX_GRAPHS, encoder, project_pin)
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+        MappingProxyType({**PINNED_ONNX_GRAPHS, encoder: project_pin}),
+    )
     path = tmp_path / "record.json"
     path.write_text(json.dumps(record))
     monkeypatch.setenv(RECORD_ENV, str(path))
@@ -713,11 +717,18 @@ def test_the_release_target_runs_u7_and_u8_with_the_recorded_medium_graph(
     record.write_text(json.dumps(fields))
     suite = project / "tests" / "suites" / "contract"
     (suite / "conftest.py").write_text(f"""from dataclasses import replace
-from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+from types import MappingProxyType
+
+from ser._internal.repr import onnx_xlsr
 
 key = {_encoder_key(generated_medium)!r}
-PINNED_ONNX_GRAPHS[key] = replace(
-    PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
+onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(
+    {{
+        **onnx_xlsr.PINNED_ONNX_GRAPHS,
+        key: replace(
+            onnx_xlsr.PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
+        ),
+    }}
 )
 """)
     _git(project, "add", "tests/suites/contract/conftest.py")

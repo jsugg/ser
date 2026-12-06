@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -35,13 +35,18 @@ def pin_stand_in_graph(monkeypatch: pytest.MonkeyPatch, graph: bytes) -> None:
 
     repo_id, _, revision = default_profile_model_id("medium").rpartition("@")
     digest = hashlib.sha256(graph).hexdigest()
-    monkeypatch.setitem(
-        onnx_xlsr.PINNED_ONNX_GRAPHS,
-        (repo_id, revision),
-        replace(
-            onnx_xlsr.PINNED_ONNX_GRAPHS[(repo_id, revision)],
-            sha256=digest,
-            size_bytes=len(graph),
+    monkeypatch.setattr(
+        onnx_xlsr,
+        "PINNED_ONNX_GRAPHS",
+        MappingProxyType(
+            {
+                **onnx_xlsr.PINNED_ONNX_GRAPHS,
+                (repo_id, revision): replace(
+                    onnx_xlsr.PINNED_ONNX_GRAPHS[(repo_id, revision)],
+                    sha256=digest,
+                    size_bytes=len(graph),
+                ),
+            }
         ),
     )
     monkeypatch.setenv(PIN_ENV, json.dumps([digest, len(graph)]))
@@ -60,8 +65,10 @@ def _approve_stand_in_graph() -> None:
     digest, size = json.loads(approved)
     repo_id, _, revision = default_profile_model_id("medium").rpartition("@")
     key = (repo_id, revision)
-    onnx_xlsr.PINNED_ONNX_GRAPHS[key] = replace(
-        onnx_xlsr.PINNED_ONNX_GRAPHS[key], sha256=digest, size_bytes=size
+    pin = replace(onnx_xlsr.PINNED_ONNX_GRAPHS[key], sha256=digest, size_bytes=size)
+    # Throwaway worker process: rebind the read-only table instead of mutating it.
+    onnx_xlsr.PINNED_ONNX_GRAPHS = MappingProxyType(  # type: ignore[misc]
+        {**onnx_xlsr.PINNED_ONNX_GRAPHS, key: pin}
     )
 
 

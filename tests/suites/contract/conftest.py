@@ -56,6 +56,7 @@ from tests.suites.contract._safe_model import (
 )
 from tests.suites.contract._support import (
     MODEL_MARKER,
+    PROBE_DIR,
     SPAWN_WAIT_S,
     CallerDeserialisations,
     PendingLoad,
@@ -142,10 +143,22 @@ class Served:
         return self._pending[name]
 
 
+APPROVAL_ENV = "SER_CONTRACT_ONNX_PIN"
+
+
+def _with_probe_dir(python_path: str | None) -> str:
+    """``PYTHONPATH`` that starts with the probe directory, whose ``sitecustomize`` approves the pin."""
+    if python_path and str(PROBE_DIR) in python_path.split(os.pathsep):
+        return python_path
+    return os.pathsep.join([str(PROBE_DIR), *filter(None, [python_path])])
+
+
 @dataclass(frozen=True)
 class ContractModel:
     artifact: SafeModel
     graph: OnnxGraph | None = None
+    # Set for the suite's generated graph, which no release pins: the approval for its processes.
+    approval: str = ""
 
     @property
     def profile(self) -> Literal["fast", "medium"]:
@@ -159,7 +172,13 @@ class ContractModel:
         return replace(settings, models=replace(settings.models, medium_onnx_path=self.graph.path))
 
     def environment(self, env: dict[str, str]) -> dict[str, str]:
-        return env if self.graph is None else {**env, ONNX_PATH_ENV: str(self.graph.path)}
+        if self.graph is None:
+            return env
+        merged = {**env, ONNX_PATH_ENV: str(self.graph.path)}
+        if self.approval:
+            merged[APPROVAL_ENV] = self.approval
+            merged["PYTHONPATH"] = _with_probe_dir(env.get("PYTHONPATH"))
+        return merged
 
     def load(self, config: AnalysisConfig | None = None) -> UtteranceAnalyzer:
         return UtteranceAnalyzer.load(
@@ -172,9 +191,9 @@ class ContractModel:
 
 
 @pytest.fixture(scope="package")
-def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
+def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ContractModel]:
     from onnx import TensorProto, checker, helper
-    from tests.suites.contract._model_files import write_medium_model
+    from tests.suites.contract._model_files import approved_graph, write_medium_model
 
     directory = tmp_path_factory.mktemp(MODEL_MARKER + "-medium")
     graph_path = directory / "encoder.onnx"
@@ -208,7 +227,12 @@ def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
     assert len(data) < 4096
     graph_path.write_bytes(data)
     pin = OnnxGraph(graph_path, hashlib.sha256(data).hexdigest(), len(data))
-    return ContractModel(write_medium_model(directory / "head.ser", pin), pin)
+    # Analysis loads only graphs the release pins; this process and every one it starts
+    # (workers, the ``ser`` command) approve the generated graph for the package's lifetime.
+    with approved_graph(pin) as approval, pytest.MonkeyPatch.context() as patch:
+        patch.setenv(APPROVAL_ENV, approval)
+        patch.setenv("PYTHONPATH", _with_probe_dir(os.environ.get("PYTHONPATH")))
+        yield ContractModel(write_medium_model(directory / "head.ser", pin), pin, approval)
 
 
 @pytest.fixture(scope="package")
@@ -259,7 +283,11 @@ def variant_model_writer(
         assert graph is not None
 
         def medium(path: Path, known: bool, policy: FixturePolicy) -> ContractModel:
-            return ContractModel(write_medium_model(path, graph, known=known, policy=policy), graph)
+            return ContractModel(
+                write_medium_model(path, graph, known=known, policy=policy),
+                graph,
+                generated.approval,
+            )
 
         return medium
 

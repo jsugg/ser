@@ -21,10 +21,11 @@ from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
 from ser._internal.repr.onnx_xlsr import (
     ONNX_MAX_CHUNK_SECONDS,
     OnnxGraphDigestMismatch,
+    OnnxGraphNotPinned,
     OnnxXLSRBackend,
     PinnedOnnxGraph,
     load_verified_onnx_encoder,
-    pinned_onnx_graph,
+    require_pinned_onnx_graph,
 )
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
@@ -163,33 +164,23 @@ def _glibc_heap_trimmer() -> Callable[[], None] | None:
 def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph:
     """Returns the source-pinned graph the head must use, or refuses a head the source does not pin.
 
-    The head's recorded policy decides; ``SER_ENCODER_LAYER_POLICY`` can only agree with it.
+    The head's recorded policy decides; ``load_safe_encoder_head`` already refuses a conflicting
+    ``SER_ENCODER_LAYER_POLICY`` before this runs.
     """
-    from ser._internal.repr.layer_selection import (
-        LAYER_POLICY_ENV,
-        resolve_layer_selection_policy,
-    )
-
     spec = request.encoder_spec
     runtime = request.encoder_runtime
     assert spec is not None and runtime is not None
-    if os.environ.get(LAYER_POLICY_ENV, "").strip():
-        active = resolve_layer_selection_policy().policy_id
-        if active != spec.layer_policy:
-            raise _MediumOnnxRefused(
-                f"SER_ENCODER_LAYER_POLICY={active!r} does not match the model's encoder layer "
-                f"policy {spec.layer_policy!r}."
-            )
-    repo_id, _, revision = spec.model_id.rpartition("@")
-    pin = pinned_onnx_graph(repo_id, revision, layer_policy=spec.layer_policy)
-    if pin is None:
+    try:
+        pin = require_pinned_onnx_graph(spec.model_id, layer_policy=spec.layer_policy)
+    except OnnxGraphNotPinned:
         raise _MediumOnnxRefused(
             f"No pinned Int8 ONNX graph exists for encoder layer policy {spec.layer_policy!r}."
-        )
+        ) from None
     if (runtime.onnx_sha256, runtime.onnx_size_bytes) != (pin.sha256, pin.size_bytes):
         raise _MediumOnnxRefused(
             f"The model's ONNX graph is not the pinned Int8 graph for encoder layer policy "
-            f"{spec.layer_policy!r}."
+            f"{spec.layer_policy!r}. Only graphs pinned by the installed release load; retrain "
+            "the head on the pinned graph (see docs/adr/0009-medium-onnx-runtime.md)."
         )
     return pin
 
