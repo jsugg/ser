@@ -65,6 +65,13 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-push]
+      - id: changelog-fragments
+        name: changelog fragments
+        entry: python scripts/assemble_changelog.py --check
+        language: python
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
       - id: pyright
         name: pyright
         entry: uv run --frozen --extra dev pyright --pythonversion 3.12 ser tests

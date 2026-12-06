@@ -50,7 +50,12 @@ are `disabled_manually` and both variables are unset; see
    `conclusion: "success"`, and matching `headSha`.
 3. Verify `project.version` in `pyproject.toml`, the installed `ser.__version__`, and the target
    tag `vX.Y.Z` (without the leading `v`) agree, and that `CHANGELOG.md` has a `## [X.Y.Z]`
-   section. When bumping the version, update `pyproject.toml` and
+   section (`python scripts/assemble_changelog.py --release X.Y.Z --date YYYY-MM-DD` creates it
+   from the unreleased entries and the `changelog.d/` fragments, and deletes the fragments; it
+   needs both committed first; an interrupted run leaves `CHANGELOG.md` unchanged, and
+   `git restore changelog.d` brings back any fragment it deleted before you rerun it; the rerun
+   removes a leftover `.CHANGELOG.md.release-tmp`). When
+   bumping the version, update `pyproject.toml` and
    `tests/suites/integration/architecture/test_api_import_boundary.py`
    (`test_root_package_exposes_metadata_version` pins `ser.__version__`) in the commit merged to
    `main` before tagging:
