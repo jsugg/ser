@@ -1,17 +1,19 @@
 """The release checks that run outside the suite's own analysers, through command lines.
 
 U1 runs ``scripts/workflows/check_core_install.sh`` for Python 3.12, plain and with
-``--reference``. U7 p95 and U8 run ``perf.run --release-check u7`` and ``u8`` on the
-model the release record names, and accept the verdict only if it validates against
-``perf/release.schema.json``, passed on a clean host, measured the record's digest and
-came from this checkout's HEAD with a clean tree.
+``--reference``; for a medium record, U1 medium also runs
+``scripts/workflows/check_medium_onnx_install.sh`` for Python 3.12. U7 p95 and U8 run
+``perf.run --release-check u7`` and ``u8`` on the model the release record names, and
+accept the verdict only if it validates against ``perf/release.schema.json``, passed on a
+clean host, measured the record's digest and came from this checkout's HEAD with a clean
+tree.
 
 The release record is a JSON file outside the repository, conforming to
 ``release_record.schema.json``; the release target passes its path in
 ``SER_RELEASE_RECORD`` and the directory for the verdicts and logs in
 ``SER_RELEASE_ARTEFACTS``. Outside the release target every check skips. Inside it a
-missing, unreadable or invalid record, or a model file with another digest, fails U7 p95
-and U8 with one line; U1 does not read the record.
+missing, unreadable or invalid record, or a model file with another digest, fails U1
+medium, U7 p95 and U8 with one line each; U1 does not read the record.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 import pytest
+from tests.suites.contract._onnx_graph import OnnxGraph
 from tests.suites.contract._release_gate import in_release_gate
 from tests.suites.unit.analysis._json_schema_subset import validate
 
@@ -39,13 +42,6 @@ CORE_INSTALL_PYTHON = "3.12"
 CORE_INSTALL_TIMEOUT_S = 1800
 HARNESS_TIMEOUT_S = 3600
 ONNX_PATH_ENV = "SER_MEDIUM_ONNX_PATH"
-
-
-@dataclass(frozen=True)
-class OnnxGraph:
-    path: Path
-    sha256: str
-    size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -174,6 +170,42 @@ def check_core_install(config: pytest.Config) -> None:
                 f"check_core_install.sh {' '.join((*options, CORE_INSTALL_PYTHON))} exited "
                 f"{result.returncode}: {_last_line(result.stderr or result.stdout)}"
             )
+
+
+def check_medium_onnx_install(config: pytest.Config) -> None:
+    """U1 medium: for a medium release record, the built wheel, installed with only the
+    ``medium-onnx`` extra, loads a medium ONNX model and analyses inline and in a worker
+    without importing PyTorch or Transformers."""
+    _skip_outside_the_release_target(config, "the clean medium-onnx install of the built wheel")
+    record = release_record()
+    if record.profile != "medium":
+        print(
+            f"U1 medium: check_medium_onnx_install.sh not needed, the record names {record.profile}"
+        )
+        return
+    artefacts = _artefacts()
+    script = ROOT / "scripts" / "workflows" / "check_medium_onnx_install.sh"
+    started = time.monotonic()
+    result = subprocess.run(
+        [str(script), CORE_INSTALL_PYTHON],
+        cwd=ROOT,
+        env=_environment(),
+        capture_output=True,
+        text=True,
+        timeout=CORE_INSTALL_TIMEOUT_S,
+    )
+    (artefacts / "u1-medium-onnx-install.log").write_text(
+        result.stdout + result.stderr, encoding="utf-8"
+    )
+    print(
+        f"U1 check_medium_onnx_install.sh exited {result.returncode} "
+        f"in {time.monotonic() - started:.0f} s"
+    )
+    if result.returncode != 0:
+        _fail(
+            f"check_medium_onnx_install.sh {CORE_INSTALL_PYTHON} exited {result.returncode}: "
+            f"{_last_line(result.stderr or result.stdout)}"
+        )
 
 
 def _git(*args: str) -> str:

@@ -426,8 +426,9 @@ def test_the_release_target_fails_every_route_round_a_failing_suite(
 
 
 # The release checks themselves (``_release_checks.py``) on a stand-in project whose
-# ``perf.run`` prints a verdict built here and whose ``check_core_install.sh`` exits as
-# told, with a release record and model file outside the project.
+# ``perf.run`` prints a verdict built here and whose ``check_core_install.sh`` and
+# ``check_medium_onnx_install.sh`` exit as told, with a release record and model file
+# outside the project.
 _HARNESS = """import json, os, subprocess, sys
 
 args = sys.argv[1:]
@@ -458,13 +459,22 @@ for last; do :; done
 if [ "$1" = --reference ]; then echo "reference stand-in"; exit "${STAND_IN_REFERENCE:-0}"; fi
 echo "check stand-in"; exit "${STAND_IN_CHECK:-0}"
 """
+_MEDIUM_ONNX_INSTALL = """#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = 3.12 ] || { echo "asked for $*" >&2; exit 3; }
+echo "medium stand-in"; exit "${STAND_IN_MEDIUM:-0}"
+"""
 _U01 = """import pytest
-from tests.suites.contract._release_checks import check_core_install
+from tests.suites.contract._release_checks import check_core_install, check_medium_onnx_install
 
 
 @pytest.mark.release_pending
 def test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser(request):
     check_core_install(request.config)
+
+
+@pytest.mark.release_pending
+def test_a_clean_medium_onnx_install_analyses_without_torch_for_a_medium_release(request):
+    check_medium_onnx_install(request.config)
 """
 _U07 = """import pytest
 from tests.suites.contract._release_checks import check_release_verdict
@@ -577,7 +587,7 @@ def _release_project(tmp_path: Path) -> tuple[Path, Path]:
         {"test_u01_import.py": _U01, "test_u07_latency.py": _U07, "test_u08_memory.py": _U08},
     )
     suite = project / "tests" / "suites" / "contract"
-    for name in ("_release_checks.py", "release_record.schema.json"):
+    for name in ("_release_checks.py", "_onnx_graph.py", "release_record.schema.json"):
         shutil.copy(_CONTRACT_DIR / name, suite / name)
     analysis = project / "tests" / "suites" / "unit" / "analysis"
     analysis.mkdir(parents=True)
@@ -587,10 +597,14 @@ def _release_project(tmp_path: Path) -> tuple[Path, Path]:
     (perf / "__init__.py").write_text("")
     (perf / "run.py").write_text(_HARNESS.format(template=json.dumps(_passing_verdict())))
     shutil.copy(_ROOT / "perf" / "release.schema.json", perf / "release.schema.json")
-    script = project / "scripts" / "workflows" / "check_core_install.sh"
-    script.parent.mkdir(parents=True)
-    script.write_text(_CORE_INSTALL)
-    script.chmod(0o755)
+    workflows = project / "scripts" / "workflows"
+    workflows.mkdir(parents=True)
+    for name, text in (
+        ("check_core_install.sh", _CORE_INSTALL),
+        ("check_medium_onnx_install.sh", _MEDIUM_ONNX_INSTALL),
+    ):
+        (workflows / name).write_text(text)
+        (workflows / name).chmod(0o755)
     (project / ".gitignore").write_text("__pycache__/\nreports/\n")
     _git(project, "init", "-q")
     _git(project, "add", "-A")
@@ -624,6 +638,7 @@ def test_the_release_checks_pass_on_a_valid_record_and_keep_their_verdicts(
     result = _make(project, "test-release-gate", f"RELEASE_RECORD={record}")
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
     assert "release gate: passed" in result.stdout
+    assert "check_medium_onnx_install.sh not needed, the record names fast" in result.stdout
     for check in ("u7", "u8"):
         verdict = json.loads((artefacts / f"{check}.json").read_text())
         assert verdict["check"] == check and verdict["passed"] is True
@@ -697,6 +712,23 @@ def test_the_release_record_checks_the_graph_against_both_pins(
         release_record()
 
 
+def _approve_fixture_graph(project: Path, model: ContractModel) -> None:
+    """Commit a conftest that pins the fixture graph as the project's approved graph."""
+    graph = model.graph
+    assert graph is not None
+    suite = project / "tests" / "suites" / "contract"
+    (suite / "conftest.py").write_text(f"""from dataclasses import replace
+from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+
+key = {_encoder_key(model)!r}
+PINNED_ONNX_GRAPHS[key] = replace(
+    PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
+)
+""")
+    _git(project, "add", "tests/suites/contract/conftest.py")
+    _git(project, "commit", "-qm", "test: approve the fixture graph")
+
+
 @_needs_make
 @pytest.mark.parametrize(
     "explicit_profile", [False, True], ids=["implicit-medium", "explicit-medium"]
@@ -711,17 +743,7 @@ def test_the_release_target_runs_u7_and_u8_with_the_recorded_medium_graph(
     if explicit_profile:
         fields["profile"] = "medium"
     record.write_text(json.dumps(fields))
-    suite = project / "tests" / "suites" / "contract"
-    (suite / "conftest.py").write_text(f"""from dataclasses import replace
-from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
-
-key = {_encoder_key(generated_medium)!r}
-PINNED_ONNX_GRAPHS[key] = replace(
-    PINNED_ONNX_GRAPHS[key], sha256={graph.sha256!r}, size_bytes={graph.size_bytes}
-)
-""")
-    _git(project, "add", "tests/suites/contract/conftest.py")
-    _git(project, "commit", "-qm", "test: approve the fixture graph")
+    _approve_fixture_graph(project, generated_medium)
     result = _make(
         project,
         "test-release-gate",
@@ -729,9 +751,29 @@ PINNED_ONNX_GRAPHS[key] = replace(
         env={"STAND_IN_GRAPH": str(graph.path), "SER_MEDIUM_ONNX_PATH": "wrong.onnx"},
     )
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    artefacts = project / "reports" / "release-gate"
+    assert (artefacts / "u1-medium-onnx-install.log").read_text() == "medium stand-in\n"
     for check in ("u7", "u8"):
-        verdict = json.loads((project / "reports" / "release-gate" / f"{check}.json").read_text())
+        verdict = json.loads((artefacts / f"{check}.json").read_text())
         assert verdict["model"]["profile"] == "medium"
+
+
+@_needs_make
+def test_the_release_target_fails_a_medium_record_whose_medium_onnx_install_fails(
+    tmp_path: Path, generated_medium: ContractModel
+) -> None:
+    project, record = _release_project(tmp_path)
+    record.write_text(json.dumps(_recorded_medium(generated_medium)))
+    _approve_fixture_graph(project, generated_medium)
+    result = _make(
+        project, "test-release-gate", f"RELEASE_RECORD={record}", env={"STAND_IN_MEDIUM": "1"}
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output[-3000:]
+    failed = [line for line in result.stdout.splitlines() if line.startswith("FAILED ")]
+    assert len(failed) == 1, output[-3000:]
+    assert "test_a_clean_medium_onnx_install_analyses_without_torch" in failed[0], output[-3000:]
+    assert "check_medium_onnx_install.sh 3.12 exited 1: medium stand-in" in output, output[-3000:]
 
 
 @pytest.mark.parametrize(
@@ -851,16 +893,16 @@ def test_the_release_target_rejects_a_verdict_for_the_other_check(
 @pytest.mark.parametrize(
     ("record_text", "env", "reasons"),
     [
-        (None, {}, ["no release record"] * 2),
+        (None, {}, ["no release record"] * 3),
         (
             None,
             {"STAND_IN_CHECK": "1"},
-            ["no release record"] * 2 + ["check_core_install.sh 3.12 exited 1"],
+            ["no release record"] * 3 + ["check_core_install.sh 3.12 exited 1"],
         ),
-        ("missing", {}, ["cannot be read"] * 2),
-        ("{not json", {}, ["cannot be read"] * 2),
-        ('{"schema": "ser.release.record/v1"}', {}, ["fails release_record.schema.json"] * 2),
-        ("digest", {}, ["the model file's SHA-256 is"] * 2),
+        ("missing", {}, ["cannot be read"] * 3),
+        ("{not json", {}, ["cannot be read"] * 3),
+        ('{"schema": "ser.release.record/v1"}', {}, ["fails release_record.schema.json"] * 3),
+        ("digest", {}, ["the model file's SHA-256 is"] * 3),
         ("", {"STAND_IN_CHECK": "1"}, ["check_core_install.sh 3.12 exited 1"]),
         ("", {"STAND_IN_REFERENCE": "1"}, ["check_core_install.sh --reference 3.12 exited 1"]),
         (

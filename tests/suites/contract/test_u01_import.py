@@ -4,7 +4,10 @@ A fresh interpreter with every GPU hidden imports ``ser`` and ``ser.api`` within
 the limit and loads no GPU stack. The clean install with the core dependencies only,
 ending in a usable analyser, is a release check (``release_pending``): in the release
 target it runs ``scripts/workflows/check_core_install.sh`` for Python 3.12, plain and
-with ``--reference``, and needs the network to resolve the wheel's dependencies.
+with ``--reference``, and needs the network to resolve the wheel's dependencies. So is
+the clean install with the ``medium-onnx`` extra only when the release record names the
+medium profile: ``scripts/workflows/check_medium_onnx_install.sh`` loads a medium ONNX
+stand-in, analyses inline and in a worker, and finds no PyTorch or Transformers import.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import subprocess
 import sys
 
 import pytest
-from tests.suites.contract._release_checks import check_core_install
+from tests.suites.contract._release_checks import check_core_install, check_medium_onnx_install
 from tests.suites.contract._support import clean_environment
 
 IMPORT_LIMIT_S = 2.0
@@ -59,3 +62,10 @@ def test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser(
     request: pytest.FixtureRequest,
 ) -> None:
     check_core_install(request.config)
+
+
+@pytest.mark.release_pending
+def test_a_clean_medium_onnx_install_analyses_without_torch_for_a_medium_release(
+    request: pytest.FixtureRequest,
+) -> None:
+    check_medium_onnx_install(request.config)

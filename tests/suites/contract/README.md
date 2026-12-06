@@ -34,19 +34,20 @@ check and every test function found by parsing the suite's files has a passing r
 run that never reached the end of a session (`--help`, a crash, the plugin switched off) leaves no
 file and fails.
 
-The release checks are skipped outside the target. Inside it, U1 clean install, U7 p95 and U8
-release default model run through command lines only (`_release_checks.py`). The two U5 defects
-under "Product defects" are fixed and no longer block it. `test_release_gate.py` runs the
-plugin on suites of its own with each evasion, runs the real target from this repository's
-Makefile on a stand-in project for every route the review of round 3 found (`--help`, the plugin
-switched off, a narrowed selection, `python_functions` overridden, `--runxfail`, a plugin or an
-ini file from outside, the root or shell overridden, `make -n`, `-t`, `-i`, a test hidden from
-collection) and requires each to exit non-zero while the unmodified project exits 0, and pins
-these release checks:
+The release checks are skipped outside the target. Inside it, U1 clean install (and, for a medium
+record, the clean `medium-onnx` install), U7 p95 and U8 release default model run through command
+lines only (`_release_checks.py`). The two U5 defects under "Product defects" are fixed and no
+longer block it. `test_release_gate.py` runs the plugin on suites of its own with each evasion, runs
+the real target from this repository's Makefile on a stand-in project for every route the review of
+round 3 found (`--help`, the plugin switched off, a narrowed selection, `python_functions`
+overridden, `--runxfail`, a plugin or an ini file from outside, the root or shell overridden,
+`make -n`, `-t`, `-i`, a test hidden from collection) and requires each to exit non-zero while the
+unmodified project exits 0, and pins these release checks:
 
 | Test | In the release target |
 |---|---|
 | `test_u01_import.py::test_a_clean_install_with_the_core_dependencies_gives_a_usable_analyser` | `scripts/workflows/check_core_install.sh 3.12` and `--reference 3.12` both exit 0 |
+| `test_u01_import.py::test_a_clean_medium_onnx_install_analyses_without_torch_for_a_medium_release` | for a medium record, `scripts/workflows/check_medium_onnx_install.sh 3.12` exits 0; for a fast record it passes without running |
 | `test_u07_latency.py::test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_cores` | the recorded model's first call returns within 20 s |
 | `test_u07_latency.py::test_p95_processing_time_on_the_reference_machine_is_at_most_half_the_audio_length` | `perf.run --release-check u7` on the release model gives an accepted verdict |
 | `test_u07_start_environment.py::test_the_installed_modules_the_worker_starts_with_have_current_bytecode` | every installed module the worker imports before ready has current bytecode |
