@@ -91,9 +91,16 @@ def train_accurate_whisper_profile_model(
         ],
         None,
     ],
-    embedding_cache_name: str = "accurate_embeddings_16k_mono",
+    embedding_cache_name: str | None = None,
 ) -> None:
     """Runs accurate training from settings using delegated hooks."""
+    from ser._internal.models.training_readiness import expected_cache_namespace
+
+    resolved_cache_name = (
+        embedding_cache_name
+        if embedding_cache_name is not None
+        else expected_cache_namespace(settings)
+    )
     resolved_model_id = resolve_model_id_for_settings(settings)
     resolved_device, resolved_dtype = resolve_runtime_selectors_for_settings(settings)
     state = current_training_state()
@@ -185,7 +192,7 @@ def train_accurate_whisper_profile_model(
                         model_id=model_id,
                     )
                 ),
-                embedding_cache_path=settings.tmp_folder / embedding_cache_name,
+                embedding_cache_path=settings.tmp_folder / resolved_cache_name,
             ),
         )
     canonical_prepared = prepared
@@ -212,7 +219,7 @@ def train_accurate_whisper_profile_model(
                 if item.sample_id not in canonical_train_ids
             ]
             if eligible_calibration_dev(dev, filtered_y, logger, profile="accurate"):
-                cache = EmbeddingCache(settings.tmp_folder / embedding_cache_name)
+                cache = EmbeddingCache(settings.tmp_folder / resolved_cache_name)
                 backend = get_backend(resolved_model_id, resolved_device, resolved_dtype)
                 calibration_examples = tuple(
                     pool_calibration_example(
@@ -276,7 +283,7 @@ def train_accurate_whisper_profile_model(
                 "test_meta": prepared.test_meta,
                 "train_meta": train_meta,
             },
-            cache_namespace=embedding_cache_name,
+            cache_namespace=resolved_cache_name,
             windowing_policy={
                 "pool_window_size_seconds": settings.accurate_runtime.pool_window_size_seconds,
                 "pool_window_stride_seconds": settings.accurate_runtime.pool_window_stride_seconds,

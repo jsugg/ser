@@ -127,7 +127,8 @@ def _extract_parquet_records(
     resolved_out_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
     for shard in sorted(parquet_paths):
-        table = pq.read_table(shard)
+        resolved_shard = _contained_path(shard, trusted_root=trusted_root, label="parquet shard")
+        table = pq.read_table(resolved_shard)
         rows = table.to_pylist()
         for idx, row in enumerate(rows):
             if not isinstance(row, dict):
@@ -187,9 +188,13 @@ def build_basis_global_emotions_manifest_jsonl(
         else:
             records = _iter_csv_records(meta_path)
     elif (root / "metadata.jsonl").is_file():
-        records = _iter_jsonl_records(root / "metadata.jsonl")
+        meta_path = _contained_path(
+            root / "metadata.jsonl", trusted_root=root, label="metadata.jsonl"
+        )
+        records = _iter_jsonl_records(meta_path)
     elif (root / "labels.csv").is_file():
-        records = _iter_csv_records(root / "labels.csv")
+        meta_path = _contained_path(root / "labels.csv", trusted_root=root, label="labels.csv")
+        records = _iter_csv_records(meta_path)
     else:
         parquet_paths = sorted(root.rglob("*.parquet"))
         if not parquet_paths:

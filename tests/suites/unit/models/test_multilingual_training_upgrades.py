@@ -445,9 +445,14 @@ def test_encoder_binds_layer_policy_at_construction_and_ignores_later_env_mutati
     assert np.allclose(out_after.embeddings, 4.0)
 
 
-def test_torch_export_matches_direct_torch_probabilities_within_1e6() -> None:
-    """Numerical exactness probe: exported sklearn/safe pipeline matches PyTorch forward <= 1e-6."""
+def test_torch_export_matches_direct_torch_probabilities_within_1e6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Numerical exactness probe: exported sklearn/safe pipeline matches the ACTUAL trained Torch
+    trunk + primary head module (captured during fit) within 1e-6."""
     import torch
+
+    import ser._internal.heads.torch_trainer as trainer_mod
 
     rng = np.random.default_rng(31)
     x = np.vstack(
@@ -459,6 +464,15 @@ def test_torch_export_matches_direct_torch_probabilities_within_1e6() -> None:
     ).astype(np.float32)
     y = ["angry"] * 20 + ["happy"] * 20 + ["sad"] * 20
 
+    captured: dict[str, object] = {}
+    orig_export = trainer_mod._export_to_sklearn_pipeline
+
+    def _spy_export(**kwargs: object) -> Pipeline:
+        captured["linear_layers"] = kwargs["linear_layers"]
+        captured["scaler"] = kwargs["scaler"]
+        return orig_export(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(trainer_mod, "_export_to_sklearn_pipeline", _spy_export)
     res = train_torch_mlp_head(
         x_train=x,
         y_train=y,
@@ -466,7 +480,6 @@ def test_torch_export_matches_direct_torch_probabilities_within_1e6() -> None:
     )
     probe_x = rng.normal(0.0, 1.5, (12, 6)).astype(np.float32)
 
-    # Compute probabilities via sklearn Pipeline, safe .ser SafeClassifier, and direct Torch forward.
     sk_probs = np.asarray(res.pipeline.predict_proba(probe_x), dtype=np.float64)
     raw = encode_model(
         res.pipeline,
@@ -483,17 +496,42 @@ def test_torch_export_matches_direct_torch_probabilities_within_1e6() -> None:
         verify_artifact(raw).classifier.predict_proba(probe_x), dtype=np.float64
     )
 
-    scaler = res.pipeline.steps[0][1]
-    clf = res.pipeline.steps[1][1]
-    t = torch.from_numpy(np.asarray(scaler.transform(probe_x), dtype=np.float64))
-    for i, (w, b) in enumerate(zip(clf.coefs_, clf.intercepts_, strict=True)):
-        t = t @ torch.from_numpy(w) + torch.from_numpy(b)
-        if i < len(clf.coefs_) - 1:
-            t = torch.relu(t)
-    torch_probs = torch.softmax(t, dim=1).numpy()
+    # Reconstruct exact PyTorch nn.Sequential from the raw float32 tensors snapshotted from the
+    # trained Torch modules before sklearn export, and evaluate in float32 eval/no-grad mode.
+    raw_layers = captured["linear_layers"]
+    assert isinstance(raw_layers, list)
+    scaler = captured["scaler"]
+    assert isinstance(scaler, StandardScaler)
+    seq_layers: list[torch.nn.Module] = []
+    for idx, (w_t, b) in enumerate(raw_layers):
+        lin = torch.nn.Linear(w_t.shape[0], w_t.shape[1], dtype=torch.float32)
+        with torch.no_grad():
+            lin.weight.copy_(torch.from_numpy(w_t.T))
+            lin.bias.copy_(torch.from_numpy(b))
+        seq_layers.append(lin)
+        if idx < len(raw_layers) - 1:
+            seq_layers.append(torch.nn.ReLU())
+    torch_model = torch.nn.Sequential(*seq_layers).eval()
+    with torch.no_grad():
+        scaled_t = torch.from_numpy(np.asarray(scaler.transform(probe_x), dtype=np.float32))
+        torch_probs = torch.softmax(torch_model(scaled_t), dim=1).numpy().astype(np.float64)
 
     assert np.max(np.abs(sk_probs - torch_probs)) < 1e-6
     assert np.max(np.abs(safe_probs - torch_probs)) < 1e-6
+
+
+def test_pre_change_reference_ser_artifact_verifies_and_scores() -> None:
+    """Base-format compatibility: the repo's pre-change reference .ser fixture still verifies."""
+    ref_model = Path("scripts/workflows/core_install_reference/model.ser")
+    if not ref_model.is_file():
+        pytest.skip("Core install reference fixture not present.")
+    verified = verify_artifact(ref_model.read_bytes())
+    assert verified.profile == "fast"
+    assert verified.encoder_spec is None
+    probe = np.zeros((2, verified.dimension), dtype=np.float64)
+    probs = verified.classifier.predict_proba(probe)
+    assert probs.shape == (2, len(verified.labels))
+    assert np.allclose(probs.sum(axis=1), 1.0)
 
 
 def test_main_cache_key_format_still_hits_under_default_policy(

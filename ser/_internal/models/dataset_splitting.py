@@ -526,11 +526,12 @@ def _validate_manifest_partition_speaker_isolation(
     dev: Sequence[Utterance],
     test: Sequence[Utterance],
 ) -> None:
-    """Rejects explicit train/dev/test manifests that share speaker IDs across partitions."""
+    """Rejects explicit train/dev/test manifests that share resolved speaker IDs across partitions."""
     owners: dict[str, str] = {}
     for partition_name, rows in (("train", train), ("dev", dev), ("test", test)):
         for row in rows:
-            speaker = (row.speaker_id or "").strip()
+            resolved = resolve_corpus_scoped_speaker_id(row)
+            speaker = (resolved or "").strip()
             if not speaker:
                 continue
             prev = owners.setdefault(speaker, partition_name)
@@ -551,8 +552,9 @@ def _split_utterances_three_way(
         train = [item for item in samples if item.split == "train"]
         dev = [item for item in samples if item.split == "dev"]
         test = [item for item in samples if item.split == "test"]
-        if train and dev and test:
+        if train and test:
             _validate_manifest_partition_speaker_isolation(train=train, dev=dev, test=test)
+        if train and dev and test:
             if resolve_profile_name(settings) == "fast":
                 fast_split_digest({"train": train, "dev": dev, "test": test})
                 train.sort(key=lambda s: s.sample_id)

@@ -214,11 +214,21 @@ def _carve_grouped_early_stop_holdout(
     if not train_meta or len(train_meta) != len(y_list):
         return x_train, y_list, sample_weight, None, None, None
 
+    from ser._internal.data.manifest import Utterance
+    from ser._internal.models.dataset_splitting import resolve_corpus_scoped_speaker_id
+
     speaker_by_sample: dict[str, str] = {}
     for utt in train_utterances or ():
         sid = getattr(utt, "sample_id", None)
+        if not isinstance(sid, str) or not sid:
+            continue
+        if isinstance(utt, Utterance):
+            resolved = resolve_corpus_scoped_speaker_id(utt)
+            if resolved is not None and resolved.strip():
+                speaker_by_sample[sid] = resolved.strip()
+                continue
         spk = getattr(utt, "speaker_id", None)
-        if isinstance(sid, str) and sid and isinstance(spk, str) and spk.strip():
+        if isinstance(spk, str) and spk.strip():
             speaker_by_sample[sid] = spk.strip()
 
     groups: list[str] = []
@@ -560,6 +570,10 @@ def run_medium_profile_training(
             train_utterances=prepared.train_utterances,
             sample_weight=sample_weight,
         )
+        classifier_controls["fit_windows"] = int(x_fit.shape[0])
+        classifier_controls["early_stop_holdout_windows"] = (
+            int(x_val.shape[0]) if x_val is not None else 0
+        )
     execution = execute_default_profile_training(
         create_classifier=create_validated_classifier,
         x_train=x_fit,
@@ -700,6 +714,9 @@ def run_accurate_profile_training(
     x_val: np.ndarray | None = None
     y_val: list[str] | None = None
     val_sample_ids: list[str] | None = None
+    accurate_classifier_controls: dict[str, object] = {}
+    if effective_weighting != "unweighted":
+        accurate_classifier_controls["sample_weighting"] = effective_weighting
     if trainer_mode == "torch":
         x_fit, y_fit, w_fit, x_val, y_val, val_sample_ids = _carve_grouped_early_stop_holdout(
             x_train=x_fit,
@@ -707,6 +724,14 @@ def run_accurate_profile_training(
             train_meta=prepared.train_meta,
             train_utterances=prepared.train_utterances,
             sample_weight=sample_weight,
+        )
+        accurate_classifier_controls.update(
+            {
+                "trainer": "torch",
+                "sample_weighting": effective_weighting,
+                "fit_windows": int(x_fit.shape[0]),
+                "early_stop_holdout_windows": int(x_val.shape[0]) if x_val is not None else 0,
+            }
         )
     execution = execute_default_profile_training(
         create_classifier=create_classifier,
@@ -760,9 +785,7 @@ def run_accurate_profile_training(
                 **_fitted_test_only_marker(execution.persisted_artifacts),
             },
             **(
-                {"classifier": {"sample_weighting": effective_weighting}}
-                if effective_weighting != "unweighted"
-                else {}
+                {"classifier": accurate_classifier_controls} if accurate_classifier_controls else {}
             ),
             "accurate_grouped_evaluation": build_grouped_evaluation_controls(
                 prepared.split_metadata
