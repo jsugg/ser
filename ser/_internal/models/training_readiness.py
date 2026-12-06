@@ -37,6 +37,7 @@ from ..data.application.registry_snapshot import (  # noqa: TID251
     collect_dataset_registry_snapshot,
 )
 from ..data.manifest import Utterance  # noqa: TID251
+from ..data.pooled_feature_cache import pooled_cache_enabled  # noqa: TID251
 from ..utils.audio_utils import (  # noqa: TID251
     CANONICAL_SAMPLE_RATE,
     AudioDecodeError,
@@ -1848,7 +1849,28 @@ def _available_memory_bytes() -> int | None:
     return available_bytes if available_bytes >= 0 else None
 
 
+_KIB = 1024
 _MIB = 1024 * 1024
+# Medium pooled-cache entries store per-window pooled embeddings rather than unpooled
+# encoder frames. Budget 256 KiB/clip on disk (covering the pooled cache entry and prepared
+# training matrix, doubled by the 2x conservative safety check) plus 512 MiB headroom for
+# cache metadata, inventory, and output artifacts.
+_MEDIUM_POOLED_DISK_BYTES_PER_CLIP = 256 * _KIB
+_MEDIUM_POOLED_DISK_HEADROOM_BYTES = 512 * _MIB
+# In memory, pooled medium training holds the encoder/runtime (~2 GiB base) plus pooled
+# feature matrices and working copies (~256 KiB/clip).
+_MEDIUM_POOLED_MEMORY_BYTES_PER_CLIP = 256 * _KIB
+_MEDIUM_POOLED_MEMORY_BASE_BYTES = 2 * 1024 * _MIB
+
+
+def _medium_pooled_disk_bytes(sample_count: int) -> int:
+    """Conservative unmultiplied disk estimate for medium training with pooled cache."""
+    return _MEDIUM_POOLED_DISK_HEADROOM_BYTES + sample_count * _MEDIUM_POOLED_DISK_BYTES_PER_CLIP
+
+
+def _medium_pooled_memory_bytes(sample_count: int) -> int:
+    """Conservative memory estimate for medium training with pooled cache."""
+    return _MEDIUM_POOLED_MEMORY_BASE_BYTES + sample_count * _MEDIUM_POOLED_MEMORY_BYTES_PER_CLIP
 
 
 def _fast_training_memory_bytes(
@@ -1903,11 +1925,17 @@ def _resource_findings(
                     blocking=True,
                 )
             )
+    profile = resolve_profile_name(settings)
+    use_medium_pooled_cache = profile == "medium" and pooled_cache_enabled()
     existing_tmp_parent = settings.tmp_folder
     while not existing_tmp_parent.exists() and existing_tmp_parent != existing_tmp_parent.parent:
         existing_tmp_parent = existing_tmp_parent.parent
     free_bytes = shutil.disk_usage(existing_tmp_parent).free
-    estimated_bytes = max(128 * 1024 * 1024, sample_count * 4 * 1024 * 1024)
+    estimated_bytes = (
+        _medium_pooled_disk_bytes(sample_count)
+        if use_medium_pooled_cache
+        else max(128 * _MIB, sample_count * 4 * _MIB)
+    )
     if free_bytes < estimated_bytes * 2:
         findings.append(
             ReadinessFinding(
@@ -1937,13 +1965,13 @@ def _resource_findings(
             )
         )
     available_memory = _available_memory_bytes()
-    profile = resolve_profile_name(settings)
     # Retain the conservative estimate for profiles with unmeasured embedding backends.
-    required_memory = (
-        _fast_training_memory_bytes(settings, fast_clips, class_count=class_count)
-        if profile == "fast"
-        else max(512 * _MIB, sample_count * 2 * _MIB)
-    )
+    if profile == "fast":
+        required_memory = _fast_training_memory_bytes(settings, fast_clips, class_count=class_count)
+    elif use_medium_pooled_cache:
+        required_memory = _medium_pooled_memory_bytes(sample_count)
+    else:
+        required_memory = max(512 * _MIB, sample_count * 2 * _MIB)
     if available_memory is None:
         findings.append(
             ReadinessFinding(

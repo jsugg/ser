@@ -1,0 +1,1 @@
+- Medium training readiness now estimates disk and memory requirements from pooled embedding size plus runtime and artifact headroom when `SER_MEDIUM_POOLED_CACHE` is enabled, instead of assuming uncached frame-level features. Default uncached estimates and all other profiles are unchanged.
