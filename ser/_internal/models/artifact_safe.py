@@ -13,7 +13,7 @@ import sys
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -189,6 +189,7 @@ class _Weights:
     activation: str
     mean: _Array | None
     scale: _Array | None
+    vad_head: _Layer | None = None
 
 
 def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _Weights:
@@ -219,7 +220,23 @@ def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _W
         scale is not None and (scale.size != dimension or np.any(scale <= 0))
     ):
         raise _invalid("scaler state")
-    return _Weights(tuple(layers), activation, mean, scale)
+
+    vad_head: _Layer | None = None
+    if "vad_head" in payload:
+        raw_vad = _obj(payload["vad_head"], "vad head")
+        if raw_vad.keys() != {"coefs", "bias"}:
+            raise _invalid("vad head")
+        vad_coefs = _array(raw_vad.get("coefs"), 2)
+        vad_bias = _array(raw_vad.get("bias"), 1)
+        penultimate_width = layers[-1][0].shape[0]
+        if (
+            vad_coefs.shape != (penultimate_width, 3)
+            or vad_bias.shape != (3,)
+            or vad_coefs.dtype != vad_bias.dtype
+        ):
+            raise _invalid("vad head dimensions or dtypes")
+        vad_head = (vad_coefs, vad_bias)
+    return _Weights(tuple(layers), activation, mean, scale, vad_head=vad_head)
 
 
 def scaled_probabilities(logits: _Array, temperature: float) -> NDArray[np.float64]:
@@ -257,8 +274,8 @@ class SafeClassifier:
         self.classes_ = np.asarray(labels, dtype=np.str_)
         self.n_features_in_ = dimension
 
-    def logits(self, features: ArrayLike) -> _Array:
-        """Return the affine outputs before logistic or softmax activation."""
+    def _penultimate_hidden(self, features: ArrayLike) -> NDArray[Any]:
+        """Validate, scale, and propagate features through all hidden layers."""
         from scipy.special import expit
 
         values = np.asarray(features)
@@ -277,11 +294,9 @@ class SafeClassifier:
                 values -= self._weights.mean.astype(values.dtype, copy=False)
             if self._weights.scale is not None:
                 values /= self._weights.scale.astype(values.dtype, copy=False)
-        for index, (coefs, bias) in enumerate(self._weights.layers):
+        for coefs, bias in self._weights.layers[:-1]:
             values = values @ coefs
             values += bias
-            if index == len(self._weights.layers) - 1:
-                break
             match self._weights.activation:
                 case "relu":
                     np.maximum(values, 0, out=values)
@@ -290,6 +305,22 @@ class SafeClassifier:
                 case "logistic":
                     expit(values, out=values)
         return values
+
+    def logits(self, features: ArrayLike) -> _Array:
+        """Return the affine outputs before logistic or softmax activation."""
+        values = self._penultimate_hidden(features)
+        coefs, bias = self._weights.layers[-1]
+        values = values @ coefs
+        values += bias
+        return cast(_Array, values)
+
+    def predict_vad(self, features: ArrayLike) -> NDArray[np.float64] | None:
+        """Predict continuous (valence, arousal, dominance) if a VAD head is retained."""
+        if self._weights.vad_head is None:
+            return None
+        vad_coefs, vad_bias = self._weights.vad_head
+        hidden = self._penultimate_hidden(features)
+        return np.asarray(hidden @ vad_coefs + vad_bias, dtype=np.float64)
 
     def _scores(self, features: ArrayLike) -> _Array:
         from scipy.special import expit
@@ -858,6 +889,7 @@ def encode_model(
     encoder_runtime: EncoderRuntime | None = None,
     encoder_layer_policy: str | None = None,
     torch_head_training: dict[str, object] | None = None,
+    vad_head: tuple[NDArray[np.floating[Any]], NDArray[np.floating[Any]]] | None = None,
 ) -> bytes:
     """Converts a fitted estimator's numeric prediction state to safe bytes."""
     from sklearn.neural_network import MLPClassifier
@@ -894,21 +926,45 @@ def encode_model(
             return array.astype(np.float32, copy=False)
         return array
 
-    payload = _encode_json(
-        {
-            "activation": model.activation,
-            "output": model.out_activation_,
-            "layers": [
-                {
-                    "coefs": _array_json(_layer_array(coefs)),
-                    "bias": _array_json(_layer_array(bias)),
-                }
-                for coefs, bias in zip(model.coefs_, model.intercepts_, strict=True)
-            ],
-            "mean": _array_json(scaler.mean_) if scaler is not None and scaler.with_mean else None,
-            "scale": _array_json(scaler.scale_) if scaler is not None and scaler.with_std else None,
+    payload_obj: dict[str, object] = {
+        "activation": model.activation,
+        "output": model.out_activation_,
+        "layers": [
+            {
+                "coefs": _array_json(_layer_array(coefs)),
+                "bias": _array_json(_layer_array(bias)),
+            }
+            for coefs, bias in zip(model.coefs_, model.intercepts_, strict=True)
+        ],
+        "mean": _array_json(scaler.mean_) if scaler is not None and scaler.with_mean else None,
+        "scale": _array_json(scaler.scale_) if scaler is not None and scaler.with_std else None,
+    }
+    if vad_head is not None:
+        if not isinstance(vad_head, tuple) or len(vad_head) != 2:
+            raise _invalid("vad head")
+        raw_vad_coefs, raw_vad_bias = vad_head
+        vad_coefs = _layer_array(raw_vad_coefs)
+        vad_bias = _layer_array(raw_vad_bias)
+        if (
+            not isinstance(vad_coefs, np.ndarray)
+            or not isinstance(vad_bias, np.ndarray)
+            or vad_coefs.dtype.name not in {"float32", "float64"}
+            or vad_bias.dtype.name not in {"float32", "float64"}
+            or vad_coefs.dtype != vad_bias.dtype
+        ):
+            raise _invalid("vad head dtype")
+        penultimate_width = int(model.coefs_[-1].shape[0])
+        if (
+            vad_coefs.shape != (penultimate_width, 3)
+            or vad_bias.shape != (3,)
+            or not (np.all(np.isfinite(vad_coefs)) and np.all(np.isfinite(vad_bias)))
+        ):
+            raise _invalid("vad head dimensions or values")
+        payload_obj["vad_head"] = {
+            "coefs": _array_json(vad_coefs),
+            "bias": _array_json(vad_bias),
         }
-    )
+    payload = _encode_json(payload_obj)
     extensions = _policy_extensions(reading_policy)
     dimension = int(model.coefs_[0].shape[0])
     features: dict[str, object] = {
