@@ -22,10 +22,14 @@ from ser._internal.bench.ablation import (
     DiagnosticRole,
     MetricComparison,
     Prediction,
+    RiskCoveragePoint,
     ScoringPlan,
     compare_arms,
     format_confusion_diagnostics_markdown,
+    format_precision_f1_markdown,
+    format_risk_coverage_markdown,
     parse_clip,
+    parse_scoring_plan,
     partition_dev,
     promotion_failures,
 )
@@ -1062,6 +1066,233 @@ def test_confusion_markdown_uses_corpus_aliases_and_final_payload_omits_compare_
     final_payload = _final_corpus_payload(report.baseline.corpora["corpus-a"])
     top_confusions = cast(list[dict[str, object]], final_payload["top_confusions"])
     assert top_confusions == [{"label": "angry", "predicted": "happy", "mean_clips": 3.0}]
+    assert set(final_payload) == {"clips", "groups", "uar", "ece", "recall", "top_confusions"}
+
+
+def test_per_class_precision_and_f1_exact_math_including_zero_predicted() -> None:
+    labels = ("angry", "happy", "sad")
+    # corpus-a:
+    #   angry (2 clips): 1 -> angry, 1 -> happy  => TP=1, support=2, pred=2 (1 from angry + 1 from sad)
+    #   happy (2 clips): 2 -> happy              => TP=2, support=2, pred=4 (1 from angry + 2 from happy + 1 from sad)
+    #   sad   (2 clips): 1 -> angry, 1 -> happy  => TP=0, support=2, pred=0 (zero-predicted safe 0.0)
+    # corpus-b:
+    #   angry (2 clips): 2 -> angry              => TP=2, support=2, pred=2
+    #   happy (2 clips): 2 -> happy              => TP=2, support=2, pred=2
+    #   sad   (2 clips): 2 -> sad                => TP=2, support=2, pred=2
+    schedule: list[tuple[str, str, str, str]] = [
+        ("corpus-a", "a0", "angry", "angry"),
+        ("corpus-a", "a1", "angry", "happy"),
+        ("corpus-a", "h0", "happy", "happy"),
+        ("corpus-a", "h1", "happy", "happy"),
+        ("corpus-a", "s0", "sad", "angry"),
+        ("corpus-a", "s1", "sad", "happy"),
+        ("corpus-b", "a0", "angry", "angry"),
+        ("corpus-b", "a1", "angry", "angry"),
+        ("corpus-b", "h0", "happy", "happy"),
+        ("corpus-b", "h1", "happy", "happy"),
+        ("corpus-b", "s0", "sad", "sad"),
+        ("corpus-b", "s1", "sad", "sad"),
+    ]
+    baseline = [
+        Prediction(DevClip(corpus, clip_id, clip_id[0]), seed, truth, {pred: 1.0})
+        for corpus, clip_id, truth, pred in schedule
+        for seed in OUTER_SEEDS
+    ]
+    perfect = [Prediction(row.clip, row.seed, row.label, {row.label: 1.0}) for row in baseline]
+    plan = ScoringPlan(
+        ("corpus-a", "corpus-b"),
+        corpus_labels={"corpus-a": labels, "corpus-b": labels},
+    )
+    report = compare_arms(baseline, {"A": perfect}, plan=plan)
+
+    corpus_a = report.baseline.corpora["corpus-a"]
+    assert corpus_a.recall == pytest.approx({"angry": 0.5, "happy": 1.0, "sad": 0.0})
+    assert corpus_a.precision == pytest.approx({"angry": 0.5, "happy": 0.5, "sad": 0.0})
+    assert corpus_a.f1 == pytest.approx({"angry": 0.5, "happy": 2 / 3, "sad": 0.0})
+
+    # Pooled primary across corpus-a + corpus-b:
+    #   angry: TP=3, support=4, pred=4 => recall=3/4, precision=3/4, f1=6/8=3/4
+    #   happy: TP=4, support=4, pred=6 => recall=1.0, precision=4/6=2/3, f1=8/10=0.8
+    #   sad:   TP=2, support=4, pred=2 => recall=0.5, precision=1.0, f1=4/6=2/3
+    assert report.baseline.primary_recall == pytest.approx(
+        {"angry": 0.75, "happy": 1.0, "sad": 0.5}
+    )
+    assert report.baseline.primary_precision == pytest.approx(
+        {"angry": 0.75, "happy": 2 / 3, "sad": 1.0}
+    )
+    assert report.baseline.primary_f1 == pytest.approx({"angry": 0.75, "happy": 0.8, "sad": 2 / 3})
+
+    md = format_precision_f1_markdown(report)
+    assert "### Per-Class Precision & F1" in md
+    assert (
+        "| Baseline | Primary (pooled) | 0.7500 / 0.7500 | 0.6667 / 0.8000 | 1.0000 / 0.6667 |"
+        in md
+    )
+    assert "| Baseline | corpus-a | 0.5000 / 0.5000 | 0.5000 / 0.6667 | 0.0000 / 0.0000 |" in md
+
+
+def test_risk_coverage_monotonicity_and_deterministic_tie_breaking() -> None:
+    corpus = "corpus-a"
+    labels = ("angry", "happy")
+    # 10 clips (5 angry, 5 happy), calibrated confidences:
+    #   6 high-confidence correct (0.95..0.85)
+    #   2 medium-confidence correct (0.78, 0.74)
+    #   2 low-confidence errors (0.58, 0.52) -> abstained at 80% and 60% coverage.
+    clips_spec = [
+        ("c0", "angry", "angry", 0.95),
+        ("c1", "happy", "happy", 0.93),
+        ("c2", "angry", "angry", 0.91),
+        ("c3", "happy", "happy", 0.89),
+        ("c4", "angry", "angry", 0.87),
+        ("c5", "happy", "happy", 0.85),
+        ("c6", "angry", "angry", 0.78),
+        ("c7", "happy", "happy", 0.74),
+        ("c8", "angry", "happy", 0.58),
+        ("c9", "happy", "angry", 0.52),
+    ]
+    rows: list[Prediction] = []
+    for clip_id, truth, pred, conf in clips_spec:
+        other = "happy" if pred == "angry" else "angry"
+        probs = {pred: conf, other: round(1.0 - conf, 6)}
+        for seed in OUTER_SEEDS:
+            rows.append(Prediction(DevClip(corpus, clip_id, f"g{clip_id[1]}"), seed, truth, probs))
+
+    plan = ScoringPlan((corpus,), corpus_labels={corpus: labels})
+    report = compare_arms(rows, {"A": list(reversed(rows))}, plan=plan)
+
+    rc_corpus = report.baseline.corpora[corpus].risk_coverage
+    rc_primary = report.baseline.primary_risk_coverage
+    assert rc_corpus == rc_primary
+    assert rc_corpus == report.arms["A"].breakdown.corpora[corpus].risk_coverage
+    assert [pt.kept_clips for pt in rc_corpus] == [10, 8, 6]
+    assert [pt.coverage for pt in rc_corpus] == pytest.approx([1.0, 0.8, 0.6])
+    assert [pt.threshold for pt in rc_corpus] == pytest.approx([0.52, 0.74, 0.85])
+    assert [pt.accuracy for pt in rc_corpus] == pytest.approx([0.8, 1.0, 1.0])
+    assert [pt.uar for pt in rc_corpus] == pytest.approx([0.8, 1.0, 1.0])
+    # Monotonic rise in accuracy, UAR, and threshold as low-confidence errors are abstained.
+    assert rc_corpus[0].accuracy < rc_corpus[1].accuracy <= rc_corpus[2].accuracy
+    assert rc_corpus[0].uar < rc_corpus[1].uar <= rc_corpus[2].uar
+    assert rc_corpus[0].threshold < rc_corpus[1].threshold < rc_corpus[2].threshold
+    assert isinstance(rc_corpus[0], RiskCoveragePoint)
+
+    # Deterministic tie-breaking by clip key when confidences are identical.
+    tied_spec = [
+        ("b_clip", "angry", "happy", 0.6),
+        ("a_clip", "angry", "angry", 0.6),
+        ("c_clip", "happy", "happy", 0.6),
+        ("d_clip", "happy", "angry", 0.6),
+        ("e_clip", "angry", "angry", 0.6),
+    ]
+    tied_rows = [
+        Prediction(
+            DevClip(corpus, clip_id, clip_id),
+            seed,
+            truth,
+            {pred: conf, ("happy" if pred == "angry" else "angry"): 1.0 - conf},
+        )
+        for clip_id, truth, pred, conf in tied_spec
+        for seed in OUTER_SEEDS
+    ]
+    tied_report = compare_arms(tied_rows, {"A": list(reversed(tied_rows))}, plan=plan)
+    assert (
+        tied_report.baseline.corpora[corpus].risk_coverage
+        == tied_report.arms["A"].breakdown.corpora[corpus].risk_coverage
+    )
+    # At 60% coverage (3 of 5 clips), tie-break selects a_clip (ok), b_clip (wrong), c_clip (ok).
+    assert tied_report.baseline.corpora[corpus].risk_coverage[2].kept_clips == 3
+    assert tied_report.baseline.corpora[corpus].risk_coverage[2].accuracy == pytest.approx(2 / 3)
+
+    md = format_risk_coverage_markdown(report)
+    assert "### Risk–Coverage (Abstention)" in md
+    assert "| Baseline | Primary (pooled) | 80.0% | 8 | 0.7400 | 1.0000 | 1.0000 |" in md
+
+
+def test_natural_corpora_optional_backward_compat_and_natural_uar_metric(tmp_path: Path) -> None:
+    from ser._internal.bench.canonical_json import JsonValue
+
+    # 1. Backward compatibility: omitting natural_corpora from plan JSON works unchanged.
+    raw_plan: dict[str, JsonValue] = {
+        "primary_corpora": list(_PRIMARY),
+        "corpus_labels": {corpus: list(_LABELS) for corpus in _PRIMARY},
+    }
+    parsed_without = parse_scoring_plan(raw_plan)
+    assert parsed_without.natural_corpora == ()
+
+    baseline, candidate = _predictions()
+    report_without = compare_arms(baseline, {"A": candidate}, plan=parsed_without)
+    assert "natural_uar" not in report_without.arms["A"].metrics
+
+    # 2. When natural_corpora is present, natural_uar is computed and rendered in markdown.
+    natural_payload: dict[str, JsonValue] = {
+        **raw_plan,
+        "natural_corpora": ["corpus-a", "corpus-c"],
+    }
+    natural_plan = parse_scoring_plan(natural_payload)
+    assert natural_plan.natural_corpora == ("corpus-a", "corpus-c")
+    # Make corpus-a and corpus-c match candidate (UAR 1.0) while others stay baseline (0.625).
+    mixed_candidate = [
+        cand if cand.clip.corpus in {"corpus-a", "corpus-c"} else base
+        for base, cand in zip(baseline, candidate, strict=True)
+    ]
+    report_with = compare_arms(baseline, {"A": mixed_candidate}, plan=natural_plan)
+    natural_metric = report_with.arms["A"].metrics["natural_uar"]
+    assert natural_metric.baseline == pytest.approx(0.625)
+    assert natural_metric.candidate == pytest.approx(1.0)
+    assert natural_metric.delta == pytest.approx(0.375)
+
+    # CLI compare renders "Natural UAR", Precision & F1, and Risk-Coverage sections.
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(asdict(natural_plan)), encoding="utf-8")
+    base_path, cand_path = tmp_path / "base.jsonl", tmp_path / "cand.jsonl"
+    for path, rows in ((base_path, baseline), (cand_path, mixed_candidate)):
+        path.write_text(
+            "".join(
+                json.dumps(
+                    asdict(row.clip)
+                    | {key: value for key, value in asdict(row).items() if key != "clip"}
+                )
+                + "\n"
+                for row in rows
+            ),
+            encoding="utf-8",
+        )
+    md_path, json_path = tmp_path / "report.md", tmp_path / "report.json"
+    assert (
+        main(
+            [
+                "compare",
+                "--plan",
+                str(plan_path),
+                "--baseline",
+                str(base_path),
+                "--candidate",
+                "A",
+                str(cand_path),
+                "--markdown-out",
+                str(md_path),
+                "--json-out",
+                str(json_path),
+            ]
+        )
+        == 0
+    )
+    md = md_path.read_text(encoding="utf-8")
+    assert "| A | Natural UAR | 0.625000 | 1.000000 | +0.375000 |" in md
+    assert "### Per-Class Precision & F1" in md
+    assert "### Risk–Coverage (Abstention)" in md
+    assert "Pooled primary class precision." in md
+    assert "Pooled primary class F1." in md
+
+    # 3. Validation rejects unknown or duplicate natural_corpora.
+    unknown_payload: dict[str, JsonValue] = {**raw_plan, "natural_corpora": ["unknown-corpus"]}
+    with pytest.raises(ValueError, match="natural_corpora references unknown corpora"):
+        parse_scoring_plan(unknown_payload)
+    dup_payload: dict[str, JsonValue] = {
+        **raw_plan,
+        "natural_corpora": ["corpus-a", "corpus-a"],
+    }
+    with pytest.raises(ValueError, match="natural_corpora must contain unique nonempty"):
+        parse_scoring_plan(dup_payload)
 
 
 def test_ablation_fit_thread_limit_defaults_and_parses_positive_int(

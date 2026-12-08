@@ -534,12 +534,17 @@ def run_arms(
 
 
 def _final_corpus_payload(scores: CorpusBreakdown) -> dict[str, object]:
-    payload = asdict(scores)
-    payload["top_confusions"] = [
-        {"label": pair.label, "predicted": pair.predicted, "mean_clips": pair.mean_clips}
-        for pair in scores.top_confusions
-    ]
-    return payload
+    return {
+        "clips": scores.clips,
+        "groups": scores.groups,
+        "uar": scores.uar,
+        "ece": scores.ece,
+        "recall": dict(scores.recall),
+        "top_confusions": [
+            {"label": pair.label, "predicted": pair.predicted, "mean_clips": pair.mean_clips}
+            for pair in scores.top_confusions
+        ],
+    }
 
 
 def run_final(
