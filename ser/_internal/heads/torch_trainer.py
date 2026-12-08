@@ -555,6 +555,12 @@ def _train_torch_mlp_head_scoped(
     ema_shadow: list[Any] | None = (
         [param.detach().clone() for param in ema_params] if cfg.ema_decay > 0.0 else None
     )
+    vad_ema_params: list[Any] = (
+        list(aux_heads["vad"].parameters()) if cfg.ema_decay > 0.0 and "vad" in aux_heads else []
+    )
+    vad_ema_shadow: list[Any] | None = (
+        [param.detach().clone() for param in vad_ema_params] if vad_ema_params else None
+    )
 
     params: list[Any] = list(ema_params)
     if len(aux_heads) > 0:
@@ -625,15 +631,26 @@ def _train_torch_mlp_head_scoped(
             yield
             return
         live_backup = [param.detach().clone() for param in ema_params]
+        vad_live_backup = (
+            [param.detach().clone() for param in vad_ema_params]
+            if vad_ema_shadow is not None
+            else None
+        )
         with torch.no_grad():
             for param, shadow in zip(ema_params, ema_shadow, strict=True):
                 param.copy_(shadow)
+            if vad_ema_shadow is not None:
+                for param, shadow in zip(vad_ema_params, vad_ema_shadow, strict=True):
+                    param.copy_(shadow)
         try:
             yield
         finally:
             with torch.no_grad():
                 for param, backup in zip(ema_params, live_backup, strict=True):
                     param.copy_(backup)
+                if vad_live_backup is not None:
+                    for param, backup in zip(vad_ema_params, vad_live_backup, strict=True):
+                        param.copy_(backup)
 
     best_weights = _snapshot_weights()
     best_vad_head = _snapshot_vad_head()
@@ -783,6 +800,9 @@ def _train_torch_mlp_head_scoped(
                 with torch.no_grad():
                     for shadow, param in zip(ema_shadow, ema_params, strict=True):
                         shadow.mul_(decay).add_(param.detach(), alpha=one_minus_decay)
+                    if vad_ema_shadow is not None:
+                        for shadow, param in zip(vad_ema_shadow, vad_ema_params, strict=True):
+                            shadow.mul_(decay).add_(param.detach(), alpha=one_minus_decay)
 
         if epoch > cfg.warmup_epochs:
             scheduler.step()

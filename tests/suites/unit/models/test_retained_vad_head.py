@@ -327,3 +327,105 @@ def test_verify_artifact_rejects_malformed_vad_head_payload(mutation: str) -> No
     tampered = _repack_with_payload(artifact, payload)
     with pytest.raises(InvalidModelDataError):
         verify_artifact(tampered)
+
+
+def test_ema_averages_vad_head_weights_to_match_ema_trunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(31)
+    n_samples = 64
+    in_dim = 8
+    hidden_dim = 12
+    labels = ("angry", "happy", "neutral", "sad")
+    y_train = [labels[i % len(labels)] for i in range(n_samples)]
+    x_train = np.vstack(
+        [
+            rng.normal(loc=float(i % len(labels)) * 2.0, scale=0.4, size=in_dim)
+            for i in range(n_samples)
+        ]
+    ).astype(np.float32)
+    vad_targets = rng.uniform(-1.0, 1.0, size=(n_samples, 3)).astype(np.float32)
+    vad_mask = np.ones(n_samples, dtype=np.bool_)
+
+    ema_decay = 0.95
+    common_kwargs: dict[str, Any] = {
+        "hidden_dims": (hidden_dim,),
+        "dropout": 0.0,
+        "learning_rate": 1e-2,
+        "batch_size": 16,
+        "max_epochs": 4,
+        "seed": 19,
+    }
+    no_ema = train_torch_mlp_head(
+        x_train=x_train,
+        y_train=y_train,
+        config=TorchHeadTrainConfig(ema_decay=0.0, **common_kwargs),
+        auxiliary_targets={"vad": vad_targets},
+        auxiliary_masks={"vad": vad_mask},
+    )
+    assert no_ema.vad_head is not None
+
+    # Track the exact EMA shadow of the VAD head across every optimizer.step().
+    # Parameter order in torch_trainer: trunk(w, b), primary_head(w, b), aux_heads["vad"](w, b), ...
+    tracked_vad_params: list[torch.Tensor] = []
+    expected_vad_shadow: list[torch.Tensor] = []
+    orig_init = torch.optim.AdamW.__init__
+    orig_step = torch.optim.AdamW.step
+
+    def _spy_init(self: Any, params: Any, *args: Any, **kwargs: Any) -> None:
+        param_list = list(params)
+        orig_init(self, param_list, *args, **kwargs)
+        vad_w, vad_b = param_list[4], param_list[5]
+        assert tuple(vad_w.shape) == (3, hidden_dim)
+        assert tuple(vad_b.shape) == (3,)
+        tracked_vad_params.extend([vad_w, vad_b])
+        expected_vad_shadow.extend([vad_w.detach().clone(), vad_b.detach().clone()])
+
+    def _spy_step(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = orig_step(self, *args, **kwargs)
+        with torch.no_grad():
+            for shadow, param in zip(expected_vad_shadow, tracked_vad_params, strict=True):
+                shadow.mul_(ema_decay).add_(param.detach(), alpha=1.0 - ema_decay)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.optim.AdamW, "__init__", _spy_init)
+        patch.setattr(torch.optim.AdamW, "step", _spy_step)
+        with_ema = train_torch_mlp_head(
+            x_train=x_train,
+            y_train=y_train,
+            config=TorchHeadTrainConfig(ema_decay=ema_decay, **common_kwargs),
+            auxiliary_targets={"vad": vad_targets},
+            auxiliary_masks={"vad": vad_mask},
+        )
+
+    assert with_ema.vad_head is not None
+    ema_vad_coefs, ema_vad_bias = with_ema.vad_head
+    expected_coefs = expected_vad_shadow[0].cpu().numpy().T.astype(np.float64)
+    expected_bias = expected_vad_shadow[1].cpu().numpy().astype(np.float64)
+
+    # Exported VAD head matches the EMA-averaged shadow and differs from the live weights.
+    np.testing.assert_allclose(ema_vad_coefs, expected_coefs, atol=1e-6)
+    np.testing.assert_allclose(ema_vad_bias, expected_bias, atol=1e-6)
+    assert not np.allclose(ema_vad_coefs, no_ema.vad_head[0], atol=1e-4)
+
+    # End-to-end SafeClassifier.predict_vad matches the EMA-averaged PyTorch forward pass.
+    raw = encode_model(with_ema.pipeline, vad_head=with_ema.vad_head, **_ENCODE_KWARGS)
+    verified = verify_artifact(raw)
+    probe = rng.normal(size=(10, in_dim)).astype(np.float32)
+
+    scaler: StandardScaler = with_ema.pipeline.named_steps["scaler"]
+    clf: MLPClassifier = with_ema.pipeline.named_steps["classifier"]
+    x_scaled_t = torch.from_numpy(np.asarray(scaler.transform(probe), dtype=np.float32))
+    with torch.no_grad():
+        trunk_layer = torch.nn.Linear(in_dim, hidden_dim)
+        trunk_layer.weight.copy_(torch.from_numpy(np.asarray(clf.coefs_[0].T, dtype=np.float32)))
+        trunk_layer.bias.copy_(torch.from_numpy(np.asarray(clf.intercepts_[0], dtype=np.float32)))
+        vad_layer = torch.nn.Linear(hidden_dim, 3)
+        vad_layer.weight.copy_(expected_vad_shadow[0])
+        vad_layer.bias.copy_(expected_vad_shadow[1])
+        expected_vad = vad_layer(torch.relu(trunk_layer(x_scaled_t))).numpy().astype(np.float64)
+
+    predicted_vad = verified.classifier.predict_vad(probe)
+    assert predicted_vad is not None
+    np.testing.assert_allclose(predicted_vad, expected_vad, atol=1e-5)
