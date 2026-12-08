@@ -10,7 +10,7 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 from shutil import copytree
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import pytest
@@ -1062,3 +1062,191 @@ def test_confusion_markdown_uses_corpus_aliases_and_final_payload_omits_compare_
     final_payload = _final_corpus_payload(report.baseline.corpora["corpus-a"])
     top_confusions = cast(list[dict[str, object]], final_payload["top_confusions"])
     assert top_confusions == [{"label": "angry", "predicted": "happy", "mean_clips": 3.0}]
+
+
+def test_ablation_fit_thread_limit_defaults_and_parses_positive_int(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ser._internal.bench.ablation_runner import _ablation_fit_thread_limit
+    from ser._internal.models.fast_training import FIT_THREAD_LIMIT
+
+    monkeypatch.delenv("SER_ABLATION_FIT_THREADS", raising=False)
+    assert _ablation_fit_thread_limit() == FIT_THREAD_LIMIT == 1
+
+    for blank in ("", "   "):
+        monkeypatch.setenv("SER_ABLATION_FIT_THREADS", blank)
+        assert _ablation_fit_thread_limit() == FIT_THREAD_LIMIT
+
+    monkeypatch.setenv("SER_ABLATION_FIT_THREADS", "8")
+    assert _ablation_fit_thread_limit() == 8
+
+    monkeypatch.setenv("SER_ABLATION_FIT_THREADS", " 4 ")
+    assert _ablation_fit_thread_limit() == 4
+
+
+@pytest.mark.parametrize("raw", ["0", "-2", "abc", "true", "1.5"])
+def test_ablation_fit_thread_limit_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    from ser._internal.bench.ablation_runner import _ablation_fit_thread_limit
+
+    monkeypatch.setenv("SER_ABLATION_FIT_THREADS", raw)
+    with pytest.raises(ValueError, match="SER_ABLATION_FIT_THREADS must be a positive integer"):
+        _ablation_fit_thread_limit()
+
+
+def test_run_arms_passes_resolved_fit_thread_limit_and_preserves_run_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ser._internal.bench import ablation_runner
+    from ser._internal.bench.canonical_json import dumps_document
+    from ser._internal.config.schema import default_profile_model_id
+    from ser._internal.data import Utterance
+    from ser._internal.data.pooled_feature_cache import PooledFeatureCache, PooledFeatures
+    from ser._internal.heads.torch_trainer import _scoped_torch_determinism
+    from ser._internal.models.feature_runtime_encoding import MEDIUM_AUDIO_FORM
+    from ser._internal.models.medium_feature_dataset import medium_pooling_id
+    from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+    from ser.config import get_settings
+
+    model_id = default_profile_model_id("medium")
+    repo, _, revision = model_id.rpartition("@")
+    pin = PINNED_ONNX_GRAPHS[repo, revision]
+    graph = tmp_path / "model.onnx"
+    graph.touch()
+    (tmp_path / "export-record.json").write_bytes(
+        dumps_document(
+            {
+                "schema": "ser.medium.onnx-export-record/v1",
+                "source_id": model_id,
+                "kind": "onnx-int8",
+                "source_sha256": PINNED_FILE_SHA256[repo, revision],
+                "onnx_sha256": pin.sha256,
+                "onnx_size_bytes": pin.size_bytes,
+                "max_chunk_seconds": 10,
+                "opset_version": pin.opset_version,
+                "quantization_options": dict(pin.quantization_options),
+            }
+        )
+    )
+    namespace = f"medium_embeddings_onnx_int8_{pin.sha256}"
+    cache_root = tmp_path / namespace
+    cache = PooledFeatureCache(
+        cache_root, encoder_identity={"namespace": namespace, "dtype": "onnx-int8"}
+    )
+    settings = get_settings()
+    runtime = settings.medium_runtime
+
+    def sources(split: Literal["train", "dev"], groups: int) -> list[ablation_runner.SourceClip]:
+        items: list[ablation_runner.SourceClip] = []
+        for group in range(groups):
+            for label, feature in (("angry", -1.0), ("happy", 1.0)):
+                clip_id = f"{split}-{group}-{label}"
+                audio = tmp_path / f"{clip_id}.wav"
+                audio.write_text(clip_id, encoding="utf-8")
+                pooled = PooledFeatures(
+                    np.array([[feature, 1.0]]), np.array([0.0]), np.array([1.0]), 1.0, "hf_xlsr"
+                )
+                cache.get_or_compute_pooled(
+                    audio_path=str(audio),
+                    backend_id="hf_xlsr",
+                    model_id=model_id,
+                    frame_size_seconds=runtime.pool_window_size_seconds,
+                    frame_stride_seconds=runtime.pool_window_stride_seconds,
+                    audio_form=MEDIUM_AUDIO_FORM,
+                    pooling=medium_pooling_id(),
+                    compute=lambda: pooled,  # noqa: B023
+                )
+                items.append(
+                    ablation_runner.SourceClip(
+                        DevClip("crema-d", clip_id, f"{split}-{group}"),
+                        Utterance(
+                            schema_version=1,
+                            corpus="crema-d",
+                            sample_id=clip_id,
+                            audio_path=audio,
+                            label=label,
+                            split=split,
+                        ),
+                    )
+                )
+        return items
+
+    train_clips, dev_clips = sources("train", 3), sources("dev", 3)
+    observed_limits: list[object] = []
+    observed_torch_threads: list[int] = []
+    original_train_torch = ablation_runner.train_torch_mlp_head
+
+    def spy_threadpool_limits(*, limits: object = None) -> object:
+        observed_limits.append(limits)
+        return nullcontext()
+
+    def spy_train_torch_mlp_head(*args: object, **kwargs: object) -> object:
+        observed_torch_threads.append(cast(int, kwargs["num_threads"]))
+        return original_train_torch(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ablation_runner, "threadpool_limits", spy_threadpool_limits)
+    monkeypatch.setattr(ablation_runner, "train_torch_mlp_head", spy_train_torch_mlp_head)
+
+    out_default = tmp_path / "runs-default"
+    monkeypatch.delenv("SER_ABLATION_FIT_THREADS", raising=False)
+    ablation_runner.run_arms(
+        train_clips,
+        dev_clips,
+        settings=settings,
+        cache_root=cache_root,
+        graph=graph,
+        out=out_default,
+        arms=("C",),
+        seeds=(42,),
+    )
+
+    out_multi = tmp_path / "runs-multi"
+    monkeypatch.setenv("SER_ABLATION_FIT_THREADS", "4")
+    ablation_runner.run_arms(
+        train_clips,
+        dev_clips,
+        settings=settings,
+        cache_root=cache_root,
+        graph=graph,
+        out=out_multi,
+        arms=("C",),
+        seeds=(42,),
+    )
+
+    assert observed_limits == [1, 4]
+    assert observed_torch_threads == [1, 4]
+    assert (out_default / "run.json").read_bytes() == (out_multi / "run.json").read_bytes()
+    assert "fit_threads" not in json.loads((out_multi / "run.json").read_bytes())
+
+    # Verify _scoped_torch_determinism sets the requested thread count and restores the prior one.
+    thread_history: list[int] = []
+
+    class _FakeTorch:
+        class random:
+            @staticmethod
+            def get_rng_state() -> object:
+                return "rng"
+
+            @staticmethod
+            def set_rng_state(_state: object) -> None:
+                return None
+
+        default_generator = SimpleNamespace(manual_seed=lambda _seed: None)
+
+        @staticmethod
+        def get_num_threads() -> int:
+            return 2
+
+        @staticmethod
+        def set_num_threads(n: int) -> None:
+            thread_history.append(n)
+
+    with _scoped_torch_determinism(_FakeTorch, seed=42, num_threads=6):
+        pass
+    assert thread_history == [6, 2]
