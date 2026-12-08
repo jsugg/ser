@@ -1205,6 +1205,7 @@ def test_risk_coverage_monotonicity_and_deterministic_tie_breaking() -> None:
     md = format_risk_coverage_markdown(report)
     assert "### Risk–Coverage (Abstention)" in md
     assert "| Baseline | Primary (pooled) | 80.0% | 8 | 0.7400 | 1.0000 | 1.0000 |" in md
+    assert "pools clips across primary corpora" in md
 
 
 def test_natural_corpora_optional_backward_compat_and_natural_uar_metric(tmp_path: Path) -> None:
@@ -1293,6 +1294,50 @@ def test_natural_corpora_optional_backward_compat_and_natural_uar_metric(tmp_pat
     }
     with pytest.raises(ValueError, match="natural_corpora must contain unique nonempty"):
         parse_scoring_plan(dup_payload)
+
+
+def test_natural_uar_does_not_alter_tie_break_winner() -> None:
+    baseline, candidate = _predictions()
+    diagnostic = [
+        Prediction(DevClip(corpus, label, "group"), seed, label, {label: 1.0})
+        for corpus in ("corpus-f", "diag-corpus")
+        for label in ("angry", "disgust", "fearful", "sad", "happy")
+        for seed in OUTER_SEEDS
+    ]
+    diag_incorrect = [
+        replace(row, probabilities={"angry": 1.0}) if row.clip.corpus == "corpus-f" else row
+        for row in diagnostic
+    ]
+    # Arm A wins on corpus-a (the natural corpus) and loses on corpus-b; Arm B does the opposite,
+    # so both arms have identical primary.uar (overlapping CIs) and differ on natural_uar (A > B)
+    # and secondary.uar (B > A). Winner must be B regardless of whether natural_corpora is set.
+    arm_a_primary = [
+        base if cand.clip.corpus == "corpus-b" else cand
+        for base, cand in zip(baseline, candidate, strict=True)
+    ]
+    arm_b_primary = [
+        base if cand.clip.corpus == "corpus-a" else cand
+        for base, cand in zip(baseline, candidate, strict=True)
+    ]
+    arm_a = arm_a_primary + diag_incorrect
+    arm_b = arm_b_primary + diagnostic
+
+    report_without = compare_arms(
+        baseline + diag_incorrect,
+        {"A": arm_a, "B": arm_b},
+        plan=_DIAGNOSTIC_PLAN,
+    )
+    report_with = compare_arms(
+        baseline + diag_incorrect,
+        {"A": arm_a, "B": arm_b},
+        plan=replace(_DIAGNOSTIC_PLAN, natural_corpora=("corpus-a",)),
+    )
+    assert report_without.winner == "B"
+    assert (
+        report_with.arms["A"].metrics["natural_uar"].candidate
+        > report_with.arms["B"].metrics["natural_uar"].candidate
+    )
+    assert report_with.winner == report_without.winner == "B"
 
 
 def test_ablation_fit_thread_limit_defaults_and_parses_positive_int(

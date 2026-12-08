@@ -737,7 +737,11 @@ def _select_winner(arms: Mapping[str, ArmComparison]) -> str | None:
         if arms[name].metrics["primary.uar"].ci95[0] <= leader_high
         and arms[name].metrics["primary.uar"].ci95[1] >= leader_low
     ]
-    keys = [key for key in arms[leader].metrics if key.rpartition(".")[0] != "primary"]
+    keys = [
+        key
+        for key in arms[leader].metrics
+        if key != "natural_uar" and key.rpartition(".")[0] != "primary"
+    ]
     keys.append("primary.uar")
     return max(tied, key=lambda name: tuple(arms[name].metrics[key].candidate for key in keys))
 
@@ -950,6 +954,13 @@ def format_risk_coverage_markdown(
                     )
                     + " |"
                 )
+    lines.extend(
+        (
+            "",
+            "Note: Primary (pooled) risk–coverage pools clips across primary corpora, whereas "
+            "headline Primary UAR weights each primary corpus equally.",
+        )
+    )
     return "\n".join(lines)
 
 
