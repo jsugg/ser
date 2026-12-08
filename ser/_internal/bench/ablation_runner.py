@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import logging
+import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -69,6 +70,19 @@ ARMS: Final = ("Baseline", "A", "B", "C", "D1", "D2")
 HEARTBEAT_SECONDS: Final = 300
 _LOG = logging.getLogger(__name__)
 _MODEL_ID: Final = default_profile_model_id("medium")
+
+
+def _ablation_fit_thread_limit() -> int:
+    raw = os.environ.get("SER_ABLATION_FIT_THREADS")
+    if raw is None or not raw.strip():
+        return FIT_THREAD_LIMIT
+    try:
+        value = int(raw.strip())
+    except ValueError as error:
+        raise ValueError("SER_ABLATION_FIT_THREADS must be a positive integer") from error
+    if value <= 0:
+        raise ValueError("SER_ABLATION_FIT_THREADS must be a positive integer")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +255,15 @@ def _torch_config(arm: str, seed: int) -> TorchHeadTrainConfig:
     )
 
 
-def _fit(settings: AppConfig, arm: str, seed: int, train: _Windows, dev_fit: _Windows) -> Pipeline:
+def _fit(
+    settings: AppConfig,
+    arm: str,
+    seed: int,
+    train: _Windows,
+    dev_fit: _Windows,
+    *,
+    fit_threads: int = FIT_THREAD_LIMIT,
+) -> Pipeline:
     weights = (
         np.asarray(
             window_sample_weights(sample_ids=train.ids, corpora=train.corpora, labels=train.labels),
@@ -268,6 +290,7 @@ def _fit(settings: AppConfig, arm: str, seed: int, train: _Windows, dev_fit: _Wi
         x_dev=dev_fit.x,
         y_dev=dev_fit.labels,
         dev_sample_ids=dev_fit.ids,
+        num_threads=fit_threads,
     ).pipeline
 
 
@@ -404,6 +427,7 @@ def run_arms(
     arms: Sequence[str],
     seeds: Sequence[int],
 ) -> None:
+    fit_threads = _ablation_fit_thread_limit()
     partition = partition_dev(source.clip for source in dev)
     lookup = {source.clip.key: source for source in dev}
     fit = [lookup[clip.key] for clip in partition.dev_fit]
@@ -467,7 +491,7 @@ def run_arms(
             if _completion_digest(directory, identity) is not None:
                 _LOG.info("%s seed=%d already completed", arm, seed)
                 continue
-            with threadpool_limits(limits=FIT_THREAD_LIMIT):
+            with threadpool_limits(limits=fit_threads):
                 if train_windows is None:
                     train_windows = _windows(
                         ((source.sample, cache.read(source.sample).features) for source in train),
@@ -478,7 +502,9 @@ def run_arms(
                     select_examples = _examples(cache, select)
                 assert fit_examples is not None and fit_windows is not None
                 assert select_examples is not None
-                model = _fit(settings, arm, seed, train_windows, fit_windows)
+                model = _fit(
+                    settings, arm, seed, train_windows, fit_windows, fit_threads=fit_threads
+                )
                 artifact = _export(
                     model,
                     cache,
@@ -531,6 +557,7 @@ def run_final(
 
     Manually deleting the claim marker is outside what this tool defends against.
     """
+    fit_threads = _ablation_fit_thread_limit()
     final_dir = out / "final-frozen"
     with _heartbeat(f"final-frozen {arm}"), _job_lock(final_dir, cache_root):
         output = final_dir / "predictions.jsonl"
@@ -636,7 +663,7 @@ def run_final(
                 raise ValueError(
                     f"test corpora have no clips in their scoring label sets: {sorted(unscorable)}"
                 )
-            with threadpool_limits(limits=FIT_THREAD_LIMIT):
+            with threadpool_limits(limits=fit_threads):
                 examples = _examples(cache, test)
                 predictions = [
                     row

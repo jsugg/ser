@@ -194,7 +194,7 @@ def _export_to_sklearn_pipeline(
 
 
 @contextmanager
-def _scoped_torch_determinism(torch_mod: Any, *, seed: int) -> Iterator[None]:
+def _scoped_torch_determinism(torch_mod: Any, *, seed: int, num_threads: int = 1) -> Iterator[None]:
     """Scopes CPU RNG state, deterministic mode, and thread count so caller state is restored."""
     prev_rng = torch_mod.random.get_rng_state()
     prev_threads = torch_mod.get_num_threads() if hasattr(torch_mod, "get_num_threads") else None
@@ -218,7 +218,7 @@ def _scoped_torch_determinism(torch_mod: Any, *, seed: int) -> Iterator[None]:
         if hasattr(torch_mod, "use_deterministic_algorithms"):
             torch_mod.use_deterministic_algorithms(True, warn_only=True)
         if hasattr(torch_mod, "set_num_threads"):
-            torch_mod.set_num_threads(1)
+            torch_mod.set_num_threads(num_threads)
         yield
     finally:
         torch_mod.random.set_rng_state(prev_rng)
@@ -295,6 +295,7 @@ def train_torch_mlp_head(
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None = None,
     teacher_logits: NDArray[np.floating[Any]] | None = None,
     primary_mask: NDArray[np.bool_] | None = None,
+    num_threads: int = 1,
 ) -> TorchHeadTrainResult:
     """Trains a PyTorch ReLU MLP head and exports it as a ``.ser``-compatible sklearn Pipeline.
 
@@ -309,6 +310,8 @@ def train_torch_mlp_head(
     """
     cfg = config or TorchHeadTrainConfig()
     cfg.validate()
+    if isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads < 1:
+        raise TorchHeadConfigError(f"num_threads must be a positive integer, got {num_threads!r}.")
     torch, nn, F = _import_torch()
 
     x_tr_raw = np.asarray(x_train, dtype=np.float32)
@@ -390,6 +393,7 @@ def train_torch_mlp_head(
                 auxiliary_targets=auxiliary_targets,
                 auxiliary_masks=auxiliary_masks,
                 primary_mask=primary_mask,
+                num_threads=num_threads,
             )
             member_logits.append(_predict_pipeline_logits(member.pipeline, x_tr_scaled))
         avg_teacher = np.mean(np.stack(member_logits, axis=0), axis=0).astype(np.float32)
@@ -424,10 +428,11 @@ def train_torch_mlp_head(
             auxiliary_masks=auxiliary_masks,
             teacher_logits=avg_teacher,
             primary_mask=primary_mask,
+            num_threads=num_threads,
         )
 
     rng = np.random.default_rng(cfg.seed)
-    with _scoped_torch_determinism(torch, seed=cfg.seed):
+    with _scoped_torch_determinism(torch, seed=cfg.seed, num_threads=num_threads):
         return _train_torch_mlp_head_scoped(
             torch=torch,
             nn=nn,
