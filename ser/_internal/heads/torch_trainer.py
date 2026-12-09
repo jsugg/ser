@@ -123,6 +123,7 @@ class TorchHeadTrainResult:
     epochs_run: int
     best_dev_uar: float | None
     classes: tuple[str, ...]
+    vad_head: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
 
 
 def _import_torch() -> tuple[Any, Any, Any]:
@@ -554,6 +555,12 @@ def _train_torch_mlp_head_scoped(
     ema_shadow: list[Any] | None = (
         [param.detach().clone() for param in ema_params] if cfg.ema_decay > 0.0 else None
     )
+    vad_ema_params: list[Any] = (
+        list(aux_heads["vad"].parameters()) if cfg.ema_decay > 0.0 and "vad" in aux_heads else []
+    )
+    vad_ema_shadow: list[Any] | None = (
+        [param.detach().clone() for param in vad_ema_params] if vad_ema_params else None
+    )
 
     params: list[Any] = list(ema_params)
     if len(aux_heads) > 0:
@@ -607,23 +614,46 @@ def _train_torch_mlp_head_scoped(
         )
         return layers
 
+    def _snapshot_vad_head() -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+        if "vad" not in aux_heads:
+            return None
+        vad_module = aux_heads["vad"]
+        if not isinstance(vad_module, nn.Linear) or int(vad_module.out_features) != 3:
+            return None
+        return (
+            np.asarray(vad_module.weight.detach().cpu().numpy().T, dtype=np.float64).copy(),
+            np.asarray(vad_module.bias.detach().cpu().numpy(), dtype=np.float64).copy(),
+        )
+
     @contextmanager
     def _apply_ema_weights() -> Iterator[None]:
         if ema_shadow is None:
             yield
             return
         live_backup = [param.detach().clone() for param in ema_params]
+        vad_live_backup = (
+            [param.detach().clone() for param in vad_ema_params]
+            if vad_ema_shadow is not None
+            else None
+        )
         with torch.no_grad():
             for param, shadow in zip(ema_params, ema_shadow, strict=True):
                 param.copy_(shadow)
+            if vad_ema_shadow is not None:
+                for param, shadow in zip(vad_ema_params, vad_ema_shadow, strict=True):
+                    param.copy_(shadow)
         try:
             yield
         finally:
             with torch.no_grad():
                 for param, backup in zip(ema_params, live_backup, strict=True):
                     param.copy_(backup)
+                if vad_live_backup is not None:
+                    for param, backup in zip(vad_ema_params, vad_live_backup, strict=True):
+                        param.copy_(backup)
 
     best_weights = _snapshot_weights()
+    best_vad_head = _snapshot_vad_head()
     best_dev_uar: float | None = None
     best_epoch = 0
     stale_epochs = 0
@@ -770,6 +800,9 @@ def _train_torch_mlp_head_scoped(
                 with torch.no_grad():
                     for shadow, param in zip(ema_shadow, ema_params, strict=True):
                         shadow.mul_(decay).add_(param.detach(), alpha=one_minus_decay)
+                    if vad_ema_shadow is not None:
+                        for shadow, param in zip(vad_ema_shadow, vad_ema_params, strict=True):
+                            shadow.mul_(decay).add_(param.detach(), alpha=one_minus_decay)
 
         if epoch > cfg.warmup_epochs:
             scheduler.step()
@@ -794,6 +827,7 @@ def _train_torch_mlp_head_scoped(
                     best_dev_uar = dev_uar
                     best_epoch = epoch
                     best_weights = _snapshot_weights()
+                    best_vad_head = _snapshot_vad_head()
                     stale_epochs = 0
                 else:
                     stale_epochs += 1
@@ -803,6 +837,7 @@ def _train_torch_mlp_head_scoped(
             with _apply_ema_weights():
                 best_epoch = epoch
                 best_weights = _snapshot_weights()
+                best_vad_head = _snapshot_vad_head()
 
     pipeline = _export_to_sklearn_pipeline(
         scaler=scaler,
@@ -811,12 +846,17 @@ def _train_torch_mlp_head_scoped(
         hidden_dims=cfg.hidden_dims,
         seed=cfg.seed,
     )
+    if best_vad_head is not None and not (
+        np.all(np.isfinite(best_vad_head[0])) and np.all(np.isfinite(best_vad_head[1]))
+    ):
+        raise ValueError("Trained torch VAD head produced non-finite weights; refusing export.")
     return TorchHeadTrainResult(
         pipeline=pipeline,
         best_epoch=best_epoch,
         epochs_run=epochs_run,
         best_dev_uar=best_dev_uar,
         classes=classes,
+        vad_head=best_vad_head,
     )
 
 
