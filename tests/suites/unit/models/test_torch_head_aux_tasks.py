@@ -615,3 +615,171 @@ def test_train_torch_mlp_head_uses_aux_heads_and_exports_primary_only(
     assert not np.allclose(clf_aux.coefs_[0], clf_base.coefs_[0])
     verified = verify_artifact(encode_model(with_aux.pipeline, **_ENCODE_KWARGS))
     assert tuple(str(c) for c in verified.classifier.classes_) == _EMOTIONS
+
+
+def _one_hot_soft_labels(labels: Sequence[str]) -> np.ndarray:
+    classes = sorted(set(labels))
+    soft = np.zeros((len(labels), len(classes)), dtype=np.float32)
+    for row, label in enumerate(labels):
+        soft[row, classes.index(label)] = 1.0
+    return soft
+
+
+def _first_layer(result: trainer_mod.TorchHeadTrainResult) -> np.ndarray:
+    return np.asarray(result.pipeline.named_steps["classifier"].coefs_[0])
+
+
+@pytest.mark.parametrize(
+    ("mixup_alpha", "label_smoothing"),
+    [(0.0, 0.0), (0.0, 0.1), (0.4, 0.0), (0.4, 0.1)],
+)
+def test_one_hot_soft_labels_match_hard_label_training(
+    mixup_alpha: float, label_smoothing: float
+) -> None:
+    """One-hot soft targets reproduce hard-label CE, with or without Mixup and smoothing."""
+    corpus = _build_corpus()
+    config = TorchHeadTrainConfig(
+        hidden_dims=(16,),
+        max_epochs=4,
+        batch_size=32,
+        seed=5,
+        mixup_alpha=mixup_alpha,
+        label_smoothing=label_smoothing,
+    )
+
+    hard = train_torch_mlp_head(x_train=corpus.x_train, y_train=corpus.y_train, config=config)
+    soft = train_torch_mlp_head(
+        x_train=corpus.x_train,
+        y_train=corpus.y_train,
+        config=config,
+        y_soft_train=_one_hot_soft_labels(corpus.y_train),
+    )
+
+    assert soft.classes == hard.classes
+    np.testing.assert_allclose(_first_layer(soft), _first_layer(hard), atol=1e-4)
+
+
+def test_genuinely_soft_labels_change_training() -> None:
+    """Blended targets train successfully and diverge from one-hot training."""
+    corpus = _build_corpus()
+    config = TorchHeadTrainConfig(hidden_dims=(16,), max_epochs=4, batch_size=32, seed=5)
+    one_hot = _one_hot_soft_labels(corpus.y_train)
+    blended = 0.7 * one_hot + 0.3 / one_hot.shape[1]
+
+    soft = train_torch_mlp_head(
+        x_train=corpus.x_train, y_train=corpus.y_train, config=config, y_soft_train=blended
+    )
+    hard = train_torch_mlp_head(x_train=corpus.x_train, y_train=corpus.y_train, config=config)
+
+    assert soft.classes == _EMOTIONS
+    assert np.all(np.isfinite(_first_layer(soft)))
+    assert not np.allclose(_first_layer(soft), _first_layer(hard))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (lambda soft: soft[:, :-1], "shape"),
+        (lambda soft: soft[:-1], "shape"),
+        (lambda soft: soft[:, 0], "shape"),
+        (
+            lambda soft: np.where(np.arange(soft.size).reshape(soft.shape) == 0, -0.1, soft),
+            "non-negative",
+        ),
+        (lambda soft: soft * 1.5, "sum to 1.0"),
+        (lambda soft: np.where(soft == 1.0, np.nan, soft), "finite"),
+    ],
+)
+def test_soft_labels_reject_invalid_arrays(
+    mutate: Callable[[np.ndarray], np.ndarray], match: str
+) -> None:
+    """Malformed soft targets fail before any fitting."""
+    corpus = _build_corpus(n_utterances=16, windows_per_utterance=1)
+
+    with pytest.raises(ValueError, match=match):
+        train_torch_mlp_head(
+            x_train=corpus.x_train,
+            y_train=corpus.y_train,
+            config=TorchHeadTrainConfig(hidden_dims=(8,), max_epochs=1),
+            y_soft_train=mutate(_one_hot_soft_labels(corpus.y_train)),
+        )
+
+
+def test_soft_labels_reject_binary_heads() -> None:
+    """Binary heads keep the hard-label sigmoid objective."""
+    x = np.random.default_rng(0).normal(size=(8, 4)).astype(np.float32)
+    y = ["a", "b"] * 4
+
+    with pytest.raises(ValueError, match="multiclass"):
+        train_torch_mlp_head(
+            x_train=x,
+            y_train=y,
+            config=TorchHeadTrainConfig(hidden_dims=(8,), max_epochs=1),
+            y_soft_train=_one_hot_soft_labels(y),
+        )
+
+
+def test_soft_labels_tolerate_small_row_sum_drift() -> None:
+    """Rows within tolerance are renormalized instead of rejected."""
+    corpus = _build_corpus(n_utterances=16, windows_per_utterance=1)
+    soft = _one_hot_soft_labels(corpus.y_train) * (1.0 + 5e-4)
+
+    result = train_torch_mlp_head(
+        x_train=corpus.x_train,
+        y_train=corpus.y_train,
+        config=TorchHeadTrainConfig(hidden_dims=(8,), max_epochs=2, batch_size=8),
+        y_soft_train=soft,
+    )
+
+    assert result.classes == _EMOTIONS
+
+
+@pytest.mark.parametrize("kind", ["ccc", "mse_ccc"])
+def test_vad_ccc_loss_kinds_train_and_change_vad_head(kind: str) -> None:
+    """CCC-based VAD objectives train with masked aux rows and alter the retained VAD head."""
+    corpus = _build_corpus()
+    targets, masks = build_torch_aux_targets(
+        fit_meta=corpus.train_meta,
+        train_utterances=corpus.utterances,
+        aux_tasks=("vad",),
+    )
+
+    def _fit(vad_loss_kind: str) -> trainer_mod.TorchHeadTrainResult:
+        return train_torch_mlp_head(
+            x_train=corpus.x_train,
+            y_train=corpus.y_train,
+            config=TorchHeadTrainConfig(
+                hidden_dims=(16,),
+                max_epochs=4,
+                batch_size=7,
+                seed=3,
+                vad_loss_kind=vad_loss_kind,  # type: ignore[arg-type]
+            ),
+            auxiliary_targets=targets,
+            auxiliary_masks=masks,
+        )
+
+    result = _fit(kind)
+    baseline = _fit("mse")
+
+    assert result.vad_head is not None and baseline.vad_head is not None
+    assert np.all(np.isfinite(result.vad_head[0]))
+    assert np.all(np.isfinite(_first_layer(result)))
+    assert not np.allclose(result.vad_head[0], baseline.vad_head[0])
+
+
+def test_default_vad_loss_kind_is_mse() -> None:
+    """The default keeps the pre-existing MSE VAD objective."""
+    assert TorchHeadTrainConfig().vad_loss_kind == "mse"
+
+
+def test_invalid_vad_loss_kind_raises_config_error() -> None:
+    """Unknown VAD objectives surface as configuration errors."""
+    corpus = _build_corpus(n_utterances=16, windows_per_utterance=1)
+
+    with pytest.raises(TorchHeadConfigError, match="vad_loss_kind"):
+        train_torch_mlp_head(
+            x_train=corpus.x_train,
+            y_train=corpus.y_train,
+            config=TorchHeadTrainConfig(vad_loss_kind="invalid"),  # type: ignore[arg-type]
+        )

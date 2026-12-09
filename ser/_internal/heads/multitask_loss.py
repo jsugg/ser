@@ -3,9 +3,56 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Any
 
+import numpy as np
 import torch
+from numpy.typing import NDArray
 from torch import Tensor, nn
+
+
+def concordance_correlation_loss(preds: Tensor, targets: Tensor, *, eps: float = 1e-8) -> Tensor:
+    """Returns the per-dimension mean of ``1 - CCC`` as a scalar tensor.
+
+    Accepts ``(B, D)`` or ``(B,)`` inputs. Batches with fewer than two rows have no defined
+    variance, so they fall back to MSE to keep small trailing batches finite.
+    """
+    if preds.shape != targets.shape:
+        raise ValueError("preds and targets must share the same shape.")
+    if preds.ndim not in (1, 2):
+        raise ValueError("concordance_correlation_loss expects 1D or 2D tensors.")
+    preds_2d = preds.unsqueeze(1) if preds.ndim == 1 else preds
+    targets_2d = targets.unsqueeze(1) if targets.ndim == 1 else targets
+    if preds_2d.shape[0] < 2:
+        return torch.mean((preds_2d - targets_2d) ** 2)
+    mean_p = preds_2d.mean(dim=0)
+    mean_t = targets_2d.mean(dim=0)
+    centred_p = preds_2d - mean_p
+    centred_t = targets_2d - mean_t
+    var_p = (centred_p**2).mean(dim=0)
+    var_t = (centred_t**2).mean(dim=0)
+    cov = (centred_p * centred_t).mean(dim=0)
+    ccc = (2.0 * cov) / (var_p + var_t + (mean_p - mean_t) ** 2 + eps)
+    return torch.mean(1.0 - ccc)
+
+
+def concordance_correlation_coefficient(
+    y_true: NDArray[np.floating[Any]],
+    y_pred: NDArray[np.floating[Any]],
+    *,
+    eps: float = 1e-8,
+) -> float:
+    """Returns Lin's concordance correlation coefficient for two 1D arrays."""
+    true_arr = np.asarray(y_true, dtype=np.float64)
+    pred_arr = np.asarray(y_pred, dtype=np.float64)
+    if true_arr.ndim != 1 or true_arr.shape != pred_arr.shape or true_arr.size == 0:
+        raise ValueError("y_true and y_pred must be non-empty 1D arrays of equal length.")
+    mean_t = float(true_arr.mean())
+    mean_p = float(pred_arr.mean())
+    var_t = float(true_arr.var())
+    var_p = float(pred_arr.var())
+    cov = float(np.mean((true_arr - mean_t) * (pred_arr - mean_p)))
+    return (2.0 * cov) / (var_t + var_p + (mean_t - mean_p) ** 2 + eps)
 
 
 class MaskedUncertaintyWeightedLoss(nn.Module):
