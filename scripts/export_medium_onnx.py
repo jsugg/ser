@@ -488,7 +488,7 @@ def _validate_cpu_inference(
     out_shape = list(getattr(outputs[0], "shape", ()))
     if (
         len(out_shape) != 3
-        or out_shape[0] != 1
+        or (out_shape[0] != 1 and not _is_dynamic_dim(out_shape[0]))
         or not _is_dynamic_dim(out_shape[1])
         or out_shape[2] != XLSR_HIDDEN_SIZE
     ):
