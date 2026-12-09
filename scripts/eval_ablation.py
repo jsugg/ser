@@ -17,6 +17,8 @@ from ser._internal.bench.ablation import (
     ScoringPlan,
     compare_arms,
     format_confusion_diagnostics_markdown,
+    format_precision_f1_markdown,
+    format_risk_coverage_markdown,
     metric_label,
     parse_clip,
     parse_scoring_plan,
@@ -84,7 +86,16 @@ def _breakdown(name: str, scores: Breakdown) -> list[str]:
             f"{recalls} | {pairs or 'None'} |"
         )
     recalls = ", ".join(f"{label} {value:.6f}" for label, value in scores.primary_recall.items())
-    lines.extend(("", f"Pooled primary class recall. {recalls}.", ""))
+    lines.extend(("", f"Pooled primary class recall. {recalls}."))
+    if scores.primary_precision:
+        precisions = ", ".join(
+            f"{label} {value:.6f}" for label, value in scores.primary_precision.items()
+        )
+        lines.append(f"Pooled primary class precision. {precisions}.")
+    if scores.primary_f1:
+        f1s = ", ".join(f"{label} {value:.6f}" for label, value in scores.primary_f1.items())
+        lines.append(f"Pooled primary class F1. {f1s}.")
+    lines.append("")
     return lines
 
 
@@ -125,6 +136,10 @@ def _markdown(
     for name, arm in report.arms.items():
         lines.extend(_breakdown(name, arm.breakdown))
     lines.append(format_confusion_diagnostics_markdown(report, corpus_aliases=corpus_aliases))
+    lines.append("")
+    lines.append(format_precision_f1_markdown(report, corpus_aliases=corpus_aliases))
+    lines.append("")
+    lines.append(format_risk_coverage_markdown(report, corpus_aliases=corpus_aliases))
     lines.append("")
     return "\n".join(lines)
 

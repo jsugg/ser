@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
@@ -19,6 +19,7 @@ from ser._internal.bench.canonical_json import JsonValue, format_probability, lo
 from ser._internal.bench.contracts import BOOTSTRAP_RESAMPLES, REFERENCE_LABELS
 
 OUTER_SEEDS: Final = (42, 137, 2026)
+RISK_COVERAGE_TARGETS: Final = (1.0, 0.8, 0.6)
 _NEGATIVE_CLASSES: Final = ("angry", "disgust", "fearful", "sad")
 _LABEL_INDEX: Final = {label: i for i, label in enumerate(REFERENCE_LABELS)}
 _N_LABELS: Final = len(REFERENCE_LABELS)
@@ -44,6 +45,7 @@ class ScoringPlan:
     primary_corpora: tuple[str, ...]
     corpus_labels: dict[str, tuple[str, ...]]
     diagnostics: tuple[DiagnosticRole, ...] = ()
+    natural_corpora: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -63,6 +65,14 @@ class ScoringPlan:
         corpora = (*self.primary_corpora, *(role.corpus for role in self.diagnostics))
         if len(corpora) != len(set(corpora)):
             raise ValueError("a corpus appears in more than one role")
+        if len(set(self.natural_corpora)) != len(self.natural_corpora) or any(
+            not corpus.strip() for corpus in self.natural_corpora
+        ):
+            raise ValueError("natural_corpora must contain unique nonempty corpus IDs")
+        if unknown_natural := set(self.natural_corpora) - set(corpora):
+            raise ValueError(
+                f"natural_corpora references unknown corpora {sorted(unknown_natural)}"
+            )
         if missing := set(corpora) - self.corpus_labels.keys():
             raise ValueError(f"missing label set for corpora {sorted(missing)}")
         for corpus, labels in self.corpus_labels.items():
@@ -107,7 +117,12 @@ def _diagnostic_role(value: JsonValue) -> DiagnosticRole:
 def parse_scoring_plan(value: JsonValue) -> ScoringPlan:
     if not isinstance(value, dict):
         raise ValueError("the scoring plan must be a JSON object")
-    if unknown := value.keys() - {"primary_corpora", "corpus_labels", "diagnostics"}:
+    if unknown := value.keys() - {
+        "primary_corpora",
+        "corpus_labels",
+        "diagnostics",
+        "natural_corpora",
+    }:
         raise ValueError(f"unknown scoring plan keys {sorted(unknown)}")
     labels = value.get("corpus_labels")
     if not isinstance(labels, dict):
@@ -115,10 +130,16 @@ def parse_scoring_plan(value: JsonValue) -> ScoringPlan:
     diagnostics = value.get("diagnostics", [])
     if not isinstance(diagnostics, list):
         raise ValueError("diagnostics must be a list of role objects")
+    natural_corpora = (
+        _string_list(value["natural_corpora"], "natural_corpora")
+        if "natural_corpora" in value
+        else ()
+    )
     return ScoringPlan(
         _string_list(value.get("primary_corpora"), "primary_corpora"),
         {corpus: _string_list(entries, corpus) for corpus, entries in labels.items()},
         tuple(_diagnostic_role(role) for role in diagnostics),
+        natural_corpora,
     )
 
 
@@ -267,6 +288,15 @@ class ConfusionPair:
 
 
 @dataclass(frozen=True, slots=True)
+class RiskCoveragePoint:
+    coverage: float
+    accuracy: float
+    uar: float
+    threshold: float
+    kept_clips: int
+
+
+@dataclass(frozen=True, slots=True)
 class CorpusBreakdown:
     clips: int
     groups: int
@@ -274,12 +304,18 @@ class CorpusBreakdown:
     ece: float | None
     recall: dict[str, float]
     top_confusions: tuple[ConfusionPair, ...]
+    precision: dict[str, float] = field(default_factory=dict)
+    f1: dict[str, float] = field(default_factory=dict)
+    risk_coverage: tuple[RiskCoveragePoint, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class Breakdown:
     corpora: dict[str, CorpusBreakdown]
     primary_recall: dict[str, float]
+    primary_precision: dict[str, float] = field(default_factory=dict)
+    primary_f1: dict[str, float] = field(default_factory=dict)
+    primary_risk_coverage: tuple[RiskCoveragePoint, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,15 +394,78 @@ def _bootstrap_groups(corpus: str, rows: Iterable[Prediction]) -> _GroupSamples:
 
 
 @dataclass(frozen=True, slots=True)
+class _ScoredClip:
+    clip_key: _ClipKey
+    true_label: str
+    prediction: str | None
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
 class _CorpusScores:
     point: CorpusBreakdown
     hits: _Floats
     support: _Floats
+    predicted: _Floats
     ece: _Floats
+    scored_clips: tuple[tuple[_ScoredClip, ...], ...]
 
 
 def _recall(hits: _Floats, support: _Floats) -> _Floats:
     return np.divide(hits, support, out=np.zeros_like(hits), where=support != 0)
+
+
+def _precision(hits: _Floats, predicted: _Floats) -> _Floats:
+    return np.divide(hits, predicted, out=np.zeros_like(hits), where=predicted != 0)
+
+
+def _f1(hits: _Floats, support: _Floats, predicted: _Floats) -> _Floats:
+    denom = support + predicted
+    return np.divide(2.0 * hits, denom, out=np.zeros_like(hits), where=denom != 0)
+
+
+def _risk_coverage(
+    rows_by_seed: Sequence[Sequence[_ScoredClip]],
+    targets: tuple[float, ...] = RISK_COVERAGE_TARGETS,
+) -> tuple[RiskCoveragePoint, ...]:
+    """Compute risk-coverage points across outer seeds sorted by top-1 probability."""
+    if not rows_by_seed or not rows_by_seed[0]:
+        return ()
+    n_clips = len(rows_by_seed[0])
+    ordered_by_seed = [
+        sorted(seed_rows, key=lambda item: (-item.confidence, item.clip_key))
+        for seed_rows in rows_by_seed
+    ]
+    points: list[RiskCoveragePoint] = []
+    for target in targets:
+        kept = max(1, min(n_clips, round(target * n_clips)))
+        accuracies: list[float] = []
+        uars: list[float] = []
+        thresholds: list[float] = []
+        for ordered in ordered_by_seed:
+            selected = ordered[:kept]
+            thresholds.append(selected[-1].confidence)
+            hits_by_label: dict[str, int] = defaultdict(int)
+            support_by_label: dict[str, int] = defaultdict(int)
+            correct = 0
+            for item in selected:
+                support_by_label[item.true_label] += 1
+                if item.prediction == item.true_label:
+                    hits_by_label[item.true_label] += 1
+                    correct += 1
+            accuracies.append(correct / kept)
+            recalls = [hits_by_label[label] / count for label, count in support_by_label.items()]
+            uars.append(sum(recalls) / len(recalls))
+        points.append(
+            RiskCoveragePoint(
+                coverage=kept / n_clips,
+                accuracy=float(np.mean(accuracies)),
+                uar=float(np.mean(uars)),
+                threshold=float(np.mean(thresholds)),
+                kept_clips=kept,
+            )
+        )
+    return tuple(points)
 
 
 def _macro_recall(hits: _Floats, support: _Floats) -> _Floats:
@@ -405,11 +504,25 @@ def _score_corpus(
     bin_gaps = np.zeros((len(OUTER_SEEDS), n_groups, 10))
     valid = np.zeros((len(OUTER_SEEDS), n_groups, 1))
     point_uar, point_ece = [], []
+    scored_clips_by_seed: list[tuple[_ScoredClip, ...]] = []
     for i, seed in enumerate(OUTER_SEEDS):
         rows_by_group: dict[str, list[scoring.RowScore]] = defaultdict(list)
+        seed_scored: list[_ScoredClip] = []
         for row in by_seed[seed].values():
             if row.label in labels:
-                rows_by_group[row.clip.group_id].append(_score_row(row, labels))
+                scored_row = _score_row(row, labels)
+                rows_by_group[row.clip.group_id].append(scored_row)
+                seed_scored.append(
+                    _ScoredClip(
+                        clip_key=row.clip.key,
+                        true_label=row.label,
+                        prediction=scored_row.prediction,
+                        confidence=(
+                            0.0 if scored_row.confidence is None else float(scored_row.confidence)
+                        ),
+                    )
+                )
+        scored_clips_by_seed.append(tuple(seed_scored))
         tallies = [scoring.tally(rows_by_group[group], labels) for group in samples.groups]
         point = scoring.compute_metrics(scoring.Tally.combine((t, 1) for t in tallies), labels)
         assert point is not None
@@ -427,6 +540,7 @@ def _score_corpus(
     weights = np.vstack((np.ones(n_groups), samples.weights))
     hits = weights @ np.diagonal(confusion[..., :_N_LABELS], axis1=-2, axis2=-1).copy()
     support = weights @ confusion.sum(axis=-1)
+    predicted = confusion[..., :_N_LABELS].sum(axis=(1, 2))
     valid_counts = (weights @ valid)[..., 0]
     ece = np.divide(
         np.abs(weights @ bin_gaps).sum(axis=-1),
@@ -438,21 +552,24 @@ def _score_corpus(
     mean_confusion = total_confusion / len(OUTER_SEEDS)
     pooled_support = support[:, 0].sum(axis=0)
     mean_recall = _recall(hits[:, 0], support[:, 0]).mean(axis=0)
+    mean_precision = _precision(hits[:, 0], predicted).mean(axis=0)
+    mean_f1 = _f1(hits[:, 0], support[:, 0], predicted).mean(axis=0)
     top_pairs = sorted(
         (
             ConfusionPair(
                 label=label,
-                predicted=predicted,
+                predicted=predicted_label,
                 mean_clips=float(mean_confusion[i, j]),
                 count=(pair_count := int(round(float(total_confusion[i, j])))),
                 rate=pair_count / int(round(float(pooled_support[i]))),
             )
             for i, label in enumerate(REFERENCE_LABELS)
-            for j, predicted in enumerate(_CONFUSION_LABELS)
+            for j, predicted_label in enumerate(_CONFUSION_LABELS)
             if i != j and total_confusion[i, j] > 0
         ),
         key=lambda pair: (-pair.count, pair.label, pair.predicted),
     )
+    scored_clips = tuple(scored_clips_by_seed)
     point_scores = CorpusBreakdown(
         clips=int(support[0, 0].sum()),
         groups=n_groups,
@@ -464,8 +581,17 @@ def _score_corpus(
             if support[0, 0, i]
         },
         top_confusions=tuple(top_pairs[:5]),
+        precision={
+            label: float(mean_precision[i])
+            for i, label in enumerate(REFERENCE_LABELS)
+            if support[0, 0, i]
+        },
+        f1={
+            label: float(mean_f1[i]) for i, label in enumerate(REFERENCE_LABELS) if support[0, 0, i]
+        },
+        risk_coverage=_risk_coverage(scored_clips),
     )
-    return _CorpusScores(point_scores, hits, support, ece)
+    return _CorpusScores(point_scores, hits, support, predicted, ece, scored_clips)
 
 
 def _scorable_rows(
@@ -494,7 +620,10 @@ def _score_arm(
     primary = [scores[corpus] for corpus in plan.primary_corpora]
     hits = np.sum([score.hits for score in primary], axis=0)
     support = np.sum([score.support for score in primary], axis=0)
+    predicted = np.sum([score.predicted for score in primary], axis=0)
     recall = _recall(hits, support)
+    precision = _precision(hits[:, 0], predicted).mean(axis=0)
+    f1 = _f1(hits[:, 0], support[:, 0], predicted).mean(axis=0)
     worst_recall = np.where(support != 0, recall, np.inf).min(axis=-1).mean(axis=0)
     metrics = {
         "primary.uar": np.mean(
@@ -503,6 +632,11 @@ def _score_arm(
         "primary.worst_class_recall": worst_recall,
         "primary.ece": np.mean([score.ece for score in primary], axis=(0, 1)),
     }
+    natural = [scores[corpus] for corpus in plan.natural_corpora if corpus in scores]
+    if natural:
+        metrics["natural_uar"] = np.mean(
+            [_macro_recall(score.hits, score.support) for score in natural], axis=(0, 1)
+        )
     for role in plan.diagnostics:
         if (score := scores.get(role.corpus)) is None:
             continue
@@ -516,6 +650,10 @@ def _score_arm(
         metrics[f"{role.name}.negative_recall"] = _macro_recall(
             score.hits[..., indices], negative_support
         ).mean(axis=0)
+    pooled_primary_clips = tuple(
+        tuple(clip for score in primary for clip in score.scored_clips[seed_index])
+        for seed_index in range(len(OUTER_SEEDS))
+    )
     breakdown = Breakdown(
         corpora={corpus: score.point for corpus, score in scores.items()},
         primary_recall={
@@ -523,6 +661,15 @@ def _score_arm(
             for i, label in enumerate(REFERENCE_LABELS)
             if support[0, 0, i]
         },
+        primary_precision={
+            label: float(precision[i])
+            for i, label in enumerate(REFERENCE_LABELS)
+            if support[0, 0, i]
+        },
+        primary_f1={
+            label: float(f1[i]) for i, label in enumerate(REFERENCE_LABELS) if support[0, 0, i]
+        },
+        primary_risk_coverage=_risk_coverage(pooled_primary_clips),
     )
     return breakdown, metrics
 
@@ -542,6 +689,8 @@ def _compare(baseline: _Floats, candidate: _Floats) -> MetricComparison:
 
 
 def metric_label(key: str) -> str:
+    if key == "natural_uar":
+        return "Natural UAR"
     role, _, metric = key.rpartition(".")
     label = {
         "uar": "UAR",
@@ -588,7 +737,11 @@ def _select_winner(arms: Mapping[str, ArmComparison]) -> str | None:
         if arms[name].metrics["primary.uar"].ci95[0] <= leader_high
         and arms[name].metrics["primary.uar"].ci95[1] >= leader_low
     ]
-    keys = [key for key in arms[leader].metrics if key.rpartition(".")[0] != "primary"]
+    keys = [
+        key
+        for key in arms[leader].metrics
+        if key != "natural_uar" and key.rpartition(".")[0] != "primary"
+    ]
     keys.append("primary.uar")
     return max(tied, key=lambda name: tuple(arms[name].metrics[key].candidate for key in keys))
 
@@ -694,6 +847,120 @@ def format_confusion_diagnostics_markdown(
                 confusions or "None",
             ]
             lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def format_precision_f1_markdown(
+    report: AblationReport, *, corpus_aliases: Mapping[str, str] | None = None
+) -> str:
+    """Render compact per-arm pooled primary and per-corpus precision/F1 table."""
+    aliases = corpus_aliases or {}
+    labels = tuple(
+        label
+        for label in REFERENCE_LABELS
+        if label in report.baseline.primary_recall
+        or any(label in breakdown.recall for breakdown in report.baseline.corpora.values())
+    )
+    header = ["Arm", "Scope", *(f"{label} (P/F1)" for label in labels)]
+    align = ["---", "---", *("---:" for _ in labels)]
+    lines = [
+        "### Per-Class Precision & F1",
+        "",
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(align) + " |",
+    ]
+    arm_breakdowns: list[tuple[str, Breakdown]] = [
+        ("Baseline", report.baseline),
+        *((name, arm.breakdown) for name, arm in report.arms.items()),
+    ]
+    for arm_name, breakdown in arm_breakdowns:
+        cells = [
+            (
+                f"{breakdown.primary_precision[label]:.4f} / {breakdown.primary_f1[label]:.4f}"
+                if label in breakdown.primary_precision and label in breakdown.primary_f1
+                else "—"
+            )
+            for label in labels
+        ]
+        lines.append("| " + " | ".join([_md_cell(arm_name), "Primary (pooled)", *cells]) + " |")
+    for corpus in report.baseline.corpora:
+        display_corpus = aliases.get(corpus, corpus)
+        for arm_name, breakdown in arm_breakdowns:
+            score = breakdown.corpora[corpus]
+            cells = [
+                (
+                    f"{score.precision[label]:.4f} / {score.f1[label]:.4f}"
+                    if label in score.precision and label in score.f1
+                    else "—"
+                )
+                for label in labels
+            ]
+            lines.append(
+                "| " + " | ".join([_md_cell(arm_name), _md_cell(display_corpus), *cells]) + " |"
+            )
+    return "\n".join(lines)
+
+
+def format_risk_coverage_markdown(
+    report: AblationReport, *, corpus_aliases: Mapping[str, str] | None = None
+) -> str:
+    """Render compact risk-coverage (abstention) table for pooled primary and per-corpus slices."""
+    aliases = corpus_aliases or {}
+    header = ["Arm", "Scope", "Coverage", "Kept clips", "Threshold", "Accuracy", "UAR"]
+    align = ["---", "---", "---:", "---:", "---:", "---:", "---:"]
+    lines = [
+        "### Risk–Coverage (Abstention)",
+        "",
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(align) + " |",
+    ]
+    arm_breakdowns: list[tuple[str, Breakdown]] = [
+        ("Baseline", report.baseline),
+        *((name, arm.breakdown) for name, arm in report.arms.items()),
+    ]
+    for arm_name, breakdown in arm_breakdowns:
+        for point in breakdown.primary_risk_coverage:
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _md_cell(arm_name),
+                        "Primary (pooled)",
+                        f"{point.coverage:.1%}",
+                        str(point.kept_clips),
+                        f"{point.threshold:.4f}",
+                        f"{point.accuracy:.4f}",
+                        f"{point.uar:.4f}",
+                    ]
+                )
+                + " |"
+            )
+    for corpus in report.baseline.corpora:
+        display_corpus = aliases.get(corpus, corpus)
+        for arm_name, breakdown in arm_breakdowns:
+            for point in breakdown.corpora[corpus].risk_coverage:
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        [
+                            _md_cell(arm_name),
+                            _md_cell(display_corpus),
+                            f"{point.coverage:.1%}",
+                            str(point.kept_clips),
+                            f"{point.threshold:.4f}",
+                            f"{point.accuracy:.4f}",
+                            f"{point.uar:.4f}",
+                        ]
+                    )
+                    + " |"
+                )
+    lines.extend(
+        (
+            "",
+            "Note: Primary (pooled) risk–coverage pools clips across primary corpora, whereas "
+            "headline Primary UAR weights each primary corpus equally.",
+        )
+    )
     return "\n".join(lines)
 
 
