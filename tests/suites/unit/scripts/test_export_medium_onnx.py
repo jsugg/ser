@@ -59,7 +59,22 @@ class _ExporterModule(Protocol):
         *,
         force: bool = False,
         layer_policy: str = "last",
+        quantization_mode: str = "dynamic",
+        calibration_manifest: Path | None = None,
+        forbid_manifests: Sequence[Path] = (),
+        calibration_max_clips: int = 320,
+        calibration_seed: int = 20261209,
+        calibration_method: str = "minmax",
     ) -> dict[str, object]: ...
+
+    def load_calibration_set(
+        self,
+        manifest: Path,
+        *,
+        forbid_manifests: Sequence[Path] = (),
+        max_clips: int = 320,
+        seed: int = 20261209,
+    ) -> Any: ...
 
     def main(self, argv: Sequence[str] | None = None) -> int: ...
 
@@ -71,6 +86,9 @@ class _FakeExportHarness:
     loader_calls: list[dict[str, object]] = field(default_factory=list)
     export_calls: list[dict[str, object]] = field(default_factory=list)
     quantize_calls: list[dict[str, object]] = field(default_factory=list)
+    static_quantize_calls: list[dict[str, object]] = field(default_factory=list)
+    opset_conversions: list[tuple[str, int]] = field(default_factory=list)
+    calibration_feeds: list[dict[str, NDArray[np.float32]]] = field(default_factory=list)
     session_bytes: list[bytes] = field(default_factory=list)
     session_options: list[SimpleNamespace] = field(default_factory=list)
     session_providers: list[list[str]] = field(default_factory=list)
@@ -276,6 +294,25 @@ def _install_fake_stack(
     )
     fake_onnx.checker = SimpleNamespace(check_model=lambda proto: None)  # type: ignore[attr-defined]
 
+    def fake_onnx_load(path: str) -> SimpleNamespace:
+        return SimpleNamespace(path=path, opset_import=[SimpleNamespace(domain="", version=17)])
+
+    def fake_convert_version(proto: SimpleNamespace, target: int) -> SimpleNamespace:
+        harness.opset_conversions.append((str(proto.path), target))
+        return SimpleNamespace(
+            path=proto.path, opset_import=[SimpleNamespace(domain="", version=target)]
+        )
+
+    def fake_onnx_save(proto: SimpleNamespace, path: str) -> None:
+        assert path == proto.path
+        Path(path).write_bytes(b"fake-fp32-onnx-bytes-opset-21")
+
+    fake_onnx.load = fake_onnx_load  # type: ignore[attr-defined]
+    fake_onnx.save = fake_onnx_save  # type: ignore[attr-defined]
+    fake_onnx.version_converter = SimpleNamespace(  # type: ignore[attr-defined]
+        convert_version=fake_convert_version
+    )
+
     class _FakeSessionOptions:
         def __init__(self) -> None:
             self.intra_op_num_threads = 0
@@ -358,14 +395,44 @@ def _install_fake_stack(
             }
         )
 
+    class _FakeCalibrationDataReader:
+        def get_next(self) -> dict[str, NDArray[np.float32]] | None:
+            raise NotImplementedError
+
+    def fake_quantize_static(
+        model_input: str | Path,
+        model_output: str | Path,
+        calibration_data_reader: _FakeCalibrationDataReader,
+        **kwargs: object,
+    ) -> None:
+        in_path = Path(model_input)
+        out_path = Path(model_output)
+        assert in_path.is_file()
+        assert isinstance(calibration_data_reader, _FakeCalibrationDataReader)
+        harness.encoder_alive_during_quantize.append(any(ref() is not None for ref in encoder_refs))
+        while (feed := calibration_data_reader.get_next()) is not None:
+            harness.calibration_feeds.append(feed)
+        out_path.write_bytes(harness.quantized_payload)
+        harness.static_quantize_calls.append(
+            {"model_input": in_path, "model_output": out_path, **kwargs}
+        )
+
     fake_ort = ModuleType("onnxruntime")
     fake_ort.__version__ = "1.24.2-fake"  # type: ignore[attr-defined]
     fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
     fake_ort.InferenceSession = _FakeInferenceSession  # type: ignore[attr-defined]
 
     fake_ort_quant = ModuleType("onnxruntime.quantization")
-    fake_ort_quant.QuantType = SimpleNamespace(QInt8="QInt8_ENUM")  # type: ignore[attr-defined]
+    fake_ort_quant.QuantType = SimpleNamespace(  # type: ignore[attr-defined]
+        QInt8="QInt8_ENUM", QUInt8="QUInt8_ENUM", QUInt16="QUInt16_ENUM"
+    )
+    fake_ort_quant.QuantFormat = SimpleNamespace(QDQ="QDQ_ENUM")  # type: ignore[attr-defined]
+    fake_ort_quant.CalibrationMethod = SimpleNamespace(  # type: ignore[attr-defined]
+        MinMax="MinMax_ENUM", Percentile="Percentile_ENUM", Entropy="Entropy_ENUM"
+    )
+    fake_ort_quant.CalibrationDataReader = _FakeCalibrationDataReader  # type: ignore[attr-defined]
     fake_ort_quant.quantize_dynamic = fake_quantize_dynamic  # type: ignore[attr-defined]
+    fake_ort_quant.quantize_static = fake_quantize_static  # type: ignore[attr-defined]
     fake_ort.quantization = fake_ort_quant  # type: ignore[attr-defined]
 
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
@@ -630,6 +697,7 @@ def test_export_publishes_verified_onnx_and_record_atomically(
     assert type(record["max_chunk_seconds"]) is int
     assert record["max_chunk_seconds"] == 10
     assert record["opset_version"] == 17
+    assert harness.opset_conversions == []
     assert record["quantization_options"] == {
         "op_types_to_quantize": ["MatMul", "Gemm"],
         "per_channel": False,
@@ -2036,3 +2104,369 @@ def test_real_torch_public_export_medium_onnx_quantizes_validates_and_publishes(
         cast(Any, reference_outputs.last_hidden_state).detach().cpu().numpy()[0], dtype=np.float32
     )
     assert mean_abs_err < float(np.mean(np.abs(ort_out[0] - last_reference))) / 5.0
+
+
+def _write_wav(path: Path, samples: NDArray[np.float32]) -> Path:
+    import soundfile as sf
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(path), samples, CANONICAL_SAMPLE_RATE, subtype="FLOAT")
+    return path
+
+
+def _noise(seed: int, seconds: float = 0.5) -> NDArray[np.float32]:
+    rng = np.random.default_rng(seed)
+    return rng.uniform(-0.5, 0.5, int(seconds * CANONICAL_SAMPLE_RATE)).astype(np.float32)
+
+
+def _write_manifest(path: Path, rows: Sequence[Mapping[str, object]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _calibration_fixture(root: Path, *, count: int = 4) -> Path:
+    rows: list[dict[str, object]] = []
+    for idx in range(count):
+        corpus = "alpha" if idx % 2 == 0 else "beta"
+        _write_wav(root / "audio" / f"cal-{idx}.wav", _noise(100 + idx))
+        rows.append(
+            {"sample_id": f"cal-{idx}", "corpus": corpus, "audio_path": f"audio/cal-{idx}.wav"}
+        )
+    return _write_manifest(root / "calibration.jsonl", rows)
+
+
+def _canonical_sha256(samples: NDArray[np.float32]) -> str:
+    return hashlib.sha256(np.ascontiguousarray(samples, dtype="<f4").tobytes()).hexdigest()
+
+
+def test_static_export_composes_with_layer_policy_and_records_calibration(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    harness = _FakeExportHarness(encoder_factory=lambda: _SyntheticStableLayerNormEncoder(24))
+    _install_fake_stack(monkeypatch, exporter, harness)
+    manifest = _calibration_fixture(tmp_path / "data")
+    dev = _write_manifest(
+        tmp_path / "data" / "dev.jsonl",
+        [{"sample_id": "dev-0", "audio_path": str(_write_wav(tmp_path / "dev-0.wav", _noise(7)))}],
+    )
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    code = exporter.main(
+        [
+            "--cache-dir", str(cache_dir),
+            "--out", str(out_dir),
+            "--layer-policy", "12",
+            "--quantization-mode", "static",
+            "--calibration-manifest", str(manifest),
+            "--forbid-manifests", str(dev),
+            "--calibration-method", "percentile",
+        ]
+    )  # fmt: skip
+
+    assert code == 0
+    assert harness.quantize_calls == []
+    (call,) = harness.static_quantize_calls
+    assert harness.opset_conversions == [(str(call["model_input"]), 21)]
+    assert call == {
+        "model_input": call["model_input"],
+        "model_output": call["model_output"],
+        "quant_format": "QDQ_ENUM",
+        "activation_type": "QUInt16_ENUM",
+        "weight_type": "QInt8_ENUM",
+        "per_channel": True,
+        "reduce_range": False,
+        "op_types_to_quantize": list(exporter.QUANTIZE_OP_TYPES),
+        "calibrate_method": "Percentile_ENUM",
+        "use_external_data_format": False,
+    }
+
+    (encoder,) = harness.encoders
+    assert len(cast(_SyntheticStableLayerNormEncoder, encoder).encoder.layers) == 12
+
+    assert len(harness.calibration_feeds) == 4
+    expected_pairs = []
+    for idx, feed in enumerate(harness.calibration_feeds):
+        assert set(feed) == {"input_values"}
+        arr = feed["input_values"]
+        wav = _noise(100 + idx)
+        assert arr.dtype == np.float32 and arr.shape == (1, wav.size)
+        np.testing.assert_allclose(
+            arr[0], (wav - wav.mean()) / (wav.std() + 1e-7), rtol=1e-5, atol=1e-5
+        )
+        expected_pairs.append([f"cal-{idx}", _canonical_sha256(wav)])
+    expected_digest = hashlib.sha256(
+        json.dumps(sorted(expected_pairs), separators=(",", ":")).encode()
+    ).hexdigest()
+
+    record = json.loads((out_dir / "export-record.json").read_text(encoding="utf-8"))
+    assert record["opset_version"] == 21
+    assert record["layer_policy"] == parse_layer_selection_policy("12").policy_id
+    assert record["quantization_options"] == {
+        "activation_type": "QUInt16",
+        "calibration_clip_count": 4,
+        "calibration_digest": expected_digest,
+        "calibration_method": "percentile",
+        "op_types_to_quantize": list(exporter.QUANTIZE_OP_TYPES),
+        "per_channel": True,
+        "quant_format": "QDQ",
+        "quantization_mode": "static",
+        "reduce_range": False,
+        "use_external_data_format": False,
+        "weight_type": "QInt8",
+    }
+    exporter.validate_export_record(record)
+
+
+@pytest.mark.parametrize("overlap", ["sample_id", "audio"])
+def test_static_export_refuses_calibration_leak_into_held_out_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    overlap: str,
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    manifest = _calibration_fixture(tmp_path / "data")
+    if overlap == "sample_id":
+        held_out = {
+            "sample_id": "cal-2",
+            "audio_path": str(_write_wav(tmp_path / "t.wav", _noise(9))),
+        }
+    else:
+        # Same audio content as cal-1 under a different id and file name.
+        held_out = {
+            "clip_id": "test-77",
+            "audio_path": str(_write_wav(tmp_path / "t.wav", _noise(101))),
+        }
+    clean = _write_manifest(tmp_path / "dev.jsonl", [{"sample_id": "dev-0"}])
+    leaky = _write_manifest(tmp_path / "test.jsonl", [held_out])
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    with pytest.raises(exporter.ExportError, match="Calibration leak"):
+        exporter.export_medium_onnx(
+            cache_dir,
+            out_dir,
+            quantization_mode="static",
+            calibration_manifest=manifest,
+            forbid_manifests=(clean, leaky),
+        )
+
+    assert harness.loader_calls == []
+    assert not out_dir.exists()
+
+
+def test_calibration_digest_tracks_single_sample_and_membership_changes(
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    manifest = _calibration_fixture(tmp_path / "data")
+    baseline = exporter.load_calibration_set(manifest)
+    assert baseline.digest == exporter.load_calibration_set(manifest).digest
+    assert len(baseline.digest) == 64 and baseline.digest == baseline.digest.lower()
+
+    tweaked = _noise(102)
+    tweaked[100] += np.float32(0.125)
+    _write_wav(tmp_path / "data" / "audio" / "cal-2.wav", tweaked)
+    changed_audio = exporter.load_calibration_set(manifest)
+    assert changed_audio.digest != baseline.digest
+
+    fewer = exporter.load_calibration_set(manifest, max_clips=3)
+    assert len(fewer.clips) == 3
+    assert fewer.digest != changed_audio.digest
+
+
+def test_calibration_sampling_is_stratified_and_deterministic(
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    rows = [
+        {"sample_id": f"{corpus}-{idx:02d}", "corpus": corpus, "audio_path": "x.wav"}
+        for corpus, size in (("alpha", 30), ("beta", 10))
+        for idx in range(size)
+    ]
+    reader = cast(Any, exporter)
+    parsed = reader._read_manifest_rows(
+        _write_manifest(tmp_path / "m.jsonl", rows), require_audio_path=True
+    )
+    first = reader.select_calibration_rows(parsed, max_clips=8, seed=5)
+    again = reader.select_calibration_rows(list(reversed(parsed)), max_clips=8, seed=5)
+    assert [r.sample_id for r in first] == [r.sample_id for r in again]
+    assert sum(r.corpus == "alpha" for r in first) == 6
+    assert sum(r.corpus == "beta" for r in first) == 2
+    assert len(reader.select_calibration_rows(parsed, max_clips=100, seed=5)) == 40
+
+
+def test_static_mode_requires_calibration_manifest_and_dynamic_rejects_it(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    with pytest.raises(exporter.ExportError, match="--calibration-manifest is required"):
+        exporter.export_medium_onnx(cache_dir, tmp_path / "out", quantization_mode="static")
+    with pytest.raises(exporter.ExportError, match="apply only to --quantization-mode static"):
+        exporter.export_medium_onnx(
+            cache_dir, tmp_path / "out", calibration_manifest=tmp_path / "m.jsonl"
+        )
+    assert harness.loader_calls == []
+
+
+def _static_record(
+    exporter: _ExporterModule, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, object]:
+    harness = _FakeExportHarness()
+    _install_fake_stack(monkeypatch, exporter, harness)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    return exporter.export_medium_onnx(
+        cache_dir,
+        tmp_path / "out",
+        quantization_mode="static",
+        calibration_manifest=_calibration_fixture(tmp_path / "data"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("calibration_digest", "ABC"),
+        ("calibration_digest", "0" * 63),
+        ("calibration_clip_count", 0),
+        ("calibration_clip_count", True),
+        ("calibration_method", "kl"),
+        ("quant_format", "QOperator"),
+        ("activation_type", "QInt8"),
+        ("activation_type", "QUInt8"),
+        ("per_channel", False),
+        ("quantization_mode", "dynamic"),
+        ("unexpected", 1),
+    ],
+)
+def test_validate_export_record_rejects_malformed_static_quantization_options(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+    field_name: str,
+    bad_value: object,
+) -> None:
+    record = _static_record(exporter, tmp_path, monkeypatch)
+    exporter.validate_export_record(record)
+    broken = json.loads(json.dumps(record))
+    broken["quantization_options"][field_name] = bad_value
+
+    with pytest.raises(exporter.ExportError, match="quantization_options"):
+        exporter.validate_export_record(broken)
+
+
+def test_validate_export_record_ties_opset_version_to_quantization_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "static").mkdir()
+    static_record = _static_record(exporter, tmp_path / "static", monkeypatch)
+    assert static_record["opset_version"] == 21
+    with pytest.raises(exporter.ExportError, match="opset_version; expected 21"):
+        exporter.validate_export_record({**static_record, "opset_version": 17})
+
+    _install_fake_stack(monkeypatch, exporter, _FakeExportHarness())
+    cache_dir = tmp_path / "dynamic" / "cache"
+    cache_dir.mkdir(parents=True)
+    dynamic_record = exporter.export_medium_onnx(cache_dir, tmp_path / "dynamic" / "out")
+    assert dynamic_record["opset_version"] == 17
+    with pytest.raises(exporter.ExportError, match="opset_version; expected 17"):
+        exporter.validate_export_record({**dynamic_record, "opset_version": 21})
+
+
+def test_real_torch_static_qdq_export_quantizes_validates_and_publishes(
+    exporter: _ExporterModule,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    onnx_mod = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxruntime.quantization")
+    pytest.importorskip("transformers")
+
+    model = _build_tiny_wav2vec2_like_encoder(torch_mod, stable_layer_norm=True)
+    verified = SimpleNamespace(
+        model=model,
+        model_id=DEFAULT_REPO,
+        revision=DEFAULT_REVISION,
+        file_digests=PINNED_DIGESTS,
+    )
+    monkeypatch.setattr(
+        exporter, "load_verified_encoder", lambda *_a, **_k: verified, raising=False
+    )
+    monkeypatch.setattr(exporter, "DUMMY_TRACE_SAMPLES", _PARITY_TRACE_SAMPLES, raising=False)
+    monkeypatch.setattr(exporter, "XLSR_HIDDEN_SIZE", _PARITY_HIDDEN_SIZE, raising=False)
+    monkeypatch.setattr(exporter, "MAX_CHUNK_SAMPLES", _PARITY_RUN_SAMPLES, raising=False)
+    _patch_legacy_torch_onnx_export(monkeypatch, torch_mod)
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_dir = tmp_path / "out"
+
+    record = exporter.export_medium_onnx(
+        cache_dir,
+        out_dir,
+        layer_policy="1:3",
+        quantization_mode="static",
+        calibration_manifest=_calibration_fixture(tmp_path / "data"),
+    )
+
+    quant_opts = cast(Mapping[str, object], record["quantization_options"])
+    assert quant_opts["quant_format"] == "QDQ"
+    assert quant_opts["activation_type"] == "QUInt16"
+    assert quant_opts["weight_type"] == "QInt8"
+    assert quant_opts["calibration_clip_count"] == 4
+    assert record["opset_version"] == 21
+
+    published_onnx = out_dir / exporter.ONNX_FILENAME
+    proto = onnx_mod.load(str(published_onnx))
+    exporter.validate_graph_policy(proto)
+    onnx_mod.checker.check_model(proto)
+    assert {(o.domain, o.version) for o in proto.opset_import} == {("", 21)}
+    assert all(node.domain == "" for node in proto.graph.node)
+    initializers = {init.name: init for init in proto.graph.initializer}
+    quantize_nodes = [n for n in proto.graph.node if n.op_type == "QuantizeLinear"]
+    dequantize_nodes = [n for n in proto.graph.node if n.op_type == "DequantizeLinear"]
+    assert quantize_nodes and dequantize_nodes
+    uint16, int8 = onnx_mod.TensorProto.UINT16, onnx_mod.TensorProto.INT8
+    assert {initializers[n.input[2]].data_type for n in quantize_nodes} == {uint16}
+    weight_dq = [
+        n
+        for n in dequantize_nodes
+        if n.input[0] in initializers and initializers[n.input[0]].data_type == int8
+    ]
+    assert weight_dq, "expected int8 weight DequantizeLinear nodes"
+    assert all(len(initializers[n.input[1]].dims) == 1 for n in weight_dq)
+    assert {
+        initializers[n.input[0]].data_type for n in dequantize_nodes if n.input[0] in initializers
+    } <= {uint16, int8}
+
+    session = ort.InferenceSession(str(published_onnx), providers=["CPUExecutionProvider"])
+    waveform = _noise(5).reshape(1, -1)
+    (ort_out,) = session.run(None, {"input_values": waveform})
+    assert ort_out.dtype == np.float32
+    assert ort_out.shape[0] == 1 and ort_out.shape[2] == _PARITY_HIDDEN_SIZE
+    assert np.all(np.isfinite(ort_out))
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        exporter.RECORD_FILENAME,
+        exporter.ONNX_FILENAME,
+    ]
+    exporter.validate_export_record(
+        json.loads((out_dir / exporter.RECORD_FILENAME).read_text(encoding="utf-8"))
+    )

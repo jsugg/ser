@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exports the pinned XLS-R 300M encoder to a self-contained Dynamic Int8 ONNX graph (ADR 0009)."""
+"""Exports the pinned XLS-R 300M encoder to a self-contained Int8 ONNX graph (ADR 0009).
+
+Dynamic Int8 is the default; ``--quantization-mode static`` emits a calibrated Static QDQ graph
+(A16W8: QUInt16 activations, per-channel QInt8 weights, ONNX opset 21).
+"""
 
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ from types import ModuleType
 from typing import Any, Final, Protocol, cast
 
 import numpy as np
+import soundfile as sf
 from numpy.typing import NDArray
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
@@ -43,7 +48,10 @@ from ser._internal.repr.layer_selection import (  # noqa: E402
     parse_layer_selection_policy,
 )
 from ser._internal.runtime.onnx_runtime import import_onnxruntime  # noqa: E402
-from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE  # noqa: E402
+from ser._internal.utils.audio_utils import (  # noqa: E402
+    CANONICAL_SAMPLE_RATE,
+    to_canonical_audio,
+)
 
 DEFAULT_SOURCE_REPO: Final[str] = "facebook/wav2vec2-xls-r-300m"
 DEFAULT_SOURCE_REVISION: Final[str] = "13c621bf60edceade45b15915ef17bfbe73e4979"
@@ -70,6 +78,22 @@ QUANTIZE_WEIGHT_TYPE: Final[str] = "QInt8"
 QUANTIZE_PER_CHANNEL: Final[bool] = False
 QUANTIZE_REDUCE_RANGE: Final[bool] = False
 QUANTIZE_EXTERNAL_DATA: Final[bool] = False
+
+QUANTIZATION_MODES: Final[tuple[str, ...]] = ("dynamic", "static")
+CALIBRATION_METHODS: Final[tuple[str, ...]] = ("minmax", "percentile", "entropy")
+STATIC_QUANT_FORMAT: Final[str] = "QDQ"
+STATIC_ACTIVATION_TYPE: Final[str] = "QUInt16"
+# 16-bit QuantizeLinear/DequantizeLinear are standard-domain only from opset 21.
+STATIC_OPSET_VERSION: Final[int] = 21
+STATIC_PER_CHANNEL: Final[bool] = True
+DEFAULT_CALIBRATION_MAX_CLIPS: Final[int] = 320
+DEFAULT_CALIBRATION_SEED: Final[int] = 20261209
+CALIBRATION_FEATURE_VERSION: Final[int] = 1
+_CALIBRATE_METHOD_ATTRS: Final[Mapping[str, str]] = {
+    "minmax": "MinMax",
+    "percentile": "Percentile",
+    "entropy": "Entropy",
+}
 
 VALIDATION_INTRA_THREADS: Final[int] = 2
 VALIDATION_INTER_THREADS: Final[int] = 1
@@ -467,7 +491,7 @@ def _validate_cpu_inference(
     out_shape = list(getattr(outputs[0], "shape", ()))
     if (
         len(out_shape) != 3
-        or out_shape[0] != 1
+        or (out_shape[0] != 1 and not _is_dynamic_dim(out_shape[0]))
         or not _is_dynamic_dim(out_shape[1])
         or out_shape[2] != XLSR_HIDDEN_SIZE
     ):
@@ -550,9 +574,12 @@ def validate_export_record(record: Mapping[str, object]) -> None:
     if type(max_chunk_seconds) is not int or max_chunk_seconds != MAX_CHUNK_SECONDS:
         raise ExportError(f"Invalid export record max_chunk_seconds; expected {MAX_CHUNK_SECONDS}.")
 
+    quant_opts = record["quantization_options"]
+    is_static = isinstance(quant_opts, Mapping) and "quantization_mode" in quant_opts
+    expected_opset = STATIC_OPSET_VERSION if is_static else OPSET_VERSION
     opset_version = record["opset_version"]
-    if type(opset_version) is not int or opset_version != OPSET_VERSION:
-        raise ExportError(f"Invalid export record opset_version; expected {OPSET_VERSION}.")
+    if type(opset_version) is not int or opset_version != expected_opset:
+        raise ExportError(f"Invalid export record opset_version; expected {expected_opset}.")
 
     source_sha256 = record["source_sha256"]
     pinned = PINNED_FILE_SHA256[(DEFAULT_SOURCE_REPO, DEFAULT_SOURCE_REVISION)]
@@ -575,15 +602,9 @@ def validate_export_record(record: Mapping[str, object]) -> None:
     if "layer_policy" in record:
         _validate_recorded_layer_policy(record["layer_policy"])
 
-    quant_opts = record["quantization_options"]
-    expected_quant: dict[str, object] = {
-        "op_types_to_quantize": list(QUANTIZE_OP_TYPES),
-        "per_channel": QUANTIZE_PER_CHANNEL,
-        "reduce_range": QUANTIZE_REDUCE_RANGE,
-        "use_external_data_format": QUANTIZE_EXTERNAL_DATA,
-        "weight_type": QUANTIZE_WEIGHT_TYPE,
-    }
-    if quant_opts != expected_quant:
+    if is_static:
+        _validate_static_quantization_options(cast(Mapping[str, object], quant_opts))
+    elif quant_opts != _dynamic_quantization_options():
         raise ExportError("Invalid export record quantization_options.")
 
     export_opts = record["export_options"]
@@ -599,6 +620,59 @@ def validate_export_record(record: Mapping[str, object]) -> None:
     }
     if export_opts != expected_export:
         raise ExportError("Invalid export record export_options.")
+
+
+def _dynamic_quantization_options() -> dict[str, object]:
+    return {
+        "op_types_to_quantize": list(QUANTIZE_OP_TYPES),
+        "per_channel": QUANTIZE_PER_CHANNEL,
+        "reduce_range": QUANTIZE_REDUCE_RANGE,
+        "use_external_data_format": QUANTIZE_EXTERNAL_DATA,
+        "weight_type": QUANTIZE_WEIGHT_TYPE,
+    }
+
+
+def _static_quantization_options(
+    *, calibration_method: str, calibration_clip_count: int, calibration_digest: str
+) -> dict[str, object]:
+    return {
+        "activation_type": STATIC_ACTIVATION_TYPE,
+        "calibration_clip_count": calibration_clip_count,
+        "calibration_digest": calibration_digest,
+        "calibration_method": calibration_method,
+        "op_types_to_quantize": list(QUANTIZE_OP_TYPES),
+        "per_channel": STATIC_PER_CHANNEL,
+        "quant_format": STATIC_QUANT_FORMAT,
+        "quantization_mode": "static",
+        "reduce_range": QUANTIZE_REDUCE_RANGE,
+        "use_external_data_format": QUANTIZE_EXTERNAL_DATA,
+        "weight_type": QUANTIZE_WEIGHT_TYPE,
+    }
+
+
+def _validate_static_quantization_options(quant_opts: Mapping[str, object]) -> None:
+    """Checks a Static A16W8 QDQ record; calibration fields are typed, everything else is locked."""
+    if quant_opts.get("quantization_mode") != "static":
+        raise ExportError("Invalid export record quantization_options.quantization_mode.")
+    method = quant_opts.get("calibration_method")
+    if not isinstance(method, str) or method not in CALIBRATION_METHODS:
+        raise ExportError("Invalid export record quantization_options.calibration_method.")
+    clip_count = quant_opts.get("calibration_clip_count")
+    if type(clip_count) is not int or clip_count <= 0:
+        raise ExportError(
+            "Invalid export record quantization_options.calibration_clip_count; "
+            "expected positive int."
+        )
+    digest = quant_opts.get("calibration_digest")
+    if not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None:
+        raise ExportError("Invalid export record quantization_options.calibration_digest.")
+    expected = _static_quantization_options(
+        calibration_method=method,
+        calibration_clip_count=clip_count,
+        calibration_digest=digest,
+    )
+    if dict(quant_opts) != expected:
+        raise ExportError("Invalid export record quantization_options.")
 
 
 def _validate_recorded_layer_policy(value: object) -> None:
@@ -867,6 +941,227 @@ def _publish_staged_directory(
     _fsync_directory(out_dir.parent)
 
 
+@dataclass(frozen=True)
+class _ManifestRow:
+    sample_id: str
+    corpus: str | None
+    audio_path: Path | None
+
+
+@dataclass(frozen=True)
+class CalibrationClip:
+    """One calibration clip: identity, source path, and digest of its canonical samples."""
+
+    sample_id: str
+    corpus: str | None
+    audio_path: Path
+    audio_sha256: str
+
+
+@dataclass(frozen=True)
+class CalibrationSet:
+    clips: tuple[CalibrationClip, ...]
+    digest: str
+
+
+def _optional_text(row: Mapping[str, object], key: str, *, location: str) -> str | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ExportError(f"{location}: field {key!r} must be a non-empty string.")
+    return value.strip()
+
+
+def _read_manifest_rows(path: Path, *, require_audio_path: bool) -> list[_ManifestRow]:
+    """Parses a JSONL manifest; ``sample_id`` falls back to ``clip_id``, paths resolve beside it."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise ExportError(f"Could not read manifest {path}: {err}") from err
+    base_dir = path.expanduser().resolve(strict=False).parent
+    rows: list[_ManifestRow] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        location = f"{path}:{line_no}"
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError as err:
+            raise ExportError(f"{location}: invalid JSON: {err}") from err
+        if not isinstance(raw, Mapping):
+            raise ExportError(f"{location}: manifest row must be a JSON object.")
+        row = cast(Mapping[str, object], raw)
+        sample_id = _optional_text(row, "sample_id", location=location)
+        if sample_id is None:
+            sample_id = _optional_text(row, "clip_id", location=location)
+        if sample_id is None:
+            raise ExportError(f"{location}: manifest row needs 'sample_id' or 'clip_id'.")
+        audio_text = _optional_text(row, "audio_path", location=location)
+        if audio_text is None and require_audio_path:
+            raise ExportError(f"{location}: manifest row needs 'audio_path'.")
+        audio_path: Path | None = None
+        if audio_text is not None:
+            candidate = Path(audio_text).expanduser()
+            audio_path = candidate if candidate.is_absolute() else base_dir / candidate
+        rows.append(
+            _ManifestRow(
+                sample_id=sample_id,
+                corpus=_optional_text(row, "corpus", location=location),
+                audio_path=audio_path,
+            )
+        )
+    return rows
+
+
+def _stratum_quotas(sizes: Mapping[str, int], max_clips: int) -> dict[str, int]:
+    """Splits ``max_clips`` across strata proportionally (largest remainder, ties by name)."""
+    total = sum(sizes.values())
+    if total <= max_clips:
+        return dict(sizes)
+    quotas = {name: (size * max_clips) // total for name, size in sizes.items()}
+    leftover = max_clips - sum(quotas.values())
+    by_remainder = sorted(sizes, key=lambda name: (-((sizes[name] * max_clips) % total), name))
+    for name in by_remainder[:leftover]:
+        quotas[name] += 1
+    return quotas
+
+
+def select_calibration_rows(
+    rows: Sequence[_ManifestRow], *, max_clips: int, seed: int
+) -> list[_ManifestRow]:
+    """Deterministic stratified fixed-stride sample over rows sorted by ``sample_id`` per corpus."""
+    groups: dict[str, list[_ManifestRow]] = {}
+    for row in rows:
+        groups.setdefault(row.corpus or "", []).append(row)
+    quotas = _stratum_quotas({name: len(group) for name, group in groups.items()}, max_clips)
+    selected: list[_ManifestRow] = []
+    for name in sorted(groups):
+        quota = quotas[name]
+        if quota <= 0:
+            continue
+        ordered = sorted(groups[name], key=lambda row: row.sample_id)
+        stride = len(ordered) // quota
+        offset = seed % stride
+        selected.extend(ordered[offset + i * stride] for i in range(quota))
+    return sorted(selected, key=lambda row: row.sample_id)
+
+
+def _canonical_clip_samples(audio_path: Path) -> NDArray[np.float32]:
+    """Decodes a clip to 16 kHz mono float32, capped to one encoder chunk."""
+    try:
+        raw, sample_rate = sf.read(str(audio_path), dtype="float32", always_2d=False)
+    except Exception as err:
+        raise ExportError(f"Could not decode calibration audio {audio_path}: {err}") from err
+    try:
+        canonical = to_canonical_audio(
+            raw, int(sample_rate), feature_version=CALIBRATION_FEATURE_VERSION
+        ).samples
+    except ValueError as err:
+        raise ExportError(f"Could not canonicalise audio {audio_path}: {err}") from err
+    return np.ascontiguousarray(canonical[:MAX_CHUNK_SAMPLES], dtype="<f4")
+
+
+def _samples_sha256(samples: NDArray[np.float32]) -> str:
+    return hashlib.sha256(np.ascontiguousarray(samples, dtype="<f4").tobytes()).hexdigest()
+
+
+def calibration_digest(clips: Sequence[CalibrationClip]) -> str:
+    """SHA-256 over canonical JSON of sorted ``[sample_id, audio_sha256]`` pairs."""
+    pairs = sorted([clip.sample_id, clip.audio_sha256] for clip in clips)
+    canonical = json.dumps(pairs, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _check_calibration_leakage(
+    clips: Sequence[CalibrationClip], forbid_manifests: Sequence[Path]
+) -> None:
+    """Fails when any calibration clip shares a ``sample_id`` or canonical audio with a held-out row."""
+    by_id = {clip.sample_id: clip for clip in clips}
+    by_audio = {clip.audio_sha256: clip for clip in clips}
+    for manifest in forbid_manifests:
+        for row in _read_manifest_rows(manifest, require_audio_path=False):
+            hit = by_id.get(row.sample_id)
+            if hit is not None:
+                raise ExportError(
+                    f"Calibration leak: sample_id {row.sample_id!r} also appears in {manifest}."
+                )
+            if row.audio_path is None:
+                continue
+            audio_hit = by_audio.get(_samples_sha256(_canonical_clip_samples(row.audio_path)))
+            if audio_hit is not None:
+                raise ExportError(
+                    f"Calibration leak: audio of calibration clip {audio_hit.sample_id!r} matches "
+                    f"{row.sample_id!r} in {manifest}."
+                )
+
+
+def load_calibration_set(
+    manifest: Path,
+    *,
+    forbid_manifests: Sequence[Path] = (),
+    max_clips: int = DEFAULT_CALIBRATION_MAX_CLIPS,
+    seed: int = DEFAULT_CALIBRATION_SEED,
+) -> CalibrationSet:
+    """Selects, hashes, and leak-checks the calibration clips, returning them with their digest."""
+    if type(max_clips) is not int or max_clips <= 0:
+        raise ExportError("--calibration-max-clips must be a positive integer.")
+    rows = _read_manifest_rows(manifest, require_audio_path=True)
+    if not rows:
+        raise ExportError(f"Calibration manifest {manifest} has no rows.")
+    seen: set[str] = set()
+    for row in rows:
+        if row.sample_id in seen:
+            raise ExportError(
+                f"Calibration manifest {manifest} repeats sample_id {row.sample_id!r}."
+            )
+        seen.add(row.sample_id)
+
+    clips: list[CalibrationClip] = []
+    for row in select_calibration_rows(rows, max_clips=max_clips, seed=seed):
+        audio_path = cast(Path, row.audio_path)
+        clips.append(
+            CalibrationClip(
+                sample_id=row.sample_id,
+                corpus=row.corpus,
+                audio_path=audio_path,
+                audio_sha256=_samples_sha256(_canonical_clip_samples(audio_path)),
+            )
+        )
+    _check_calibration_leakage(clips, forbid_manifests)
+    return CalibrationSet(clips=tuple(clips), digest=calibration_digest(clips))
+
+
+def _build_calibration_reader(
+    reader_base: type[object], clips: Sequence[CalibrationClip]
+) -> object:
+    """Builds an ORT ``CalibrationDataReader`` that re-decodes each clip and checks its digest."""
+
+    class _ClipCalibrationReader(reader_base):  # type: ignore[valid-type, misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self._clips = tuple(clips)
+            self._position = 0
+
+        def get_next(self) -> dict[str, NDArray[np.float32]] | None:
+            if self._position >= len(self._clips):
+                return None
+            clip = self._clips[self._position]
+            self._position += 1
+            wav = _canonical_clip_samples(clip.audio_path)
+            if _samples_sha256(wav) != clip.audio_sha256:
+                raise ExportError(
+                    f"Calibration audio {clip.audio_path} changed after it was hashed."
+                )
+            normalized_wav = ((wav - wav.mean()) / (wav.std() + 1e-7)).astype(np.float32)
+            return {ONNX_INPUT_NAME: normalized_wav[None, :]}
+
+        def rewind(self) -> None:
+            self._position = 0
+
+    return _ClipCalibrationReader()
+
+
 def _load_and_export_fp32_onnx(
     *,
     torch_mod: ModuleType,
@@ -961,6 +1256,64 @@ def _load_and_export_fp32_onnx(
     return source_sha256, short_samples
 
 
+def _upgrade_fp32_opset(onnx_mod: ModuleType, fp32_path: Path) -> None:
+    """Rewrites the FP32 graph at STATIC_OPSET_VERSION so 16-bit Q/DQ nodes stay in ``ai.onnx``."""
+    try:
+        converted = onnx_mod.version_converter.convert_version(
+            onnx_mod.load(str(fp32_path)), STATIC_OPSET_VERSION
+        )
+    except Exception as err:
+        raise ExportError(f"ONNX opset {STATIC_OPSET_VERSION} conversion failed: {err}") from err
+    default_versions = [
+        getattr(opset, "version", None)
+        for opset in getattr(converted, "opset_import", ()) or ()
+        if (getattr(opset, "domain", "") or "") in ("", "ai.onnx")
+    ]
+    if default_versions != [STATIC_OPSET_VERSION]:
+        raise ExportError(
+            f"ONNX opset conversion produced default-domain versions {default_versions}; "
+            f"expected [{STATIC_OPSET_VERSION}]."
+        )
+    try:
+        onnx_mod.save(converted, str(fp32_path))
+    except Exception as err:
+        raise ExportError(f"Failed to save opset {STATIC_OPSET_VERSION} FP32 graph: {err}") from err
+
+
+def _quantize_static(
+    ort_quantization: ModuleType,
+    *,
+    fp32_path: Path,
+    staged_onnx_path: Path,
+    clips: Sequence[CalibrationClip],
+    calibration_method: str,
+) -> None:
+    reader = _build_calibration_reader(
+        cast(type[object], ort_quantization.CalibrationDataReader), clips
+    )
+    calibrate_method = getattr(
+        ort_quantization.CalibrationMethod, _CALIBRATE_METHOD_ATTRS[calibration_method]
+    )
+    try:
+        ort_quantization.quantize_static(
+            model_input=str(fp32_path),
+            model_output=str(staged_onnx_path),
+            calibration_data_reader=reader,
+            quant_format=ort_quantization.QuantFormat.QDQ,
+            activation_type=ort_quantization.QuantType.QUInt16,
+            weight_type=ort_quantization.QuantType.QInt8,
+            per_channel=STATIC_PER_CHANNEL,
+            reduce_range=QUANTIZE_REDUCE_RANGE,
+            op_types_to_quantize=list(QUANTIZE_OP_TYPES),
+            calibrate_method=calibrate_method,
+            use_external_data_format=QUANTIZE_EXTERNAL_DATA,
+        )
+    except ExportError:
+        raise
+    except Exception as err:
+        raise ExportError(f"Static A16W8 QDQ quantisation failed: {err}") from err
+
+
 def export_medium_onnx(
     cache_dir: Path,
     out_dir: Path,
@@ -968,9 +1321,25 @@ def export_medium_onnx(
     force: bool = False,
     download: bool = False,
     layer_policy: str = "last",
+    quantization_mode: str = "dynamic",
+    calibration_manifest: Path | None = None,
+    forbid_manifests: Sequence[Path] = (),
+    calibration_max_clips: int = DEFAULT_CALIBRATION_MAX_CLIPS,
+    calibration_seed: int = DEFAULT_CALIBRATION_SEED,
+    calibration_method: str = "minmax",
 ) -> dict[str, object]:
     """Exports, quantises, validates, and atomically publishes the medium Int8 ONNX encoder."""
     policy = _resolve_layer_policy(layer_policy)
+    if quantization_mode not in QUANTIZATION_MODES:
+        raise ExportError(f"Unsupported --quantization-mode {quantization_mode!r}.")
+    if calibration_method not in CALIBRATION_METHODS:
+        raise ExportError(f"Unsupported --calibration-method {calibration_method!r}.")
+    if quantization_mode == "static" and calibration_manifest is None:
+        raise ExportError("--calibration-manifest is required with --quantization-mode static.")
+    if quantization_mode == "dynamic" and (calibration_manifest is not None or forbid_manifests):
+        raise ExportError(
+            "--calibration-manifest and --forbid-manifests apply only to --quantization-mode static."
+        )
     resolved_cache = cache_dir.expanduser().resolve(strict=False)
     normalized_out = _resolve_out_path_preserve_leaf(out_dir)
 
@@ -987,6 +1356,15 @@ def export_medium_onnx(
     pinned_digests = PINNED_FILE_SHA256.get((DEFAULT_SOURCE_REPO, DEFAULT_SOURCE_REVISION))
     if pinned_digests is None:
         raise ExportError(f"Missing ADR 0008 file digests for {DEFAULT_SOURCE_ID}.")
+
+    calibration: CalibrationSet | None = None
+    if calibration_manifest is not None:
+        calibration = load_calibration_set(
+            calibration_manifest,
+            forbid_manifests=forbid_manifests,
+            max_clips=calibration_max_clips,
+            seed=calibration_seed,
+        )
 
     modules = _load_exporter_modules()
     exporter_versions: dict[str, str] = {
@@ -1032,18 +1410,29 @@ def export_medium_onnx(
         gc.collect()
 
         staged_onnx_path = staging_dir / ONNX_FILENAME
-        try:
-            modules.ort_quantization.quantize_dynamic(
-                model_input=str(fp32_path),
-                model_output=str(staged_onnx_path),
-                op_types_to_quantize=list(QUANTIZE_OP_TYPES),
-                per_channel=QUANTIZE_PER_CHANNEL,
-                reduce_range=QUANTIZE_REDUCE_RANGE,
-                weight_type=modules.ort_quantization.QuantType.QInt8,
-                use_external_data_format=QUANTIZE_EXTERNAL_DATA,
+        if calibration is None:
+            try:
+                modules.ort_quantization.quantize_dynamic(
+                    model_input=str(fp32_path),
+                    model_output=str(staged_onnx_path),
+                    op_types_to_quantize=list(QUANTIZE_OP_TYPES),
+                    per_channel=QUANTIZE_PER_CHANNEL,
+                    reduce_range=QUANTIZE_REDUCE_RANGE,
+                    weight_type=modules.ort_quantization.QuantType.QInt8,
+                    use_external_data_format=QUANTIZE_EXTERNAL_DATA,
+                )
+            except Exception as err:
+                raise ExportError(f"Dynamic Int8 quantisation failed: {err}") from err
+        else:
+            _upgrade_fp32_opset(modules.onnx, fp32_path)
+            gc.collect()
+            _quantize_static(
+                modules.ort_quantization,
+                fp32_path=fp32_path,
+                staged_onnx_path=staged_onnx_path,
+                clips=calibration.clips,
+                calibration_method=calibration_method,
             )
-        except Exception as err:
-            raise ExportError(f"Dynamic Int8 quantisation failed: {err}") from err
 
         shutil.rmtree(work_dir, ignore_errors=True)
         work_dir = None
@@ -1099,14 +1488,16 @@ def export_medium_onnx(
             "onnx_filename": ONNX_FILENAME,
             "onnx_sha256": onnx_sha256,
             "onnx_size_bytes": onnx_size_bytes,
-            "opset_version": OPSET_VERSION,
-            "quantization_options": {
-                "op_types_to_quantize": list(QUANTIZE_OP_TYPES),
-                "per_channel": QUANTIZE_PER_CHANNEL,
-                "reduce_range": QUANTIZE_REDUCE_RANGE,
-                "use_external_data_format": QUANTIZE_EXTERNAL_DATA,
-                "weight_type": QUANTIZE_WEIGHT_TYPE,
-            },
+            "opset_version": OPSET_VERSION if calibration is None else STATIC_OPSET_VERSION,
+            "quantization_options": (
+                _dynamic_quantization_options()
+                if calibration is None
+                else _static_quantization_options(
+                    calibration_method=calibration_method,
+                    calibration_clip_count=len(calibration.clips),
+                    calibration_digest=calibration.digest,
+                )
+            ),
             "schema": RECORD_SCHEMA,
             "source_id": DEFAULT_SOURCE_ID,
             "source_sha256": source_sha256,
@@ -1178,6 +1569,45 @@ def _build_parser() -> argparse.ArgumentParser:
             "truncate transformer layers above the deepest selected one."
         ),
     )
+    parser.add_argument(
+        "--quantization-mode",
+        choices=QUANTIZATION_MODES,
+        default="dynamic",
+        help="'dynamic' (default) Dynamic Int8, or 'static' calibrated Static A16W8 QDQ at opset 21.",
+    )
+    parser.add_argument(
+        "--calibration-manifest",
+        type=Path,
+        default=None,
+        help="JSONL calibration manifest (sample_id|clip_id, audio_path, optional corpus). "
+        "Required with --quantization-mode static.",
+    )
+    parser.add_argument(
+        "--forbid-manifests",
+        type=Path,
+        nargs="+",
+        default=[],
+        help="Held-out dev/test JSONL manifests; any sample_id or canonical-audio overlap "
+        "with the calibration clips fails the export.",
+    )
+    parser.add_argument(
+        "--calibration-max-clips",
+        type=int,
+        default=DEFAULT_CALIBRATION_MAX_CLIPS,
+        help=f"Maximum calibration clips, stratified by corpus (default {DEFAULT_CALIBRATION_MAX_CLIPS}).",
+    )
+    parser.add_argument(
+        "--calibration-seed",
+        type=int,
+        default=DEFAULT_CALIBRATION_SEED,
+        help=f"Seed for the fixed-stride sampling offset (default {DEFAULT_CALIBRATION_SEED}).",
+    )
+    parser.add_argument(
+        "--calibration-method",
+        choices=CALIBRATION_METHODS,
+        default="minmax",
+        help="Static calibration method (default 'minmax').",
+    )
     return parser
 
 
@@ -1190,6 +1620,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             force=args.force,
             download=args.download,
             layer_policy=args.layer_policy,
+            quantization_mode=args.quantization_mode,
+            calibration_manifest=args.calibration_manifest,
+            forbid_manifests=tuple(args.forbid_manifests),
+            calibration_max_clips=args.calibration_max_clips,
+            calibration_seed=args.calibration_seed,
+            calibration_method=args.calibration_method,
         )
     except (ExportError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
