@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exports the pinned XLS-R 300M encoder to a self-contained Int8 ONNX graph (ADR 0009).
 
-Dynamic Int8 is the default; ``--quantization-mode static`` emits a calibrated Static Int8 QDQ graph.
+Dynamic Int8 is the default; ``--quantization-mode static`` emits a calibrated Static QDQ graph
+(A16W8: QUInt16 activations, per-channel QInt8 weights, ONNX opset 21).
 """
 
 from __future__ import annotations
@@ -81,7 +82,9 @@ QUANTIZE_EXTERNAL_DATA: Final[bool] = False
 QUANTIZATION_MODES: Final[tuple[str, ...]] = ("dynamic", "static")
 CALIBRATION_METHODS: Final[tuple[str, ...]] = ("minmax", "percentile", "entropy")
 STATIC_QUANT_FORMAT: Final[str] = "QDQ"
-STATIC_ACTIVATION_TYPE: Final[str] = "QUInt8"
+STATIC_ACTIVATION_TYPE: Final[str] = "QUInt16"
+# 16-bit QuantizeLinear/DequantizeLinear are standard-domain only from opset 21.
+STATIC_OPSET_VERSION: Final[int] = 21
 STATIC_PER_CHANNEL: Final[bool] = True
 DEFAULT_CALIBRATION_MAX_CLIPS: Final[int] = 320
 DEFAULT_CALIBRATION_SEED: Final[int] = 20261209
@@ -571,9 +574,12 @@ def validate_export_record(record: Mapping[str, object]) -> None:
     if type(max_chunk_seconds) is not int or max_chunk_seconds != MAX_CHUNK_SECONDS:
         raise ExportError(f"Invalid export record max_chunk_seconds; expected {MAX_CHUNK_SECONDS}.")
 
+    quant_opts = record["quantization_options"]
+    is_static = isinstance(quant_opts, Mapping) and "quantization_mode" in quant_opts
+    expected_opset = STATIC_OPSET_VERSION if is_static else OPSET_VERSION
     opset_version = record["opset_version"]
-    if type(opset_version) is not int or opset_version != OPSET_VERSION:
-        raise ExportError(f"Invalid export record opset_version; expected {OPSET_VERSION}.")
+    if type(opset_version) is not int or opset_version != expected_opset:
+        raise ExportError(f"Invalid export record opset_version; expected {expected_opset}.")
 
     source_sha256 = record["source_sha256"]
     pinned = PINNED_FILE_SHA256[(DEFAULT_SOURCE_REPO, DEFAULT_SOURCE_REVISION)]
@@ -596,9 +602,8 @@ def validate_export_record(record: Mapping[str, object]) -> None:
     if "layer_policy" in record:
         _validate_recorded_layer_policy(record["layer_policy"])
 
-    quant_opts = record["quantization_options"]
-    if isinstance(quant_opts, Mapping) and "quantization_mode" in quant_opts:
-        _validate_static_quantization_options(quant_opts)
+    if is_static:
+        _validate_static_quantization_options(cast(Mapping[str, object], quant_opts))
     elif quant_opts != _dynamic_quantization_options():
         raise ExportError("Invalid export record quantization_options.")
 
@@ -646,7 +651,7 @@ def _static_quantization_options(
 
 
 def _validate_static_quantization_options(quant_opts: Mapping[str, object]) -> None:
-    """Checks a Static Int8 QDQ record; calibration fields are typed, everything else is locked."""
+    """Checks a Static A16W8 QDQ record; calibration fields are typed, everything else is locked."""
     if quant_opts.get("quantization_mode") != "static":
         raise ExportError("Invalid export record quantization_options.quantization_mode.")
     method = quant_opts.get("calibration_method")
@@ -1251,6 +1256,30 @@ def _load_and_export_fp32_onnx(
     return source_sha256, short_samples
 
 
+def _upgrade_fp32_opset(onnx_mod: ModuleType, fp32_path: Path) -> None:
+    """Rewrites the FP32 graph at STATIC_OPSET_VERSION so 16-bit Q/DQ nodes stay in ``ai.onnx``."""
+    try:
+        converted = onnx_mod.version_converter.convert_version(
+            onnx_mod.load(str(fp32_path)), STATIC_OPSET_VERSION
+        )
+    except Exception as err:
+        raise ExportError(f"ONNX opset {STATIC_OPSET_VERSION} conversion failed: {err}") from err
+    default_versions = [
+        getattr(opset, "version", None)
+        for opset in getattr(converted, "opset_import", ()) or ()
+        if (getattr(opset, "domain", "") or "") in ("", "ai.onnx")
+    ]
+    if default_versions != [STATIC_OPSET_VERSION]:
+        raise ExportError(
+            f"ONNX opset conversion produced default-domain versions {default_versions}; "
+            f"expected [{STATIC_OPSET_VERSION}]."
+        )
+    try:
+        onnx_mod.save(converted, str(fp32_path))
+    except Exception as err:
+        raise ExportError(f"Failed to save opset {STATIC_OPSET_VERSION} FP32 graph: {err}") from err
+
+
 def _quantize_static(
     ort_quantization: ModuleType,
     *,
@@ -1271,7 +1300,7 @@ def _quantize_static(
             model_output=str(staged_onnx_path),
             calibration_data_reader=reader,
             quant_format=ort_quantization.QuantFormat.QDQ,
-            activation_type=ort_quantization.QuantType.QUInt8,
+            activation_type=ort_quantization.QuantType.QUInt16,
             weight_type=ort_quantization.QuantType.QInt8,
             per_channel=STATIC_PER_CHANNEL,
             reduce_range=QUANTIZE_REDUCE_RANGE,
@@ -1282,7 +1311,7 @@ def _quantize_static(
     except ExportError:
         raise
     except Exception as err:
-        raise ExportError(f"Static Int8 QDQ quantisation failed: {err}") from err
+        raise ExportError(f"Static A16W8 QDQ quantisation failed: {err}") from err
 
 
 def export_medium_onnx(
@@ -1395,6 +1424,8 @@ def export_medium_onnx(
             except Exception as err:
                 raise ExportError(f"Dynamic Int8 quantisation failed: {err}") from err
         else:
+            _upgrade_fp32_opset(modules.onnx, fp32_path)
+            gc.collect()
             _quantize_static(
                 modules.ort_quantization,
                 fp32_path=fp32_path,
@@ -1457,7 +1488,7 @@ def export_medium_onnx(
             "onnx_filename": ONNX_FILENAME,
             "onnx_sha256": onnx_sha256,
             "onnx_size_bytes": onnx_size_bytes,
-            "opset_version": OPSET_VERSION,
+            "opset_version": OPSET_VERSION if calibration is None else STATIC_OPSET_VERSION,
             "quantization_options": (
                 _dynamic_quantization_options()
                 if calibration is None
@@ -1542,7 +1573,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--quantization-mode",
         choices=QUANTIZATION_MODES,
         default="dynamic",
-        help="'dynamic' (default) Dynamic Int8, or 'static' calibrated Static Int8 QDQ.",
+        help="'dynamic' (default) Dynamic Int8, or 'static' calibrated Static A16W8 QDQ at opset 21.",
     )
     parser.add_argument(
         "--calibration-manifest",

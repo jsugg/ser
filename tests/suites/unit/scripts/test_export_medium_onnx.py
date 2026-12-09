@@ -87,6 +87,7 @@ class _FakeExportHarness:
     export_calls: list[dict[str, object]] = field(default_factory=list)
     quantize_calls: list[dict[str, object]] = field(default_factory=list)
     static_quantize_calls: list[dict[str, object]] = field(default_factory=list)
+    opset_conversions: list[tuple[str, int]] = field(default_factory=list)
     calibration_feeds: list[dict[str, NDArray[np.float32]]] = field(default_factory=list)
     session_bytes: list[bytes] = field(default_factory=list)
     session_options: list[SimpleNamespace] = field(default_factory=list)
@@ -293,6 +294,25 @@ def _install_fake_stack(
     )
     fake_onnx.checker = SimpleNamespace(check_model=lambda proto: None)  # type: ignore[attr-defined]
 
+    def fake_onnx_load(path: str) -> SimpleNamespace:
+        return SimpleNamespace(path=path, opset_import=[SimpleNamespace(domain="", version=17)])
+
+    def fake_convert_version(proto: SimpleNamespace, target: int) -> SimpleNamespace:
+        harness.opset_conversions.append((str(proto.path), target))
+        return SimpleNamespace(
+            path=proto.path, opset_import=[SimpleNamespace(domain="", version=target)]
+        )
+
+    def fake_onnx_save(proto: SimpleNamespace, path: str) -> None:
+        assert path == proto.path
+        Path(path).write_bytes(b"fake-fp32-onnx-bytes-opset-21")
+
+    fake_onnx.load = fake_onnx_load  # type: ignore[attr-defined]
+    fake_onnx.save = fake_onnx_save  # type: ignore[attr-defined]
+    fake_onnx.version_converter = SimpleNamespace(  # type: ignore[attr-defined]
+        convert_version=fake_convert_version
+    )
+
     class _FakeSessionOptions:
         def __init__(self) -> None:
             self.intra_op_num_threads = 0
@@ -404,7 +424,7 @@ def _install_fake_stack(
 
     fake_ort_quant = ModuleType("onnxruntime.quantization")
     fake_ort_quant.QuantType = SimpleNamespace(  # type: ignore[attr-defined]
-        QInt8="QInt8_ENUM", QUInt8="QUInt8_ENUM"
+        QInt8="QInt8_ENUM", QUInt8="QUInt8_ENUM", QUInt16="QUInt16_ENUM"
     )
     fake_ort_quant.QuantFormat = SimpleNamespace(QDQ="QDQ_ENUM")  # type: ignore[attr-defined]
     fake_ort_quant.CalibrationMethod = SimpleNamespace(  # type: ignore[attr-defined]
@@ -677,6 +697,7 @@ def test_export_publishes_verified_onnx_and_record_atomically(
     assert type(record["max_chunk_seconds"]) is int
     assert record["max_chunk_seconds"] == 10
     assert record["opset_version"] == 17
+    assert harness.opset_conversions == []
     assert record["quantization_options"] == {
         "op_types_to_quantize": ["MatMul", "Gemm"],
         "per_channel": False,
@@ -2150,11 +2171,12 @@ def test_static_export_composes_with_layer_policy_and_records_calibration(
     assert code == 0
     assert harness.quantize_calls == []
     (call,) = harness.static_quantize_calls
+    assert harness.opset_conversions == [(str(call["model_input"]), 21)]
     assert call == {
         "model_input": call["model_input"],
         "model_output": call["model_output"],
         "quant_format": "QDQ_ENUM",
-        "activation_type": "QUInt8_ENUM",
+        "activation_type": "QUInt16_ENUM",
         "weight_type": "QInt8_ENUM",
         "per_channel": True,
         "reduce_range": False,
@@ -2182,9 +2204,10 @@ def test_static_export_composes_with_layer_policy_and_records_calibration(
     ).hexdigest()
 
     record = json.loads((out_dir / "export-record.json").read_text(encoding="utf-8"))
+    assert record["opset_version"] == 21
     assert record["layer_policy"] == parse_layer_selection_policy("12").policy_id
     assert record["quantization_options"] == {
-        "activation_type": "QUInt8",
+        "activation_type": "QUInt16",
         "calibration_clip_count": 4,
         "calibration_digest": expected_digest,
         "calibration_method": "percentile",
@@ -2324,6 +2347,7 @@ def _static_record(
         ("calibration_method", "kl"),
         ("quant_format", "QOperator"),
         ("activation_type", "QInt8"),
+        ("activation_type", "QUInt8"),
         ("per_channel", False),
         ("quantization_mode", "dynamic"),
         ("unexpected", 1),
@@ -2345,14 +2369,34 @@ def test_validate_export_record_rejects_malformed_static_quantization_options(
         exporter.validate_export_record(broken)
 
 
+def test_validate_export_record_ties_opset_version_to_quantization_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    exporter: _ExporterModule,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "static").mkdir()
+    static_record = _static_record(exporter, tmp_path / "static", monkeypatch)
+    assert static_record["opset_version"] == 21
+    with pytest.raises(exporter.ExportError, match="opset_version; expected 21"):
+        exporter.validate_export_record({**static_record, "opset_version": 17})
+
+    _install_fake_stack(monkeypatch, exporter, _FakeExportHarness())
+    cache_dir = tmp_path / "dynamic" / "cache"
+    cache_dir.mkdir(parents=True)
+    dynamic_record = exporter.export_medium_onnx(cache_dir, tmp_path / "dynamic" / "out")
+    assert dynamic_record["opset_version"] == 17
+    with pytest.raises(exporter.ExportError, match="opset_version; expected 17"):
+        exporter.validate_export_record({**dynamic_record, "opset_version": 21})
+
+
 def test_real_torch_static_qdq_export_quantizes_validates_and_publishes(
     exporter: _ExporterModule,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     torch_mod = pytest.importorskip("torch")
-    pytest.importorskip("onnx")
-    pytest.importorskip("onnxruntime")
+    onnx_mod = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
     pytest.importorskip("onnxruntime.quantization")
     pytest.importorskip("transformers")
 
@@ -2385,7 +2429,40 @@ def test_real_torch_static_qdq_export_quantizes_validates_and_publishes(
 
     quant_opts = cast(Mapping[str, object], record["quantization_options"])
     assert quant_opts["quant_format"] == "QDQ"
+    assert quant_opts["activation_type"] == "QUInt16"
+    assert quant_opts["weight_type"] == "QInt8"
     assert quant_opts["calibration_clip_count"] == 4
+    assert record["opset_version"] == 21
+
+    published_onnx = out_dir / exporter.ONNX_FILENAME
+    proto = onnx_mod.load(str(published_onnx))
+    exporter.validate_graph_policy(proto)
+    onnx_mod.checker.check_model(proto)
+    assert {(o.domain, o.version) for o in proto.opset_import} == {("", 21)}
+    assert all(node.domain == "" for node in proto.graph.node)
+    initializers = {init.name: init for init in proto.graph.initializer}
+    quantize_nodes = [n for n in proto.graph.node if n.op_type == "QuantizeLinear"]
+    dequantize_nodes = [n for n in proto.graph.node if n.op_type == "DequantizeLinear"]
+    assert quantize_nodes and dequantize_nodes
+    uint16, int8 = onnx_mod.TensorProto.UINT16, onnx_mod.TensorProto.INT8
+    assert {initializers[n.input[2]].data_type for n in quantize_nodes} == {uint16}
+    weight_dq = [
+        n
+        for n in dequantize_nodes
+        if n.input[0] in initializers and initializers[n.input[0]].data_type == int8
+    ]
+    assert weight_dq, "expected int8 weight DequantizeLinear nodes"
+    assert all(len(initializers[n.input[1]].dims) == 1 for n in weight_dq)
+    assert {
+        initializers[n.input[0]].data_type for n in dequantize_nodes if n.input[0] in initializers
+    } <= {uint16, int8}
+
+    session = ort.InferenceSession(str(published_onnx), providers=["CPUExecutionProvider"])
+    waveform = _noise(5).reshape(1, -1)
+    (ort_out,) = session.run(None, {"input_values": waveform})
+    assert ort_out.dtype == np.float32
+    assert ort_out.shape[0] == 1 and ort_out.shape[2] == _PARITY_HIDDEN_SIZE
+    assert np.all(np.isfinite(ort_out))
     assert sorted(p.name for p in out_dir.iterdir()) == [
         exporter.RECORD_FILENAME,
         exporter.ONNX_FILENAME,
