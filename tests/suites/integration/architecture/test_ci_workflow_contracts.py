@@ -563,10 +563,12 @@ def test_advisory_code_scanning_and_scorecard_are_configured(repo_root: Path) ->
     codeql_commands = "\n".join(
         str(step.get("uses", "")) for step in _steps(_job(codeql, "analyze"))
     )
-    assert "github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea" in codeql_commands
-    assert (
-        "github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea" in codeql_commands
+    # Pinned by commit, and init and analyze must come from the same CodeQL release.
+    pins = dict(
+        re.findall(r"^github/codeql-action/(init|analyze)@([0-9a-f]{40})$", codeql_commands, re.M)
     )
+    assert set(pins) == {"init", "analyze"}, codeql_commands
+    assert pins["init"] == pins["analyze"], pins
 
     scorecard = _workflow(repo_root, "scorecard.yml")
     assert {"schedule", "workflow_dispatch"} == _event_names(scorecard)
