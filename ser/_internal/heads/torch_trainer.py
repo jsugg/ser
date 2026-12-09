@@ -17,7 +17,7 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -30,6 +30,8 @@ MAX_ENSEMBLE_SEEDS: Final[int] = 32
 MIN_DISTILL_TEMPERATURE: Final[float] = 0.05
 MAX_DISTILL_TEMPERATURE: Final[float] = 100.0
 MAX_LOGIT_ADJUST_TAU: Final[float] = 20.0
+VAD_LOSS_KINDS: Final[tuple[str, ...]] = ("mse", "ccc", "mse_ccc")
+SOFT_LABEL_ROW_SUM_TOLERANCE: Final[float] = 1e-3
 
 
 class TorchHeadConfigError(ValueError):
@@ -57,6 +59,7 @@ class TorchHeadTrainConfig:
     seed: int = 42
     ema_decay: float = 0.0
     warmup_epochs: int = 0
+    vad_loss_kind: Literal["mse", "ccc", "mse_ccc"] = "mse"
 
     def validate(self) -> None:
         """Validates opt-in Wave 2/4A controls before fitting."""
@@ -102,6 +105,10 @@ class TorchHeadTrainConfig:
                 f"warmup_epochs (SER_TORCH_HEAD_WARMUP_EPOCHS) must be an integer in "
                 f"[0, {max(0, self.max_epochs - 1)}], got {self.warmup_epochs!r} "
                 f"(max_epochs={self.max_epochs})."
+            )
+        if self.vad_loss_kind not in VAD_LOSS_KINDS:
+            raise TorchHeadConfigError(
+                f"vad_loss_kind must be one of {VAD_LOSS_KINDS}, got {self.vad_loss_kind!r}."
             )
         if self.ensemble_seeds is not None and (
             isinstance(self.ensemble_seeds, bool)
@@ -297,6 +304,7 @@ def train_torch_mlp_head(
     teacher_logits: NDArray[np.floating[Any]] | None = None,
     primary_mask: NDArray[np.bool_] | None = None,
     num_threads: int = 1,
+    y_soft_train: NDArray[np.floating[Any]] | None = None,
 ) -> TorchHeadTrainResult:
     """Trains a PyTorch ReLU MLP head and exports it as a ``.ser``-compatible sklearn Pipeline.
 
@@ -308,6 +316,10 @@ def train_torch_mlp_head(
     is ``False`` are auxiliary-only: their ``y_train`` entry is ignored, they never contribute to
     primary cross-entropy, class priors, or the class set, and each must carry at least one
     auxiliary target so it only trains its auxiliary heads and the shared trunk.
+
+    ``y_soft_train`` (optional, shape ``(N, len(classes))`` with columns in sorted class order)
+    replaces hard-label cross-entropy with soft-label cross-entropy for multiclass heads. Rows
+    on primary-labelled rows must be non-negative and sum to 1 within a small tolerance.
     """
     cfg = config or TorchHeadTrainConfig()
     cfg.validate()
@@ -341,6 +353,7 @@ def train_torch_mlp_head(
         ],
         dtype=np.int64,
     )
+    y_soft = _validate_soft_labels(y_soft_train, primary_rows=primary_rows, classes=classes)
 
     scaler = StandardScaler()
     if primary_mask is None:
@@ -381,6 +394,7 @@ def train_torch_mlp_head(
                 ensemble_seeds=None,
                 ema_decay=cfg.ema_decay,
                 warmup_epochs=cfg.warmup_epochs,
+                vad_loss_kind=cfg.vad_loss_kind,
                 seed=cfg.seed + offset * 1009,
             )
             member = train_torch_mlp_head(
@@ -395,6 +409,7 @@ def train_torch_mlp_head(
                 auxiliary_masks=auxiliary_masks,
                 primary_mask=primary_mask,
                 num_threads=num_threads,
+                y_soft_train=y_soft,
             )
             member_logits.append(_predict_pipeline_logits(member.pipeline, x_tr_scaled))
         avg_teacher = np.mean(np.stack(member_logits, axis=0), axis=0).astype(np.float32)
@@ -415,6 +430,7 @@ def train_torch_mlp_head(
             distill_alpha=cfg.distill_alpha,
             ema_decay=cfg.ema_decay,
             warmup_epochs=cfg.warmup_epochs,
+            vad_loss_kind=cfg.vad_loss_kind,
             seed=cfg.seed + 99991,
         )
         return train_torch_mlp_head(
@@ -430,6 +446,7 @@ def train_torch_mlp_head(
             teacher_logits=avg_teacher,
             primary_mask=primary_mask,
             num_threads=num_threads,
+            y_soft_train=y_soft,
         )
 
     rng = np.random.default_rng(cfg.seed)
@@ -455,7 +472,78 @@ def train_torch_mlp_head(
                 np.asarray(teacher_logits, dtype=np.float32) if teacher_logits is not None else None
             ),
             primary_mask=primary_rows if primary_mask is not None else None,
+            y_soft=y_soft,
         )
+
+
+def _validate_soft_labels(
+    y_soft_train: NDArray[np.floating[Any]] | None,
+    *,
+    primary_rows: NDArray[np.bool_],
+    classes: tuple[str, ...],
+) -> NDArray[np.float32] | None:
+    """Returns row-normalized soft targets, or ``None`` when soft labels are not requested."""
+    if y_soft_train is None:
+        return None
+    if len(classes) == 2:
+        raise ValueError("y_soft_train is only supported for multiclass (>2 classes) heads.")
+    soft = np.asarray(y_soft_train, dtype=np.float64)
+    if soft.ndim != 2 or soft.shape != (primary_rows.shape[0], len(classes)):
+        raise ValueError(
+            f"y_soft_train must have shape ({primary_rows.shape[0]}, {len(classes)}), "
+            f"got {soft.shape}."
+        )
+    if not bool(np.all(np.isfinite(soft))):
+        raise ValueError("y_soft_train must contain only finite values.")
+    if bool(np.any(soft < 0.0)):
+        raise ValueError("y_soft_train must contain only non-negative values.")
+    row_sums = soft[primary_rows].sum(axis=1)
+    if bool(np.any(np.abs(row_sums - 1.0) > SOFT_LABEL_ROW_SUM_TOLERANCE)):
+        raise ValueError(
+            "y_soft_train rows on primary-labelled rows must sum to 1.0 "
+            f"(tolerance {SOFT_LABEL_ROW_SUM_TOLERANCE})."
+        )
+    normalized = soft.copy()
+    normalized[primary_rows] = soft[primary_rows] / row_sums[:, None]
+    return normalized.astype(np.float32)
+
+
+def _soft_multiclass_loss_per_sample(
+    *,
+    F: Any,
+    logits: Any,
+    soft_targets: Any,
+    label_smoothing: float,
+) -> Any:
+    """Computes soft-label cross-entropy with optional uniform label smoothing."""
+    if label_smoothing > 0.0:
+        n_classes = int(logits.shape[-1])
+        soft_targets = (1.0 - label_smoothing) * soft_targets + label_smoothing / n_classes
+    return -(soft_targets * F.log_softmax(logits, dim=-1)).sum(dim=-1)
+
+
+def _vad_loss_per_sample(
+    *,
+    F: Any,
+    torch: Any,
+    pred: Any,
+    target: Any,
+    mask: Any,
+    kind: str,
+) -> Any:
+    """Per-sample VAD loss; CCC terms are batch-level scalars broadcast over rows."""
+    mse = F.mse_loss(pred, target, reduction="none").mean(dim=1)
+    if kind == "mse":
+        return mse
+    active = mask.to(dtype=torch.bool)
+    if not bool(torch.any(active)):
+        return mse
+    from ser._internal.heads.multitask_loss import concordance_correlation_loss
+
+    ccc = concordance_correlation_loss(pred[active], target[active])
+    if kind == "ccc":
+        return ccc.expand(mse.shape[0])
+    return 0.5 * mse + 0.5 * ccc
 
 
 def _validate_primary_mask(
@@ -508,6 +596,7 @@ def _train_torch_mlp_head_scoped(
     auxiliary_masks: Mapping[str, NDArray[np.bool_]] | None,
     teacher_logits: NDArray[np.float32] | None = None,
     primary_mask: NDArray[np.bool_] | None = None,
+    y_soft: NDArray[np.float32] | None = None,
 ) -> TorchHeadTrainResult:
 
     # Build shared trunk + primary head (binary uses 1 output logit for sklearn parity).
@@ -575,6 +664,7 @@ def _train_torch_mlp_head_scoped(
 
     x_tr_t = torch.from_numpy(x_tr_scaled)
     y_tr_t = torch.from_numpy(y_tr_idx)
+    y_soft_t = torch.from_numpy(y_soft) if y_soft is not None else None
     teacher_t = torch.from_numpy(teacher_logits) if teacher_logits is not None else None
     y_primary_idx = y_tr_idx[primary_mask] if primary_mask is not None else y_tr_idx
     log_priors_t = (
@@ -688,6 +778,7 @@ def _train_torch_mlp_head_scoped(
             lam = 1.0
             yb_b = yb
             wb_b = wb
+            mix_perm: Any = None
             if use_mixup:
                 lam = float(rng.beta(cfg.mixup_alpha, cfg.mixup_alpha))
                 mix_perm = torch.from_numpy(rng.permutation(xb.shape[0]))
@@ -732,7 +823,23 @@ def _train_torch_mlp_head_scoped(
                     if log_priors_t is not None
                     else logits
                 )
-                if use_mixup:
+                if y_soft_t is not None:
+                    q = y_soft_t[idx_t]
+                    if use_mixup:
+                        q = lam * q + (1.0 - lam) * q[mix_perm]
+                        wb_mix = lam * wb + (1.0 - lam) * wb_b
+                    else:
+                        wb_mix = wb
+                    per_sample = (
+                        _soft_multiclass_loss_per_sample(
+                            F=F,
+                            logits=adj_logits,
+                            soft_targets=q,
+                            label_smoothing=cfg.label_smoothing,
+                        )
+                        * wb_mix
+                    )
+                elif use_mixup:
                     loss_a = _multiclass_loss_per_sample(
                         F=F,
                         logits=adj_logits,
@@ -784,10 +891,21 @@ def _train_torch_mlp_head_scoped(
                 for task_name, head_module in aux_heads.items():
                     pred_aux = head_module(features)
                     target_aux = aux_tensors[task_name][idx_t]
-                    task_losses[task_name] = F.mse_loss(
-                        pred_aux, target_aux, reduction="none"
-                    ).mean(dim=1)
-                    task_masks[task_name] = aux_mask_tensors[task_name][idx_t]
+                    mask_aux = aux_mask_tensors[task_name][idx_t]
+                    if task_name == "vad":
+                        task_losses[task_name] = _vad_loss_per_sample(
+                            F=F,
+                            torch=torch,
+                            pred=pred_aux,
+                            target=target_aux,
+                            mask=mask_aux,
+                            kind=cfg.vad_loss_kind,
+                        )
+                    else:
+                        task_losses[task_name] = F.mse_loss(
+                            pred_aux, target_aux, reduction="none"
+                        ).mean(dim=1)
+                    task_masks[task_name] = mask_aux
                 loss = multitask_loss(task_losses, task_masks)
             else:
                 loss = per_sample.mean()
