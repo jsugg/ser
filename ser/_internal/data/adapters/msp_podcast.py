@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 from typing import Any
 
-from ser._internal.data.manifest import SplitName, Utterance
+from ser._internal.data.manifest import SplitName, Utterance, VadTarget
 from ser._internal.data.manifest_jsonl import write_manifest_jsonl
 from ser._internal.data.ontology import LabelOntology, remap_label
 from ser._internal.utils.logger import get_logger
@@ -62,6 +63,37 @@ def _read_optional_float(row: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+_MSP_VAD_MIN = 1.0
+_MSP_VAD_MAX = 7.0
+_MSP_VAD_MIDPOINT = 4.0
+_MSP_VAD_HALF_RANGE = 3.0
+
+
+def _parse_msp_vad(row: dict[str, Any]) -> VadTarget | None:
+    """Parses optional 1..7 MSP-Podcast VAD ratings into a ``[-1, 1]`` target.
+
+    Missing, non-finite, or out-of-range ratings yield ``None`` so categorical-only
+    rows are still emitted.
+    """
+    valence = _read_optional_float(row, "EmoVal", "valence", "Valence")
+    arousal = _read_optional_float(row, "EmoAct", "arousal", "Arousal", "EmoAro")
+    dominance = _read_optional_float(row, "EmoDom", "dominance", "Dominance")
+    if valence is None or arousal is None or dominance is None:
+        return None
+    ratings = (valence, arousal, dominance)
+    if not all(
+        math.isfinite(rating) and _MSP_VAD_MIN <= rating <= _MSP_VAD_MAX for rating in ratings
+    ):
+        return None
+    target = VadTarget(
+        valence=(valence - _MSP_VAD_MIDPOINT) / _MSP_VAD_HALF_RANGE,
+        arousal=(arousal - _MSP_VAD_MIDPOINT) / _MSP_VAD_HALF_RANGE,
+        dominance=(dominance - _MSP_VAD_MIDPOINT) / _MSP_VAD_HALF_RANGE,
+    )
+    target.validate()
+    return target
+
+
 def _build_sample_id(
     *,
     file_name: str,
@@ -98,6 +130,7 @@ def build_msp_podcast_utterances(
       - Speaker / Speaker_ID
       - Language
       - Start/End or Start/Duration
+      - EmoVal/EmoAct/EmoDom (1..7 VAD ratings, mapped to ``[-1, 1]``)
     """
 
     if not labels_csv_path.is_file():
@@ -195,6 +228,7 @@ def build_msp_podcast_utterances(
                     dataset_policy_id=MSP_PODCAST_DATASET_POLICY_ID,
                     dataset_license_id=MSP_PODCAST_DATASET_LICENSE_ID,
                     source_url=MSP_PODCAST_SOURCE_URL,
+                    vad=_parse_msp_vad(row),
                 )
             )
 
