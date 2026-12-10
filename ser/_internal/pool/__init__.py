@@ -7,6 +7,8 @@ from .stats_pool import (
     pool_encoded_sequence,
     pooled_feature_multiplier,
     resolve_pooling_strategy,
+    resolve_silence_gate_dbfs,
+    speech_active_frame_mask,
 )
 from .windowing import temporal_pooling_windows
 
@@ -17,5 +19,7 @@ __all__ = [
     "pool_encoded_sequence",
     "pooled_feature_multiplier",
     "resolve_pooling_strategy",
+    "resolve_silence_gate_dbfs",
+    "speech_active_frame_mask",
     "temporal_pooling_windows",
 ]

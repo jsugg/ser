@@ -20,7 +20,11 @@ from ser._internal.analysis.backend import (
 )
 from ser._internal.analysis.errors import _BackendExtraRequired
 from ser._internal.models.artifact_safe import load_classifier_payload
-from ser._internal.pool import pool_encoded_sequence, temporal_pooling_windows
+from ser._internal.pool import (
+    pool_encoded_sequence,
+    speech_active_frame_mask,
+    temporal_pooling_windows,
+)
 from ser._internal.repr.backend import EncodedSequence
 from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.numerical import import_numerical
@@ -53,6 +57,7 @@ class EncoderHead:
     max_chunk_seconds: float
     layer_policy: str = "last"
     pooling_strategy: str = "mean_std"
+    silence_gate_dbfs: float | None = None
 
 
 def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: float) -> EncoderHead:
@@ -91,6 +96,7 @@ def load_safe_encoder_head(request: BackendLoadRequest, *, max_chunk_seconds: fl
         max_chunk_seconds,
         layer_policy=spec.layer_policy,
         pooling_strategy=spec.pooling_strategy,
+        silence_gate_dbfs=spec.silence_gate_dbfs,
     )
 
 
@@ -166,7 +172,16 @@ class EncoderBackend:
             window_size_seconds=self._head.window_size_seconds,
             window_stride_seconds=self._head.window_stride_seconds,
         )
-        vectors = pool_encoded_sequence(encoded, windows, strategy=self._head.pooling_strategy)
+        gate_dbfs = self._head.silence_gate_dbfs
+        if gate_dbfs is None:
+            vectors = pool_encoded_sequence(encoded, windows, strategy=self._head.pooling_strategy)
+        else:
+            frame_mask = speech_active_frame_mask(
+                samples, audio.sample_rate, encoded, threshold_dbfs=gate_dbfs
+            )
+            vectors = pool_encoded_sequence(
+                encoded, windows, strategy=self._head.pooling_strategy, frame_active_mask=frame_mask
+            )
         expected_dim = self._head.expected_feature_size
         if expected_dim is not None and int(vectors.shape[1]) != expected_dim:
             raise ValueError("Encoder pooled feature dimension does not match head input width.")
