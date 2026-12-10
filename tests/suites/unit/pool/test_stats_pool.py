@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from types import MappingProxyType
+from typing import Any
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from ser._internal import pool
+from ser._internal.pool import stats_pool
 from ser._internal.repr import EncodedSequence, PoolingWindow
+
+_SAMPLE_RATE = 16_000
+_FRAME_SECONDS = 0.02
+
+type _PoolFn = Callable[..., NDArray[np.float64]]
 
 
 @pytest.fixture
@@ -130,3 +139,166 @@ def test_resolve_pooling_strategy_rejects_invalid_name(
 
     with pytest.raises(ValueError, match="SER_POOLING_STRATEGY"):
         pool.resolve_pooling_strategy()
+
+
+def _silence_sine_silence() -> tuple[np.ndarray, EncodedSequence]:
+    silence = np.zeros(_SAMPLE_RATE, dtype=np.float64)
+    tone_time = np.arange(_SAMPLE_RATE, dtype=np.float64) / _SAMPLE_RATE
+    tone = 0.5 * np.sin(2.0 * np.pi * 440.0 * tone_time)
+    samples = np.concatenate((silence, tone, silence))
+    frame_count = round(3.0 / _FRAME_SECONDS)
+    starts = np.arange(frame_count, dtype=np.float64) * _FRAME_SECONDS
+    embeddings = np.random.default_rng(7).normal(size=(frame_count, 3)).astype(np.float32)
+    encoded = EncodedSequence(
+        embeddings=embeddings,
+        frame_start_seconds=starts,
+        frame_end_seconds=starts + _FRAME_SECONDS,
+        backend_id="test",
+    )
+    return samples, encoded
+
+
+@pytest.mark.parametrize("pool_fn", [stats_pool.mean_std_pool, stats_pool.mean_std_q10_q90_pool])
+def test_frame_active_mask_none_is_bit_exact(encoded: EncodedSequence, pool_fn: _PoolFn) -> None:
+    windows = [PoolingWindow(0.25, 2.75), PoolingWindow(0.0, 2.0), PoolingWindow(1.0, 2.0)]
+
+    np.testing.assert_array_equal(
+        pool_fn(encoded, windows, frame_active_mask=None), pool_fn(encoded, windows)
+    )
+
+
+@pytest.mark.parametrize("strategy", ["mean_std", "mean_std_q10_q90"])
+def test_dispatch_forwards_frame_active_mask(encoded: EncodedSequence, strategy: str) -> None:
+    windows = [PoolingWindow(0.0, 3.0)]
+    active = np.array([True, False, True])
+    expected_pool, _ = pool.POOLING_STRATEGIES[strategy]
+
+    np.testing.assert_array_equal(
+        pool.pool_encoded_sequence(encoded, windows, strategy=strategy, frame_active_mask=active),
+        expected_pool(encoded, windows, frame_active_mask=active),
+    )
+
+
+def test_speech_active_frame_mask_selects_only_tone_frames() -> None:
+    samples, encoded = _silence_sine_silence()
+
+    active = stats_pool.speech_active_frame_mask(
+        samples, _SAMPLE_RATE, encoded, threshold_dbfs=-60.0
+    )
+
+    assert active.dtype == np.bool_
+    expected = (encoded.frame_start_seconds >= 1.0 - 1e-9) & (
+        encoded.frame_end_seconds <= 2.0 + 1e-9
+    )
+    np.testing.assert_array_equal(active, expected)
+
+
+@pytest.mark.parametrize("pool_fn", [stats_pool.mean_std_pool, stats_pool.mean_std_q10_q90_pool])
+def test_silence_gate_is_invariant_to_low_level_dither(pool_fn: _PoolFn) -> None:
+    samples, encoded = _silence_sine_silence()
+    dither_rms = 10.0 ** (-90.0 / 20.0)
+    noise = np.random.default_rng(11).normal(scale=dither_rms, size=samples.size)
+    dithered = samples.copy()
+    dithered[:_SAMPLE_RATE] += noise[:_SAMPLE_RATE]
+    dithered[2 * _SAMPLE_RATE :] += noise[2 * _SAMPLE_RATE :]
+    windows = [PoolingWindow(0.0, 3.0)]
+
+    clean_mask = stats_pool.speech_active_frame_mask(samples, _SAMPLE_RATE, encoded)
+    dithered_mask = stats_pool.speech_active_frame_mask(dithered, _SAMPLE_RATE, encoded)
+    clean = pool_fn(encoded, windows, frame_active_mask=clean_mask)
+    gated = pool_fn(encoded, windows, frame_active_mask=dithered_mask)
+
+    np.testing.assert_array_equal(gated, clean)
+    tone_only = EncodedSequence(
+        embeddings=encoded.embeddings[clean_mask],
+        frame_start_seconds=encoded.frame_start_seconds[clean_mask],
+        frame_end_seconds=encoded.frame_end_seconds[clean_mask],
+        backend_id="test",
+    )
+    np.testing.assert_array_equal(gated, pool_fn(tone_only, [PoolingWindow(1.0, 2.0)]))
+
+
+@pytest.mark.parametrize("pool_fn", [stats_pool.mean_std_pool, stats_pool.mean_std_q10_q90_pool])
+@pytest.mark.parametrize(
+    "window", [PoolingWindow(0.0, 0.5), PoolingWindow(0.5, 1.02)], ids=["silent", "one-active"]
+)
+def test_silence_gate_falls_back_when_window_lacks_active_frames(
+    pool_fn: _PoolFn, window: PoolingWindow
+) -> None:
+    samples, encoded = _silence_sine_silence()
+    active = stats_pool.speech_active_frame_mask(samples, _SAMPLE_RATE, encoded)
+
+    pooled = pool_fn(encoded, [window], frame_active_mask=active)
+
+    assert np.all(np.isfinite(pooled))
+    np.testing.assert_array_equal(pooled, pool_fn(encoded, [window]))
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [np.array([True, False]), np.array([1, 0, 1], dtype=np.int64)],
+    ids=["shape", "dtype"],
+)
+def test_frame_active_mask_rejects_invalid_mask(
+    encoded: EncodedSequence, mask: NDArray[Any]
+) -> None:
+    with pytest.raises(ValueError, match="frame_active_mask"):
+        stats_pool.mean_std_pool(encoded, [PoolingWindow(0.0, 3.0)], frame_active_mask=mask)
+
+
+@pytest.mark.parametrize(
+    ("samples", "sample_rate", "threshold", "match"),
+    [
+        (np.zeros((2, 2)), 16_000, -60.0, "samples"),
+        (np.zeros(0), 16_000, -60.0, "samples"),
+        (np.zeros(10), 0, -60.0, "sample_rate"),
+        (np.zeros(10), 16_000, float("nan"), "threshold_dbfs"),
+    ],
+)
+def test_speech_active_frame_mask_rejects_invalid_inputs(
+    encoded: EncodedSequence,
+    samples: np.ndarray,
+    sample_rate: int,
+    threshold: float,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        stats_pool.speech_active_frame_mask(samples, sample_rate, encoded, threshold_dbfs=threshold)
+
+
+def test_speech_active_frame_mask_treats_frames_beyond_audio_as_silent(
+    encoded: EncodedSequence,
+) -> None:
+    samples = np.full(10, 0.5)
+
+    active = stats_pool.speech_active_frame_mask(samples, 10, encoded)
+
+    np.testing.assert_array_equal(active, [True, False, False])
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+def test_resolve_silence_gate_disabled_by_default(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("SER_POOLING_SILENCE_GATE_DBFS", raising=False)
+    else:
+        monkeypatch.setenv("SER_POOLING_SILENCE_GATE_DBFS", raw)
+
+    assert stats_pool.resolve_silence_gate_dbfs() is None
+
+
+def test_resolve_silence_gate_parses_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SER_POOLING_SILENCE_GATE_DBFS", "-60")
+
+    assert stats_pool.resolve_silence_gate_dbfs() == -60.0
+
+
+@pytest.mark.parametrize("raw", ["loud", "nan", "inf", "10.0", "-200.0"])
+def test_resolve_silence_gate_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv("SER_POOLING_SILENCE_GATE_DBFS", raw)
+
+    with pytest.raises(ValueError, match="SER_POOLING_SILENCE_GATE_DBFS"):
+        stats_pool.resolve_silence_gate_dbfs()
