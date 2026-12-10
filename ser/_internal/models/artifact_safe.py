@@ -402,6 +402,7 @@ class EncoderSpec:
     frame_stride_seconds: float
     layer_policy: str = "last"
     pooling_strategy: str = "mean_std"
+    silence_gate_dbfs: float | None = None
 
 
 @dataclass(frozen=True)
@@ -637,6 +638,17 @@ def _frame_seconds(value: object, profile: str) -> float:
     return float(value)
 
 
+def _silence_gate_dbfs(value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not -120.0 <= value <= 0.0
+        or not math.isfinite(value)
+    ):
+        raise _invalid("silence_gate_dbfs")
+    return float(value)
+
+
 def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
     identifier = _text(features.get("model_id"), "encoder model id")
     if not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?@[0-9a-f]{40}", identifier, re.ASCII):
@@ -672,6 +684,11 @@ def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
         stride,
         layer_policy=layer_policy,
         pooling_strategy=pooling_strategy,
+        silence_gate_dbfs=(
+            _silence_gate_dbfs(features["silence_gate_dbfs"])
+            if "silence_gate_dbfs" in features
+            else None
+        ),
     )
 
 
@@ -880,6 +897,7 @@ def encode_model(
     frame_size_seconds: float = 3.0,
     frame_stride_seconds: float = 1.0,
     pooling_strategy: str = "mean",
+    silence_gate_dbfs: float | None = None,
     datasets: tuple[LicenceRecord, ...] = (),
     split_ledger_digest: str | None = None,
     ser_version: str | None = None,
@@ -973,6 +991,8 @@ def encode_model(
         "pooling_strategy": pooling_strategy,
         "training_audio": asdict(training_audio) if training_audio is not None else None,
     }
+    if silence_gate_dbfs is not None:
+        features["silence_gate_dbfs"] = _silence_gate_dbfs(silence_gate_dbfs)
     if encoder_runtime is not None:
         if profile != "medium":
             raise _invalid("encoder runtime profile")

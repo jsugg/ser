@@ -51,6 +51,7 @@ from ser._internal.models.fast_training import (
     prepared_window_ids,
     training_inventory_destination,
 )
+from ser._internal.models.feature_runtime_encoding import read_canonical_audio
 from ser._internal.models.medium_feature_dataset import (
     encode_medium_sequence,
     pool_medium_sequence,
@@ -99,6 +100,8 @@ from ser._internal.pool import (
     POOLING_STRATEGIES,
     pool_encoded_sequence,
     resolve_pooling_strategy,
+    resolve_silence_gate_dbfs,
+    speech_active_frame_mask,
     temporal_pooling_windows,
 )
 from ser._internal.repr import EncodedSequence, XLSRBackend
@@ -207,7 +210,11 @@ def _pool_dev_example(
         logger=logger,
     )
     return pool_calibration_example(
-        sample, encoded, settings.medium_runtime, pooling_strategy=pooling_strategy
+        sample,
+        encoded,
+        settings.medium_runtime,
+        pooling_strategy=pooling_strategy,
+        silence_gate_dbfs=resolve_silence_gate_dbfs(),
     )
 
 
@@ -217,6 +224,7 @@ def pool_calibration_example(
     runtime: ProfileRuntimeConfig,
     *,
     pooling_strategy: str = "mean_std",
+    silence_gate_dbfs: float | None = None,
 ) -> _CalibrationExample:
     windows = temporal_pooling_windows(
         encoded,
@@ -227,11 +235,21 @@ def pool_calibration_example(
         [(window.start_seconds, window.end_seconds) for window in windows],
         float(encoded.frame_end_seconds[-1]),
     )
-    return (
-        sample,
-        spans,
-        pool_encoded_sequence(encoded, windows, strategy=pooling_strategy)[: len(spans)],
-    )
+    if silence_gate_dbfs is None:
+        vectors = pool_encoded_sequence(encoded, windows, strategy=pooling_strategy)
+    else:
+        samples, sample_rate = read_canonical_audio(
+            str(sample.audio_path),
+            start_seconds=sample.start_seconds,
+            duration_seconds=sample.duration_seconds,
+        )
+        frame_mask = speech_active_frame_mask(
+            samples, sample_rate, encoded, threshold_dbfs=silence_gate_dbfs
+        )
+        vectors = pool_encoded_sequence(
+            encoded, windows, strategy=pooling_strategy, frame_active_mask=frame_mask
+        )
+    return sample, spans, vectors[: len(spans)]
 
 
 def prepared_dev_examples(
@@ -411,6 +429,7 @@ def persist_encoder_model(
     encoder_runtime: EncoderRuntime | None = None,
     torch_head_training: dict[str, object] | None = None,
     pooling_strategy: str | None = None,
+    silence_gate_dbfs: float | None = None,
     vad_head: tuple[NDArray[np.floating], NDArray[np.floating]] | None = None,
 ) -> tuple[Path, Calibration | None]:
     created_at = model_created_at()
@@ -431,6 +450,12 @@ def persist_encoder_model(
     from ser._internal.repr.layer_selection import resolve_layer_selection_policy
 
     active_plan = prepared_plan_for_operation(settings)
+    if silence_gate_dbfs is None and profile == "medium":
+        silence_gate_dbfs = (
+            cast(float | None, active_plan.windowing_policy.get("silence_gate_dbfs"))
+            if active_plan is not None
+            else resolve_silence_gate_dbfs()
+        )
     if active_plan is not None:
         raw_plan_policy = active_plan.windowing_policy.get("encoder_layer_policy")
         export_layer_policy = (
@@ -459,6 +484,7 @@ def persist_encoder_model(
         profile=profile,
         feature_version=1,
         pooling_strategy=resolved_pooling_strategy,
+        silence_gate_dbfs=silence_gate_dbfs,
         frame_size_seconds=runtime.pool_window_size_seconds,
         frame_stride_seconds=runtime.pool_window_stride_seconds,
         training_audio=TrainingAudioForm(16000, 1, True),
@@ -839,6 +865,13 @@ def train_medium_profile_model(
                     for span in spans
                 ),
             ]
+        windowing_policy: dict[str, object] = {
+            "pool_window_size_seconds": settings.medium_runtime.pool_window_size_seconds,
+            "pool_window_stride_seconds": settings.medium_runtime.pool_window_stride_seconds,
+            "pooling_strategy": pooling_strategy,
+        }
+        if (gate_dbfs := resolve_silence_gate_dbfs()) is not None:
+            windowing_policy["silence_gate_dbfs"] = gate_dbfs
         publish_prepared_features(
             settings=settings,
             backend_id=backend_id,
@@ -861,11 +894,7 @@ def train_medium_profile_model(
                 "test_noise_stats": prepared.test_noise_stats,
             },
             cache_namespace=embedding_cache_name,
-            windowing_policy={
-                "pool_window_size_seconds": settings.medium_runtime.pool_window_size_seconds,
-                "pool_window_stride_seconds": settings.medium_runtime.pool_window_stride_seconds,
-                "pooling_strategy": pooling_strategy,
-            },
+            windowing_policy=windowing_policy,
             noise_statistics={
                 "train": canonical_prepared.train_noise_stats,
                 "dev": dev_noise_stats,

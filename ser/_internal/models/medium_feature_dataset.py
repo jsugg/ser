@@ -30,6 +30,8 @@ from ser._internal.pool import (
     POOLING_STRATEGIES,
     mean_std_pool,
     resolve_pooling_strategy,
+    resolve_silence_gate_dbfs,
+    speech_active_frame_mask,
     temporal_pooling_windows,
 )
 from ser._internal.repr import EncodedSequence, PoolingWindow, XLSRBackend
@@ -93,16 +95,18 @@ def _code_id(function: object) -> str:
 def medium_pooling_id(
     build_pooling_windows: object = _build_pooling_windows,
     pool_features: object = mean_std_pool,
+    silence_gate_dbfs: float | None = None,
 ) -> str:
     """Cache identity for the medium pooling and audio reader."""
-    return "|".join(
-        (
-            POOLING_ID,
-            _code_id(build_pooling_windows),
-            _code_id(pool_features),
-            _code_id(read_canonical_audio),
-        )
-    )
+    segments = [
+        POOLING_ID,
+        _code_id(build_pooling_windows),
+        _code_id(pool_features),
+        _code_id(read_canonical_audio),
+    ]
+    if silence_gate_dbfs is not None:
+        segments.append(f"silence_gate_dbfs={float(silence_gate_dbfs):.6g}")
+    return "|".join(segments)
 
 
 def pool_medium_sequence(
@@ -126,9 +130,11 @@ def pool_medium_sequence(
         | None
     ) = None,
     pooling_strategy: str | None = None,
+    silence_gate_dbfs: float | None = None,
 ) -> PooledFeatures:
     """Returns one clip's pooled medium windows, encoding only on a pooled-cache miss."""
     from ser._internal.models.training_orchestration import (  # noqa: TID251
+        bounded_retry_local_io,
         record_cache_activity,
     )
 
@@ -140,22 +146,41 @@ def pool_medium_sequence(
         ][0]
     )
     runtime = settings.medium_runtime
+    gate_dbfs = silence_gate_dbfs if silence_gate_dbfs is not None else resolve_silence_gate_dbfs()
 
     def _compute() -> PooledFeatures:
-        encoded = compute_encoded_sequence(
-            audio_path=audio_path,
-            start_seconds=start_seconds,
-            duration_seconds=duration_seconds,
-            backend=backend,
-            read_audio=read_canonical_audio,
-        )
+        frame_mask = None
+        if gate_dbfs is None:
+            encoded = compute_encoded_sequence(
+                audio_path=audio_path,
+                start_seconds=start_seconds,
+                duration_seconds=duration_seconds,
+                backend=backend,
+                read_audio=read_canonical_audio,
+            )
+        else:
+            samples, sample_rate = bounded_retry_local_io(
+                lambda: read_canonical_audio(
+                    audio_path, start_seconds=start_seconds, duration_seconds=duration_seconds
+                ),
+                identity=audio_path,
+            )
+            encoded = backend.encode_sequence(samples, sample_rate)
+            frame_mask = speech_active_frame_mask(
+                samples, sample_rate, encoded, threshold_dbfs=gate_dbfs
+            )
         windows = build_pooling_windows(
             encoded,
             runtime.pool_window_size_seconds,
             runtime.pool_window_stride_seconds,
         )
+        if frame_mask is None:
+            features = resolved_pool_features(encoded, windows)
+        else:
+            pool_with_mask = cast(Callable[..., np.ndarray], resolved_pool_features)
+            features = pool_with_mask(encoded, windows, frame_active_mask=frame_mask)
         return PooledFeatures(
-            features=np.asarray(resolved_pool_features(encoded, windows), dtype=np.float64),
+            features=np.asarray(features, dtype=np.float64),
             window_start_seconds=np.array([window.start_seconds for window in windows]),
             window_end_seconds=np.array([window.end_seconds for window in windows]),
             sequence_end_seconds=float(encoded.frame_end_seconds[-1]),
@@ -174,7 +199,9 @@ def pool_medium_sequence(
         start_seconds=start_seconds,
         duration_seconds=duration_seconds,
         audio_form=MEDIUM_AUDIO_FORM,
-        pooling=medium_pooling_id(build_pooling_windows, resolved_pool_features),
+        pooling=medium_pooling_id(
+            build_pooling_windows, resolved_pool_features, silence_gate_dbfs=gate_dbfs
+        ),
         compute=_compute,
     )
     record_cache_activity(cache_hit=cache_hit, recomputed=False)
@@ -220,6 +247,7 @@ def build_medium_feature_dataset(
         ][0]
     )
     runtime_config = settings.medium_runtime
+    gate_dbfs = resolve_silence_gate_dbfs()
 
     def _encode_utterance(utterance: _UtteranceT) -> EncodedSequence:
         return encode_sequence(
@@ -232,22 +260,45 @@ def build_medium_feature_dataset(
         )
 
     def _pool_utterance(utterance: _UtteranceT) -> np.ndarray:
+        if not isinstance(cache, PooledFeatureCache):
+            assert gate_dbfs is not None
+            encoded = _encode_utterance(utterance)
+            samples, sample_rate = read_canonical_audio(
+                str(utterance.audio_path),
+                start_seconds=utterance.start_seconds,
+                duration_seconds=utterance.duration_seconds,
+            )
+            frame_mask = speech_active_frame_mask(
+                samples, sample_rate, encoded, threshold_dbfs=gate_dbfs
+            )
+            windows = build_pooling_windows(
+                encoded,
+                runtime_config.pool_window_size_seconds,
+                runtime_config.pool_window_stride_seconds,
+            )
+            pool_with_mask = cast(Callable[..., np.ndarray], resolved_pool_features)
+            return pool_with_mask(encoded, windows, frame_active_mask=frame_mask)
         return pool_medium_sequence(
             audio_path=str(utterance.audio_path),
             start_seconds=utterance.start_seconds,
             duration_seconds=utterance.duration_seconds,
             backend=backend,
-            cache=cast(PooledFeatureCache, cache),
+            cache=cache,
             model_id=model_id,
             settings=settings,
             build_pooling_windows=build_pooling_windows,
             pool_features=resolved_pool_features,
+            silence_gate_dbfs=gate_dbfs,
         ).features
 
     return _build_prepared_medium_feature_dataset(
         utterances=utterances,
         encode_sequence=_encode_utterance,
-        pool_utterance=_pool_utterance if isinstance(cache, PooledFeatureCache) else None,
+        pool_utterance=(
+            _pool_utterance
+            if isinstance(cache, PooledFeatureCache) or gate_dbfs is not None
+            else None
+        ),
         window_size_seconds=runtime_config.pool_window_size_seconds,
         window_stride_seconds=runtime_config.pool_window_stride_seconds,
         build_pooling_windows=build_pooling_windows,
