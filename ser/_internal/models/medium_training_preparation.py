@@ -64,7 +64,11 @@ from ser._internal.models.medium_onnx_training import (
     encoder_runtime_report,
     selected_onnx_encoder,
 )
-from ser._internal.models.training_execution import run_medium_profile_training
+from ser._internal.models.training_execution import (
+    retain_torch_vad_head_enabled,
+    retained_vad_head,
+    run_medium_profile_training,
+)
 from ser._internal.models.training_inventory import staged_inventory_bytes
 from ser._internal.models.training_orchestration import (
     PreparedFeaturePayload,
@@ -407,6 +411,7 @@ def persist_encoder_model(
     encoder_runtime: EncoderRuntime | None = None,
     torch_head_training: dict[str, object] | None = None,
     pooling_strategy: str | None = None,
+    vad_head: tuple[NDArray[np.floating], NDArray[np.floating]] | None = None,
 ) -> tuple[Path, Calibration | None]:
     created_at = model_created_at()
     path = encoder_analysis_file(settings.models, profile)
@@ -467,6 +472,7 @@ def persist_encoder_model(
         encoder_runtime=encoder_runtime,
         encoder_layer_policy=export_layer_policy,
         torch_head_training=torch_head_training,
+        vad_head=vad_head,
     )
     calibration = None
     if calibration_examples:
@@ -558,6 +564,7 @@ def run_medium_profile_training_from_prepared(
             encoder_runtime=encoder_runtime_for(onnx_encoder) if onnx_encoder else None,
             torch_head_training=tht_block,
             pooling_strategy=pooling_strategy,
+            vad_head=retained_vad_head(model) if retain_torch_vad_head_enabled() else None,
         )
         return path
 

@@ -111,8 +111,14 @@ def execute_profile_training(
 type SampleWeightingMode = Literal["unweighted", "hierarchical"]
 type HeadTrainerMode = Literal["sklearn", "torch"]
 type TorchAuxTaskName = Literal["vad", "binary_affect"]
+type TorchVadLossKind = Literal["mse", "ccc", "mse_ccc"]
 
 TORCH_HEAD_AUX_TASKS_ENV: Final[str] = "SER_TORCH_HEAD_AUX_TASKS"
+TORCH_HEAD_VAD_LOSS_ENV: Final[str] = "SER_TORCH_HEAD_VAD_LOSS"
+TORCH_HEAD_RETAIN_VAD_ENV: Final[str] = "SER_TORCH_HEAD_RETAIN_VAD"
+RETAINED_VAD_HEAD_ATTR: Final[str] = "_retained_vad_head"
+_RETAIN_VAD_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
+_RETAIN_VAD_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", ""})
 _AUX_ONLY_PRIMARY_PLACEHOLDER: Final[str] = ""
 _TORCH_AUX_TASK_ORDER: Final[tuple[TorchAuxTaskName, ...]] = ("vad", "binary_affect")
 
@@ -158,6 +164,42 @@ def resolve_torch_head_aux_tasks() -> tuple[TorchAuxTaskName, ...]:
         )
     requested = set(tokens)
     return tuple(task for task in _TORCH_AUX_TASK_ORDER if task in requested)
+
+
+def resolve_torch_head_vad_loss() -> TorchVadLossKind:
+    """Reads ``SER_TORCH_HEAD_VAD_LOSS`` (``mse`` default, ``ccc`` or ``mse_ccc``); unknown raises."""
+    from ser._internal.heads.torch_trainer import VAD_LOSS_KINDS, TorchHeadConfigError
+
+    raw = os.getenv(TORCH_HEAD_VAD_LOSS_ENV)
+    if raw is None:
+        return "mse"
+    kind = raw.strip().lower()
+    if kind not in VAD_LOSS_KINDS:
+        raise TorchHeadConfigError(
+            f"{TORCH_HEAD_VAD_LOSS_ENV} must be one of {VAD_LOSS_KINDS!r}, got {raw!r}."
+        )
+    return cast(TorchVadLossKind, kind)
+
+
+def retain_torch_vad_head_enabled() -> bool:
+    """Reads ``SER_TORCH_HEAD_RETAIN_VAD``: ``1``/``true``/``yes`` enable; unset/``0``/``false``/``no`` disable."""
+    from ser._internal.heads.torch_trainer import TorchHeadConfigError
+
+    raw = os.getenv(TORCH_HEAD_RETAIN_VAD_ENV, "")
+    value = raw.strip().lower()
+    if value in _RETAIN_VAD_TRUTHY:
+        return True
+    if value in _RETAIN_VAD_FALSY:
+        return False
+    raise TorchHeadConfigError(
+        f"{TORCH_HEAD_RETAIN_VAD_ENV} must be one of 1/true/yes or 0/false/no, got {raw!r}."
+    )
+
+
+def retained_vad_head(model: object) -> tuple[np.ndarray, np.ndarray] | None:
+    """Returns the VAD head a Torch fit tagged on ``model`` when retention was opted in."""
+    head = getattr(model, RETAINED_VAD_HEAD_ATTR, None)
+    return cast(tuple[np.ndarray, np.ndarray], head) if isinstance(head, tuple) else None
 
 
 def torch_aux_training_active() -> bool:
@@ -584,6 +626,7 @@ def _build_torch_head_config(settings: object) -> Any:
         ),
         warmup_epochs=0 if warmup_epochs_opt is None else warmup_epochs_opt,
         seed=seed,
+        vad_loss_kind=resolve_torch_head_vad_loss(),
     )
     cfg.validate()
     return cfg
@@ -617,6 +660,9 @@ def _torch_ema_warmup_fields(torch_cfg: Any | None) -> dict[str, object]:
         fields["ema_decay"] = float(torch_cfg.ema_decay)
     if getattr(torch_cfg, "warmup_epochs", 0) > 0:
         fields["warmup_epochs"] = int(torch_cfg.warmup_epochs)
+    vad_loss_kind = getattr(torch_cfg, "vad_loss_kind", "mse")
+    if vad_loss_kind != "mse":
+        fields["vad_loss_kind"] = str(vad_loss_kind)
     return fields
 
 
@@ -811,6 +857,7 @@ def execute_default_profile_training(
     auxiliary_targets: Mapping[str, np.ndarray] | None = None,
     auxiliary_masks: Mapping[str, np.ndarray] | None = None,
     primary_mask: np.ndarray | None = None,
+    retain_vad_head: bool = False,
 ) -> ProfileTrainingExecution[_ModelT, _PersistedArtifactsT]:
     """Runs default fit/predict-string profile-training execution."""
 
@@ -838,6 +885,8 @@ def execute_default_profile_training(
             vars(model)["_inventory_holdout_ids"] = (
                 tuple(dev_sample_ids or ()) if result.best_dev_uar is not None else ()
             )
+            if retain_vad_head and result.vad_head is not None:
+                vars(model)[RETAINED_VAD_HEAD_ATTR] = result.vad_head
             return model
         if primary_mask is not None:
             raise RuntimeError("Auxiliary-only rows require the Torch head trainer.")
@@ -1018,6 +1067,7 @@ def run_medium_profile_training(
     trainer_mode = resolve_head_trainer_mode()
     torch_cfg = _build_torch_head_config(settings) if trainer_mode == "torch" else None
     aux_tasks = resolve_torch_head_aux_tasks() if trainer_mode == "torch" else ()
+    retain_vad_head = retain_torch_vad_head_enabled() if trainer_mode == "torch" else False
     x_fit: np.ndarray = prepared.x_train.astype(np.float32, copy=False)
     y_fit: Sequence[str] = prepared.y_train
     fit_meta: Sequence[object] | None = prepared.train_meta
@@ -1136,6 +1186,7 @@ def run_medium_profile_training(
         auxiliary_targets=fit_rows.aux_targets or None,
         auxiliary_masks=fit_rows.aux_masks or None,
         primary_mask=fit_rows.primary_mask,
+        retain_vad_head=retain_vad_head,
         build_model_artifact=lambda model: build_model_artifact(
             model=model,
             feature_vector_size=int(prepared.x_train.shape[1]),
