@@ -774,14 +774,27 @@ def _train_torch_mlp_head_scoped(
             if cfg.noise_std > 0.0:
                 xb = xb + torch.randn_like(xb) * cfg.noise_std
 
-            use_mixup = cfg.mixup_alpha > 0.0 and xb.shape[0] > 1 and multitask_loss is None
+            xb_clean = xb
+            use_mixup = (
+                cfg.mixup_alpha > 0.0
+                and xb.shape[0] > 1
+                and (multitask_loss is None or teacher_t is None)
+            )
+            p_idx: Any = None
+            if use_mixup and primary_mask_t is not None:
+                p_idx = torch.nonzero(primary_mask_t[idx_t], as_tuple=False).squeeze(1)
+                use_mixup = p_idx.numel() > 1
             lam = 1.0
             yb_b = yb
             wb_b = wb
             mix_perm: Any = None
             if use_mixup:
                 lam = float(rng.beta(cfg.mixup_alpha, cfg.mixup_alpha))
-                mix_perm = torch.from_numpy(rng.permutation(xb.shape[0]))
+                if p_idx is None:
+                    mix_perm = torch.from_numpy(rng.permutation(xb.shape[0]))
+                else:
+                    mix_perm = torch.arange(xb.shape[0], dtype=torch.long)
+                    mix_perm[p_idx] = p_idx[torch.from_numpy(rng.permutation(int(p_idx.numel())))]
                 xb = lam * xb + (1.0 - lam) * xb[mix_perm]
                 yb_b = yb[mix_perm]
                 wb_b = wb[mix_perm]
@@ -880,6 +893,7 @@ def _train_torch_mlp_head_scoped(
                 per_sample = (1.0 - alpha) * per_sample + alpha * kd * wb
 
             if multitask_loss is not None:
+                features_aux = trunk(xb_clean) if use_mixup else features
                 task_losses: dict[str, Any] = {"primary_emotion": per_sample}
                 task_masks: dict[str, Any] = {
                     "primary_emotion": (
@@ -889,7 +903,7 @@ def _train_torch_mlp_head_scoped(
                     )
                 }
                 for task_name, head_module in aux_heads.items():
-                    pred_aux = head_module(features)
+                    pred_aux = head_module(features_aux)
                     target_aux = aux_tensors[task_name][idx_t]
                     mask_aux = aux_mask_tensors[task_name][idx_t]
                     if task_name == "vad":

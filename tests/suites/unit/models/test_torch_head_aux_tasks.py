@@ -768,6 +768,97 @@ def test_vad_ccc_loss_kinds_train_and_change_vad_head(kind: str) -> None:
     assert not np.allclose(result.vad_head[0], baseline.vad_head[0])
 
 
+@pytest.mark.parametrize("soft_labels", [False, True])
+def test_multitask_vad_trains_with_primary_mixup(soft_labels: bool) -> None:
+    corpus = _build_corpus()
+    targets, masks = build_torch_aux_targets(
+        fit_meta=corpus.train_meta,
+        train_utterances=corpus.utterances,
+        aux_tasks=("vad",),
+    )
+    one_hot = _one_hot_soft_labels(corpus.y_train)
+    soft = 0.7 * one_hot + 0.3 / one_hot.shape[1] if soft_labels else None
+
+    def fit(mixup_alpha: float) -> trainer_mod.TorchHeadTrainResult:
+        return train_torch_mlp_head(
+            x_train=corpus.x_train,
+            y_train=corpus.y_train,
+            config=TorchHeadTrainConfig(
+                hidden_dims=(16,),
+                max_epochs=4,
+                batch_size=7,
+                seed=3,
+                mixup_alpha=mixup_alpha,
+                vad_loss_kind="mse_ccc",
+            ),
+            auxiliary_targets=targets,
+            auxiliary_masks=masks,
+            y_soft_train=soft,
+        )
+
+    result = fit(0.2)
+    baseline = fit(0.0)
+
+    assert result.vad_head is not None and baseline.vad_head is not None
+    for weights in (*result.pipeline.named_steps["classifier"].coefs_, *result.vad_head):
+        assert np.isfinite(weights).all()
+    assert not np.allclose(_first_layer(result), _first_layer(baseline))
+    assert not np.allclose(result.vad_head[0], baseline.vad_head[0])
+
+
+def test_multitask_mixup_excludes_auxiliary_only_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    trunk_inputs: list[np.ndarray] = []
+    original_forward = torch.nn.Sequential.forward
+
+    def capture_inputs(trunk: torch.nn.Sequential, inputs: torch.Tensor) -> torch.Tensor:
+        if trunk.training:
+            trunk_inputs.append(inputs.detach().numpy().copy())
+        return original_forward(trunk, inputs)
+
+    monkeypatch.setattr(torch.nn.Sequential, "forward", capture_inputs)
+    x = np.array([[0, 3], [1, 1], [3, 0], [1e4, 1e4], [-1e4, -1e4], [1e4, -1e4]], np.float32)
+    primary_mask = np.array([True, True, True, False, False, False])
+    vad_targets = np.random.default_rng(5).random((len(x), 3)).astype(np.float32)
+    seed = 8
+    alpha = 0.2
+
+    def fit(mixup_alpha: float) -> None:
+        train_torch_mlp_head(
+            x_train=x,
+            y_train=["a", "b", "c", "placeholder", "placeholder", "placeholder"],
+            config=TorchHeadTrainConfig(
+                hidden_dims=(8,),
+                max_epochs=1,
+                batch_size=len(x),
+                seed=seed,
+                noise_std=0.1,
+                mixup_alpha=mixup_alpha,
+                vad_loss_kind="mse_ccc",
+            ),
+            auxiliary_targets={"vad": vad_targets},
+            auxiliary_masks={"vad": np.array([True, False, True, True, True, True])},
+            primary_mask=primary_mask,
+        )
+
+    fit(0.0)
+    (clean,) = trunk_inputs
+    trunk_inputs.clear()
+    fit(alpha)
+    assert len(trunk_inputs) == 2
+    mixed, auxiliary = trunk_inputs
+
+    rng = np.random.default_rng(seed)
+    batch_order = rng.permutation(len(x))
+    primary = np.flatnonzero(primary_mask[batch_order])
+    lam = float(rng.beta(alpha, alpha))
+    partners = primary[rng.permutation(len(primary))]
+    assert np.any(partners != primary)
+    np.testing.assert_array_equal(auxiliary, clean)
+    np.testing.assert_allclose(mixed[primary], lam * clean[primary] + (1.0 - lam) * clean[partners])
+
+
 def test_default_vad_loss_kind_is_mse() -> None:
     """The default keeps the pre-existing MSE VAD objective."""
     assert TorchHeadTrainConfig().vad_loss_kind == "mse"
