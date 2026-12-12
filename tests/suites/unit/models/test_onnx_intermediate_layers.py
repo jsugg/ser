@@ -49,6 +49,7 @@ REPO_ID, _, REVISION = MODEL_ID.rpartition("@")
 PINNED = PINNED_FILE_SHA256[(REPO_ID, REVISION)]
 PROJECT_PIN = onnx_xlsr.PINNED_ONNX_GRAPHS[(REPO_ID, REVISION)]
 KNOWN_PINS = dict(onnx_xlsr.PINNED_ONNX_GRAPHS)
+KNOWN_LAYER_PINS = dict(onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS)
 QUANTIZATION = {
     "op_types_to_quantize": ["MatMul", "Gemm"],
     "per_channel": False,
@@ -658,3 +659,55 @@ def test_the_env_never_changes_which_pinned_graph_loads(
         medium_module.load_medium(request).close()
         (session,) = stand_in.FakeInferenceSession.created
         assert session.loaded_bytes == GRAPH
+
+
+@pytest.mark.parametrize(
+    "known",
+    sorted(KNOWN_LAYER_PINS),
+    ids=lambda key: f"{key[1][:8]}-{key[2]}",
+)
+def test_every_known_layer_pin_is_accepted_by_read_export_record_and_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known: tuple[str, str, str]
+) -> None:
+    _layer_pins(monkeypatch, dict(KNOWN_LAYER_PINS))
+    repo_id, revision, policy = known
+    pin = KNOWN_LAYER_PINS[known]
+    model_id = f"{repo_id}@{revision}"
+
+    assert onnx_xlsr.pinned_onnx_graph(repo_id, revision, layer_policy=policy) == pin
+
+    quant_json = {
+        key: list(value) if isinstance(value, tuple) else value
+        for key, value in pin.quantization_options
+    }
+    graph = tmp_path / "medium-xlsr-int8.onnx"
+    graph.write_bytes(LAYER_GRAPH)
+    record = {
+        "schema": "ser.medium.onnx-export-record/v1",
+        "kind": "onnx-int8",
+        "source_id": model_id,
+        "source_sha256": dict(PINNED_FILE_SHA256[(repo_id, revision)]),
+        "onnx_sha256": pin.sha256,
+        "onnx_size_bytes": pin.size_bytes,
+        "max_chunk_seconds": 10,
+        "opset_version": pin.opset_version,
+        "quantization_options": quant_json,
+        "layer_policy": policy,
+    }
+    graph.with_name("export-record.json").write_text(json.dumps(record), encoding="utf-8")
+
+    encoder = read_export_record(graph, model_id=model_id, layer_policy=policy)
+    assert encoder.onnx_sha256 == pin.sha256
+    assert encoder.onnx_size_bytes == pin.size_bytes
+    assert encoder.opset_version == pin.opset_version
+    assert encoder.layer_policy == policy
+
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", str(graph))
+    runtime = replace(_runtime(LAYER_GRAPH), onnx_sha256=pin.sha256, onnx_size_bytes=pin.size_bytes)
+    head = _layer_head(tmp_path, runtime, policy, encoder_model_id=model_id)
+    expected = _reach_the_loader(monkeypatch)
+
+    with pytest.raises(_Reached):
+        medium_module.load_medium(_load_request(head, graph))
+
+    assert expected == [(pin.sha256, pin.size_bytes)]
