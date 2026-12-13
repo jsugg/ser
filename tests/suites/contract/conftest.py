@@ -230,6 +230,24 @@ def generated_medium(tmp_path_factory: pytest.TempPathFactory) -> ContractModel:
 
 
 @pytest.fixture(scope="package")
+def medium_layer_policy_writer(
+    generated_medium: ContractModel,
+) -> Callable[[Path, str], ContractModel]:
+    from tests.suites.contract._model_files import write_medium_model
+
+    graph = generated_medium.graph
+    assert graph is not None
+
+    def write(path: Path, layer_policy: str) -> ContractModel:
+        return ContractModel(
+            write_medium_model(path, graph, encoder_layer_policy=layer_policy),
+            graph,
+        )
+
+    return write
+
+
+@pytest.fixture(scope="package")
 def release_model() -> ContractModel:
     record = release_record()
     manifest, payload = read_safe_model(record.model_path.read_bytes())

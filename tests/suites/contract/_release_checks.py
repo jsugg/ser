@@ -69,7 +69,7 @@ def _skip_outside_the_release_target(config: pytest.Config, needs: str) -> None:
 
 def _check_release_graph(model: bytes, graph: OnnxGraph) -> None:
     from ser._internal.models.artifact_safe import verify_artifact
-    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS
+    from ser._internal.repr.onnx_xlsr import pinned_onnx_graph
 
     try:
         head = verify_artifact(model)
@@ -81,7 +81,7 @@ def _check_release_graph(model: bytes, graph: OnnxGraph) -> None:
     if (graph.sha256, graph.size_bytes) != (runtime.onnx_sha256, runtime.onnx_size_bytes):
         _fail("the record's graph does not match the head's pin")
     repo, _, revision = spec.model_id.partition("@")
-    pin = PINNED_ONNX_GRAPHS.get((repo, revision))
+    pin = pinned_onnx_graph(repo, revision, layer_policy=spec.layer_policy)
     if pin is None or (graph.sha256, graph.size_bytes) != (pin.sha256, pin.size_bytes):
         _fail("the record's graph does not match the project's pin for the head's encoder")
 
