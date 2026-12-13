@@ -7,6 +7,33 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-13
+
+### Added
+
+- Add opt-in `SER_ABLATION_FIT_THREADS` environment variable (defaulting to `1`) to configure
+  CPU thread limits during ablation arm fitting and final-frozen scoring without altering
+  ablation run or completion record hashes.
+- Add opt-in post-hoc per-class logit bias calibration (`SER_CALIBRATE_CLASS_BIAS=true`, default off)
+  that optimizes zero-sum per-class logit offsets on speaker-disjoint dev calibration utterances
+  using L-BFGS-B over class-balanced cross-entropy with L2 regularization and folds the offsets
+  directly into the final MLP layer's intercept before `.ser` export, keeping the `.ser` format and
+  inference latency unchanged.
+- Add per-class precision and F1 breakdowns, risk–coverage (abstention) summaries at
+  `100%`, `80%`, and `60%` coverage, and optional `natural_corpora` / `natural_uar`
+  reporting to ablation evaluation reports without altering frozen-final schemas.
+- Add the `perf.invariance` perturbation invariance gate (`ser.perf.invariance/v1`): scores
+  dev clips under gain 0.999, PCM16 rounding, -90 dBFS dither and a one-sample delay, judges
+  only `noise_floor` clips against fixed `max_dp` p95 and wide-margin flip-rate ceilings,
+  reports `digital_silence` clips without failing on them, and refuses `test` split rows by
+  default.
+- Pin the statically calibrated `A16W8` opset 21 ONNX Int8 XLS-R encoder graph for
+  `layers:18,19,20,21` in `PINNED_ONNX_LAYER_GRAPHS` and verify layer-policy graph pins in the
+  release gate.
+- Expose the optional trained continuous VAD linear head on `TorchHeadTrainResult` and allow
+  retaining it opt-in inside safe `.ser` artifacts via `encode_model(..., vad_head=...)` with
+  `SafeClassifier.predict_vad(...)` inference and byte-identical output when omitted.
+
 ## [1.5.1] - 2026-12-06
 
 ### Added
@@ -614,7 +641,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/jsugg/ser/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/jsugg/ser/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/jsugg/ser/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jsugg/ser/compare/v1.3.0...v1.4.0
