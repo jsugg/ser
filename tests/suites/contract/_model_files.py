@@ -61,7 +61,12 @@ def write_legacy_model(
 
 
 def write_medium_model(
-    path: Path, graph: OnnxGraph, *, known: bool = False, policy: FixturePolicy = _DEFAULT_POLICY
+    path: Path,
+    graph: OnnxGraph,
+    *,
+    known: bool = False,
+    policy: FixturePolicy = _DEFAULT_POLICY,
+    encoder_layer_policy: str | None = None,
 ) -> SafeModel:
     """Pin the generated graph in the head, as the ONNX backend unit tests do."""
     from ser._internal.config.schema import default_profile_model_id
@@ -103,6 +108,7 @@ def write_medium_model(
             onnx_size_bytes=graph.size_bytes,
             source_sha256=dict(PINNED_FILE_SHA256[(repo, revision)]),
         ),
+        encoder_layer_policy=encoder_layer_policy,
     )
     manifest, payload = read_safe_model(data)
     path.write_bytes(data)

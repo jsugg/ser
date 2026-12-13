@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -751,6 +752,63 @@ def test_the_release_record_checks_the_graph_against_both_pins(
     monkeypatch.setenv(RECORD_ENV, str(path))
     pin = "head's pin" if mismatch == "head" else "project's pin"
     with pytest.raises(pytest.fail.Exception, match=pin):
+        release_record()
+
+
+def test_the_release_record_checks_layer_policy_pins(
+    medium_layer_policy_writer: Callable[[Path, str], ContractModel],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_GRAPHS, PINNED_ONNX_LAYER_GRAPHS
+
+    policy = "layers:18,19,20,21"
+    model = medium_layer_policy_writer(tmp_path / "head-layers.ser", policy)
+    graph = model.graph
+    assert graph is not None
+    repo, revision = _encoder_key(model)
+    source_pin = PINNED_ONNX_LAYER_GRAPHS[(repo, revision, policy)]
+
+    record_path = tmp_path / "record.json"
+    record_path.write_text(json.dumps(_recorded_medium(model)), encoding="utf-8")
+    monkeypatch.setenv(RECORD_ENV, str(record_path))
+
+    # Wrong digest (the synthetic graph does not match the real source pin) is refused.
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
+        release_record()
+
+    # Matching only the default "last" pin must still be refused for a non-default layer policy.
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_xlsr.PINNED_ONNX_GRAPHS",
+        MappingProxyType(
+            {
+                **PINNED_ONNX_GRAPHS,
+                (repo, revision): replace(
+                    PINNED_ONNX_GRAPHS[(repo, revision)],
+                    sha256=graph.sha256,
+                    size_bytes=graph.size_bytes,
+                ),
+            }
+        ),
+    )
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
+        release_record()
+
+    # Matching the layer-policy pin is accepted.
+    approved_pin = replace(source_pin, sha256=graph.sha256, size_bytes=graph.size_bytes)
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS",
+        MappingProxyType({**PINNED_ONNX_LAYER_GRAPHS, (repo, revision, policy): approved_pin}),
+    )
+    parsed = release_record()
+    assert parsed.onnx_graph == graph
+
+    # An unpinned layer policy is refused even when the graph matches the head's own pin.
+    unpinned_model = medium_layer_policy_writer(tmp_path / "head-unpinned.ser", "layers:12,13")
+    unpinned_record = tmp_path / "record-unpinned.json"
+    unpinned_record.write_text(json.dumps(_recorded_medium(unpinned_model)), encoding="utf-8")
+    monkeypatch.setenv(RECORD_ENV, str(unpinned_record))
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
         release_record()
 
 

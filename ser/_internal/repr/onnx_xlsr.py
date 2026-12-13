@@ -74,7 +74,34 @@ PINNED_ONNX_GRAPHS: Final[Mapping[tuple[str, str], PinnedOnnxGraph]] = MappingPr
 # Approved graphs exported with a non-default ``--layer-policy``, keyed by
 # ``(repo_id, revision, layer_policy)``; the ``last`` graphs stay in ``PINNED_ONNX_GRAPHS``.
 PINNED_ONNX_LAYER_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnxGraph]] = MappingProxyType(
-    {}
+    {
+        (
+            "facebook/wav2vec2-xls-r-300m",
+            "13c621bf60edceade45b15915ef17bfbe73e4979",
+            "layers:18,19,20,21",
+        ): PinnedOnnxGraph(
+            sha256="a3018885d51d36edeed16c2c3774d2f19fc2078f7b67536194300862d30c237b",
+            size_bytes=318_100_896,
+            opset_version=21,
+            quantization_options=(
+                ("activation_type", "QUInt16"),
+                ("calibration_clip_count", 320),
+                (
+                    "calibration_digest",
+                    "13fd10f97cccb14478e160a9d08bf3bee726c8c3b8f42d7728124a001593ab61",
+                ),
+                ("calibration_method", "minmax"),
+                ("op_types_to_quantize", ("MatMul", "Gemm")),
+                ("per_channel", True),
+                ("quant_format", "QDQ"),
+                ("quantization_mode", "static"),
+                ("reduce_range", False),
+                ("use_external_data_format", False),
+                ("weight_type", "QInt8"),
+            ),
+            layer_policy="layers:18,19,20,21",
+        ),
+    }
 )
 
 
