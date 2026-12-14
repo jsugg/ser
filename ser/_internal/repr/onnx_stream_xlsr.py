@@ -13,10 +13,10 @@ from numpy.typing import NDArray
 
 from ser._internal.models.artifact_safe import StreamEncoderRuntime
 from ser._internal.repr.onnx_xlsr import (
+    _create_onnx_session,
     _staged_verified_onnx_path,
     staging_root,
 )
-from ser._internal.runtime.onnx_runtime import import_onnxruntime
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
 
 STREAM_SAMPLE_RATE_HZ: Final[int] = CANONICAL_SAMPLE_RATE
@@ -131,13 +131,7 @@ class OnnxStreamXLSRBackend:
         max_threads: int = 2,
         staging_dir: str | None = None,
     ) -> None:
-        ort = import_onnxruntime()
         root = staging_dir if staging_dir is not None else staging_root()
-
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = max_threads
-        so.inter_op_num_threads = 1
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
         with _staged_verified_onnx_path(
             Path(frontend_path),
@@ -145,9 +139,7 @@ class OnnxStreamXLSRBackend:
             expected_size_bytes=runtime.frontend_onnx_size_bytes,
             staging_dir=root,
         ) as staged_fe:
-            self._fe: Any = ort.InferenceSession(
-                str(staged_fe), sess_options=so, providers=["CPUExecutionProvider"]
-            )
+            self._fe: Any = _create_onnx_session(staged_fe, max_threads=max_threads)
         try:
             with _staged_verified_onnx_path(
                 Path(step_path),
@@ -155,9 +147,7 @@ class OnnxStreamXLSRBackend:
                 expected_size_bytes=runtime.step_onnx_size_bytes,
                 staging_dir=root,
             ) as staged_step:
-                self._step: Any = ort.InferenceSession(
-                    str(staged_step), sess_options=so, providers=["CPUExecutionProvider"]
-                )
+                self._step: Any = _create_onnx_session(staged_step, max_threads=max_threads)
         except BaseException:
             self._fe = None
             raise

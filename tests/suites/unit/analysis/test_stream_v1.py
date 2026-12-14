@@ -1084,6 +1084,7 @@ def test_streaming_load_closes_encoder_if_classifier_load_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import ser._internal.analysis.streaming as streaming_mod
+    import ser._internal.repr.onnx_stream_xlsr as stream_onnx_mod
 
     stream_path, stream_sha = _write_streaming_artifact(tmp_path / "leak_load.ser", dim=16)
     closed = False
@@ -1096,7 +1097,7 @@ def test_streaming_load_closes_encoder_if_classifier_load_fails(
             nonlocal closed
             closed = True
 
-    monkeypatch.setattr(streaming_mod, "OnnxStreamXLSRBackend", _FakeOnnxBackend)
+    monkeypatch.setattr(stream_onnx_mod, "OnnxStreamXLSRBackend", _FakeOnnxBackend)
     monkeypatch.setattr(
         streaming_mod,
         "load_classifier_payload",

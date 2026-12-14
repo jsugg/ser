@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from types import TracebackType
-from typing import Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -31,16 +31,6 @@ from ser._internal.models.artifact_safe import (
     StreamEncoderRuntime,
     load_classifier_payload,
 )
-from ser._internal.repr.onnx_stream_xlsr import (
-    STREAM_FRAME_RF,
-    STREAM_FRAME_TAIL,
-    STREAM_SAMPLE_RATE_HZ,
-    OnnxStreamXLSRBackend,
-    StatefulStreamEncoder,
-    StreamingCausalNorm,
-    StreamState,
-)
-from ser._internal.repr.onnx_xlsr import OnnxGraphDigestMismatch
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
 from ser.runtime.contracts import (
@@ -62,7 +52,17 @@ from ser.runtime.schema import (
     UtteranceUncertainty,
 )
 
-_ROUNDING_TOLERANCE = 1e-9
+if TYPE_CHECKING:
+    from ser._internal.repr.onnx_stream_xlsr import (
+        StatefulStreamEncoder,
+        StreamingCausalNorm,
+        StreamState,
+    )
+
+_ROUNDING_TOLERANCE: Final[float] = 1e-9
+STREAM_SAMPLE_RATE_HZ: Final[int] = 16_000
+STREAM_FRAME_RF: Final[int] = 400
+STREAM_FRAME_TAIL: Final[int] = 80
 
 
 def _finite_number(value: object) -> bool:
@@ -252,7 +252,9 @@ class StreamSession:
         self._encoder = analyzer._encoder
         self._hop_samples = self._encoder.chunk_frames * 320
         self._state_mode: Literal["open", "too_long", "failed", "finalized", "closed"] = "open"
-        self._norm = StreamingCausalNorm(sample_rate_hz=STREAM_SAMPLE_RATE_HZ)
+        from ser._internal.repr.onnx_stream_xlsr import StreamingCausalNorm as _CausalNorm
+
+        self._norm: StreamingCausalNorm = _CausalNorm(sample_rate_hz=STREAM_SAMPLE_RATE_HZ)
         self._enc_state: StreamState | None = self._encoder.init_state()
         self._active_stats = _RunningStats(
             self._encoder.hidden_size,
@@ -824,6 +826,9 @@ class StreamingAnalyzer:
             step_onnx_path=step_onnx_path,
             settings=resolved_settings,
         )
+        from ser._internal.repr.onnx_stream_xlsr import OnnxStreamXLSRBackend
+        from ser._internal.repr.onnx_xlsr import OnnxGraphDigestMismatch
+
         try:
             encoder = OnnxStreamXLSRBackend(
                 frontend_path=fe_path,
