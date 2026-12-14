@@ -7,6 +7,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-14
+
+### Changed
+
+- Refresh the `medium` ONNX release model bundle to Wave 7 (`seed-2026`, `sha256: 96c26231…`)
+  targeting the same pinned `layers:18,19,20,21` Static `A16W8` opset-21 XLS-R encoder
+  (`a3018885…`), improving natural English (`MSP-Podcast` UAR `+1.45 pp`, Valence CCC `+0.035`,
+  ECE `−29%`), Spanish (`MESD` `+4.07 pp`), Brazilian Portuguese (`EmoUERJ` `+2.07 pp`), and
+  youth recall with zero runtime or ONNX graph changes.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added
@@ -641,7 +651,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/jsugg/ser/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/jsugg/ser/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/jsugg/ser/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/jsugg/ser/compare/v1.4.0...v1.5.0
