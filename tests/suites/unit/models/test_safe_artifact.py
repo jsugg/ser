@@ -268,7 +268,7 @@ def test_invalid_manifest_or_weights(safe_bytes: bytes, part: str) -> None:
 
 def test_bounded_model_reads(tmp_path: Path) -> None:
     path = tmp_path / "oversize"
-    raw = bytes(8 * 1024 * 1024 + 1)
+    raw = bytes(artifact_safe.MAX_FILE_SIZE + 1)
     path.write_bytes(raw)
     with pytest.raises(AnalysisModelLoadError, match="size"):
         read_model_file(path)

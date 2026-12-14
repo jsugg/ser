@@ -189,7 +189,7 @@ against your allow-list before `load`, as `open_analyzer` does below. If you alr
 SHA-256, pass it as `expected_sha256`: a file with another digest raises `AnalysisModelLoadError` before
 anything in it is deserialised.
 
-A `.ser` file contains no executable code, is at most 8 MiB, and states the extensions a reader must
+A `.ser` file contains no executable code, is at most 24 MiB, and states the extensions a reader must
 understand in a `required` list. A reader refuses a file that lists an extension it does not know
 ([ADR 0004](adr/0004-model-artifact-format.md)). The analyser loads `.ser` files by default. It refuses a
 legacy pickle unless you pass `allow_legacy_baseline=True`, and you should do that only for a file you

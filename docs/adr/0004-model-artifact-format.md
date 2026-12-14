@@ -11,7 +11,7 @@ tampering by someone who can recompute them. This includes edits to the
 declared feature version. Compare the entire file's SHA-256 against a digest
 received through a trusted channel to verify the selected bytes.
 
-The analyser reads this format by default. Only regular files up to 8 MiB are accepted.
+The analyser reads this format by default. Only regular files up to 24 MiB are accepted.
 
 The manifest records the model and label-set ids, ordered class labels, the
 handcrafted feature set and version, dimension and training audio form,
@@ -434,6 +434,16 @@ inline and with process isolation:
 > Using the discovered medium model ser_model_backup.pkl; set SER_MODEL_FILE_NAME to choose another.
 
 The release quality gate's `--medium-model-file-name` always names its model.
+
+## Decoupled residual heads and standalone VAD trunks
+
+An artifact may replace the default sequential MLP head with a ResNet-style LayerNorm+GELU
+categorical head (`"head_architecture": "res_ln_gelu"`), and/or attach an independent
+LayerNorm+GELU continuous VAD trunk (`"vad_trunk": "ln_gelu_tanh"`). Both extensions are
+omitted from default MLP artifacts (leaving their bytes unchanged). When present, each key
+must be listed in `required` once and match its corresponding payload block (`residual_head`
+or `vad_trunk`), so older readers fail closed instead of misinterpreting the weights. A
+standalone `vad_trunk` and legacy shared-trunk `vad_head` are mutually exclusive.
 
 ## Alternatives
 

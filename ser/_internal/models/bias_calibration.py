@@ -6,13 +6,16 @@ import copy
 import math
 import os
 from collections.abc import Callable
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+if TYPE_CHECKING:
+    from ser._internal.models.artifact_safe import ScaledResidualHead
 
 CALIBRATE_CLASS_BIAS_ENV: Final = "SER_CALIBRATE_CLASS_BIAS"
 _SUPPORTED_ACTIVATIONS: Final = frozenset({"identity", "logistic", "tanh", "relu"})
@@ -286,11 +289,78 @@ def fold_bias_into_pipeline(
 apply_class_bias_to_pipeline = fold_bias_into_pipeline
 
 
+def residual_head_logits(
+    head: ScaledResidualHead,
+    features: ArrayLike,
+) -> NDArray[np.float64]:
+    """Compute raw pre-activation output logits for a :class:`ScaledResidualHead`."""
+    from ser._internal.models.artifact_safe import SafeClassifier, ScaledResidualHead, _Weights
+
+    if not isinstance(head, ScaledResidualHead):
+        raise TypeError("Expected a ScaledResidualHead.")
+    dimension = int(head.residual_head.projection.coefs.shape[0])
+    classifier = SafeClassifier(
+        _Weights(
+            layers=(),
+            activation="gelu",
+            mean=head.mean,
+            scale=head.scale,
+            residual_head=head.residual_head,
+        ),
+        head.classes,
+        dimension,
+    )
+    return np.asarray(classifier.logits(features), dtype=np.float64)
+
+
+def fold_bias_into_residual_head(
+    head: ScaledResidualHead,
+    bias_offsets: NDArray[np.float64],
+) -> ScaledResidualHead:
+    """Return a copy of ``head`` with ``bias_offsets`` added to ``residual_head.output[1]``.
+
+    Never mutates ``head`` in place. Accumulates in ``float64`` and casts back to the output
+    layer's original floating-point dtype.
+    """
+    from ser._internal.models.artifact_safe import ResidualHeadWeights, ScaledResidualHead
+
+    if not isinstance(head, ScaledResidualHead):
+        raise TypeError("Expected a ScaledResidualHead.")
+    offsets = np.asarray(bias_offsets, dtype=np.float64)
+    out_coefs, out_bias = head.residual_head.output
+    last_intercept = np.asarray(out_bias)
+    if offsets.ndim != 1 or offsets.shape != last_intercept.shape:
+        raise ValueError(
+            f"bias_offsets shape {offsets.shape} does not match final intercept shape "
+            f"{last_intercept.shape}."
+        )
+    if not np.all(np.isfinite(offsets)):
+        raise ValueError("bias_offsets must contain only finite values.")
+    updated_bias = (np.asarray(out_bias, dtype=np.float64) + offsets).astype(
+        last_intercept.dtype, copy=False
+    )
+    if not np.all(np.isfinite(updated_bias)):
+        raise ValueError("Folding bias_offsets produced non-finite classifier intercepts.")
+    updated_residual = ResidualHeadWeights(
+        projection=head.residual_head.projection,
+        blocks=head.residual_head.blocks,
+        output=(out_coefs, updated_bias),
+    )
+    return ScaledResidualHead(
+        classes=head.classes,
+        residual_head=updated_residual,
+        mean=head.mean,
+        scale=head.scale,
+    )
+
+
 __all__ = [
     "CALIBRATE_CLASS_BIAS_ENV",
     "apply_class_bias_to_pipeline",
     "class_bias_calibration_enabled",
     "fit_class_bias_offsets",
     "fold_bias_into_pipeline",
+    "fold_bias_into_residual_head",
     "pipeline_logits",
+    "residual_head_logits",
 ]

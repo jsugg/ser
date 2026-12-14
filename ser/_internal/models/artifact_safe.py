@@ -25,7 +25,7 @@ MAGIC = b"SER-MODEL\0"
 VERSION = 1
 _HEADER = struct.Struct(">10sII")
 _DIGEST_SIZE = hashlib.sha256().digest_size
-MAX_FILE_SIZE = 8 * 1024 * 1024
+MAX_FILE_SIZE = 24 * 1024 * 1024
 _MAX_MANIFEST = 256 * 1024
 MODEL_CREATED_AT_ENV = "SER_MODEL_CREATED_AT"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -38,6 +38,9 @@ _POOLING_FEATURE_MULTIPLIERS: dict[str, int] = {
     "mean_std_q10_q90": 4,
 }
 _ACTIVATIONS = {"identity", "logistic", "tanh", "relu"}
+_HEAD_ARCHITECTURE_RES_LN_GELU = "res_ln_gelu"
+_VAD_TRUNK_LN_GELU_TANH = "ln_gelu_tanh"
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _LICENCES = {"open", "non-commercial", "research-only", "academic-only", "share-alike"}
 _FEATURES = {"mfcc": 40, "chroma": 12, "mel": 128, "contrast": 7, "tonnetz": 6, "mfcc_stats": 30}
 _READING_EXTENSIONS = ("confidence_floor", "proven_language_set")
@@ -46,6 +49,8 @@ _REQUIRED_EXTENSIONS = (
     "calibration",
     "encoder_runtime",
     "encoder_layer_policy",
+    "head_architecture",
+    "vad_trunk",
 )
 _ENCODER_RUNTIME_SOURCE_FILES = (
     "config.json",
@@ -184,35 +189,399 @@ def _array(value: object, rank: int) -> _Array:
 
 
 @dataclass(frozen=True)
+class LayerNormParams:
+    """Data-only affine LayerNorm parameters."""
+
+    weight: _Array
+    bias: _Array
+    eps: float = 1e-5
+
+
+@dataclass(frozen=True)
+class NormLinearLayer:
+    """Data-only Linear(in_dim, out_dim) followed by LayerNorm(out_dim)."""
+
+    coefs: _Array
+    bias: _Array
+    norm: LayerNormParams
+
+
+@dataclass(frozen=True)
+class ResidualBlockWeights:
+    """Two-layer LN+GELU residual block: ``GELU(h + LN(W2 GELU(LN(W1 h))))``."""
+
+    first: NormLinearLayer
+    second: NormLinearLayer
+
+
+@dataclass(frozen=True)
+class ResidualHeadWeights:
+    """Data-only weights for a ResNet-style LN+GELU categorical head."""
+
+    projection: NormLinearLayer
+    blocks: tuple[ResidualBlockWeights, ...]
+    output: _Layer
+
+
+@dataclass(frozen=True)
+class DecoupledVadTrunkWeights:
+    """Data-only weights for a standalone LN+GELU -> tanh continuous VAD trunk."""
+
+    layers: tuple[NormLinearLayer, ...]
+    output: _Layer
+
+
+@dataclass(frozen=True)
+class ScaledResidualHead:
+    """Fitted residual categorical head with optional StandardScaler statistics."""
+
+    classes: tuple[str, ...]
+    residual_head: ResidualHeadWeights
+    mean: _Array | None = None
+    scale: _Array | None = None
+
+
+@dataclass(frozen=True)
 class _Weights:
     layers: tuple[_Layer, ...]
     activation: str
     mean: _Array | None
     scale: _Array | None
     vad_head: _Layer | None = None
+    residual_head: ResidualHeadWeights | None = None
+    vad_trunk: DecoupledVadTrunkWeights | None = None
+
+
+def _validate_positive_eps(value: object, part: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _invalid(part)
+    eps = float(value)
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise _invalid(part)
+    return eps
+
+
+def _validate_array_pair(
+    coefs: object,
+    bias: object,
+    *,
+    expected_in: int,
+    expected_out: int | None,
+    part: str,
+) -> _Layer:
+    if (
+        not isinstance(coefs, np.ndarray)
+        or not isinstance(bias, np.ndarray)
+        or coefs.dtype.name not in {"float32", "float64"}
+        or bias.dtype.name not in {"float32", "float64"}
+        or coefs.dtype != bias.dtype
+    ):
+        raise _invalid(f"{part} dtype")
+    if coefs.ndim != 2 or bias.ndim != 1 or coefs.shape[0] != expected_in:
+        raise _invalid(f"{part} dimensions")
+    out_dim = int(coefs.shape[1])
+    if out_dim < 1 or bias.shape != (out_dim,):
+        raise _invalid(f"{part} dimensions")
+    if expected_out is not None and out_dim != expected_out:
+        raise _invalid(f"{part} dimensions")
+    if not (np.all(np.isfinite(coefs)) and np.all(np.isfinite(bias))):
+        raise _invalid(f"{part} values")
+    return cast(_Array, coefs), cast(_Array, bias)
+
+
+def _encode_norm_linear(
+    layer: NormLinearLayer,
+    *,
+    expected_in: int,
+    expected_out: int | None,
+    part: str,
+) -> tuple[dict[str, object], int]:
+    if not isinstance(layer, NormLinearLayer) or not isinstance(layer.norm, LayerNormParams):
+        raise _invalid(part)
+    coefs, bias = _validate_array_pair(
+        layer.coefs,
+        layer.bias,
+        expected_in=expected_in,
+        expected_out=expected_out,
+        part=part,
+    )
+    out_dim = int(coefs.shape[1])
+    eps = _validate_positive_eps(layer.norm.eps, f"{part} norm eps")
+    ln_w, ln_b = layer.norm.weight, layer.norm.bias
+    if (
+        not isinstance(ln_w, np.ndarray)
+        or not isinstance(ln_b, np.ndarray)
+        or ln_w.dtype != coefs.dtype
+        or ln_b.dtype != coefs.dtype
+        or ln_w.shape != (out_dim,)
+        or ln_b.shape != (out_dim,)
+        or not (np.all(np.isfinite(ln_w)) and np.all(np.isfinite(ln_b)))
+    ):
+        raise _invalid(f"{part} norm parameters")
+    return (
+        {
+            "coefs": _array_json(coefs),
+            "bias": _array_json(bias),
+            "norm": {
+                "weight": _array_json(ln_w),
+                "bias": _array_json(ln_b),
+                "eps": eps,
+            },
+        },
+        out_dim,
+    )
+
+
+def _read_norm_linear(
+    raw: object,
+    *,
+    expected_in: int,
+    expected_out: int | None,
+    part: str,
+) -> NormLinearLayer:
+    entry = _obj(raw, part)
+    if entry.keys() != {"coefs", "bias", "norm"}:
+        raise _invalid(part)
+    coefs = _array(entry.get("coefs"), 2)
+    bias = _array(entry.get("bias"), 1)
+    if coefs.shape[0] != expected_in or coefs.shape[1] != bias.size or coefs.dtype != bias.dtype:
+        raise _invalid(f"{part} dimensions or dtypes")
+    out_dim = int(bias.size)
+    if expected_out is not None and out_dim != expected_out:
+        raise _invalid(f"{part} dimensions")
+    raw_norm = _obj(entry.get("norm"), f"{part} norm")
+    if raw_norm.keys() != {"weight", "bias", "eps"}:
+        raise _invalid(f"{part} norm")
+    ln_w = _array(raw_norm.get("weight"), 1)
+    ln_b = _array(raw_norm.get("bias"), 1)
+    eps = _validate_positive_eps(raw_norm.get("eps"), f"{part} norm eps")
+    if (
+        ln_w.shape != (out_dim,)
+        or ln_b.shape != (out_dim,)
+        or ln_w.dtype != coefs.dtype
+        or ln_b.dtype != coefs.dtype
+    ):
+        raise _invalid(f"{part} norm dimensions or dtypes")
+    return NormLinearLayer(coefs=coefs, bias=bias, norm=LayerNormParams(ln_w, ln_b, eps))
+
+
+def _encode_residual_head(
+    head: ResidualHeadWeights,
+    *,
+    expected_out: int,
+) -> tuple[dict[str, object], int]:
+    if not isinstance(head, ResidualHeadWeights):
+        raise _invalid("residual head")
+    if not isinstance(head.projection, NormLinearLayer) or not isinstance(
+        head.projection.coefs, np.ndarray
+    ):
+        raise _invalid("residual head projection")
+    if head.projection.coefs.ndim != 2 or head.projection.coefs.shape[0] < 1:
+        raise _invalid("residual head projection")
+    dimension = int(head.projection.coefs.shape[0])
+    proj_json, hidden = _encode_norm_linear(
+        head.projection,
+        expected_in=dimension,
+        expected_out=None,
+        part="residual head projection",
+    )
+    if not head.blocks:
+        raise _invalid("residual head blocks")
+    blocks_json: list[dict[str, object]] = []
+    for block in head.blocks:
+        if not isinstance(block, ResidualBlockWeights):
+            raise _invalid("residual block")
+        first_json, _ = _encode_norm_linear(
+            block.first,
+            expected_in=hidden,
+            expected_out=hidden,
+            part="residual block first layer",
+        )
+        second_json, _ = _encode_norm_linear(
+            block.second,
+            expected_in=hidden,
+            expected_out=hidden,
+            part="residual block second layer",
+        )
+        blocks_json.append({"first": first_json, "second": second_json})
+    if not isinstance(head.output, tuple) or len(head.output) != 2:
+        raise _invalid("residual head output")
+    out_coefs, out_bias = _validate_array_pair(
+        head.output[0],
+        head.output[1],
+        expected_in=hidden,
+        expected_out=expected_out,
+        part="residual head output",
+    )
+    return (
+        {
+            "projection": proj_json,
+            "blocks": blocks_json,
+            "output": {
+                "coefs": _array_json(out_coefs),
+                "bias": _array_json(out_bias),
+            },
+        },
+        dimension,
+    )
+
+
+def _read_residual_head(
+    raw: object,
+    *,
+    dimension: int,
+    expected_out: int,
+) -> ResidualHeadWeights:
+    entry = _obj(raw, "residual head")
+    if entry.keys() != {"projection", "blocks", "output"}:
+        raise _invalid("residual head")
+    projection = _read_norm_linear(
+        entry.get("projection"),
+        expected_in=dimension,
+        expected_out=None,
+        part="residual head projection",
+    )
+    hidden = int(projection.bias.size)
+    raw_blocks = _items(entry.get("blocks"), "residual head blocks")
+    if not raw_blocks:
+        raise _invalid("residual head blocks")
+    blocks: list[ResidualBlockWeights] = []
+    for raw_block in raw_blocks:
+        block_obj = _obj(raw_block, "residual block")
+        if block_obj.keys() != {"first", "second"}:
+            raise _invalid("residual block")
+        first = _read_norm_linear(
+            block_obj.get("first"),
+            expected_in=hidden,
+            expected_out=hidden,
+            part="residual block first layer",
+        )
+        second = _read_norm_linear(
+            block_obj.get("second"),
+            expected_in=hidden,
+            expected_out=hidden,
+            part="residual block second layer",
+        )
+        blocks.append(ResidualBlockWeights(first=first, second=second))
+    raw_out = _obj(entry.get("output"), "residual head output")
+    if raw_out.keys() != {"coefs", "bias"}:
+        raise _invalid("residual head output")
+    out_coefs = _array(raw_out.get("coefs"), 2)
+    out_bias = _array(raw_out.get("bias"), 1)
+    if (
+        out_coefs.shape != (hidden, expected_out)
+        or out_bias.shape != (expected_out,)
+        or out_coefs.dtype != out_bias.dtype
+    ):
+        raise _invalid("residual head output dimensions or dtypes")
+    return ResidualHeadWeights(
+        projection=projection,
+        blocks=tuple(blocks),
+        output=(out_coefs, out_bias),
+    )
+
+
+def _encode_vad_trunk(
+    trunk: DecoupledVadTrunkWeights,
+    *,
+    dimension: int,
+) -> dict[str, object]:
+    if not isinstance(trunk, DecoupledVadTrunkWeights) or not trunk.layers:
+        raise _invalid("vad trunk")
+    layers_json: list[dict[str, object]] = []
+    width = dimension
+    for layer in trunk.layers:
+        layer_json, width = _encode_norm_linear(
+            layer,
+            expected_in=width,
+            expected_out=None,
+            part="vad trunk layer",
+        )
+        layers_json.append(layer_json)
+    if not isinstance(trunk.output, tuple) or len(trunk.output) != 2:
+        raise _invalid("vad trunk output")
+    out_coefs, out_bias = _validate_array_pair(
+        trunk.output[0],
+        trunk.output[1],
+        expected_in=width,
+        expected_out=3,
+        part="vad trunk output",
+    )
+    return {
+        "layers": layers_json,
+        "output": {
+            "coefs": _array_json(out_coefs),
+            "bias": _array_json(out_bias),
+        },
+    }
+
+
+def _read_vad_trunk(raw: object, *, dimension: int) -> DecoupledVadTrunkWeights:
+    entry = _obj(raw, "vad trunk")
+    if entry.keys() != {"layers", "output"}:
+        raise _invalid("vad trunk")
+    raw_layers = _items(entry.get("layers"), "vad trunk layers")
+    if not raw_layers:
+        raise _invalid("vad trunk layers")
+    layers: list[NormLinearLayer] = []
+    width = dimension
+    for raw_layer in raw_layers:
+        layer = _read_norm_linear(
+            raw_layer,
+            expected_in=width,
+            expected_out=None,
+            part="vad trunk layer",
+        )
+        layers.append(layer)
+        width = int(layer.bias.size)
+    raw_out = _obj(entry.get("output"), "vad trunk output")
+    if raw_out.keys() != {"coefs", "bias"}:
+        raise _invalid("vad trunk output")
+    out_coefs = _array(raw_out.get("coefs"), 2)
+    out_bias = _array(raw_out.get("bias"), 1)
+    if out_coefs.shape != (width, 3) or out_bias.shape != (3,) or out_coefs.dtype != out_bias.dtype:
+        raise _invalid("vad trunk output dimensions or dtypes")
+    return DecoupledVadTrunkWeights(layers=tuple(layers), output=(out_coefs, out_bias))
 
 
 def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _Weights:
     payload = _decode_json(data, "weights")
-    activation = _text(payload.get("activation"), "hidden activation")
-    if activation not in _ACTIVATIONS:
-        raise _invalid("hidden activation")
     expected_output = "logistic" if len(labels) == 2 else "softmax"
     if payload.get("output") != expected_output:
         raise _invalid("output activation")
+    expected_out_dim = 1 if len(labels) == 2 else len(labels)
+
+    has_residual = "residual_head" in payload
+    has_layers = "layers" in payload
+    if has_residual == has_layers:
+        raise _invalid("classifier head layout")
 
     layers: list[_Layer] = []
-    width = dimension
-    for raw_layer in _items(payload.get("layers"), "layers"):
-        layer = _obj(raw_layer, "layer")
-        coefs = _array(layer.get("coefs"), 2)
-        bias = _array(layer.get("bias"), 1)
-        if coefs.shape != (width, bias.size) or coefs.dtype != bias.dtype:
-            raise _invalid("layer dimensions or dtypes")
-        layers.append((coefs, bias))
-        width = bias.size
-    if not layers or width != (1 if len(labels) == 2 else len(labels)):
-        raise _invalid("output dimensions")
+    activation = "gelu"
+    residual_head: ResidualHeadWeights | None = None
+    if has_residual:
+        if payload.get("activation") != "gelu":
+            raise _invalid("hidden activation")
+        residual_head = _read_residual_head(
+            payload["residual_head"],
+            dimension=dimension,
+            expected_out=expected_out_dim,
+        )
+    else:
+        activation = _text(payload.get("activation"), "hidden activation")
+        if activation not in _ACTIVATIONS:
+            raise _invalid("hidden activation")
+        width = dimension
+        for raw_layer in _items(payload.get("layers"), "layers"):
+            layer = _obj(raw_layer, "layer")
+            coefs = _array(layer.get("coefs"), 2)
+            bias = _array(layer.get("bias"), 1)
+            if coefs.shape != (width, bias.size) or coefs.dtype != bias.dtype:
+                raise _invalid("layer dimensions or dtypes")
+            layers.append((coefs, bias))
+            width = bias.size
+        if not layers or width != expected_out_dim:
+            raise _invalid("output dimensions")
 
     mean = None if payload.get("mean") is None else _array(payload["mean"], 1)
     scale = None if payload.get("scale") is None else _array(payload["scale"], 1)
@@ -221,8 +590,13 @@ def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _W
     ):
         raise _invalid("scaler state")
 
+    if "vad_head" in payload and "vad_trunk" in payload:
+        raise _invalid("vad head and vad trunk are mutually exclusive")
+
     vad_head: _Layer | None = None
     if "vad_head" in payload:
+        if residual_head is not None:
+            raise _invalid("shared vad head requires mlp layers")
         raw_vad = _obj(payload["vad_head"], "vad head")
         if raw_vad.keys() != {"coefs", "bias"}:
             raise _invalid("vad head")
@@ -236,7 +610,20 @@ def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _W
         ):
             raise _invalid("vad head dimensions or dtypes")
         vad_head = (vad_coefs, vad_bias)
-    return _Weights(tuple(layers), activation, mean, scale, vad_head=vad_head)
+
+    vad_trunk: DecoupledVadTrunkWeights | None = None
+    if "vad_trunk" in payload:
+        vad_trunk = _read_vad_trunk(payload["vad_trunk"], dimension=dimension)
+
+    return _Weights(
+        tuple(layers),
+        activation,
+        mean,
+        scale,
+        vad_head=vad_head,
+        residual_head=residual_head,
+        vad_trunk=vad_trunk,
+    )
 
 
 def scaled_probabilities(logits: _Array, temperature: float) -> NDArray[np.float64]:
@@ -254,6 +641,32 @@ def scaled_probabilities(logits: _Array, temperature: float) -> NDArray[np.float
     np.exp(shifted, out=shifted)
     shifted /= shifted.sum(axis=1, keepdims=True)
     return shifted
+
+
+def _gelu(values: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Exact Gaussian Error Linear Unit matching ``torch.nn.functional.gelu``."""
+    from scipy.special import erf
+
+    return np.asarray(0.5 * values * (1.0 + erf(values * _INV_SQRT2)), dtype=np.float64)
+
+
+def _layer_norm(values: NDArray[np.float64], norm: LayerNormParams) -> NDArray[np.float64]:
+    """Per-row affine LayerNorm matching ``torch.nn.LayerNorm``."""
+    mean = values.mean(axis=-1, keepdims=True)
+    var = np.mean((values - mean) ** 2, axis=-1, keepdims=True)
+    normalized = (values - mean) / np.sqrt(var + norm.eps)
+    return np.asarray(
+        normalized * np.asarray(norm.weight, dtype=np.float64)
+        + np.asarray(norm.bias, dtype=np.float64),
+        dtype=np.float64,
+    )
+
+
+def _apply_norm_linear(values: NDArray[np.float64], layer: NormLinearLayer) -> NDArray[np.float64]:
+    affine = values @ np.asarray(layer.coefs, dtype=np.float64) + np.asarray(
+        layer.bias, dtype=np.float64
+    )
+    return _layer_norm(affine, layer.norm)
 
 
 class SafeClassifier:
@@ -274,10 +687,8 @@ class SafeClassifier:
         self.classes_ = np.asarray(labels, dtype=np.str_)
         self.n_features_in_ = dimension
 
-    def _penultimate_hidden(self, features: ArrayLike) -> NDArray[Any]:
-        """Validate, scale, and propagate features through all hidden layers."""
-        from scipy.special import expit
-
+    def _scale_features(self, features: ArrayLike) -> NDArray[Any]:
+        """Validate and apply optional StandardScaler statistics, preserving input float dtype."""
         values = np.asarray(features)
         if values.dtype not in (np.float16, np.float32, np.float64):
             values = np.asarray(features, dtype=np.float64)
@@ -294,9 +705,15 @@ class SafeClassifier:
                 values -= self._weights.mean.astype(values.dtype, copy=False)
             if self._weights.scale is not None:
                 values /= self._weights.scale.astype(values.dtype, copy=False)
+        return values
+
+    def _penultimate_hidden(self, features: ArrayLike) -> NDArray[Any]:
+        """Validate, scale, and propagate features through all hidden layers."""
+        from scipy.special import expit
+
+        values = self._scale_features(features)
         for coefs, bias in self._weights.layers[:-1]:
-            values = values @ coefs
-            values += bias
+            values = values @ coefs + bias
             match self._weights.activation:
                 case "relu":
                     np.maximum(values, 0, out=values)
@@ -306,8 +723,26 @@ class SafeClassifier:
                     expit(values, out=values)
         return values
 
+    def _residual_logits(self, features: ArrayLike) -> NDArray[np.float64]:
+        assert self._weights.residual_head is not None
+        head = self._weights.residual_head
+        values = np.asarray(self._scale_features(features), dtype=np.float64)
+        hidden = _gelu(_apply_norm_linear(values, head.projection))
+        for block in head.blocks:
+            res = _gelu(_apply_norm_linear(hidden, block.first))
+            res = _apply_norm_linear(res, block.second)
+            hidden = _gelu(hidden + res)
+        out_coefs, out_bias = head.output
+        return np.asarray(
+            hidden @ np.asarray(out_coefs, dtype=np.float64)
+            + np.asarray(out_bias, dtype=np.float64),
+            dtype=np.float64,
+        )
+
     def logits(self, features: ArrayLike) -> _Array:
         """Return the affine outputs before logistic or softmax activation."""
+        if self._weights.residual_head is not None:
+            return cast(_Array, self._residual_logits(features))
         values = self._penultimate_hidden(features)
         coefs, bias = self._weights.layers[-1]
         values = values @ coefs
@@ -315,7 +750,17 @@ class SafeClassifier:
         return cast(_Array, values)
 
     def predict_vad(self, features: ArrayLike) -> NDArray[np.float64] | None:
-        """Predict continuous (valence, arousal, dominance) if a VAD head is retained."""
+        """Predict continuous (valence, arousal, dominance) if a VAD head or trunk is retained."""
+        if self._weights.vad_trunk is not None:
+            trunk = self._weights.vad_trunk
+            hidden = np.asarray(self._scale_features(features), dtype=np.float64)
+            for layer in trunk.layers:
+                hidden = _gelu(_apply_norm_linear(hidden, layer))
+            out_coefs, out_bias = trunk.output
+            raw_vad = hidden @ np.asarray(out_coefs, dtype=np.float64) + np.asarray(
+                out_bias, dtype=np.float64
+            )
+            return np.asarray(np.tanh(raw_vad), dtype=np.float64)
         if self._weights.vad_head is None:
             return None
         vad_coefs, vad_bias = self._weights.vad_head
@@ -792,7 +1237,17 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
             raise _invalid("creation time")
     except ValueError:
         raise _invalid("creation time") from None
+    if "head_architecture" in manifest:
+        if manifest["head_architecture"] != _HEAD_ARCHITECTURE_RES_LN_GELU:
+            raise _invalid("head architecture")
+    if "vad_trunk" in manifest:
+        if manifest["vad_trunk"] != _VAD_TRUNK_LN_GELU_TANH:
+            raise _invalid("vad trunk declaration")
     weights = _read_weights(payload, dimension=dimension, labels=labels)
+    if ("head_architecture" in manifest) != (weights.residual_head is not None):
+        raise _invalid("head architecture mismatch")
+    if ("vad_trunk" in manifest) != (weights.vad_trunk is not None):
+        raise _invalid("vad trunk mismatch")
     return VerifiedArtifact(
         manifest,
         payload,
@@ -908,83 +1363,132 @@ def encode_model(
     encoder_layer_policy: str | None = None,
     torch_head_training: dict[str, object] | None = None,
     vad_head: tuple[NDArray[np.floating[Any]], NDArray[np.floating[Any]]] | None = None,
+    vad_trunk: DecoupledVadTrunkWeights | None = None,
 ) -> bytes:
     """Converts a fitted estimator's numeric prediction state to safe bytes."""
-    from sklearn.neural_network import MLPClassifier
-    from sklearn.pipeline import Pipeline
-    from sklearn.preprocessing import StandardScaler
+    if vad_head is not None and vad_trunk is not None:
+        raise _invalid("vad head and vad trunk are mutually exclusive")
 
-    scaler: StandardScaler | None = None
-    if isinstance(model, Pipeline) and type(model) is Pipeline:
-        if len(model.steps) != 2 or type(model.steps[0][1]) is not StandardScaler:
-            raise InvalidModelDataError(
-                "The safe artifact requires a StandardScaler and MLPClassifier."
-            )
-        scaler, model = model.steps[0][1], model.steps[1][1]
-    if (
-        not isinstance(model, MLPClassifier)
-        or type(model) is not MLPClassifier
-        or not hasattr(model, "coefs_")
-    ):
-        raise InvalidModelDataError("The safe artifact requires a fitted MLPClassifier.")
-    classes = np.asarray(model.classes_)
-    if (
-        classes.ndim != 1
-        or classes.dtype.kind not in {"U", "O"}
-        or not all(isinstance(label, str) for label in classes)
-    ):
-        raise _invalid("classifier classes")
-    labels = list(map(str, classes))
     if profile is None:
         profile = "fast" if encoder_model_id is None else "medium"
-    use_float32_weights = profile in _ENCODER_BACKENDS and pooling_strategy != "mean_std"
-
-    def _layer_array(array: object) -> object:
-        if use_float32_weights and isinstance(array, np.ndarray) and array.dtype == np.float64:
-            return array.astype(np.float32, copy=False)
-        return array
-
-    payload_obj: dict[str, object] = {
-        "activation": model.activation,
-        "output": model.out_activation_,
-        "layers": [
-            {
-                "coefs": _array_json(_layer_array(coefs)),
-                "bias": _array_json(_layer_array(bias)),
-            }
-            for coefs, bias in zip(model.coefs_, model.intercepts_, strict=True)
-        ],
-        "mean": _array_json(scaler.mean_) if scaler is not None and scaler.with_mean else None,
-        "scale": _array_json(scaler.scale_) if scaler is not None and scaler.with_std else None,
-    }
-    if vad_head is not None:
-        if not isinstance(vad_head, tuple) or len(vad_head) != 2:
-            raise _invalid("vad head")
-        raw_vad_coefs, raw_vad_bias = vad_head
-        vad_coefs = _layer_array(raw_vad_coefs)
-        vad_bias = _layer_array(raw_vad_bias)
-        if (
-            not isinstance(vad_coefs, np.ndarray)
-            or not isinstance(vad_bias, np.ndarray)
-            or vad_coefs.dtype.name not in {"float32", "float64"}
-            or vad_bias.dtype.name not in {"float32", "float64"}
-            or vad_coefs.dtype != vad_bias.dtype
-        ):
-            raise _invalid("vad head dtype")
-        penultimate_width = int(model.coefs_[-1].shape[0])
-        if (
-            vad_coefs.shape != (penultimate_width, 3)
-            or vad_bias.shape != (3,)
-            or not (np.all(np.isfinite(vad_coefs)) and np.all(np.isfinite(vad_bias)))
-        ):
-            raise _invalid("vad head dimensions or values")
-        payload_obj["vad_head"] = {
-            "coefs": _array_json(vad_coefs),
-            "bias": _array_json(vad_bias),
-        }
-    payload = _encode_json(payload_obj)
     extensions = _policy_extensions(reading_policy)
-    dimension = int(model.coefs_[0].shape[0])
+
+    if isinstance(model, ScaledResidualHead):
+        if vad_head is not None:
+            raise _invalid("shared vad head requires mlp layers")
+        if (
+            not isinstance(model.classes, tuple)
+            or len(model.classes) < 2
+            or len(set(model.classes)) != len(model.classes)
+            or not all(isinstance(label, str) and label.strip() for label in model.classes)
+        ):
+            raise _invalid("classifier classes")
+        labels = list(model.classes)
+        expected_out = 1 if len(labels) == 2 else len(labels)
+        residual_json, dimension = _encode_residual_head(
+            model.residual_head, expected_out=expected_out
+        )
+        if model.mean is not None and (
+            not isinstance(model.mean, np.ndarray)
+            or model.mean.ndim != 1
+            or model.mean.size != dimension
+            or not np.all(np.isfinite(model.mean))
+        ):
+            raise _invalid("scaler state")
+        if model.scale is not None and (
+            not isinstance(model.scale, np.ndarray)
+            or model.scale.ndim != 1
+            or model.scale.size != dimension
+            or not np.all(np.isfinite(model.scale))
+            or np.any(model.scale <= 0)
+        ):
+            raise _invalid("scaler state")
+        payload_obj: dict[str, object] = {
+            "activation": "gelu",
+            "output": "logistic" if len(labels) == 2 else "softmax",
+            "residual_head": residual_json,
+            "mean": _array_json(model.mean) if model.mean is not None else None,
+            "scale": _array_json(model.scale) if model.scale is not None else None,
+        }
+        extensions["head_architecture"] = _HEAD_ARCHITECTURE_RES_LN_GELU
+    else:
+        from sklearn.neural_network import MLPClassifier
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        scaler: StandardScaler | None = None
+        if isinstance(model, Pipeline) and type(model) is Pipeline:
+            if len(model.steps) != 2 or type(model.steps[0][1]) is not StandardScaler:
+                raise InvalidModelDataError(
+                    "The safe artifact requires a StandardScaler and MLPClassifier."
+                )
+            scaler, model = model.steps[0][1], model.steps[1][1]
+        if (
+            not isinstance(model, MLPClassifier)
+            or type(model) is not MLPClassifier
+            or not hasattr(model, "coefs_")
+        ):
+            raise InvalidModelDataError("The safe artifact requires a fitted MLPClassifier.")
+        classes = np.asarray(model.classes_)
+        if (
+            classes.ndim != 1
+            or classes.dtype.kind not in {"U", "O"}
+            or not all(isinstance(label, str) for label in classes)
+        ):
+            raise _invalid("classifier classes")
+        labels = list(map(str, classes))
+        use_float32_weights = profile in _ENCODER_BACKENDS and pooling_strategy != "mean_std"
+
+        def _layer_array(array: object) -> object:
+            if use_float32_weights and isinstance(array, np.ndarray) and array.dtype == np.float64:
+                return array.astype(np.float32, copy=False)
+            return array
+
+        payload_obj = {
+            "activation": model.activation,
+            "output": model.out_activation_,
+            "layers": [
+                {
+                    "coefs": _array_json(_layer_array(coefs)),
+                    "bias": _array_json(_layer_array(bias)),
+                }
+                for coefs, bias in zip(model.coefs_, model.intercepts_, strict=True)
+            ],
+            "mean": _array_json(scaler.mean_) if scaler is not None and scaler.with_mean else None,
+            "scale": _array_json(scaler.scale_) if scaler is not None and scaler.with_std else None,
+        }
+        dimension = int(model.coefs_[0].shape[0])
+        if vad_head is not None:
+            if not isinstance(vad_head, tuple) or len(vad_head) != 2:
+                raise _invalid("vad head")
+            raw_vad_coefs, raw_vad_bias = vad_head
+            vad_coefs = _layer_array(raw_vad_coefs)
+            vad_bias = _layer_array(raw_vad_bias)
+            if (
+                not isinstance(vad_coefs, np.ndarray)
+                or not isinstance(vad_bias, np.ndarray)
+                or vad_coefs.dtype.name not in {"float32", "float64"}
+                or vad_bias.dtype.name not in {"float32", "float64"}
+                or vad_coefs.dtype != vad_bias.dtype
+            ):
+                raise _invalid("vad head dtype")
+            penultimate_width = int(model.coefs_[-1].shape[0])
+            if (
+                vad_coefs.shape != (penultimate_width, 3)
+                or vad_bias.shape != (3,)
+                or not (np.all(np.isfinite(vad_coefs)) and np.all(np.isfinite(vad_bias)))
+            ):
+                raise _invalid("vad head dimensions or values")
+            payload_obj["vad_head"] = {
+                "coefs": _array_json(vad_coefs),
+                "bias": _array_json(vad_bias),
+            }
+
+    if vad_trunk is not None:
+        payload_obj["vad_trunk"] = _encode_vad_trunk(vad_trunk, dimension=dimension)
+        extensions["vad_trunk"] = _VAD_TRUNK_LN_GELU_TANH
+
+    payload = _encode_json(payload_obj)
     features: dict[str, object] = {
         "frame_size_seconds": frame_size_seconds,
         "frame_stride_seconds": frame_stride_seconds,
