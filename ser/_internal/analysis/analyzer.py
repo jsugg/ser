@@ -493,6 +493,11 @@ def _start(
     loader: backend.BackendLoader,
     settings: AppConfig,
 ) -> _AnalyzerT:
+    if opened.metadata.stream_encoder_runtime is not None:
+        raise AnalysisModelLoadError(
+            "Streaming model artifact (encoder_runtime.kind='onnx-stream-int8') "
+            "requires StreamingAnalyzer."
+        ) from None
     onnx_runtime = opened.metadata.encoder_runtime is not None
     request = backend.BackendLoadRequest(
         manifest.artifact_format,

@@ -32,6 +32,7 @@ SUPPORTED_KEYWORDS = frozenset(
         "minItems",
         "items",
         "allOf",
+        "oneOf",
         "if",
         "then",
         "else",
@@ -51,6 +52,8 @@ def unsupported_keywords(schema: object) -> set[str]:
     for key in ("propertyNames", "items", "if", "then", "else"):
         found |= unsupported_keywords(node.get(key))
     for item in cast(Sequence[object], node.get("allOf", ())):
+        found |= unsupported_keywords(item)
+    for item in cast(Sequence[object], node.get("oneOf", ())):
         found |= unsupported_keywords(item)
     additional = node.get("additionalProperties")
     if isinstance(additional, Mapping):
@@ -99,6 +102,14 @@ def validate(instance: object, schema: Schema | bool, path: str = "$") -> list[s
         errors += _validate_object(cast(dict[str, object], instance), schema, path)
     for subschema in cast(Sequence[Schema | bool], schema.get("allOf", ())):
         errors += validate(instance, subschema, path)
+    one_of = schema.get("oneOf")
+    if isinstance(one_of, Sequence):
+        branch_errors = [
+            validate(instance, cast(Schema | bool, subschema), path) for subschema in one_of
+        ]
+        matched = sum(1 for errs in branch_errors if not errs)
+        if matched != 1:
+            errors.append(f"{path}: expected exactly 1 oneOf match, got {matched}")
     condition = schema.get("if")
     if isinstance(condition, Mapping):
         branch = schema.get("else" if validate(instance, cast(Schema, condition)) else "then")

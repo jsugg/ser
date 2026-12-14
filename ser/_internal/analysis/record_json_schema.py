@@ -41,4 +41,25 @@ def validate_utterance_record(
     validator.validate(record)
 
 
-__all__ = ["load_utterance_record_schema", "validate_utterance_record"]
+_PACKAGED_STREAM_SCHEMA_PATHS: dict[str, str] = {
+    "ser.stream/v1": "schemas/stream.v1.schema.json",
+}
+
+
+@cache
+def load_stream_event_schema(
+    schema_version: Literal["ser.stream/v1"] = "ser.stream/v1",
+) -> dict[str, object]:
+    """Loads the packaged ``ser.stream/v1`` JSON Schema."""
+    rel_path = _PACKAGED_STREAM_SCHEMA_PATHS.get(schema_version)
+    if rel_path is None:
+        raise ValueError(f"Unknown packaged stream schema version: {schema_version!r}.")
+    text = resources.files("ser").joinpath(rel_path).read_text(encoding="utf-8")
+    return cast(dict[str, object], json.loads(text))
+
+
+__all__ = [
+    "load_stream_event_schema",
+    "load_utterance_record_schema",
+    "validate_utterance_record",
+]
