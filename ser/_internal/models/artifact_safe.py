@@ -685,8 +685,8 @@ class SafeClassifier:
         self.encoder_spec = encoder_spec
         self._weights = weights
         self._temperature = temperature
-        self.classes_ = np.asarray(labels, dtype=np.str_)
-        self.n_features_in_ = dimension
+        self.classes_: NDArray[np.str_] = np.asarray(labels, dtype=np.str_)
+        self.n_features_in_: int = dimension
 
     def _scale_features(self, features: ArrayLike) -> NDArray[Any]:
         """Validate and apply optional StandardScaler statistics, preserving input float dtype."""
@@ -852,6 +852,21 @@ class EncoderRuntime:
 
 
 @dataclass(frozen=True)
+class StreamEncoderRuntime:
+    """Digest-pinned stateful streaming ONNX runtime (frontend + step graph)."""
+
+    frontend_onnx_sha256: str
+    frontend_onnx_size_bytes: int
+    step_onnx_sha256: str
+    step_onnx_size_bytes: int
+    source_sha256: dict[str, str]
+    layer: int = 18
+    chunk_frames: int = 16
+    left_frames: int = 100
+    kind: Literal["onnx-stream-int8"] = "onnx-stream-int8"
+
+
+@dataclass(frozen=True)
 class EncoderSpec:
     model_id: str
     expected_feature_dim: int
@@ -882,6 +897,7 @@ class VerifiedArtifact:
     encoder_spec: EncoderSpec | None = None
     encoder: LicenceRecord | Literal["none"] = "none"
     encoder_runtime: EncoderRuntime | None = None
+    stream_encoder_runtime: StreamEncoderRuntime | None = None
 
     @property
     def classifier(self) -> SafeClassifier:
@@ -975,12 +991,72 @@ def _calibration(value: object) -> Calibration:
     )
 
 
-def _encoder_runtime(value: object, *, encoder_model_id: str) -> EncoderRuntime:
+def _encoder_runtime(
+    value: object, *, encoder_model_id: str
+) -> EncoderRuntime | StreamEncoderRuntime:
     block = _obj(value, "encoder runtime")
+    kind = block.get("kind")
+
+    def _validate_sources(raw_sources: object) -> dict[str, str]:
+        sources = _obj(raw_sources, "encoder runtime source_sha256")
+        if sources.keys() != set(_ENCODER_RUNTIME_SOURCE_FILES):
+            raise _invalid("encoder runtime source_sha256")
+        validated_sources: dict[str, str] = {}
+        for filename in _ENCODER_RUNTIME_SOURCE_FILES:
+            digest = sources[filename]
+            if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
+                raise _invalid("encoder runtime source_sha256")
+            validated_sources[filename] = digest
+        from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+
+        repo_id, _, revision = encoder_model_id.rpartition("@")
+        pinned = PINNED_FILE_SHA256.get((repo_id, revision))
+        if pinned is not None and validated_sources != pinned:
+            raise _invalid("encoder runtime source_sha256")
+        return validated_sources
+
+    if kind == "onnx-stream-int8":
+        expected_stream_keys = {
+            "kind",
+            "frontend_onnx_sha256",
+            "frontend_onnx_size_bytes",
+            "step_onnx_sha256",
+            "step_onnx_size_bytes",
+            "source_sha256",
+            "layer",
+            "chunk_frames",
+            "left_frames",
+        }
+        if block.keys() != expected_stream_keys:
+            raise _invalid("stream encoder runtime")
+        fe_sha = block["frontend_onnx_sha256"]
+        st_sha = block["step_onnx_sha256"]
+        if (
+            not isinstance(fe_sha, str)
+            or _DIGEST.fullmatch(fe_sha) is None
+            or not isinstance(st_sha, str)
+            or _DIGEST.fullmatch(st_sha) is None
+        ):
+            raise _invalid("stream encoder runtime sha256")
+        return StreamEncoderRuntime(
+            frontend_onnx_sha256=fe_sha,
+            frontend_onnx_size_bytes=_positive(
+                block["frontend_onnx_size_bytes"], "stream encoder runtime frontend_onnx_size_bytes"
+            ),
+            step_onnx_sha256=st_sha,
+            step_onnx_size_bytes=_positive(
+                block["step_onnx_size_bytes"], "stream encoder runtime step_onnx_size_bytes"
+            ),
+            source_sha256=_validate_sources(block["source_sha256"]),
+            layer=_positive(block["layer"], "stream encoder runtime layer"),
+            chunk_frames=_positive(block["chunk_frames"], "stream encoder runtime chunk_frames"),
+            left_frames=_positive(block["left_frames"], "stream encoder runtime left_frames"),
+        )
+
     if (
         block.keys()
         != {"kind", "onnx_sha256", "onnx_size_bytes", "source_sha256", "max_chunk_seconds"}
-        or block["kind"] != "onnx-int8"
+        or kind != "onnx-int8"
     ):
         raise _invalid("encoder runtime")
     onnx_sha256 = block["onnx_sha256"]
@@ -990,25 +1066,10 @@ def _encoder_runtime(value: object, *, encoder_model_id: str) -> EncoderRuntime:
     max_chunk_seconds = block["max_chunk_seconds"]
     if type(max_chunk_seconds) is not int or max_chunk_seconds != 10:
         raise _invalid("encoder runtime max_chunk_seconds")
-    sources = _obj(block["source_sha256"], "encoder runtime source_sha256")
-    if sources.keys() != set(_ENCODER_RUNTIME_SOURCE_FILES):
-        raise _invalid("encoder runtime source_sha256")
-    validated_sources: dict[str, str] = {}
-    for filename in _ENCODER_RUNTIME_SOURCE_FILES:
-        digest = sources[filename]
-        if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
-            raise _invalid("encoder runtime source_sha256")
-        validated_sources[filename] = digest
-    from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
-
-    repo_id, _, revision = encoder_model_id.rpartition("@")
-    pinned = PINNED_FILE_SHA256.get((repo_id, revision))
-    if pinned is not None and validated_sources != pinned:
-        raise _invalid("encoder runtime source_sha256")
     return EncoderRuntime(
         onnx_sha256=onnx_sha256,
         onnx_size_bytes=onnx_size_bytes,
-        source_sha256=validated_sources,
+        source_sha256=_validate_sources(block["source_sha256"]),
     )
 
 
@@ -1206,13 +1267,18 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
     else:
         raise _invalid("profile")
     encoder_runtime: EncoderRuntime | None = None
+    stream_encoder_runtime: StreamEncoderRuntime | None = None
     if "encoder_runtime" in manifest:
         if profile != "medium" or encoder_spec is None:
             raise _invalid("encoder runtime profile")
-        encoder_runtime = _encoder_runtime(
+        parsed_runtime = _encoder_runtime(
             manifest["encoder_runtime"],
             encoder_model_id=encoder_spec.model_id,
         )
+        if isinstance(parsed_runtime, StreamEncoderRuntime):
+            stream_encoder_runtime = parsed_runtime
+        else:
+            encoder_runtime = parsed_runtime
     if "encoder_layer_policy" in manifest:
         if encoder_spec is None:
             raise _invalid("encoder layer policy profile")
@@ -1279,6 +1345,7 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
         encoder_spec=encoder_spec,
         encoder=encoder or "none",
         encoder_runtime=encoder_runtime,
+        stream_encoder_runtime=stream_encoder_runtime,
     )
 
 
@@ -1371,7 +1438,7 @@ def encode_model(
     created_at: str | None = None,
     reading_policy: ReadingPolicy = _NO_READING_POLICY,
     training_rows_sha256: str | None = None,
-    encoder_runtime: EncoderRuntime | None = None,
+    encoder_runtime: EncoderRuntime | StreamEncoderRuntime | None = None,
     encoder_layer_policy: str | None = None,
     torch_head_training: dict[str, object] | None = None,
     vad_head: tuple[NDArray[np.floating[Any]], NDArray[np.floating[Any]]] | None = None,

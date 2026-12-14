@@ -54,8 +54,17 @@ def to_legacy_emotion_segments(result: InferenceResult) -> list[EmotionSegment]:
 
 UTTERANCE_SCHEMA_VERSION: Final = "ser.utterance/v2"
 UTTERANCE_SCHEMA_VERSION_V3: Final = "ser.utterance/v3"
+STREAM_SCHEMA_VERSION: Final = "ser.stream/v1"
 
 type UtteranceSchemaVersion = Literal["ser.utterance/v2", "ser.utterance/v3"]
+type StreamPartialStatus = Literal[
+    "ok",
+    "too_short",
+    "silent",
+    "low_confidence",
+    "language_unproven",
+    "model_error",
+]
 
 _NO_READING_STATUSES = ("low_confidence", "language_unproven")
 
@@ -187,3 +196,48 @@ class UtteranceRecordV3(TypedDict):
     confidence_floor: float | None
     proven_language_set_id: str | None
     unaccepted_model_output: NotRequired[UnacceptedModelOutputV3]
+
+
+class StreamPartialEvent(TypedDict):
+    """One incremental ``ser.stream/v1`` partial observation during an active turn.
+
+    Every status other than ``"ok"`` carries ``None`` in ``labels``, ``top_label``,
+    ``confidence``, ``dimensions``, ``uncertainty``, and ``ema_dimensions``. Only the two
+    policy rejections (``"low_confidence"`` and ``"language_unproven"``) carry
+    ``unaccepted_model_output``.
+    """
+
+    schema_version: Literal["ser.stream/v1"]
+    kind: Literal["partial"]
+    is_final: Literal[False]
+    seq: int
+    elapsed_s: float
+    hops_processed: int
+    model_id: str
+    model_sha256: str
+    label_set_id: str
+    status: StreamPartialStatus
+    labels: dict[str, float] | None
+    top_label: str | None
+    confidence: float | None
+    dimensions: UtteranceDimensions | None
+    uncertainty: UtteranceUncertainty | None
+    ema_dimensions: UtteranceDimensions | None
+    confidence_floor: float | None
+    proven_language_set_id: str | None
+    unaccepted_model_output: NotRequired[UnacceptedModelOutputV3]
+
+
+class StreamFinalEvent(TypedDict):
+    """Terminal ``ser.stream/v1`` event wrapping an unmodified ``ser.utterance/v3`` record."""
+
+    schema_version: Literal["ser.stream/v1"]
+    kind: Literal["final"]
+    is_final: Literal[True]
+    elapsed_s: float
+    hops_processed: int
+    timing_ms: UtteranceTiming
+    record: UtteranceRecordV3
+
+
+type StreamEvent = StreamPartialEvent | StreamFinalEvent

@@ -1699,6 +1699,14 @@
           "kind": "type alias",
           "value": "Callable[[AppConfig], RuntimePipeline]"
         },
+        "STREAM_SCHEMA_VERSION": {
+          "contract": {
+            "annotation": "Final",
+            "kind": "attribute",
+            "value": "'ser.stream/v1'"
+          },
+          "kind": "alias"
+        },
         "SchemaConfig": {
           "contract": {
             "bases": [],
@@ -1747,6 +1755,451 @@
                 "annotation": "float",
                 "kind": "attribute",
                 "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "StreamCapacityError": {
+          "contract": {
+            "bases": [
+              "AnalysisError"
+            ],
+            "kind": "class",
+            "members": {}
+          },
+          "kind": "alias"
+        },
+        "StreamClosedError": {
+          "contract": {
+            "bases": [
+              "AnalysisUsageError"
+            ],
+            "kind": "class",
+            "members": {}
+          },
+          "kind": "alias"
+        },
+        "StreamConfig": {
+          "contract": {
+            "bases": [],
+            "kind": "class",
+            "members": {
+              "ema_dimensions_alpha": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": "0.4"
+              },
+              "emit_interval_hops": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "2"
+              },
+              "isolation": {
+                "annotation": "Literal['inline']",
+                "kind": "attribute",
+                "value": "'inline'"
+              },
+              "max_concurrent_streams": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "4"
+              },
+              "max_duration_s": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": "120.0"
+              },
+              "max_threads": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "2"
+              },
+              "min_duration_s": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": "0.3"
+              },
+              "min_emit_hops": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "2"
+              },
+              "rolling_decay_tau_s": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": "None"
+              },
+              "silence_rms_dbfs": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": "-60.0"
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "StreamEvent": {
+          "contract": {
+            "annotation": null,
+            "kind": "type alias",
+            "value": "StreamPartialEvent | StreamFinalEvent"
+          },
+          "kind": "alias"
+        },
+        "StreamFinalEvent": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "elapsed_s": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "hops_processed": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "is_final": {
+                "annotation": "Literal[True]",
+                "kind": "attribute",
+                "value": null
+              },
+              "kind": {
+                "annotation": "Literal['final']",
+                "kind": "attribute",
+                "value": null
+              },
+              "record": {
+                "annotation": "UtteranceRecordV3",
+                "kind": "attribute",
+                "value": null
+              },
+              "schema_version": {
+                "annotation": "Literal['ser.stream/v1']",
+                "kind": "attribute",
+                "value": null
+              },
+              "timing_ms": {
+                "annotation": "UtteranceTiming",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "StreamPartialEvent": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "confidence": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "confidence_floor": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "dimensions": {
+                "annotation": "UtteranceDimensions | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "elapsed_s": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "ema_dimensions": {
+                "annotation": "UtteranceDimensions | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "hops_processed": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "is_final": {
+                "annotation": "Literal[False]",
+                "kind": "attribute",
+                "value": null
+              },
+              "kind": {
+                "annotation": "Literal['partial']",
+                "kind": "attribute",
+                "value": null
+              },
+              "label_set_id": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "labels": {
+                "annotation": "dict[str, float] | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "model_id": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "model_sha256": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "proven_language_set_id": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "schema_version": {
+                "annotation": "Literal['ser.stream/v1']",
+                "kind": "attribute",
+                "value": null
+              },
+              "seq": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "status": {
+                "annotation": "StreamPartialStatus",
+                "kind": "attribute",
+                "value": null
+              },
+              "top_label": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "unaccepted_model_output": {
+                "annotation": "NotRequired[UnacceptedModelOutputV3]",
+                "kind": "attribute",
+                "value": null
+              },
+              "uncertainty": {
+                "annotation": "UtteranceUncertainty | None",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "StreamPartialStatus": {
+          "contract": {
+            "annotation": null,
+            "kind": "type alias",
+            "value": "Literal['ok', 'too_short', 'silent', 'low_confidence', 'language_unproven', 'model_error']"
+          },
+          "kind": "alias"
+        },
+        "StreamSession": {
+          "contract": {
+            "bases": [],
+            "kind": "class",
+            "members": {
+              "cancel": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  }
+                ],
+                "returns": "None",
+                "signature": "(self) -> None"
+              },
+              "close": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  }
+                ],
+                "returns": "None",
+                "signature": "(self) -> None"
+              },
+              "finalize": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  },
+                  {
+                    "annotation": "bool",
+                    "default": "True",
+                    "kind": "keyword-only",
+                    "name": "reset"
+                  }
+                ],
+                "returns": "StreamFinalEvent",
+                "signature": "(self, *, reset: bool = True) -> StreamFinalEvent"
+              },
+              "push_pcm": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  },
+                  {
+                    "annotation": "NDArray[np.float32]",
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "samples"
+                  },
+                  {
+                    "annotation": "int",
+                    "default": "STREAM_SAMPLE_RATE_HZ",
+                    "kind": "keyword-only",
+                    "name": "sample_rate_hz"
+                  }
+                ],
+                "returns": "list[StreamPartialEvent]",
+                "signature": "(self, samples: NDArray[np.float32], *, sample_rate_hz: int = STREAM_SAMPLE_RATE_HZ) -> list[StreamPartialEvent]"
+              },
+              "reset": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  }
+                ],
+                "returns": "None",
+                "signature": "(self) -> None"
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "StreamingAnalyzer": {
+          "contract": {
+            "bases": [],
+            "kind": "class",
+            "members": {
+              "active_streams": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              },
+              "close": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  }
+                ],
+                "returns": "None",
+                "signature": "(self) -> None"
+              },
+              "load": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "cls"
+                  },
+                  {
+                    "annotation": "ProfileName",
+                    "default": "'medium'",
+                    "kind": "keyword-only",
+                    "name": "profile"
+                  },
+                  {
+                    "annotation": "str | os.PathLike[str]",
+                    "default": null,
+                    "kind": "keyword-only",
+                    "name": "model_path"
+                  },
+                  {
+                    "annotation": "str | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "expected_sha256"
+                  },
+                  {
+                    "annotation": "str | os.PathLike[str] | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "frontend_onnx_path"
+                  },
+                  {
+                    "annotation": "str | os.PathLike[str] | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "step_onnx_path"
+                  },
+                  {
+                    "annotation": "StreamConfig | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "config"
+                  },
+                  {
+                    "annotation": "AppConfig | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "settings"
+                  }
+                ],
+                "returns": "Self",
+                "signature": "(cls, *, profile: ProfileName = 'medium', model_path: str | os.PathLike[str], expected_sha256: str | None = None, frontend_onnx_path: str | os.PathLike[str] | None = None, step_onnx_path: str | os.PathLike[str] | None = None, config: StreamConfig | None = None, settings: AppConfig | None = None) -> Self"
+              },
+              "model_manifest": {
+                "annotation": "ModelManifest",
+                "kind": "attribute",
+                "value": null
+              },
+              "open_stream": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  },
+                  {
+                    "annotation": "LanguageHint | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "language"
+                  }
+                ],
+                "returns": "StreamSession",
+                "signature": "(self, *, language: LanguageHint | None = None) -> StreamSession"
               }
             }
           },
@@ -2852,6 +3305,22 @@
           ],
           "returns": "DatasetConsents",
           "signature": "(*, settings: AppConfig | None = None) -> DatasetConsents"
+        },
+        "stream_event_json_schema": {
+          "contract": {
+            "kind": "function",
+            "parameters": [
+              {
+                "annotation": "Literal['ser.stream/v1']",
+                "default": "STREAM_SCHEMA_VERSION",
+                "kind": "positional or keyword",
+                "name": "schema_version"
+              }
+            ],
+            "returns": "dict[str, object]",
+            "signature": "(schema_version: Literal['ser.stream/v1'] = STREAM_SCHEMA_VERSION) -> dict[str, object]"
+          },
+          "kind": "alias"
         },
         "train": {
           "kind": "function",

@@ -104,6 +104,28 @@ class AnalysisConfig:
 
 
 @dataclass(frozen=True)
+class StreamConfig:
+    """Limits and cadence for incremental ``ser.stream/v1`` analysis (ADR 0010).
+
+    ``StreamingAnalyzer.load`` validates all fields and raises ``AnalysisUsageError`` on
+    invalid values. ``isolation="inline"`` runs ORT inside the caller's process using
+    ``max_threads`` intra-op threads and 1 inter-op thread on CPU only (zero double-IPC
+    for already-isolated hosts such as ``ser_child.py``).
+    """
+
+    min_duration_s: float = 0.3
+    max_duration_s: float = 120.0
+    silence_rms_dbfs: float = -60.0
+    emit_interval_hops: int = 2
+    min_emit_hops: int = 2
+    ema_dimensions_alpha: float = 0.4
+    rolling_decay_tau_s: float | None = None
+    max_concurrent_streams: int = 4
+    isolation: Literal["inline"] = "inline"
+    max_threads: int = 2
+
+
+@dataclass(frozen=True)
 class ModelIdentity:
     """Identity of the model an analyser loaded, as written into every record.
 

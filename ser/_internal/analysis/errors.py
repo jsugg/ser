@@ -24,6 +24,14 @@ class AnalysisClosedError(AnalysisUsageError):
     """``analyze`` was called after ``close()`` began, or was still queued when it began."""
 
 
+class StreamCapacityError(AnalysisError):
+    """Opening a stream would exceed ``StreamConfig.max_concurrent_streams``."""
+
+
+class StreamClosedError(AnalysisUsageError):
+    """A stream operation was called after ``close()``, ``cancel()``, or unreset ``finalize()``."""
+
+
 class AnalysisModelUnavailableError(AnalysisError):
     """No model file exists for the requested profile; nothing is downloaded."""
 
@@ -75,4 +83,6 @@ __all__ = [
     "AnalysisModelNotConformingError",
     "AnalysisModelUnavailableError",
     "AnalysisUsageError",
+    "StreamCapacityError",
+    "StreamClosedError",
 ]

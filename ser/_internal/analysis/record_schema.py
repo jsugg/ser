@@ -5,7 +5,11 @@ from __future__ import annotations
 import copy
 from typing import Literal
 
-from ser.runtime.schema import _NO_READING_STATUSES, UTTERANCE_SCHEMA_VERSION
+from ser.runtime.schema import (
+    _NO_READING_STATUSES,
+    STREAM_SCHEMA_VERSION,
+    UTTERANCE_SCHEMA_VERSION,
+)
 
 _PROBABILITY: dict[str, object] = {"type": "number", "minimum": 0.0, "maximum": 1.0}
 _LABELS: dict[str, object] = {
@@ -231,6 +235,98 @@ _V3_SCHEMA: dict[str, object] = {
     },
 }
 
+_STREAM_PARTIAL_STATUSES = [
+    "ok",
+    "too_short",
+    "silent",
+    "low_confidence",
+    "language_unproven",
+    "model_error",
+]
+_STREAM_NULL_VERDICT = {
+    key: {"type": "null"}
+    for key in (
+        "labels",
+        "top_label",
+        "confidence",
+        "dimensions",
+        "uncertainty",
+        "ema_dimensions",
+    )
+}
+_STREAM_PARTIAL_PROPERTIES: dict[str, object] = {
+    "schema_version": {"const": STREAM_SCHEMA_VERSION},
+    "kind": {"const": "partial"},
+    "is_final": {"const": False},
+    "seq": {"type": "integer", "minimum": 1},
+    "elapsed_s": {"type": "number", "minimum": 0.0},
+    "hops_processed": {"type": "integer", "minimum": 1},
+    "model_id": _IDENTIFIER,
+    "model_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "label_set_id": _IDENTIFIER,
+    "status": {"enum": _STREAM_PARTIAL_STATUSES},
+    "labels": {"type": ["object", "null"]},
+    "top_label": {"type": ["string", "null"]},
+    "confidence": {"type": ["number", "null"]},
+    "dimensions": _DIMENSIONS_NULLABLE,
+    "uncertainty": _UNCERTAINTY_NULLABLE,
+    "ema_dimensions": _DIMENSIONS_NULLABLE,
+    "confidence_floor": {**_PROBABILITY, "type": ["number", "null"]},
+    "proven_language_set_id": {**_IDENTIFIER, "type": ["string", "null"]},
+    "unaccepted_model_output": _V3_PROPERTIES["unaccepted_model_output"],
+}
+_STREAM_PARTIAL_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [key for key in _STREAM_PARTIAL_PROPERTIES if key != "unaccepted_model_output"],
+    "properties": _STREAM_PARTIAL_PROPERTIES,
+    "if": {"properties": {"status": {"const": "ok"}}},
+    "then": {
+        "properties": {
+            "labels": _LABELS,
+            "top_label": {"type": "string", "minLength": 1},
+            "confidence": _PROBABILITY,
+            "uncertainty": _UNCERTAINTY_OBJECT,
+            "unaccepted_model_output": False,
+        }
+    },
+    "else": {
+        "properties": _STREAM_NULL_VERDICT,
+        "if": {"properties": {"status": {"enum": list(_NO_READING_STATUSES)}}},
+        "then": {
+            "required": ["unaccepted_model_output"],
+            "if": {"properties": {"status": {"const": "low_confidence"}}},
+            "then": {"properties": {"confidence_floor": _PROBABILITY}},
+            "else": {"properties": {"proven_language_set_id": _IDENTIFIER}},
+        },
+        "else": _FORBID_UNACCEPTED,
+    },
+}
+_STREAM_FINAL_PROPERTIES: dict[str, object] = {
+    "schema_version": {"const": STREAM_SCHEMA_VERSION},
+    "kind": {"const": "final"},
+    "is_final": {"const": True},
+    "elapsed_s": {"type": "number", "minimum": 0.0},
+    "hops_processed": {"type": "integer", "minimum": 0},
+    "timing_ms": _V1_PROPERTIES["timing_ms"],
+    "record": {
+        key: value for key, value in _V3_SCHEMA.items() if key not in ("$schema", "$id", "title")
+    },
+}
+_STREAM_FINAL_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": list(_STREAM_FINAL_PROPERTIES),
+    "properties": _STREAM_FINAL_PROPERTIES,
+}
+_STREAM_V1_SCHEMA: dict[str, object] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/jsugg/ser/schemas/ser.stream/v1",
+    "title": "ser.stream/v1",
+    "oneOf": [_STREAM_PARTIAL_SCHEMA, _STREAM_FINAL_SCHEMA],
+}
+_STREAM_SCHEMAS = {STREAM_SCHEMA_VERSION: _STREAM_V1_SCHEMA}
+
 _SCHEMAS = {
     "ser.utterance/v1": _V1_SCHEMA,
     "ser.utterance/v2": _V2_SCHEMA,
@@ -259,4 +355,18 @@ def utterance_record_json_schema(
     return copy.deepcopy(schema)
 
 
-__all__ = ["utterance_record_json_schema"]
+def stream_event_json_schema(
+    schema_version: Literal["ser.stream/v1"] = STREAM_SCHEMA_VERSION,
+) -> dict[str, object]:
+    """Returns a fresh copy of the JSON Schema of one streaming event version.
+
+    Raises:
+        ValueError: ``schema_version`` is not a published streaming version.
+    """
+    schema = _STREAM_SCHEMAS.get(schema_version)
+    if schema is None:
+        raise ValueError("Unknown stream event schema version.")
+    return copy.deepcopy(schema)
+
+
+__all__ = ["stream_event_json_schema", "utterance_record_json_schema"]

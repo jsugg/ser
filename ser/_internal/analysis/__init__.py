@@ -8,8 +8,14 @@ from ser._internal.analysis.errors import (
     AnalysisModelNotConformingError,
     AnalysisModelUnavailableError,
     AnalysisUsageError,
+    StreamCapacityError,
+    StreamClosedError,
 )
-from ser._internal.analysis.record_schema import utterance_record_json_schema
+from ser._internal.analysis.record_schema import (
+    stream_event_json_schema,
+    utterance_record_json_schema,
+)
+from ser._internal.analysis.streaming import StreamingAnalyzer, StreamSession
 
 __all__ = [
     "AnalysisClosedError",
@@ -18,6 +24,11 @@ __all__ = [
     "AnalysisModelNotConformingError",
     "AnalysisModelUnavailableError",
     "AnalysisUsageError",
+    "StreamCapacityError",
+    "StreamClosedError",
+    "StreamSession",
+    "StreamingAnalyzer",
     "UtteranceAnalyzer",
+    "stream_event_json_schema",
     "utterance_record_json_schema",
 ]

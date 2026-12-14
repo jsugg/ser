@@ -84,6 +84,7 @@ class ArtifactMetadata:
     proven_languages: tuple[LanguageHint, ...] | None = None
     encoder_spec: artifact_safe.EncoderSpec | None = None
     encoder_runtime: artifact_safe.EncoderRuntime | None = None
+    stream_encoder_runtime: artifact_safe.StreamEncoderRuntime | None = None
     temperature: float | None = None
     calibration: ModelCalibration | None = None
 
@@ -141,6 +142,7 @@ class SafeModelFormat:
                 ],
                 encoder_spec=verified.encoder_spec,
                 encoder_runtime=verified.encoder_runtime,
+                stream_encoder_runtime=verified.stream_encoder_runtime,
                 model_id=verified.model_id,
                 label_set_id=verified.label_set_id,
                 labels=verified.labels,
