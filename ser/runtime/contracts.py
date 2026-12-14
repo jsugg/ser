@@ -8,7 +8,7 @@ from typing import Final, Literal
 
 from ser.domain import EmotionSegment, TimelineEntry, TranscriptWord
 from ser.profiles import ProfileName
-from ser.runtime.schema import InferenceResult
+from ser.runtime.schema import InferenceResult, UtteranceSchemaVersion
 
 type SubtitleFormat = Literal["ass", "srt", "vtt"]
 
@@ -100,6 +100,7 @@ class AnalysisConfig:
     worker_nice: int = 5
     worker_start_timeout_s: float = 60.0
     targets: AnalysisTargets = field(default_factory=AnalysisTargets)
+    schema_version: UtteranceSchemaVersion = "ser.utterance/v2"
 
 
 @dataclass(frozen=True)

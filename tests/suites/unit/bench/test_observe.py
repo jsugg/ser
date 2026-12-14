@@ -121,9 +121,12 @@ def test_load_gets_the_cards_artifact_digest_and_the_runs_settings(
     config = analyzer.loads[0]["config"]
     assert isinstance(config, AnalysisConfig)
     assert config.targets == AnalysisConfig().targets
-    assert {k: v for k, v in dataclasses.asdict(config).items() if k != "targets"} == (
-        synth.ANALYSIS_CONFIG
-    )
+    assert config.schema_version == "ser.utterance/v2"
+    assert {
+        k: v
+        for k, v in dataclasses.asdict(config).items()
+        if k not in {"targets", "schema_version"}
+    } == synth.ANALYSIS_CONFIG
 
 
 def test_a_row_is_observed_with_the_pinned_call_and_archived_from_the_record(

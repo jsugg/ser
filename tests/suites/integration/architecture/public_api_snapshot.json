@@ -257,6 +257,11 @@
                 "kind": "attribute",
                 "value": "0.3"
               },
+              "schema_version": {
+                "annotation": "UtteranceSchemaVersion",
+                "kind": "attribute",
+                "value": "'ser.utterance/v2'"
+              },
               "silence_rms_dbfs": {
                 "annotation": "float",
                 "kind": "attribute",
@@ -1975,6 +1980,14 @@
           },
           "kind": "alias"
         },
+        "UTTERANCE_SCHEMA_VERSION_V3": {
+          "contract": {
+            "annotation": "Final",
+            "kind": "attribute",
+            "value": "'ser.utterance/v3'"
+          },
+          "kind": "alias"
+        },
         "UnacceptedModelOutput": {
           "contract": {
             "bases": [
@@ -1984,6 +1997,37 @@
             "members": {
               "confidence": {
                 "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "language": {
+                "annotation": "Literal['en', 'es', 'pt'] | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "scores": {
+                "annotation": "dict[str, float]",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "UnacceptedModelOutputV3": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "confidence": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "dimensions": {
+                "annotation": "UtteranceDimensions | None",
                 "kind": "attribute",
                 "value": null
               },
@@ -2036,6 +2080,37 @@
                 ],
                 "returns": "UtteranceRecord",
                 "signature": "(self, audio: str | os.PathLike[str] | NDArray[np.float32], *, sample_rate_hz: int | None = None, language: LanguageHint | None = None) -> UtteranceRecord"
+              },
+              "analyze_v3": {
+                "kind": "function",
+                "parameters": [
+                  {
+                    "annotation": null,
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "self"
+                  },
+                  {
+                    "annotation": "str | os.PathLike[str] | NDArray[np.float32]",
+                    "default": null,
+                    "kind": "positional or keyword",
+                    "name": "audio"
+                  },
+                  {
+                    "annotation": "int | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "sample_rate_hz"
+                  },
+                  {
+                    "annotation": "LanguageHint | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "language"
+                  }
+                ],
+                "returns": "UtteranceRecordV3",
+                "signature": "(self, audio: str | os.PathLike[str] | NDArray[np.float32], *, sample_rate_hz: int | None = None, language: LanguageHint | None = None) -> UtteranceRecordV3"
               },
               "close": {
                 "kind": "function",
@@ -2166,6 +2241,32 @@
           },
           "kind": "alias"
         },
+        "UtteranceDimensions": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "arousal": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "dominance": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "valence": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
         "UtteranceFrame": {
           "contract": {
             "bases": [
@@ -2173,6 +2274,37 @@
             ],
             "kind": "class",
             "members": {
+              "end_s": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "labels": {
+                "annotation": "dict[str, float]",
+                "kind": "attribute",
+                "value": null
+              },
+              "start_s": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "UtteranceFrameV3": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "dimensions": {
+                "annotation": "UtteranceDimensions | None",
+                "kind": "attribute",
+                "value": null
+              },
               "end_s": {
                 "annotation": "float",
                 "kind": "attribute",
@@ -2283,6 +2415,110 @@
           },
           "kind": "alias"
         },
+        "UtteranceRecordV3": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "audio": {
+                "annotation": "UtteranceAudio",
+                "kind": "attribute",
+                "value": null
+              },
+              "confidence": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "confidence_floor": {
+                "annotation": "float | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "dimensions": {
+                "annotation": "UtteranceDimensions | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "frames": {
+                "annotation": "list[UtteranceFrameV3] | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "label_set_id": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "labels": {
+                "annotation": "dict[str, float] | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "model_id": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "model_sha256": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "proven_language_set_id": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "schema_version": {
+                "annotation": "Literal['ser.utterance/v3']",
+                "kind": "attribute",
+                "value": null
+              },
+              "ser_version": {
+                "annotation": "str",
+                "kind": "attribute",
+                "value": null
+              },
+              "status": {
+                "annotation": "UtteranceStatus",
+                "kind": "attribute",
+                "value": null
+              },
+              "timing_ms": {
+                "annotation": "UtteranceTiming",
+                "kind": "attribute",
+                "value": null
+              },
+              "top_label": {
+                "annotation": "str | None",
+                "kind": "attribute",
+                "value": null
+              },
+              "unaccepted_model_output": {
+                "annotation": "NotRequired[UnacceptedModelOutputV3]",
+                "kind": "attribute",
+                "value": null
+              },
+              "uncertainty": {
+                "annotation": "UtteranceUncertainty | None",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "UtteranceSchemaVersion": {
+          "contract": {
+            "annotation": null,
+            "kind": "type alias",
+            "value": "Literal['ser.utterance/v2', 'ser.utterance/v3']"
+          },
+          "kind": "alias"
+        },
         "UtteranceStatus": {
           "contract": {
             "annotation": null,
@@ -2305,6 +2541,32 @@
               },
               "predict": {
                 "annotation": "int",
+                "kind": "attribute",
+                "value": null
+              }
+            }
+          },
+          "kind": "alias"
+        },
+        "UtteranceUncertainty": {
+          "contract": {
+            "bases": [
+              "TypedDict"
+            ],
+            "kind": "class",
+            "members": {
+              "entropy": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "normalized_entropy": {
+                "annotation": "float",
+                "kind": "attribute",
+                "value": null
+              },
+              "top2_margin": {
+                "annotation": "float",
                 "kind": "attribute",
                 "value": null
               }
@@ -2621,14 +2883,14 @@
             "kind": "function",
             "parameters": [
               {
-                "annotation": "Literal['ser.utterance/v1', 'ser.utterance/v2']",
+                "annotation": "Literal['ser.utterance/v1', 'ser.utterance/v2', 'ser.utterance/v3']",
                 "default": "UTTERANCE_SCHEMA_VERSION",
                 "kind": "positional or keyword",
                 "name": "schema_version"
               }
             ],
             "returns": "dict[str, object]",
-            "signature": "(schema_version: Literal['ser.utterance/v1', 'ser.utterance/v2'] = UTTERANCE_SCHEMA_VERSION) -> dict[str, object]"
+            "signature": "(schema_version: Literal['ser.utterance/v1', 'ser.utterance/v2', 'ser.utterance/v3'] = UTTERANCE_SCHEMA_VERSION) -> dict[str, object]"
           },
           "kind": "alias"
         }

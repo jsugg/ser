@@ -1014,3 +1014,36 @@ checks each one.
 1. `worker_start_timeout_s=60.0` is proposed here and is not in the plan.
 2. -60 dBFS awaits validation on real quiet recordings (D12).
 3. Network and file isolation of the worker are pinned only through acceptance item 4.
+
+## Opt-in `ser.utterance/v3` (continuous dimensions and uncertainty)
+
+Existing callers stay on `ser.utterance/v2` by default (`AnalysisConfig.schema_version = "ser.utterance/v2"`,
+`dimensions: null`, unchanged key set). Callers opt into `ser.utterance/v3` either via
+`AnalysisConfig(schema_version="ser.utterance/v3")` or via `UtteranceAnalyzer.analyze_v3(...)`
+(which returns a statically typed `UtteranceRecordV3`). The published Draft 2020-12 JSON Schema
+is available from `utterance_record_json_schema("ser.utterance/v3")` and packaged at
+`ser/schemas/utterance.v3.schema.json`.
+
+- **Continuous `dimensions` (`UtteranceDimensions | None`):**
+  - Populated **only** from a standalone bounded `vad_trunk` (`ln_gelu_tanh`, ADR 0004), never from
+    a legacy unbounded shared-trunk `vad_head`.
+  - Exact keys `{"valence", "arousal", "dominance"}`, each finite and bounded in `[-1.0, 1.0]`.
+    Tiny floating-point rounding drift within `1e-9` of `[-1.0, 1.0]` is clamped; non-finite or
+    further out-of-range values fail closed to `status == "model_error"`.
+  - Utterance `dimensions` are pooled across frames using the exact same coverage weights `w_f` as
+    `labels`.
+  - Key presence is uniform across all three shapes: `dimensions` is always present (nullable) on
+    top-level `UtteranceRecordV3`, on every `UtteranceFrameV3` (all-or-nothing: non-null on every
+    frame iff top-level `dimensions` is non-null), and on `UnacceptedModelOutputV3` (present only
+    for `low_confidence` and `language_unproven`).
+- **Calibrated `uncertainty` (`UtteranceUncertainty | None`):**
+  - Present on top-level `UtteranceRecordV3`; non-null when `status == "ok"` and `null` on every
+    non-`ok` status.
+  - Exact math from calibrated `labels` (length `K >= 1`, natural logarithm `ln` in **nats**, with
+    `0 * ln(0) = 0`):
+    - `entropy = max(0.0, -sum_{p_i > 0} p_i * ln(p_i))`
+    - `normalized_entropy = 0.0` if `K <= 1` else `clamp(entropy / ln(K), 0.0, 1.0)`
+    - `top2_margin = clamp(p_(1), 0.0, 1.0)` if `K == 1` else `clamp(p_(1) - p_(2), 0.0, 1.0)`
+      where `p_(1) >= p_(2)` are the largest two label probabilities.
+- **Non-`ok` verdict-null invariant:** Every status other than `"ok"` carries `None` in `labels`,
+  `top_label`, `confidence`, `frames`, `dimensions`, and `uncertainty`.

@@ -10,9 +10,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ser._internal.analysis.backend import (
+    VAD_DIMENSION_KEYS,
     BackendFrame,
     BackendLoadRequest,
     BackendScores,
+    coverage_weighted_dimensions,
     coverage_weighted_mean,
     frame_layout,
 )
@@ -60,16 +62,36 @@ def extract_fast_windows(
 
 
 def pool_fast_scores(
-    spans: tuple[tuple[float, float], ...], labels: tuple[str, ...], values: NDArray[np.float64]
+    spans: tuple[tuple[float, float], ...],
+    labels: tuple[str, ...],
+    values: NDArray[np.float64],
+    *,
+    vad_values: NDArray[np.float64] | None = None,
 ) -> BackendScores:
     """Build frame scores and pool them with the fast utterance rule."""
     if values.shape != (len(spans), len(labels)):
         raise ValueError("Invalid fast probability shape.")
+    if vad_values is not None and vad_values.shape != (len(spans), len(VAD_DIMENSION_KEYS)):
+        raise ValueError("Invalid fast VAD dimension shape.")
     frames = tuple(
-        BackendFrame(start, end, dict(zip(labels, map(float, row), strict=True)))
-        for (start, end), row in zip(spans, values, strict=True)
+        BackendFrame(
+            start,
+            end,
+            dict(zip(labels, map(float, row), strict=True)),
+            dimensions=(
+                dict(zip(VAD_DIMENSION_KEYS, map(float, vad_values[idx]), strict=True))
+                if vad_values is not None
+                else None
+            ),
+        )
+        for idx, ((start, end), row) in enumerate(zip(spans, values, strict=True))
     )
-    return BackendScores(coverage_weighted_mean(frames, spans[-1][1]), frames)
+    duration_s = spans[-1][1]
+    return BackendScores(
+        coverage_weighted_mean(frames, duration_s),
+        frames,
+        dimensions=coverage_weighted_dimensions(frames, duration_s),
+    )
 
 
 class FastBackend:
@@ -112,17 +134,37 @@ class FastBackend:
         *,
         language: LanguageHint | None,
         deadline_monotonic_s: float,
+        include_dimensions: bool = True,
     ) -> BackendScores:
         if not isinstance(features, _FastFeatures) or self._model is None:
             raise ValueError("Invalid fast analysis state.")
+        vad_values: NDArray[np.float64] | None = None
         if isinstance(self._model, SafeClassifier):
             values = np.asarray(self._model.predict_proba(features.vectors), dtype=np.float64)
+            if include_dimensions:
+                raw_vad = self._model.predict_bounded_vad(features.vectors)
+                if raw_vad is not None:
+                    vad_values = np.asarray(raw_vad, dtype=np.float64)
         else:
             from ser._internal.analysis.legacy import capture_legacy_warnings
 
             with capture_legacy_warnings():
                 values = np.asarray(self._model.predict_proba(features.vectors), dtype=np.float64)
-        return pool_fast_scores(features.spans, self._labels, values)
+        return pool_fast_scores(features.spans, self._labels, values, vad_values=vad_values)
+
+    def score_without_dimensions(
+        self,
+        features: object,
+        *,
+        language: LanguageHint | None,
+        deadline_monotonic_s: float,
+    ) -> BackendScores:
+        return self.score(
+            features,
+            language=language,
+            deadline_monotonic_s=deadline_monotonic_s,
+            include_dimensions=False,
+        )
 
     def close(self) -> None:
         self._model = None

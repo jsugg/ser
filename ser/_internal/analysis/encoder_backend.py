@@ -13,9 +13,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from ser._internal.analysis.backend import (
+    VAD_DIMENSION_KEYS,
     BackendFrame,
     BackendLoadRequest,
     BackendScores,
+    coverage_weighted_dimensions,
     coverage_weighted_mean,
 )
 from ser._internal.analysis.errors import _BackendExtraRequired
@@ -199,6 +201,7 @@ class EncoderBackend:
         *,
         language: LanguageHint | None,
         deadline_monotonic_s: float,
+        include_dimensions: bool = True,
     ) -> BackendScores:
         del language
         if not isinstance(features, _EncoderFeatures) or self._head is None:
@@ -209,11 +212,47 @@ class EncoderBackend:
         labels = self._head.labels
         if values.shape != (len(features.spans), len(labels)):
             raise ValueError("Invalid encoder probability shape.")
+        vad_values: NDArray[np.float64] | None = None
+        if include_dimensions:
+            predict_bounded_vad = getattr(self._head.scorer, "predict_bounded_vad", None)
+            if callable(predict_bounded_vad):
+                raw_vad = predict_bounded_vad(features.vectors)
+                if raw_vad is not None:
+                    vad_values = np.asarray(raw_vad, dtype=np.float64)
+                    if vad_values.shape != (len(features.spans), len(VAD_DIMENSION_KEYS)):
+                        raise ValueError("Invalid encoder VAD dimension shape.")
         frames = tuple(
-            BackendFrame(start, end, dict(zip(labels, map(float, row), strict=True)))
-            for (start, end), row in zip(features.spans, values, strict=True)
+            BackendFrame(
+                start,
+                end,
+                dict(zip(labels, map(float, row), strict=True)),
+                dimensions=(
+                    dict(zip(VAD_DIMENSION_KEYS, map(float, vad_values[idx]), strict=True))
+                    if vad_values is not None
+                    else None
+                ),
+            )
+            for idx, ((start, end), row) in enumerate(zip(features.spans, values, strict=True))
         )
-        return BackendScores(coverage_weighted_mean(frames, features.duration_s), frames)
+        return BackendScores(
+            coverage_weighted_mean(frames, features.duration_s),
+            frames,
+            dimensions=coverage_weighted_dimensions(frames, features.duration_s),
+        )
+
+    def score_without_dimensions(
+        self,
+        features: object,
+        *,
+        language: LanguageHint | None,
+        deadline_monotonic_s: float,
+    ) -> BackendScores:
+        return self.score(
+            features,
+            language=language,
+            deadline_monotonic_s=deadline_monotonic_s,
+            include_dimensions=False,
+        )
 
     def close(self) -> None:
         self._head = None
