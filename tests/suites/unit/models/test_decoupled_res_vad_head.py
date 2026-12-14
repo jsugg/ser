@@ -22,6 +22,7 @@ from sklearn.preprocessing import StandardScaler
 from ser._internal.heads.decoupled_head_trainer import (
     DecoupledHeadTrainConfig,
     train_decoupled_res_head,
+    train_dedicated_vad_trunk,
 )
 from ser._internal.heads.torch_trainer import TorchHeadConfigError
 from ser._internal.models import artifact_safe
@@ -756,6 +757,178 @@ def test_encode_model_rejects_malformed_residual_head_and_vad_trunk() -> None:
     wrong_dim_vad = _make_vad_trunk(dimension=6, hidden_dims=(10,))
     with pytest.raises(InvalidModelDataError):
         encode_model(valid_head, vad_trunk=wrong_dim_vad, **_ENCODE_KWARGS)
+
+
+def test_ema_warmup_tracks_learned_weights_on_short_runs() -> None:
+    rng = np.random.default_rng(123)
+    n_samples = 64
+    in_dim = 10
+    labels = ("angry", "happy", "neutral", "sad")
+    centers = np.eye(4, in_dim, dtype=np.float32) * 4.0
+    y_idx = np.asarray([i % 4 for i in range(n_samples)], dtype=np.int64)
+    y_train = [labels[int(k)] for k in y_idx]
+    x_train = (centers[y_idx] + rng.normal(scale=0.35, size=(n_samples, in_dim))).astype(np.float32)
+    vad_proj = np.zeros((in_dim, 3), dtype=np.float32)
+    vad_proj[:3, :3] = np.eye(3, dtype=np.float32) * 0.25
+    vad_targets = np.tanh(x_train @ vad_proj).astype(np.float32)
+    vad_mask = np.ones(n_samples, dtype=np.bool_)
+
+    cfg = DecoupledHeadTrainConfig(
+        hidden_dim=16,
+        num_residual_blocks=1,
+        dropout=0.0,
+        learning_rate=1e-2,
+        batch_size=16,
+        max_epochs=5,
+        patience=5,
+        warmup_epochs=0,
+        mixup_alpha=0.0,
+        noise_std=0.0,
+        ema_decay=0.995,
+        vad_hidden_dims=(16, 16),
+        vad_dropout=0.0,
+        vad_learning_rate=1e-2,
+        vad_batch_size=16,
+        vad_max_epochs=5,
+        vad_patience=5,
+        vad_warmup_epochs=0,
+        vad_noise_std=0.0,
+        vad_loss_kind="mse_ccc",
+        seed=42,
+    )
+    res = train_decoupled_res_head(
+        x_train=x_train,
+        y_train=y_train,
+        config=cfg,
+        vad_targets=vad_targets,
+        vad_mask=vad_mask,
+    )
+    assert res.vad_trunk is not None
+    verified = verify_artifact(encode_model(res.head, vad_trunk=res.vad_trunk, **_ENCODE_KWARGS))
+    preds = verified.classifier.predict(x_train)
+    train_acc = float(np.mean(preds == np.asarray(y_train)))
+    assert (
+        train_acc >= 0.85
+    ), f"EMA lagged behind learned weights on short run (acc={train_acc:.3f})"
+
+    vad_pred = verified.classifier.predict_vad(x_train)
+    assert vad_pred is not None
+    cccs = []
+    for d in range(3):
+        yt, yp = vad_targets[:, d].astype(np.float64), vad_pred[:, d]
+        mt, mp = float(yt.mean()), float(yp.mean())
+        vt, vp = float(yt.var()), float(yp.var())
+        cov = float(np.mean((yt - mt) * (yp - mp)))
+        cccs.append(2.0 * cov / (vt + vp + (mt - mp) ** 2 + 1e-12))
+    mean_ccc = float(np.mean(cccs))
+    assert mean_ccc >= 0.70, f"VAD EMA lagged behind learned weights (mean_ccc={mean_ccc:.3f})"
+
+
+def test_train_dedicated_vad_trunk_validates_config_and_casts_float64_inputs() -> None:
+    rng = np.random.default_rng(71)
+    x64 = rng.normal(size=(32, 8)).astype(np.float64)
+    y_vad = rng.uniform(-0.8, 0.8, size=(32, 3)).astype(np.float64)
+    mask = np.ones(32, dtype=np.bool_)
+
+    with pytest.raises(TorchHeadConfigError):
+        train_dedicated_vad_trunk(
+            x_train_scaled=x64,
+            vad_targets=y_vad,
+            vad_mask=mask,
+            config=DecoupledHeadTrainConfig(vad_hidden_dims=()),
+        )
+    with pytest.raises(TorchHeadConfigError):
+        train_dedicated_vad_trunk(
+            x_train_scaled=x64,
+            vad_targets=y_vad,
+            vad_mask=mask,
+            config=DecoupledHeadTrainConfig(
+                vad_hidden_dims=(8,), vad_max_epochs=3, vad_warmup_epochs=0
+            ),
+            num_threads=0,
+        )
+
+    bad_x = x64.copy()
+    bad_x[0, 0] = np.nan
+    cfg_ok = DecoupledHeadTrainConfig(
+        vad_hidden_dims=(10,),
+        vad_max_epochs=3,
+        vad_patience=2,
+        vad_warmup_epochs=0,
+        vad_batch_size=16,
+        ema_decay=0.95,
+        seed=9,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        train_dedicated_vad_trunk(
+            x_train_scaled=bad_x, vad_targets=y_vad, vad_mask=mask, config=cfg_ok
+        )
+
+    trunk, best_ep, best_ccc = train_dedicated_vad_trunk(
+        x_train_scaled=x64,
+        vad_targets=y_vad,
+        vad_mask=mask,
+        config=cfg_ok,
+        x_dev_scaled=x64[:10],
+        vad_dev_targets=y_vad[:10],
+        vad_dev_mask=mask[:10],
+    )
+    assert trunk is not None and best_ep is not None and best_ccc is not None
+    raw = encode_model(_fit_sklearn_pipeline(dimension=8), vad_trunk=trunk, **_ENCODE_KWARGS)
+    verified = verify_artifact(raw)
+    assert verified.classifier.predict_vad(x64[:4]) is not None
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("nan-x-train", "finite"),
+        ("inf-x-train", "finite"),
+        ("nan-x-dev", "finite"),
+        ("bad-x-dev-dim", "feature"),
+        ("bad-weight-len", "sample_weight"),
+        ("nan-weight", "sample_weight"),
+        ("neg-weight", "sample_weight"),
+        ("zero-weight-sum", "sample_weight"),
+    ],
+)
+def test_train_decoupled_res_head_rejects_invalid_inputs_up_front(case: str, match: str) -> None:
+    rng = np.random.default_rng(19)
+    x = rng.normal(size=(24, 6)).astype(np.float32)
+    y = ["angry", "happy", "sad"] * 8
+    x_dev = rng.normal(size=(6, 6)).astype(np.float32)
+    y_dev = ["angry", "happy", "sad"] * 2
+    weights: np.ndarray = np.ones(24, dtype=np.float32)
+
+    if case == "nan-x-train":
+        x[1, 2] = np.nan
+    elif case == "inf-x-train":
+        x[0, 0] = np.inf
+    elif case == "nan-x-dev":
+        x_dev[0, 0] = np.nan
+    elif case == "bad-x-dev-dim":
+        x_dev = rng.normal(size=(6, 5)).astype(np.float32)
+    elif case == "bad-weight-len":
+        weights = np.ones(10, dtype=np.float32)
+    elif case == "nan-weight":
+        weights[3] = np.nan
+    elif case == "neg-weight":
+        weights[2] = -1.0
+    elif case == "zero-weight-sum":
+        weights = np.zeros(24, dtype=np.float32)
+
+    cfg = DecoupledHeadTrainConfig(
+        hidden_dim=8, max_epochs=2, warmup_epochs=0, vad_max_epochs=2, vad_warmup_epochs=0
+    )
+    with pytest.raises(ValueError, match=match):
+        train_decoupled_res_head(
+            x_train=x,
+            y_train=y,
+            config=cfg,
+            sample_weight=weights,
+            x_dev=x_dev,
+            y_dev=y_dev,
+        )
 
 
 def test_api_import_still_leaves_torch_and_scipy_unloaded() -> None:

@@ -210,6 +210,11 @@ def _cosine_warmup_lr(base_lr: float, *, epoch: int, warmup_epochs: int, max_epo
     return max(base_lr * 0.5 * (1.0 + math.cos(math.pi * progress)), 1e-5)
 
 
+def _ema_step_decay(base_decay: float, step: int) -> float:
+    """Step-dependent EMA decay warmup so short runs track learned weights instead of init."""
+    return min(base_decay, float(1 + step) / float(10 + step))
+
+
 @contextmanager
 def _apply_ema(
     torch: Any,
@@ -233,22 +238,40 @@ def _apply_ema(
 
 def train_dedicated_vad_trunk(
     *,
-    x_train_scaled: NDArray[np.float32],
+    x_train_scaled: NDArray[np.floating[Any]],
     vad_targets: NDArray[np.floating[Any]],
     vad_mask: NDArray[np.bool_],
     config: DecoupledHeadTrainConfig,
-    x_dev_scaled: NDArray[np.float32] | None = None,
+    x_dev_scaled: NDArray[np.floating[Any]] | None = None,
     vad_dev_targets: NDArray[np.floating[Any]] | None = None,
     vad_dev_mask: NDArray[np.bool_] | None = None,
     num_threads: int = 1,
 ) -> tuple[DecoupledVadTrunkWeights | None, int | None, float | None]:
     """Trains a standalone ``LN+GELU -> tanh`` VAD trunk strictly on VAD-labeled rows."""
+    config.validate()
+    if isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads < 1:
+        raise TorchHeadConfigError(f"num_threads must be a positive integer, got {num_threads!r}.")
+    x_tr = np.asarray(x_train_scaled, dtype=np.float32)
+    if x_tr.ndim != 2 or x_tr.shape[0] == 0:
+        raise ValueError("x_train_scaled must be a non-empty 2D matrix.")
+    if not np.all(np.isfinite(x_tr)):
+        raise ValueError("x_train_scaled must contain only finite values.")
+    x_dv: NDArray[np.float32] | None = None
+    if x_dev_scaled is not None:
+        x_dv = np.asarray(x_dev_scaled, dtype=np.float32)
+        if x_dv.ndim != 2 or x_dv.shape[1] != x_tr.shape[1]:
+            raise ValueError(
+                f"x_dev_scaled must be a 2D matrix with {x_tr.shape[1]} features, got {x_dv.shape}."
+            )
+        if x_dv.shape[0] > 0 and not np.all(np.isfinite(x_dv)):
+            raise ValueError("x_dev_scaled must contain only finite values.")
+
     mask = np.asarray(vad_mask, dtype=np.bool_)
     targets = np.asarray(vad_targets, dtype=np.float32)
-    if mask.ndim != 1 or mask.shape[0] != x_train_scaled.shape[0]:
+    if mask.ndim != 1 or mask.shape[0] != x_tr.shape[0]:
         raise ValueError("vad_mask must be a 1D boolean vector aligned to x_train.")
-    if targets.ndim != 2 or targets.shape != (x_train_scaled.shape[0], 3):
-        raise ValueError(f"vad_targets must have shape ({x_train_scaled.shape[0]}, 3).")
+    if targets.ndim != 2 or targets.shape != (x_tr.shape[0], 3):
+        raise ValueError(f"vad_targets must have shape ({x_tr.shape[0]}, 3).")
     active_idx = np.nonzero(mask)[0]
     if active_idx.size == 0:
         return None, None, None
@@ -263,7 +286,7 @@ def train_dedicated_vad_trunk(
         linears = nn.ModuleList()
         norms = nn.ModuleList()
         dropouts = nn.ModuleList()
-        width = int(x_train_scaled.shape[1])
+        width = int(x_tr.shape[1])
         for idx, h_dim in enumerate(config.vad_hidden_dims):
             linears.append(nn.Linear(width, h_dim))
             norms.append(nn.LayerNorm(h_dim))
@@ -295,11 +318,12 @@ def train_dedicated_vad_trunk(
         ema_shadow: list[Any] | None = (
             [p.detach().clone() for p in all_params] if config.ema_decay > 0.0 else None
         )
+        ema_step = 0
         optimizer = torch.optim.AdamW(
             all_params, lr=config.vad_learning_rate, weight_decay=config.vad_weight_decay
         )
 
-        x_tr_t = torch.from_numpy(np.ascontiguousarray(x_train_scaled[active_idx]))
+        x_tr_t = torch.from_numpy(np.ascontiguousarray(x_tr[active_idx]))
         y_tr_t = torch.from_numpy(np.ascontiguousarray(targets[active_idx]))
         n_rows = int(active_idx.size)
         batch_size = max(1, min(config.vad_batch_size, n_rows))
@@ -307,17 +331,17 @@ def train_dedicated_vad_trunk(
         has_dev = False
         x_dv_t: Any = None
         y_dv_np: NDArray[np.float32] | None = None
-        if x_dev_scaled is not None and vad_dev_targets is not None and vad_dev_mask is not None:
+        if x_dv is not None and vad_dev_targets is not None and vad_dev_mask is not None:
             dv_mask = np.asarray(vad_dev_mask, dtype=np.bool_)
             dv_targets = np.asarray(vad_dev_targets, dtype=np.float32)
             dv_idx = np.nonzero(dv_mask)[0]
             if (
-                dv_mask.shape == (x_dev_scaled.shape[0],)
-                and dv_targets.shape == (x_dev_scaled.shape[0], 3)
+                dv_mask.shape == (x_dv.shape[0],)
+                and dv_targets.shape == (x_dv.shape[0], 3)
                 and dv_idx.size >= 2
                 and bool(np.all(np.isfinite(dv_targets[dv_idx])))
             ):
-                x_dv_t = torch.from_numpy(np.ascontiguousarray(x_dev_scaled[dv_idx]))
+                x_dv_t = torch.from_numpy(np.ascontiguousarray(x_dv[dv_idx]))
                 y_dv_np = dv_targets[dv_idx]
                 has_dev = True
 
@@ -367,7 +391,8 @@ def train_dedicated_vad_trunk(
                 torch.nn.utils.clip_grad_norm_(all_params, config.grad_clip_norm)
                 optimizer.step()
                 if ema_shadow is not None:
-                    decay = config.ema_decay
+                    ema_step += 1
+                    decay = _ema_step_decay(config.ema_decay, ema_step)
                     with torch.no_grad():
                         for s, p in zip(ema_shadow, all_params, strict=True):
                             s.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
@@ -424,9 +449,27 @@ def train_decoupled_res_head(
     x_tr_raw = np.asarray(x_train, dtype=np.float32)
     if x_tr_raw.ndim != 2 or x_tr_raw.shape[0] == 0:
         raise ValueError("x_train must be a non-empty 2D matrix.")
+    if not np.all(np.isfinite(x_tr_raw)):
+        raise ValueError("x_train must contain only finite values.")
     y_tr_str = [str(label) for label in y_train]
     if len(y_tr_str) != x_tr_raw.shape[0]:
         raise ValueError("x_train and y_train lengths must match.")
+    sample_weights_arr: NDArray[np.float32] | None = None
+    if sample_weight is not None:
+        sample_weights_arr = np.asarray(sample_weight, dtype=np.float32)
+        if sample_weights_arr.ndim != 1 or sample_weights_arr.shape[0] != x_tr_raw.shape[0]:
+            raise ValueError(
+                f"sample_weight must be a 1D vector of length {x_tr_raw.shape[0]}, "
+                f"got shape {sample_weights_arr.shape}."
+            )
+        if (
+            not np.all(np.isfinite(sample_weights_arr))
+            or bool(np.any(sample_weights_arr < 0.0))
+            or float(np.sum(sample_weights_arr)) <= 0.0
+        ):
+            raise ValueError(
+                "sample_weight must contain finite non-negative values with positive sum."
+            )
 
     classes = tuple(sorted(set(y_tr_str)))
     if len(classes) < 2:
@@ -445,9 +488,17 @@ def train_decoupled_res_head(
     y_dv_idx: list[int] | None = None
     if has_dev:
         assert x_dev is not None and y_dev is not None
-        x_dv_scaled = np.asarray(
-            scaler.transform(np.asarray(x_dev, dtype=np.float32)), dtype=np.float32
-        )
+        x_dv_raw = np.asarray(x_dev, dtype=np.float32)
+        if x_dv_raw.ndim != 2 or x_dv_raw.shape[1] != x_tr_raw.shape[1]:
+            raise ValueError(
+                f"x_dev must be a 2D matrix with {x_tr_raw.shape[1]} features, "
+                f"got {x_dv_raw.shape}."
+            )
+        if x_dv_raw.shape[0] != len(y_dev):
+            raise ValueError("x_dev and y_dev lengths must match.")
+        if not np.all(np.isfinite(x_dv_raw)):
+            raise ValueError("x_dev must contain only finite values.")
+        x_dv_scaled = np.asarray(scaler.transform(x_dv_raw), dtype=np.float32)
         y_dv_idx = [class_to_idx[str(label)] for label in y_dev if str(label) in class_to_idx]
         if len(y_dv_idx) == len(y_dev):
             x_dv_t = torch.from_numpy(x_dv_scaled)
@@ -508,6 +559,7 @@ def train_decoupled_res_head(
         ema_shadow: list[Any] | None = (
             [p.detach().clone() for p in all_params] if cfg.ema_decay > 0.0 else None
         )
+        ema_step = 0
         optimizer = torch.optim.AdamW(
             all_params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay
         )
@@ -516,8 +568,8 @@ def train_decoupled_res_head(
         y_tr_t = torch.from_numpy(y_tr_idx)
         y_soft_t = torch.from_numpy(y_soft) if y_soft is not None else None
         w_tr_t = (
-            torch.from_numpy(np.asarray(sample_weight, dtype=np.float32))
-            if sample_weight is not None
+            torch.from_numpy(np.ascontiguousarray(sample_weights_arr))
+            if sample_weights_arr is not None
             else torch.ones(x_tr_scaled.shape[0], dtype=torch.float32)
         )
 
@@ -629,7 +681,8 @@ def train_decoupled_res_head(
                 torch.nn.utils.clip_grad_norm_(all_params, cfg.grad_clip_norm)
                 optimizer.step()
                 if ema_shadow is not None:
-                    decay = cfg.ema_decay
+                    ema_step += 1
+                    decay = _ema_step_decay(cfg.ema_decay, ema_step)
                     with torch.no_grad():
                         for s, p in zip(ema_shadow, all_params, strict=True):
                             s.mul_(decay).add_(p.detach(), alpha=1.0 - decay)

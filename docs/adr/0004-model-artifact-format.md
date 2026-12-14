@@ -443,7 +443,9 @@ LayerNorm+GELU continuous VAD trunk (`"vad_trunk": "ln_gelu_tanh"`). Both extens
 omitted from default MLP artifacts (leaving their bytes unchanged). When present, each key
 must be listed in `required` once and match its corresponding payload block (`residual_head`
 or `vad_trunk`), so older readers fail closed instead of misinterpreting the weights. A
-standalone `vad_trunk` and legacy shared-trunk `vad_head` are mutually exclusive.
+standalone `vad_trunk` applies a final `tanh` activation returning values bounded in `[-1, 1]`,
+whereas the legacy shared-trunk `vad_head` is an unbounded linear projection; the two are
+mutually exclusive.
 
 ## Alternatives
 

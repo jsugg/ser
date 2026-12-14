@@ -663,8 +663,9 @@ def _layer_norm(values: NDArray[np.float64], norm: LayerNormParams) -> NDArray[n
 
 
 def _apply_norm_linear(values: NDArray[np.float64], layer: NormLinearLayer) -> NDArray[np.float64]:
-    affine = values @ np.asarray(layer.coefs, dtype=np.float64) + np.asarray(
-        layer.bias, dtype=np.float64
+    affine = np.asarray(
+        values.astype(layer.coefs.dtype, copy=False) @ layer.coefs + layer.bias,
+        dtype=np.float64,
     )
     return _layer_norm(affine, layer.norm)
 
@@ -734,8 +735,7 @@ class SafeClassifier:
             hidden = _gelu(hidden + res)
         out_coefs, out_bias = head.output
         return np.asarray(
-            hidden @ np.asarray(out_coefs, dtype=np.float64)
-            + np.asarray(out_bias, dtype=np.float64),
+            hidden.astype(out_coefs.dtype, copy=False) @ out_coefs + out_bias,
             dtype=np.float64,
         )
 
@@ -750,15 +750,21 @@ class SafeClassifier:
         return cast(_Array, values)
 
     def predict_vad(self, features: ArrayLike) -> NDArray[np.float64] | None:
-        """Predict continuous (valence, arousal, dominance) if a VAD head or trunk is retained."""
+        """Predict continuous (valence, arousal, dominance) if a VAD head or trunk is retained.
+
+        Standalone ``vad_trunk`` (``ln_gelu_tanh``) applies a final ``tanh`` activation and returns
+        values bounded in ``[-1, 1]``. Legacy shared-trunk ``vad_head`` returns unbounded linear
+        outputs.
+        """
         if self._weights.vad_trunk is not None:
             trunk = self._weights.vad_trunk
             hidden = np.asarray(self._scale_features(features), dtype=np.float64)
             for layer in trunk.layers:
                 hidden = _gelu(_apply_norm_linear(hidden, layer))
             out_coefs, out_bias = trunk.output
-            raw_vad = hidden @ np.asarray(out_coefs, dtype=np.float64) + np.asarray(
-                out_bias, dtype=np.float64
+            raw_vad = np.asarray(
+                hidden.astype(out_coefs.dtype, copy=False) @ out_coefs + out_bias,
+                dtype=np.float64,
             )
             return np.asarray(np.tanh(raw_vad), dtype=np.float64)
         if self._weights.vad_head is None:
