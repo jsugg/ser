@@ -8,12 +8,12 @@ import os
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Condition
 from types import TracebackType
-from typing import Self, TypeVar, overload
+from typing import Self, TypeVar, cast, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -32,6 +32,7 @@ from ser._internal.analysis.pipeline import (
     AnalysisJob,
     PipelineOutcome,
     analysis_deadline_s,
+    compute_uncertainty,
     run_pipeline,
     top_label,
 )
@@ -49,9 +50,15 @@ from ser.runtime.contracts import (
 )
 from ser.runtime.schema import (
     UTTERANCE_SCHEMA_VERSION,
+    UTTERANCE_SCHEMA_VERSION_V3,
     UnacceptedModelOutput,
+    UnacceptedModelOutputV3,
+    UtteranceDimensions,
     UtteranceFrame,
+    UtteranceFrameV3,
     UtteranceRecord,
+    UtteranceRecordV3,
+    UtteranceUncertainty,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -91,6 +98,7 @@ def _validate_config(config: AnalysisConfig) -> None:
         or not 0 <= config.worker_nice <= 19
         or type(targets.steady_memory_bytes) is not int
         or targets.steady_memory_bytes < 1
+        or config.schema_version not in (UTTERANCE_SCHEMA_VERSION, UTTERANCE_SCHEMA_VERSION_V3)
     ):
         raise AnalysisUsageError("Invalid analysis configuration.") from None
 
@@ -283,6 +291,16 @@ class _LoadedSession:
     runner: _InlineSession | worker.WorkerSupervisor
 
 
+def _dimensions_dict(dimensions: Mapping[str, float] | None) -> UtteranceDimensions | None:
+    if dimensions is None:
+        return None
+    return {
+        "valence": float(dimensions["valence"]),
+        "arousal": float(dimensions["arousal"]),
+        "dominance": float(dimensions["dominance"]),
+    }
+
+
 def _record(
     manifest: ModelManifest, outcome: PipelineOutcome, language: LanguageHint | None
 ) -> UtteranceRecord:
@@ -319,6 +337,72 @@ def _record(
         "confidence": confidence,
         "frames": frames,
         "dimensions": None,
+        "audio": {
+            "duration_s": outcome.duration_s,
+            "input_sample_rate_hz": outcome.input_sample_rate_hz,
+        },
+        "status": status,
+        "timing_ms": {"features": outcome.features_ms, "predict": outcome.predict_ms},
+        "confidence_floor": manifest.confidence_floor,
+        "proven_language_set_id": manifest.proven_language_set_id,
+    }
+    if unaccepted is not None:
+        record["unaccepted_model_output"] = unaccepted
+    return record
+
+
+def _record_v3(
+    manifest: ModelManifest, outcome: PipelineOutcome, language: LanguageHint | None
+) -> UtteranceRecordV3:
+    identity = manifest.identity
+    status = outcome.status
+    labels: dict[str, float] | None = None
+    name: str | None = None
+    confidence: float | None = None
+    frames: list[UtteranceFrameV3] | None = None
+    dimensions: UtteranceDimensions | None = None
+    uncertainty: UtteranceUncertainty | None = None
+    unaccepted: UnacceptedModelOutputV3 | None = None
+    if status == "ok" and outcome.scores is not None:
+        scores = dict(outcome.scores.labels)
+        best_label, best_score = top_label(scores)
+        vad_dims = _dimensions_dict(outcome.scores.dimensions)
+        if manifest.proven_languages is not None and language not in manifest.proven_languages:
+            status = "language_unproven"
+        elif manifest.confidence_floor is not None and best_score < manifest.confidence_floor:
+            status = "low_confidence"
+        if status == "ok":
+            labels, name, confidence = scores, best_label, best_score
+            dimensions = vad_dims
+            uncertainty = compute_uncertainty(scores)
+            frames = [
+                {
+                    "start_s": frame.start_s,
+                    "end_s": frame.end_s,
+                    "labels": dict(frame.labels),
+                    "dimensions": _dimensions_dict(frame.dimensions),
+                }
+                for frame in outcome.scores.frames
+            ]
+        else:
+            unaccepted = {
+                "scores": scores,
+                "confidence": best_score,
+                "language": language,
+                "dimensions": vad_dims,
+            }
+    record: UtteranceRecordV3 = {
+        "schema_version": UTTERANCE_SCHEMA_VERSION_V3,
+        "ser_version": __version__,
+        "model_id": identity.model_id,
+        "model_sha256": identity.model_sha256,
+        "label_set_id": identity.label_set_id,
+        "labels": labels,
+        "top_label": name,
+        "confidence": confidence,
+        "frames": frames,
+        "dimensions": dimensions,
+        "uncertainty": uncertainty,
         "audio": {
             "duration_s": outcome.duration_s,
             "input_sample_rate_hz": outcome.input_sample_rate_hz,
@@ -524,6 +608,29 @@ class UtteranceAnalyzer:
         """Manifest of the loaded model; its identity is copied into every record."""
         return self._session.manifest
 
+    def _run_analysis(
+        self,
+        audio: str | os.PathLike[str] | NDArray[np.float32],
+        *,
+        sample_rate_hz: int | None,
+        language: LanguageHint | None,
+    ) -> tuple[PipelineOutcome, LanguageHint | None]:
+        entry = time.monotonic()
+        self._session.runner.check_open()
+        job = _job(audio, sample_rate_hz, language)
+        duration = (
+            len(job.samples) / job.sample_rate_hz
+            if job.samples is not None and job.sample_rate_hz is not None
+            else None
+        )
+        outcome = self._session.runner.run(
+            job,
+            entry_monotonic_s=entry,
+            known_duration_s=duration,
+            config=self._session.config,
+        )
+        return outcome, job.language
+
     @overload
     def analyze(
         self,
@@ -555,22 +662,50 @@ class UtteranceAnalyzer:
         yields ``timeout`` no later than the deadline, and a result fully received
         before it is returned. Raises ``AnalysisClosedError`` if ``close()`` began
         before this call started.
+
+        Emits ``ser.utterance/v2`` by default, or ``ser.utterance/v3`` when
+        ``AnalysisConfig(schema_version="ser.utterance/v3")`` is configured (use
+        :meth:`analyze_v3` for static ``UtteranceRecordV3`` typing).
         """
-        entry = time.monotonic()
-        self._session.runner.check_open()
-        job = _job(audio, sample_rate_hz, language)
-        duration = (
-            len(job.samples) / job.sample_rate_hz
-            if job.samples is not None and job.sample_rate_hz is not None
-            else None
+        outcome, resolved_language = self._run_analysis(
+            audio, sample_rate_hz=sample_rate_hz, language=language
         )
-        outcome = self._session.runner.run(
-            job,
-            entry_monotonic_s=entry,
-            known_duration_s=duration,
-            config=self._session.config,
+        if self._session.config.schema_version == UTTERANCE_SCHEMA_VERSION_V3:
+            return cast(
+                UtteranceRecord,
+                cast(object, _record_v3(self.model_manifest, outcome, resolved_language)),
+            )
+        return _record(self.model_manifest, outcome, resolved_language)
+
+    @overload
+    def analyze_v3(
+        self,
+        audio: str | os.PathLike[str],
+        *,
+        language: LanguageHint | None = None,
+    ) -> UtteranceRecordV3: ...
+
+    @overload
+    def analyze_v3(
+        self,
+        audio: NDArray[np.float32],
+        *,
+        sample_rate_hz: int,
+        language: LanguageHint | None = None,
+    ) -> UtteranceRecordV3: ...
+
+    def analyze_v3(
+        self,
+        audio: str | os.PathLike[str] | NDArray[np.float32],
+        *,
+        sample_rate_hz: int | None = None,
+        language: LanguageHint | None = None,
+    ) -> UtteranceRecordV3:
+        """Analyses one utterance and always returns a ``ser.utterance/v3`` record."""
+        outcome, resolved_language = self._run_analysis(
+            audio, sample_rate_hz=sample_rate_hz, language=language
         )
-        return _record(self.model_manifest, outcome, job.language)
+        return _record_v3(self.model_manifest, outcome, resolved_language)
 
     def close(self) -> None:
         """Lets the call in flight finish or reach its deadline, then stops the worker.

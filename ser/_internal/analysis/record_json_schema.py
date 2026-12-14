@@ -5,25 +5,39 @@ from __future__ import annotations
 import json
 from functools import cache
 from importlib import import_module, resources
-from typing import cast
+from typing import Literal, cast
+
+_PACKAGED_SCHEMA_PATHS: dict[str, str] = {
+    "ser.utterance/v2": "schemas/utterance.v2.schema.json",
+    "ser.utterance/v3": "schemas/utterance.v3.schema.json",
+}
 
 
 @cache
-def load_utterance_record_schema() -> dict[str, object]:
-    """Loads the packaged ``ser.utterance/v2`` JSON Schema."""
-    text = resources.files("ser").joinpath("schemas/utterance.v2.schema.json").read_text()
+def load_utterance_record_schema(
+    schema_version: Literal["ser.utterance/v2", "ser.utterance/v3"] = "ser.utterance/v2",
+) -> dict[str, object]:
+    """Loads the packaged ``ser.utterance/v2`` or ``ser.utterance/v3`` JSON Schema."""
+    rel_path = _PACKAGED_SCHEMA_PATHS.get(schema_version)
+    if rel_path is None:
+        raise ValueError(f"Unknown packaged utterance schema version: {schema_version!r}.")
+    text = resources.files("ser").joinpath(rel_path).read_text(encoding="utf-8")
     return cast(dict[str, object], json.loads(text))
 
 
-def validate_utterance_record(record: object) -> None:
-    """Validates one v2 record using the optional ``jsonschema`` package.
+def validate_utterance_record(
+    record: object,
+    *,
+    schema_version: Literal["ser.utterance/v2", "ser.utterance/v3"] = "ser.utterance/v2",
+) -> None:
+    """Validates one utterance record using the optional ``jsonschema`` package.
 
     Raises:
         ImportError: ``jsonschema`` is not installed.
         jsonschema.ValidationError: ``record`` does not satisfy the schema.
     """
     jsonschema = import_module("jsonschema")
-    validator = jsonschema.Draft202012Validator(load_utterance_record_schema())
+    validator = jsonschema.Draft202012Validator(load_utterance_record_schema(schema_version))
     validator.validate(record)
 
 

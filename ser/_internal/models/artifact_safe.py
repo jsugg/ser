@@ -773,6 +773,17 @@ class SafeClassifier:
         hidden = self._penultimate_hidden(features)
         return np.asarray(hidden @ vad_coefs + vad_bias, dtype=np.float64)
 
+    @property
+    def has_bounded_vad_trunk(self) -> bool:
+        """Whether this classifier carries a standalone bounded ``vad_trunk`` (``[-1, 1]``)."""
+        return self._weights.vad_trunk is not None
+
+    def predict_bounded_vad(self, features: ArrayLike) -> NDArray[np.float64] | None:
+        """Predict bounded ``[-1, 1]`` VAD strictly from ``vad_trunk``; ``None`` otherwise."""
+        if self._weights.vad_trunk is None:
+            return None
+        return self.predict_vad(features)
+
     def _scores(self, features: ArrayLike) -> _Array:
         from scipy.special import expit
 

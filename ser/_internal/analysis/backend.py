@@ -13,6 +13,8 @@ from ser.config import FeatureFlags
 from ser.profiles import ProfileName
 from ser.runtime.contracts import LanguageHint, ModelFormat, ModelManifest
 
+VAD_DIMENSION_KEYS: tuple[str, str, str] = ("valence", "arousal", "dominance")
+
 
 @dataclass(frozen=True)
 class BackendFrame:
@@ -21,6 +23,7 @@ class BackendFrame:
     start_s: float
     end_s: float
     labels: Mapping[str, float]
+    dimensions: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,7 @@ class BackendScores:
 
     labels: Mapping[str, float]
     frames: tuple[BackendFrame, ...]
+    dimensions: Mapping[str, float] | None = None
 
 
 class AnalysisBackend(Protocol):
@@ -143,13 +147,37 @@ def coverage_weighted_mean(frames: tuple[BackendFrame, ...], duration_s: float) 
     return {label: total / duration_s for label, total in totals.items()}
 
 
+def coverage_weighted_dimensions(
+    frames: tuple[BackendFrame, ...], duration_s: float
+) -> dict[str, float] | None:
+    """Coverage-weighted mean of per-frame VAD dimensions using the exact label pooling weights."""
+    if not frames or all(frame.dimensions is None for frame in frames):
+        return None
+    if any(frame.dimensions is None for frame in frames):
+        raise ValueError("Frame dimensions must be present on all frames or none.")
+    edges = sorted({edge for frame in frames for edge in (frame.start_s, frame.end_s)})
+    totals = dict.fromkeys(VAD_DIMENSION_KEYS, 0.0)
+    for left, right in zip(edges, edges[1:], strict=False):
+        covering = [frame for frame in frames if frame.start_s <= left and frame.end_s >= right]
+        if not covering:
+            continue
+        weight = (right - left) / len(covering)
+        for frame in covering:
+            assert frame.dimensions is not None
+            for key in VAD_DIMENSION_KEYS:
+                totals[key] += weight * float(frame.dimensions[key])
+    return {key: total / duration_s for key, total in totals.items()}
+
+
 __all__ = [
     "AnalysisBackend",
     "BackendFrame",
     "BackendLoadRequest",
     "BackendLoader",
     "BackendScores",
+    "VAD_DIMENSION_KEYS",
     "backend_loaders",
+    "coverage_weighted_dimensions",
     "coverage_weighted_mean",
     "frame_layout",
 ]

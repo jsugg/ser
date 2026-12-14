@@ -12,12 +12,18 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ser._internal.analysis import audio_input
-from ser._internal.analysis.backend import AnalysisBackend, BackendFrame, BackendScores
+from ser._internal.analysis.backend import (
+    VAD_DIMENSION_KEYS,
+    AnalysisBackend,
+    BackendFrame,
+    BackendScores,
+)
 from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.runtime.contracts import AnalysisConfig, LanguageHint
-from ser.runtime.schema import UtteranceStatus
+from ser.runtime.schema import UtteranceStatus, UtteranceUncertainty
 
 _LOGGER = logging.getLogger(__name__)
+_DIMENSION_KEY_SET = frozenset(VAD_DIMENSION_KEYS)
 
 # ``coverage_weighted_mean`` sums about three rounded terms per second of audio and
 # divides once, so a pooled score leaves [0, 1] by at most about (terms + 2) * 2**-53:
@@ -188,9 +194,32 @@ def validated_scores(
             return None
         return {key: value / total for key, value in clamped.items()}
 
+    def normalize_dimensions(values: Mapping[str, float]) -> dict[str, float] | None:
+        if values.keys() != _DIMENSION_KEY_SET:
+            return None
+        clamped: dict[str, float] = {}
+        for key, value in values.items():
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or not (-1.0 - _ROUNDING_TOLERANCE <= value <= 1.0 + _ROUNDING_TOLERANCE)
+            ):
+                return None
+            clamped[key] = min(max(float(value), -1.0), 1.0)
+        return clamped
+
     utterance = normalize(scores.labels)
     if utterance is None:
         return None
+    has_dimensions = scores.dimensions is not None
+    utterance_dimensions: dict[str, float] | None = None
+    if has_dimensions:
+        assert scores.dimensions is not None
+        utterance_dimensions = normalize_dimensions(scores.dimensions)
+        if utterance_dimensions is None:
+            return None
+
     frames: list[BackendFrame] = []
     covered_to = previous_start = 0.0
     for frame in scores.frames:
@@ -201,12 +230,28 @@ def validated_scores(
         normalized = normalize(frame.labels)
         if normalized is None:
             return None
-        frames.append(BackendFrame(float(frame.start_s), float(frame.end_s), normalized))
+        frame_dimensions: dict[str, float] | None = None
+        if has_dimensions:
+            if frame.dimensions is None:
+                return None
+            frame_dimensions = normalize_dimensions(frame.dimensions)
+            if frame_dimensions is None:
+                return None
+        elif frame.dimensions is not None:
+            return None
+        frames.append(
+            BackendFrame(
+                float(frame.start_s),
+                float(frame.end_s),
+                normalized,
+                dimensions=frame_dimensions,
+            )
+        )
         previous_start = frame.start_s
         covered_to = max(covered_to, frame.end_s)
     if not frames or covered_to != duration_s:
         return None
-    return BackendScores(utterance, tuple(frames))
+    return BackendScores(utterance, tuple(frames), dimensions=utterance_dimensions)
 
 
 def top_label(labels: Mapping[str, float]) -> tuple[str, float]:
@@ -215,10 +260,36 @@ def top_label(labels: Mapping[str, float]) -> tuple[str, float]:
     return label, labels[label]
 
 
+def compute_uncertainty(labels: Mapping[str, float]) -> UtteranceUncertainty:
+    """Natural-log entropy (nats), normalized entropy, and top-2 margin from calibrated labels.
+
+    Uses ``0 * ln(0) = 0`` for zero-probability classes. For ``K <= 1``, ``normalized_entropy``
+    is ``0.0`` and ``top2_margin`` is ``p_(1)``. ``entropy`` is non-negative and both
+    ``normalized_entropy`` and ``top2_margin`` are clamped into ``[0.0, 1.0]``.
+    """
+    probs = [float(value) for value in labels.values()]
+    raw_entropy = -math.fsum(p * math.log(p) for p in probs if p > 0.0)
+    entropy = max(0.0, raw_entropy)
+    k = len(probs)
+    if k <= 1:
+        normalized_entropy = 0.0
+        top2_margin = min(max(probs[0] if probs else 0.0, 0.0), 1.0)
+    else:
+        normalized_entropy = min(max(entropy / math.log(k), 0.0), 1.0)
+        ordered = sorted(probs, reverse=True)
+        top2_margin = min(max(ordered[0] - ordered[1], 0.0), 1.0)
+    return {
+        "entropy": entropy,
+        "normalized_entropy": normalized_entropy,
+        "top2_margin": top2_margin,
+    }
+
+
 __all__ = [
     "AnalysisJob",
     "PipelineOutcome",
     "analysis_deadline_s",
+    "compute_uncertainty",
     "run_pipeline",
     "top_label",
     "validated_scores",
