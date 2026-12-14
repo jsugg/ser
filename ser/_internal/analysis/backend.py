@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from ser._internal.models.artifact_safe import EncoderRuntime, EncoderSpec
 from ser._internal.utils.audio_utils import CanonicalAudio
@@ -54,6 +54,21 @@ class AnalysisBackend(Protocol):
 
     def close(self) -> None:
         """Releases the model."""
+        ...
+
+
+@runtime_checkable
+class OptionalDimensionsBackend(Protocol):
+    """Optional backend seam allowing v2 calls to skip standalone VAD trunk evaluation."""
+
+    def score_without_dimensions(
+        self,
+        features: object,
+        *,
+        language: LanguageHint | None,
+        deadline_monotonic_s: float,
+    ) -> BackendScores:
+        """Scores categorical probabilities only without running the VAD trunk."""
         ...
 
 
@@ -175,6 +190,7 @@ __all__ = [
     "BackendLoadRequest",
     "BackendLoader",
     "BackendScores",
+    "OptionalDimensionsBackend",
     "VAD_DIMENSION_KEYS",
     "backend_loaders",
     "coverage_weighted_dimensions",

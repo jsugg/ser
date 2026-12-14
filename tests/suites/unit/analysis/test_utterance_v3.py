@@ -682,6 +682,137 @@ def test_uncertainty_edge_cases_uniform_onehot_single_and_tie() -> None:
     assert math.isclose(tie["top2_margin"], 0.0, abs_tol=1e-12)
 
 
+def test_v2_analyze_skips_vad_trunk_forward_pass_while_analyze_v3_runs_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.models.artifact_safe import SafeClassifier
+
+    model_path = _write_fast_artifact(
+        tmp_path / "skip_vad_v2.ser", use_residual=True, with_vad_trunk=True
+    )
+    calls = 0
+    original = SafeClassifier.predict_bounded_vad
+
+    def spy(self: SafeClassifier, features: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(self, features)
+
+    with UtteranceAnalyzer.load(
+        profile="fast",
+        model_path=model_path,
+        config=AnalysisConfig(isolation="inline"),
+    ) as analyzer:
+        monkeypatch.setattr(SafeClassifier, "predict_bounded_vad", spy)
+        rec_v2 = analyzer.analyze(_tone(2.0), sample_rate_hz=16_000)
+        assert rec_v2["schema_version"] == "ser.utterance/v2"
+        assert calls == 0
+
+        rec_v3 = analyzer.analyze_v3(_tone(2.0), sample_rate_hz=16_000)
+        assert rec_v3["schema_version"] == "ser.utterance/v3"
+        assert rec_v3["dimensions"] is not None
+        assert calls == 1
+
+
+def test_v3_legacy_vad_head_low_confidence_unaccepted_dimensions_is_none(tmp_path: Path) -> None:
+    model_path = _write_fast_artifact(
+        tmp_path / "legacy_vad_low_conf.ser",
+        use_residual=False,
+        with_vad_trunk=False,
+        with_legacy_vad_head=True,
+        confidence_floor=0.9999,
+    )
+    with UtteranceAnalyzer.load(
+        profile="fast",
+        model_path=model_path,
+        config=AnalysisConfig(isolation="inline", schema_version="ser.utterance/v3"),
+    ) as analyzer:
+        rec = analyzer.analyze_v3(_tone(1.5), sample_rate_hz=16_000)
+
+    assert rec["status"] == "low_confidence"
+    assert rec["dimensions"] is None
+    assert rec["uncertainty"] is None
+    assert "unaccepted_model_output" in rec
+    assert rec["unaccepted_model_output"]["dimensions"] is None
+    assert validate(rec, utterance_record_json_schema("ser.utterance/v3")) == []
+    assert record_type_errors(rec, UtteranceRecordV3) == []
+
+
+def test_v3_worker_mode_non_ok_statuses_and_thread_determinism(tmp_path: Path) -> None:
+    schema_v3 = utterance_record_json_schema("ser.utterance/v3")
+    policy_path = _write_fast_artifact(
+        tmp_path / "worker_policy.ser",
+        use_residual=True,
+        with_vad_trunk=True,
+        confidence_floor=0.9999,
+        proven_languages=("en",),
+    )
+    with UtteranceAnalyzer.load(
+        profile="fast",
+        model_path=policy_path,
+        config=AnalysisConfig(
+            isolation="worker",
+            schema_version="ser.utterance/v3",
+            timeout_floor_s=30.0,
+            worker_start_timeout_s=60.0,
+            worker_nice=0,
+        ),
+    ) as analyzer:
+        low_conf = analyzer.analyze_v3(_tone(1.5), sample_rate_hz=16_000, language="en")
+        unproven = analyzer.analyze_v3(_tone(1.5), sample_rate_hz=16_000, language="es")
+        silent = analyzer.analyze_v3(np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000)
+        too_short = analyzer.analyze_v3(_tone(0.1), sample_rate_hz=16_000, language="en")
+
+    for expected, rec in (
+        ("low_confidence", low_conf),
+        ("language_unproven", unproven),
+        ("silent", silent),
+        ("too_short", too_short),
+    ):
+        assert rec["status"] == expected
+        assert rec["dimensions"] is None
+        assert rec["uncertainty"] is None
+        assert validate(rec, schema_v3) == []
+        assert record_type_errors(rec, UtteranceRecordV3) == []
+    assert "unaccepted_model_output" in low_conf
+    assert "unaccepted_model_output" in unproven
+    assert low_conf["unaccepted_model_output"]["dimensions"] is not None
+    assert unproven["unaccepted_model_output"]["dimensions"] is not None
+
+    # Thread-count determinism: max_threads=1 vs max_threads=2 agree on dimensions & uncertainty.
+    ok_path = _write_fast_artifact(
+        tmp_path / "worker_det.ser", use_residual=True, with_vad_trunk=True
+    )
+    samples = _tone(3.5)
+    recs: list[UtteranceRecordV3] = []
+    for threads in (1, 2):
+        with UtteranceAnalyzer.load(
+            profile="fast",
+            model_path=ok_path,
+            config=AnalysisConfig(
+                isolation="worker",
+                schema_version="ser.utterance/v3",
+                max_threads=threads,
+                timeout_floor_s=30.0,
+                worker_start_timeout_s=60.0,
+                worker_nice=0,
+            ),
+        ) as analyzer:
+            recs.append(analyzer.analyze_v3(samples, sample_rate_hz=16_000))
+
+    assert recs[0]["status"] == "ok" and recs[1]["status"] == "ok"
+    d0, d1 = recs[0]["dimensions"], recs[1]["dimensions"]
+    u0, u1 = recs[0]["uncertainty"], recs[1]["uncertainty"]
+    assert d0 is not None and d1 is not None
+    assert u0 is not None and u1 is not None
+    assert math.isclose(d0["valence"], d1["valence"], abs_tol=1e-6)
+    assert math.isclose(d0["arousal"], d1["arousal"], abs_tol=1e-6)
+    assert math.isclose(d0["dominance"], d1["dominance"], abs_tol=1e-6)
+    assert math.isclose(u0["entropy"], u1["entropy"], abs_tol=1e-6)
+    assert math.isclose(u0["normalized_entropy"], u1["normalized_entropy"], abs_tol=1e-6)
+    assert math.isclose(u0["top2_margin"], u1["top2_margin"], abs_tol=1e-6)
+
+
 def test_api_import_still_leaves_torch_and_scipy_unloaded_after_v3() -> None:
     subprocess.run(
         [

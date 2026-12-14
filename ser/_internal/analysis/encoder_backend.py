@@ -201,6 +201,7 @@ class EncoderBackend:
         *,
         language: LanguageHint | None,
         deadline_monotonic_s: float,
+        include_dimensions: bool = True,
     ) -> BackendScores:
         del language
         if not isinstance(features, _EncoderFeatures) or self._head is None:
@@ -212,13 +213,14 @@ class EncoderBackend:
         if values.shape != (len(features.spans), len(labels)):
             raise ValueError("Invalid encoder probability shape.")
         vad_values: NDArray[np.float64] | None = None
-        predict_bounded_vad = getattr(self._head.scorer, "predict_bounded_vad", None)
-        if callable(predict_bounded_vad):
-            raw_vad = predict_bounded_vad(features.vectors)
-            if raw_vad is not None:
-                vad_values = np.asarray(raw_vad, dtype=np.float64)
-                if vad_values.shape != (len(features.spans), len(VAD_DIMENSION_KEYS)):
-                    raise ValueError("Invalid encoder VAD dimension shape.")
+        if include_dimensions:
+            predict_bounded_vad = getattr(self._head.scorer, "predict_bounded_vad", None)
+            if callable(predict_bounded_vad):
+                raw_vad = predict_bounded_vad(features.vectors)
+                if raw_vad is not None:
+                    vad_values = np.asarray(raw_vad, dtype=np.float64)
+                    if vad_values.shape != (len(features.spans), len(VAD_DIMENSION_KEYS)):
+                        raise ValueError("Invalid encoder VAD dimension shape.")
         frames = tuple(
             BackendFrame(
                 start,
@@ -236,6 +238,20 @@ class EncoderBackend:
             coverage_weighted_mean(frames, features.duration_s),
             frames,
             dimensions=coverage_weighted_dimensions(frames, features.duration_s),
+        )
+
+    def score_without_dimensions(
+        self,
+        features: object,
+        *,
+        language: LanguageHint | None,
+        deadline_monotonic_s: float,
+    ) -> BackendScores:
+        return self.score(
+            features,
+            language=language,
+            deadline_monotonic_s=deadline_monotonic_s,
+            include_dimensions=False,
         )
 
     def close(self) -> None:

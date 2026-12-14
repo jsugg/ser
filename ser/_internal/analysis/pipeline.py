@@ -17,6 +17,7 @@ from ser._internal.analysis.backend import (
     AnalysisBackend,
     BackendFrame,
     BackendScores,
+    OptionalDimensionsBackend,
 )
 from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.runtime.contracts import AnalysisConfig, LanguageHint
@@ -40,6 +41,7 @@ class AnalysisJob:
     samples: NDArray[np.float32] | None
     sample_rate_hz: int | None
     language: LanguageHint | None
+    include_dimensions: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,9 +160,14 @@ def run_pipeline(
         features_ms = (predict_ns - started_ns) // 1_000_000
         if report_features is not None:
             report_features(features_ms, predict_ns)
-        raw_scores = backend.score(
-            features, language=job.language, deadline_monotonic_s=deadline_monotonic_s()
-        )
+        if not job.include_dimensions and isinstance(backend, OptionalDimensionsBackend):
+            raw_scores = backend.score_without_dimensions(
+                features, language=job.language, deadline_monotonic_s=deadline_monotonic_s()
+            )
+        else:
+            raw_scores = backend.score(
+                features, language=job.language, deadline_monotonic_s=deadline_monotonic_s()
+            )
         scores = validated_scores(raw_scores, labels, duration)
     except MemoryError:
         raise

@@ -134,21 +134,37 @@ class FastBackend:
         *,
         language: LanguageHint | None,
         deadline_monotonic_s: float,
+        include_dimensions: bool = True,
     ) -> BackendScores:
         if not isinstance(features, _FastFeatures) or self._model is None:
             raise ValueError("Invalid fast analysis state.")
         vad_values: NDArray[np.float64] | None = None
         if isinstance(self._model, SafeClassifier):
             values = np.asarray(self._model.predict_proba(features.vectors), dtype=np.float64)
-            raw_vad = self._model.predict_bounded_vad(features.vectors)
-            if raw_vad is not None:
-                vad_values = np.asarray(raw_vad, dtype=np.float64)
+            if include_dimensions:
+                raw_vad = self._model.predict_bounded_vad(features.vectors)
+                if raw_vad is not None:
+                    vad_values = np.asarray(raw_vad, dtype=np.float64)
         else:
             from ser._internal.analysis.legacy import capture_legacy_warnings
 
             with capture_legacy_warnings():
                 values = np.asarray(self._model.predict_proba(features.vectors), dtype=np.float64)
         return pool_fast_scores(features.spans, self._labels, values, vad_values=vad_values)
+
+    def score_without_dimensions(
+        self,
+        features: object,
+        *,
+        language: LanguageHint | None,
+        deadline_monotonic_s: float,
+    ) -> BackendScores:
+        return self.score(
+            features,
+            language=language,
+            deadline_monotonic_s=deadline_monotonic_s,
+            include_dimensions=False,
+        )
 
     def close(self) -> None:
         self._model = None

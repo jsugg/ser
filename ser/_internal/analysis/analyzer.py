@@ -421,6 +421,8 @@ def _job(
     audio: str | os.PathLike[str] | NDArray[np.float32],
     rate: int | None,
     language: LanguageHint | None,
+    *,
+    include_dimensions: bool = False,
 ) -> AnalysisJob:
     if language is not None and (
         not isinstance(language, str) or language not in ("en", "es", "pt")
@@ -432,7 +434,13 @@ def _job(
         try:
             path = os.fspath(audio)
             if isinstance(path, str):
-                return AnalysisJob(os.path.abspath(path) if path else path, None, None, language)
+                return AnalysisJob(
+                    os.path.abspath(path) if path else path,
+                    None,
+                    None,
+                    language,
+                    include_dimensions=include_dimensions,
+                )
         except (TypeError, ValueError, OSError):
             pass
         raise AnalysisUsageError("Invalid audio path.") from None
@@ -446,7 +454,7 @@ def _job(
         raise AnalysisUsageError(
             "Expected mono float32 samples and a positive integer rate."
         ) from None
-    return AnalysisJob(None, audio, rate, language)
+    return AnalysisJob(None, audio, rate, language, include_dimensions=include_dimensions)
 
 
 def _prepare(
@@ -614,10 +622,11 @@ class UtteranceAnalyzer:
         *,
         sample_rate_hz: int | None,
         language: LanguageHint | None,
+        include_dimensions: bool,
     ) -> tuple[PipelineOutcome, LanguageHint | None]:
         entry = time.monotonic()
         self._session.runner.check_open()
-        job = _job(audio, sample_rate_hz, language)
+        job = _job(audio, sample_rate_hz, language, include_dimensions=include_dimensions)
         duration = (
             len(job.samples) / job.sample_rate_hz
             if job.samples is not None and job.sample_rate_hz is not None
@@ -667,10 +676,14 @@ class UtteranceAnalyzer:
         ``AnalysisConfig(schema_version="ser.utterance/v3")`` is configured (use
         :meth:`analyze_v3` for static ``UtteranceRecordV3`` typing).
         """
+        want_v3 = self._session.config.schema_version == UTTERANCE_SCHEMA_VERSION_V3
         outcome, resolved_language = self._run_analysis(
-            audio, sample_rate_hz=sample_rate_hz, language=language
+            audio,
+            sample_rate_hz=sample_rate_hz,
+            language=language,
+            include_dimensions=want_v3,
         )
-        if self._session.config.schema_version == UTTERANCE_SCHEMA_VERSION_V3:
+        if want_v3:
             return cast(
                 UtteranceRecord,
                 cast(object, _record_v3(self.model_manifest, outcome, resolved_language)),
@@ -703,7 +716,10 @@ class UtteranceAnalyzer:
     ) -> UtteranceRecordV3:
         """Analyses one utterance and always returns a ``ser.utterance/v3`` record."""
         outcome, resolved_language = self._run_analysis(
-            audio, sample_rate_hz=sample_rate_hz, language=language
+            audio,
+            sample_rate_hz=sample_rate_hz,
+            language=language,
+            include_dimensions=True,
         )
         return _record_v3(self.model_manifest, outcome, resolved_language)
 
