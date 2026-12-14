@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import time
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -223,6 +224,13 @@ class _RunningStats:
         )
 
 
+def _release_slot_once(analyzer: StreamingAnalyzer, released_flag: list[bool]) -> None:
+    """Idempotent finalizer callback releasing a stream concurrency slot on close or GC."""
+    if not released_flag[0]:
+        released_flag[0] = True
+        analyzer._release_stream()
+
+
 class StreamSession:
     """Single active utterance stream backed by an O(1) KV-cache state.
 
@@ -243,7 +251,7 @@ class StreamSession:
         self._classifier = analyzer._classifier
         self._encoder = analyzer._encoder
         self._hop_samples = self._encoder.chunk_frames * 320
-        self._state_mode: Literal["open", "too_long", "finalized", "closed"] = "open"
+        self._state_mode: Literal["open", "too_long", "failed", "finalized", "closed"] = "open"
         self._norm = StreamingCausalNorm(sample_rate_hz=STREAM_SAMPLE_RATE_HZ)
         self._enc_state: StreamState | None = self._encoder.init_state()
         self._active_stats = _RunningStats(
@@ -256,6 +264,8 @@ class StreamSession:
             decay_tau_s=self._config.rolling_decay_tau_s,
             hop_s=self._hop_samples / float(STREAM_SAMPLE_RATE_HZ),
         )
+        self._slot_released: list[bool] = [False]
+        self._finalizer = weakref.finalize(self, _release_slot_once, analyzer, self._slot_released)
         self._reset_buffers()
 
     def _reset_buffers(self) -> None:
@@ -275,7 +285,20 @@ class StreamSession:
         self._features_ns = 0
         self._predict_ns = 0
 
-    def _require_usable(self) -> None:
+    def _mark_broken(self, mode: Literal["too_long", "failed"]) -> None:
+        self._state_mode = mode
+        self._enc_state = None
+        self._pending_raw = np.empty(0, dtype=np.float32)
+        self._frames = []
+
+    def _require_pushable(self) -> None:
+        if self._state_mode != "open" or self._analyzer._closed:
+            raise StreamClosedError(
+                "StreamSession cannot accept audio in its current state "
+                "(call reset() before reusing an open session)."
+            ) from None
+
+    def _require_finalizable(self) -> None:
         if self._state_mode in ("finalized", "closed") or self._analyzer._closed:
             raise StreamClosedError(
                 "StreamSession is closed or finalized (call reset() before reusing)."
@@ -319,37 +342,52 @@ class StreamSession:
 
     def _run_one_hop(
         self, raw_hop: NDArray[np.float32], *, hop_start_s: float, hop_end_s: float
-    ) -> None:
+    ) -> bool:
         assert self._tail_norm is not None and self._enc_state is not None
-        t0 = time.monotonic_ns()
-        norm_new = self._norm.push(raw_hop)
-        window = np.concatenate([self._tail_norm, norm_new])[None, :]
-        self._tail_norm = window[0, -STREAM_FRAME_TAIL:].copy()
-        hidden, self._enc_state = self._encoder.run_hop(window, self._enc_state)
-        self._features_ns += time.monotonic_ns() - t0
+        try:
+            t0 = time.monotonic_ns()
+            norm_new = self._norm.push(raw_hop)
+            window = np.concatenate([self._tail_norm, norm_new])[None, :]
+            self._tail_norm = window[0, -STREAM_FRAME_TAIL:].copy()
+            hidden, self._enc_state = self._encoder.run_hop(window, self._enc_state)
+            self._features_ns += time.monotonic_ns() - t0
 
-        hop_msq = float(np.mean(np.square(raw_hop, dtype=np.float64)))
-        hop_dbfs = -120.0 if hop_msq <= 0.0 else 20.0 * math.log10(math.sqrt(hop_msq))
-        self._all_stats.update_batch(hidden)
-        if hop_dbfs >= self._config.silence_rms_dbfs:
-            self._active_stats.update_batch(hidden)
+            hop_msq = float(np.mean(np.square(raw_hop, dtype=np.float64)))
+            hop_dbfs = -120.0 if hop_msq <= 0.0 else 20.0 * math.log10(math.sqrt(hop_msq))
+            self._all_stats.update_batch(hidden)
+            if hop_dbfs >= self._config.silence_rms_dbfs:
+                self._active_stats.update_batch(hidden)
 
-        # Compute per-hop frame scores for final UtteranceRecordV3 frame timeline
-        h64 = hidden.astype(np.float64)
-        hop_pooled = np.concatenate([h64.mean(axis=0), h64.std(axis=0)], axis=0)[None, :]
-        hop_probs, hop_dims = self._score_pooled(hop_pooled)
-        if hop_probs is not None:
-            self._frames.append(
-                {
-                    "start_s": hop_start_s,
-                    "end_s": hop_end_s,
-                    "labels": hop_probs,
-                    "dimensions": hop_dims,
-                }
-            )
+            # Compute per-hop frame scores for final UtteranceRecordV3 frame timeline
+            h64 = hidden.astype(np.float64)
+            hop_pooled = np.concatenate([h64.mean(axis=0), h64.std(axis=0)], axis=0)[None, :]
+            hop_probs, hop_dims = self._score_pooled(hop_pooled)
+        except BaseException:
+            self._mark_broken("failed")
+            if self._analyzer._closed:
+                raise StreamClosedError(
+                    "StreamingAnalyzer was closed while running a hop."
+                ) from None
+            raise
+
+        if hop_probs is None:
+            self._mark_broken("failed")
+            return False
+
+        self._frames.append(
+            {
+                "start_s": hop_start_s,
+                "end_s": hop_end_s,
+                "labels": hop_probs,
+                "dimensions": hop_dims,
+            }
+        )
         self._hops_processed += 1
+        return True
 
-    def _build_partial(self) -> StreamPartialEvent:
+    def _build_partial(
+        self, *, forced_status: Literal["too_long", "model_error"] | None = None
+    ) -> StreamPartialEvent:
         self._seq += 1
         elapsed_s = self._total_samples / float(STREAM_SAMPLE_RATE_HZ)
         identity = self._manifest.identity
@@ -362,7 +400,11 @@ class StreamSession:
         ema_dims: UtteranceDimensions | None = None
         unaccepted: UnacceptedModelOutputV3 | None = None
 
-        if self._active_stats.count == 0:
+        if forced_status is not None:
+            status = forced_status
+        elif elapsed_s < self._config.min_duration_s:
+            status = "too_short"
+        elif self._active_stats.count == 0:
             status = "silent"
         else:
             pooled = self._active_stats.pooled_mean_std(
@@ -370,6 +412,7 @@ class StreamSession:
             )
             scores, vad_dims = self._score_pooled(pooled)
             if scores is None:
+                self._mark_broken("failed")
                 status = "model_error"
             else:
                 policy_status, best_label, best_score = self._apply_policy(scores)
@@ -439,17 +482,16 @@ class StreamSession:
         sample_rate_hz: int = STREAM_SAMPLE_RATE_HZ,
     ) -> list[StreamPartialEvent]:
         """Push mono 16 kHz float32 PCM samples and return 0+ incremental partial events."""
-        self._require_usable()
+        self._require_pushable()
         chunk = _validate_pcm_chunk(samples, sample_rate_hz)
-        if chunk.size == 0 or self._state_mode == "too_long":
+        if chunk.size == 0:
             return []
 
         self._total_samples += int(chunk.size)
         self._sum_sq += float(np.sum(np.square(chunk, dtype=np.float64)))
         if self._total_samples / float(STREAM_SAMPLE_RATE_HZ) > self._config.max_duration_s:
-            self._state_mode = "too_long"
-            self._pending_raw = np.empty(0, dtype=np.float32)
-            return []
+            self._mark_broken("too_long")
+            return [self._build_partial(forced_status="too_long")]
 
         self._pending_raw = (
             chunk if self._pending_raw.size == 0 else np.concatenate([self._pending_raw, chunk])
@@ -469,19 +511,23 @@ class StreamSession:
             hop_end_s = (self._hops_processed + 1) * (
                 self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
             )
-            self._run_one_hop(hop_raw, hop_start_s=hop_start_s, hop_end_s=hop_end_s)
+            if not self._run_one_hop(hop_raw, hop_start_s=hop_start_s, hop_end_s=hop_end_s):
+                partials.append(self._build_partial(forced_status="model_error"))
+                break
             if self._hops_processed >= self._config.min_emit_hops and (
                 self._last_emit_hop == 0
                 or (self._hops_processed - self._last_emit_hop) >= self._config.emit_interval_hops
             ):
                 self._last_emit_hop = self._hops_processed
                 partials.append(self._build_partial())
+                if self._state_mode != "open":
+                    break
 
         return partials
 
     def finalize(self, *, reset: bool = True) -> StreamFinalEvent:
         """Flush any remaining tail and emit the terminal ``StreamFinalEvent`` with nested v3 record."""
-        self._require_usable()
+        self._require_finalizable()
         elapsed_s = self._total_samples / float(STREAM_SAMPLE_RATE_HZ)
         identity = self._manifest.identity
 
@@ -494,7 +540,9 @@ class StreamSession:
         uncertainty: UtteranceUncertainty | None = None
         unaccepted: UnacceptedModelOutputV3 | None = None
 
-        if self._state_mode == "too_long":
+        if self._state_mode == "failed":
+            status = "model_error"
+        elif self._state_mode == "too_long":
             status = "too_long"
         elif self._total_samples == 0 or elapsed_s < self._config.min_duration_s:
             status = "too_short"
@@ -506,6 +554,7 @@ class StreamSession:
             ):
                 status = "silent"
             else:
+                hop_ok = True
                 # Flush remaining samples into a final zero-padded hop if needed
                 if self._tail_norm is None:
                     padded_tail = np.pad(
@@ -520,39 +569,44 @@ class StreamSession:
                     hop_start_s = self._hops_processed * (
                         self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
                     )
-                    self._run_one_hop(tail_hop, hop_start_s=hop_start_s, hop_end_s=elapsed_s)
+                    hop_ok = self._run_one_hop(
+                        tail_hop, hop_start_s=hop_start_s, hop_end_s=elapsed_s
+                    )
                     self._pending_raw = np.empty(0, dtype=np.float32)
 
-                stats = self._active_stats if self._active_stats.count > 0 else self._all_stats
-                scores, vad_dims = self._score_pooled(stats.pooled_mean_std())
-                if scores is None or not self._frames:
+                if not hop_ok or not self._frames:
                     status = "model_error"
                 else:
-                    policy_status, best_label, best_score = self._apply_policy(scores)
-                    status = policy_status
-                    if policy_status == "ok":
-                        labels, best_name, confidence = scores, best_label, best_score
-                        dimensions = vad_dims
-                        uncertainty = compute_uncertainty(scores)
-                        # Align last frame's end_s to exact elapsed_s so coverage is gap-free
-                        final_frames = [dict(frame) for frame in self._frames]
-                        final_frames[-1]["end_s"] = elapsed_s
-                        # Enforce all-or-nothing frame dimensions consistency with top-level
-                        if dimensions is None:
-                            for f in final_frames:
-                                f["dimensions"] = None
-                        elif any(f["dimensions"] is None for f in final_frames):
-                            for f in final_frames:
-                                if f["dimensions"] is None:
-                                    f["dimensions"] = dict(dimensions)
-                        frames = cast(list[UtteranceFrameV3], final_frames)
+                    stats = self._active_stats if self._active_stats.count > 0 else self._all_stats
+                    scores, vad_dims = self._score_pooled(stats.pooled_mean_std())
+                    if scores is None:
+                        status = "model_error"
                     else:
-                        unaccepted = UnacceptedModelOutputV3(
-                            scores=scores,
-                            confidence=best_score,
-                            language=self._language,
-                            dimensions=vad_dims,
-                        )
+                        policy_status, best_label, best_score = self._apply_policy(scores)
+                        status = policy_status
+                        if policy_status == "ok":
+                            labels, best_name, confidence = scores, best_label, best_score
+                            dimensions = vad_dims
+                            uncertainty = compute_uncertainty(scores)
+                            # Align last frame's end_s to exact elapsed_s so coverage is gap-free
+                            final_frames = [dict(frame) for frame in self._frames]
+                            final_frames[-1]["end_s"] = elapsed_s
+                            # Enforce all-or-nothing frame dimensions consistency with top-level
+                            if dimensions is None:
+                                for f in final_frames:
+                                    f["dimensions"] = None
+                            elif any(f["dimensions"] is None for f in final_frames):
+                                for f in final_frames:
+                                    if f["dimensions"] is None:
+                                        f["dimensions"] = dict(dimensions)
+                            frames = cast(list[UtteranceFrameV3], final_frames)
+                        else:
+                            unaccepted = UnacceptedModelOutputV3(
+                                scores=scores,
+                                confidence=best_score,
+                                language=self._language,
+                                dimensions=vad_dims,
+                            )
 
         features_ms = self._features_ns // 1_000_000
         predict_ms = self._predict_ns // 1_000_000
@@ -621,7 +675,8 @@ class StreamSession:
         self._enc_state = None
         self._pending_raw = np.empty(0, dtype=np.float32)
         self._frames = []
-        self._analyzer._release_stream()
+        self._finalizer.detach()
+        _release_slot_once(self._analyzer, self._slot_released)
 
     def __enter__(self) -> Self:
         return self
@@ -787,19 +842,22 @@ class StreamingAnalyzer:
         except (OSError, ValueError, RuntimeError) as err:
             raise AnalysisModelLoadError(f"Could not load streaming ONNX graph: {err}") from None
 
-        if spec.expected_feature_dim != encoder.hidden_size * 2:
-            encoder.close()
-            raise AnalysisModelLoadError(
-                "Streaming head input dimension does not match encoder mean+std width."
-            ) from None
+        try:
+            if spec.expected_feature_dim != encoder.hidden_size * 2:
+                raise AnalysisModelLoadError(
+                    "Streaming head input dimension does not match encoder mean+std width."
+                ) from None
 
-        classifier = load_classifier_payload(
-            opened.payload,
-            labels=manifest.identity.labels,
-            dimension=spec.expected_feature_dim,
-            encoder_spec=spec,
-            temperature=opened.metadata.temperature,
-        )
+            classifier = load_classifier_payload(
+                opened.payload,
+                labels=manifest.identity.labels,
+                dimension=spec.expected_feature_dim,
+                encoder_spec=spec,
+                temperature=opened.metadata.temperature,
+            )
+        except BaseException:
+            encoder.close()
+            raise
         return cls(_LoadedStreamSession(manifest, classifier, encoder, cfg))
 
     @property

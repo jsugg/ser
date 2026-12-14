@@ -2003,7 +2003,7 @@
           "contract": {
             "annotation": null,
             "kind": "type alias",
-            "value": "Literal['ok', 'too_short', 'silent', 'low_confidence', 'language_unproven', 'model_error']"
+            "value": "Literal['ok', 'too_short', 'too_long', 'silent', 'low_confidence', 'language_unproven', 'model_error']"
           },
           "kind": "alias"
         },

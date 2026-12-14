@@ -608,20 +608,38 @@ def test_duration_bounds_and_invalid_pcm_fail_closed(tmp_path: Path) -> None:
             assert f_sil["record"]["labels"] is None and f_sil["record"]["dimensions"] is None
             assert validate(f_sil, schema_stream) == []
 
-        # Exceeding max_duration_s stops ORT hops and returns terminal too_long
+        # Exceeding max_duration_s stops ORT hops, returns a too_long partial immediately,
+        # refuses any further push_pcm with StreamClosedError, and yields terminal too_long.
         with analyzer.open_stream(language="en") as s:
             s.push_pcm(_tone(0.8), sample_rate_hz=16_000)
             hops_before = enc.hop_calls
-            s.push_pcm(_tone(0.6), sample_rate_hz=16_000)  # total 1.4s > 1.0s
+            breach_events = s.push_pcm(_tone(0.6), sample_rate_hz=16_000)  # total 1.4s > 1.0s
+            assert len(breach_events) == 1
+            assert breach_events[0]["status"] == "too_long"
+            assert breach_events[0]["labels"] is None and breach_events[0]["dimensions"] is None
+            assert breach_events[0]["ema_dimensions"] is None
+            assert validate(breach_events[0], schema_stream) == []
+            assert record_type_errors(breach_events[0], StreamPartialEvent) == []
             hops_after_exceed = enc.hop_calls
-            # Further pushes do not run ORT
-            more = s.push_pcm(_tone(0.6), sample_rate_hz=16_000)
-            assert more == []
-            assert enc.hop_calls == hops_after_exceed >= hops_before
+            # Subsequent pushes are refused immediately without running ORT or extending duration.
+            with pytest.raises(StreamClosedError):
+                s.push_pcm(_tone(0.6), sample_rate_hz=16_000)
+            assert enc.hop_calls == hops_after_exceed == hops_before
             f_long = s.finalize()
             assert f_long["record"]["status"] == "too_long"
+            assert math.isclose(f_long["elapsed_s"], 1.4, abs_tol=1e-6)
             assert f_long["record"]["labels"] is None and f_long["record"]["dimensions"] is None
             assert validate(f_long, schema_stream) == []
+
+        # Single giant first push exceeding max_duration_s on hop 0 also validates cleanly.
+        with analyzer.open_stream(language="en") as s:
+            breach0 = s.push_pcm(_tone(1.5), sample_rate_hz=16_000)
+            assert len(breach0) == 1 and breach0[0]["status"] == "too_long"
+            assert breach0[0]["hops_processed"] == 0
+            assert validate(breach0[0], schema_stream) == []
+            f0 = s.finalize()
+            assert f0["record"]["status"] == "too_long"
+            assert validate(f0, schema_stream) == []
 
 
 def test_causal_norm_is_chunk_invariant_and_has_zero_future_leak() -> None:
@@ -876,6 +894,224 @@ def test_concurrent_threads_and_rolling_decay_partials(tmp_path: Path) -> None:
         assert analyzer.active_streams == 0
         assert ra["record"]["status"] == "ok" and rb["record"]["status"] == "ok"
         assert validate(ra, schema) == [] and validate(rb, schema) == []
+
+
+def test_mid_push_hop_exception_fails_session_closed_until_reset(tmp_path: Path) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "fail_hop.ser", dim=16)
+    schema_stream = stream_event_json_schema("ser.stream/v1")
+
+    class _FlakyEncoder(_SyntheticStatefulEncoder):
+        def __init__(self) -> None:
+            super().__init__(hidden_size=8)
+            self.fail_on_call = 2
+
+        def run_hop(
+            self, audio_window: np.ndarray, state: StreamState
+        ) -> tuple[np.ndarray, StreamState]:
+            if self.hop_calls + 1 == self.fail_on_call:
+                raise RuntimeError("simulated ORT kernel failure")
+            return super().run_hop(audio_window, state)
+
+    enc = _FlakyEncoder()
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(isolation="inline", emit_interval_hops=1, min_emit_hops=1),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as s:
+            with pytest.raises(RuntimeError, match="simulated ORT"):
+                s.push_pcm(_tone(1.0), sample_rate_hz=16_000)
+            # Session is now failed: further push_pcm must fail closed, and finalize() MUST yield
+            # status='model_error' (never status='ok' with corrupted/shifted state!).
+            with pytest.raises(StreamClosedError):
+                s.push_pcm(_tone(0.5), sample_rate_hz=16_000)
+            final = s.finalize(reset=False)
+            assert final["record"]["status"] == "model_error"
+            assert final["record"]["labels"] is None and final["record"]["frames"] is None
+            assert final["record"]["dimensions"] is None and final["record"]["uncertainty"] is None
+            assert validate(final, schema_stream) == []
+            assert record_type_errors(final, StreamFinalEvent) == []
+
+            # reset() clears failed state cleanly so the next turn succeeds.
+            enc.fail_on_call = 999
+            s.reset()
+            s.push_pcm(_tone(1.0), sample_rate_hz=16_000)
+            recovered = s.finalize()
+            assert recovered["record"]["status"] == "ok"
+            assert validate(recovered, schema_stream) == []
+
+
+def test_invalid_hop_scores_fail_turn_to_model_error_without_frame_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.models.artifact_safe import SafeClassifier
+
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "nan_hop.ser", dim=16)
+    schema_stream = stream_event_json_schema("ser.stream/v1")
+    enc = _SyntheticStatefulEncoder(hidden_size=8)
+
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(isolation="inline", emit_interval_hops=1, min_emit_hops=1),
+    ) as analyzer:
+        orig_proba = SafeClassifier.predict_proba
+        call_n = 0
+
+        def flaky_proba(self: SafeClassifier, features: Any) -> Any:
+            nonlocal call_n
+            call_n += 1
+            out = np.asarray(orig_proba(self, features), dtype=np.float64).copy()
+            if call_n == 2:
+                out[0, 0] = np.nan
+            return out
+
+        monkeypatch.setattr(SafeClassifier, "predict_proba", flaky_proba)
+        with analyzer.open_stream(language="en") as s:
+            events = s.push_pcm(_tone(1.2), sample_rate_hz=16_000)
+            assert any(e["status"] == "model_error" for e in events)
+            for e in events:
+                assert validate(e, schema_stream) == []
+            with pytest.raises(StreamClosedError):
+                s.push_pcm(_tone(0.5), sample_rate_hz=16_000)
+            final = s.finalize()
+            assert final["record"]["status"] == "model_error"
+            assert final["record"]["labels"] is None and final["record"]["frames"] is None
+            assert validate(final, schema_stream) == []
+
+
+def test_partial_respects_min_duration_s_before_emitting_ok(tmp_path: Path) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "min_dur.ser", dim=16)
+    schema_stream = stream_event_json_schema("ser.stream/v1")
+    enc = _SyntheticStatefulEncoder(hidden_size=8)
+
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(
+            isolation="inline",
+            min_duration_s=1.0,
+            min_emit_hops=1,
+            emit_interval_hops=1,
+        ),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as s:
+            early = s.push_pcm(_tone(0.70), sample_rate_hz=16_000)  # 2 hops (0.64s < 1.0s)
+            assert len(early) >= 1
+            for p in early:
+                assert p["status"] == "too_short"
+                assert p["labels"] is None and p["dimensions"] is None
+                assert p["ema_dimensions"] is None and p["uncertainty"] is None
+                assert validate(p, schema_stream) == []
+            later = s.push_pcm(_tone(0.70), sample_rate_hz=16_000)  # 1.40s >= 1.0s
+            assert any(p["status"] == "ok" and p["dimensions"] is not None for p in later)
+            for p in later:
+                assert validate(p, schema_stream) == []
+
+
+def test_gc_releases_leaked_stream_slot_and_concurrent_contention_is_bounded(
+    tmp_path: Path,
+) -> None:
+    import gc
+    from concurrent.futures import ThreadPoolExecutor
+
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "gc.ser", dim=16)
+    enc = _SyntheticStatefulEncoder(hidden_size=8)
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(isolation="inline", max_concurrent_streams=2),
+    ) as analyzer:
+        # Dropping an unclosed session must release its concurrency slot on GC.
+        leaked: StreamSession | None = analyzer.open_stream(language="en")
+        assert analyzer.active_streams == 1
+        leaked = None
+        del leaked
+        gc.collect()
+        assert analyzer.active_streams == 0
+
+        # Concurrent contention: 6 threads race for 2 slots -> exactly 2 succeed, 4 fail fast.
+        def _try_open(_: int) -> StreamSession | None:
+            try:
+                return analyzer.open_stream(language="en")
+            except StreamCapacityError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            opened = list(pool.map(_try_open, range(6)))
+        winners = [s for s in opened if s is not None]
+        assert len(winners) == 2
+        assert analyzer.active_streams == 2
+        for w in winners:
+            w.close()
+        assert analyzer.active_streams == 0
+
+
+def test_analyzer_close_racing_with_run_hop_raises_stream_closed_error(tmp_path: Path) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "race.ser", dim=16)
+
+    class _ClosingRaceEncoder(_SyntheticStatefulEncoder):
+        def __init__(self) -> None:
+            super().__init__(hidden_size=8)
+            self.analyzer_ref: StreamingAnalyzer | None = None
+
+        def run_hop(
+            self, audio_window: np.ndarray, state: StreamState
+        ) -> tuple[np.ndarray, StreamState]:
+            assert self.analyzer_ref is not None
+            self.analyzer_ref.close()
+            raise RuntimeError("Streaming ONNX encoder is closed.")
+
+    enc = _ClosingRaceEncoder()
+    analyzer = StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(isolation="inline"),
+    )
+    enc.analyzer_ref = analyzer
+    s = analyzer.open_stream(language="en")
+    with pytest.raises(StreamClosedError):
+        s.push_pcm(_tone(0.5), sample_rate_hz=16_000)
+    s.close()
+
+
+def test_streaming_load_closes_encoder_if_classifier_load_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ser._internal.analysis.streaming as streaming_mod
+
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "leak_load.ser", dim=16)
+    closed = False
+
+    class _FakeOnnxBackend(_SyntheticStatefulEncoder):
+        def __init__(self, **_kwargs: Any) -> None:
+            super().__init__(hidden_size=8)
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(streaming_mod, "OnnxStreamXLSRBackend", _FakeOnnxBackend)
+    monkeypatch.setattr(
+        streaming_mod,
+        "load_classifier_payload",
+        lambda *_a, **_k: (_ for _ in ()).throw(ValueError("corrupted payload")),
+    )
+    with pytest.raises(ValueError, match="corrupted payload"):
+        StreamingAnalyzer.load(
+            profile="medium",
+            model_path=stream_path,
+            expected_sha256=stream_sha,
+            frontend_onnx_path=tmp_path / "fe.onnx",
+            step_onnx_path=tmp_path / "st.onnx",
+            config=StreamConfig(isolation="inline"),
+        )
+    assert closed is True
 
 
 def test_api_import_still_leaves_torch_scipy_ort_unloaded_after_stream_v1() -> None:

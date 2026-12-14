@@ -60,6 +60,7 @@ type UtteranceSchemaVersion = Literal["ser.utterance/v2", "ser.utterance/v3"]
 type StreamPartialStatus = Literal[
     "ok",
     "too_short",
+    "too_long",
     "silent",
     "low_confidence",
     "language_unproven",

@@ -200,12 +200,14 @@ class OnnxStreamXLSRBackend:
     def run_hop(
         self, audio_window: NDArray[np.float32], state: StreamState
     ) -> tuple[NDArray[np.float32], StreamState]:
-        if self._fe is None or self._step is None:
+        fe = self._fe
+        step = self._step
+        if fe is None or step is None:
             raise RuntimeError("Streaming ONNX encoder is closed.")
         feats = np.asarray(
-            self._fe.run(["cnn_feats"], {"audio_window": audio_window})[0], dtype=np.float32
+            fe.run(["cnn_feats"], {"audio_window": audio_window})[0], dtype=np.float32
         )
-        outs = self._step.run(
+        outs = step.run(
             None,
             {
                 "cnn_feats": feats,

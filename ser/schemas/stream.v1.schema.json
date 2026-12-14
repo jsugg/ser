@@ -155,7 +155,7 @@
           ]
         },
         "hops_processed": {
-          "minimum": 1,
+          "minimum": 0,
           "type": "integer"
         },
         "is_final": {
@@ -200,6 +200,7 @@
           "enum": [
             "ok",
             "too_short",
+            "too_long",
             "silent",
             "low_confidence",
             "language_unproven",

@@ -238,6 +238,7 @@ _V3_SCHEMA: dict[str, object] = {
 _STREAM_PARTIAL_STATUSES = [
     "ok",
     "too_short",
+    "too_long",
     "silent",
     "low_confidence",
     "language_unproven",
@@ -260,7 +261,7 @@ _STREAM_PARTIAL_PROPERTIES: dict[str, object] = {
     "is_final": {"const": False},
     "seq": {"type": "integer", "minimum": 1},
     "elapsed_s": {"type": "number", "minimum": 0.0},
-    "hops_processed": {"type": "integer", "minimum": 1},
+    "hops_processed": {"type": "integer", "minimum": 0},
     "model_id": _IDENTIFIER,
     "model_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "label_set_id": _IDENTIFIER,

@@ -41,9 +41,15 @@ emitting `ser.stream/v1` events whose terminal event embeds an unmodified `ser.u
      reuse buffers immediately.
    - Identical 16 kHz audio fed in 20 ms, 100 ms, 320 ms, or arbitrary irregular chunks yields
      identical hop sequences and `StreamFinalEvent.record` within `1e-6`.
-   - Exceeding `max_duration_s` stops ORT execution immediately and produces a terminal
-     `status="too_long"` verdict-null record. Empty or `< min_duration_s` turns yield
-     `status="too_short"`; all-silent turns yield `status="silent"`.
+   - Exceeding `max_duration_s` stops ORT execution immediately, emits a `status="too_long"`
+     partial on the breaching `push_pcm`, refuses subsequent pushes with `StreamClosedError`,
+     and produces a terminal `status="too_long"` verdict-null record on `finalize()` with frozen
+     `elapsed_s`. Empty or `< min_duration_s` turns yield `status="too_short"` (on both partials
+     and `finalize()`); all-silent turns yield `status="silent"`. Any mid-turn hop exception or
+     invalid hop score marks the session failed so subsequent pushes raise `StreamClosedError`
+     and `finalize()` emits `status="model_error"` (never `status="ok"` with corrupted/gapped
+     state) until `reset()`. Dropped unclosed sessions release their concurrency slot on GC via
+     `weakref.finalize`.
 4. **Event schema (`ser/schemas/stream.v1.schema.json`):**
    - `oneOf` discriminates `StreamPartialEvent` (`kind: "partial"`, `is_final: false`) and
      `StreamFinalEvent` (`kind: "final"`, `is_final: true`).
