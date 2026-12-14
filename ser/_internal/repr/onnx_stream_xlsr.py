@@ -27,6 +27,7 @@ STREAM_CHUNK_FRAMES: Final[int] = 16
 STREAM_HOP_SAMPLES: Final[int] = STREAM_CHUNK_FRAMES * STREAM_FRAME_STRIDE  # 5120 samples (320 ms)
 STREAM_NORM_TAU_S: Final[float] = 1.0
 STREAM_NORM_EPS: Final[float] = 1e-7
+STREAM_NORM_VAR_FLOOR: Final[float] = 1e-5  # -50 dBFS floor prevents gain explosion on pauses
 
 
 @dataclass(frozen=True)
@@ -73,11 +74,15 @@ class StreamingCausalNorm:
         *,
         sample_rate_hz: int = STREAM_SAMPLE_RATE_HZ,
         tau_s: float = STREAM_NORM_TAU_S,
+        var_floor: float = STREAM_NORM_VAR_FLOOR,
     ) -> None:
+        if not math.isfinite(var_floor) or var_floor < 0.0:
+            raise ValueError("var_floor must be finite and non-negative.")
         alpha = 1.0 - math.exp(-1.0 / (tau_s * sample_rate_hz))
         self._b = [alpha]
         self._a = [1.0, -(1.0 - alpha)]
         self._log1m = math.log1p(-alpha)
+        self._var_floor = float(var_floor)
         self._zm = np.zeros(1, dtype=np.float64)
         self._zv = np.zeros(1, dtype=np.float64)
         self._n = 0
@@ -101,9 +106,8 @@ class StreamingCausalNorm:
         mean = mean_num / debias
         var_num, self._zv = lfilter(self._b, self._a, (x64 - mean) ** 2, zi=self._zv)
         self._n += int(x64.size)
-        return np.asarray(
-            (x64 - mean) / np.sqrt(var_num / debias + STREAM_NORM_EPS), dtype=np.float32
-        )
+        var = np.maximum(var_num / debias, self._var_floor)
+        return np.asarray((x64 - mean) / np.sqrt(var + STREAM_NORM_EPS), dtype=np.float32)
 
 
 def _tensor_dims(raw_shape: object, *, name: str) -> tuple[int, ...]:
