@@ -137,9 +137,11 @@ class SafeModelFormat:
         return OpenedArtifact(
             ArtifactMetadata(
                 profile=verified.profile,
-                backend_id={"medium": "hf_xlsr", "accurate": "hf_whisper", "fast": "handcrafted"}[
-                    verified.profile
-                ],
+                backend_id=(
+                    verified.encoder_spec.backend_id
+                    if verified.encoder_spec is not None
+                    else "handcrafted"
+                ),
                 encoder_spec=verified.encoder_spec,
                 encoder_runtime=verified.encoder_runtime,
                 stream_encoder_runtime=verified.stream_encoder_runtime,

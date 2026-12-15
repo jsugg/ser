@@ -53,6 +53,10 @@ from ser.runtime.schema import (
 )
 
 if TYPE_CHECKING:
+    from ser._internal.repr.onnx_stream_nemotron import (
+        NemotronStreamState,
+        OnnxStreamNemotronBackend,
+    )
     from ser._internal.repr.onnx_stream_xlsr import (
         StatefulStreamEncoder,
         StreamingCausalNorm,
@@ -250,12 +254,21 @@ class StreamSession:
         self._manifest = analyzer._manifest
         self._classifier = analyzer._classifier
         self._encoder = analyzer._encoder
-        self._hop_samples = self._encoder.chunk_frames * 320
+        self._raw_hop_encoder: OnnxStreamNemotronBackend | None = (
+            cast("OnnxStreamNemotronBackend", self._encoder)
+            if hasattr(self._encoder, "run_raw_hop")
+            else None
+        )
+        self._hop_samples = (
+            self._raw_hop_encoder.hop_samples
+            if self._raw_hop_encoder is not None
+            else self._encoder.chunk_frames * 320
+        )
         self._state_mode: Literal["open", "too_long", "failed", "finalized", "closed"] = "open"
         from ser._internal.repr.onnx_stream_xlsr import StreamingCausalNorm as _CausalNorm
 
         self._norm: StreamingCausalNorm = _CausalNorm(sample_rate_hz=STREAM_SAMPLE_RATE_HZ)
-        self._enc_state: StreamState | None = self._encoder.init_state()
+        self._enc_state: StreamState | NemotronStreamState | None = self._encoder.init_state()
         self._active_stats = _RunningStats(
             self._encoder.hidden_size,
             decay_tau_s=self._config.rolling_decay_tau_s,
@@ -354,7 +367,7 @@ class StreamSession:
         hop_end_s: float,
         force_run: bool = False,
     ) -> bool:
-        assert self._tail_raw is not None and self._enc_state is not None
+        assert self._enc_state is not None
         hop_msq = float(np.mean(np.square(raw_hop, dtype=np.float64)))
         hop_dbfs = -120.0 if hop_msq <= 0.0 else 20.0 * math.log10(math.sqrt(hop_msq))
 
@@ -365,18 +378,27 @@ class StreamSession:
             and self._active_stats.count == 0
             and hop_dbfs < self._config.silence_rms_dbfs
         ):
-            self._tail_raw = raw_hop[-STREAM_FRAME_TAIL:].copy()
+            if self._raw_hop_encoder is None:
+                self._tail_raw = raw_hop[-STREAM_FRAME_TAIL:].copy()
             self._hops_processed += 1
             return True
 
         try:
             t0 = time.monotonic_ns()
-            if self._tail_norm is None:
-                self._tail_norm = self._norm.push(self._tail_raw)
-            norm_new = self._norm.push(raw_hop)
-            window = np.concatenate([self._tail_norm, norm_new])[None, :]
-            self._tail_norm = window[0, -STREAM_FRAME_TAIL:].copy()
-            hidden, self._enc_state = self._encoder.run_hop(window, self._enc_state)
+            if self._raw_hop_encoder is not None:
+                hidden, self._enc_state = self._raw_hop_encoder.run_raw_hop(
+                    raw_hop, cast("NemotronStreamState", self._enc_state)
+                )
+            else:
+                assert self._tail_raw is not None
+                if self._tail_norm is None:
+                    self._tail_norm = self._norm.push(self._tail_raw)
+                norm_new = self._norm.push(raw_hop)
+                window = np.concatenate([self._tail_norm, norm_new])[None, :]
+                self._tail_norm = window[0, -STREAM_FRAME_TAIL:].copy()
+                hidden, self._enc_state = cast("StatefulStreamEncoder", self._encoder).run_hop(
+                    window, cast("StreamState", self._enc_state)
+                )
             self._features_ns += time.monotonic_ns() - t0
 
             self._all_stats.update_batch(hidden)
@@ -526,7 +548,7 @@ class StreamSession:
         )
         partials: list[StreamPartialEvent] = []
 
-        if self._tail_raw is None:
+        if self._raw_hop_encoder is None and self._tail_raw is None:
             if self._pending_raw.size < STREAM_FRAME_TAIL:
                 return partials
             self._tail_raw = self._pending_raw[:STREAM_FRAME_TAIL].copy()
@@ -597,27 +619,78 @@ class StreamSession:
                 status = "silent"
             else:
                 hop_ok = True
-                # Flush remaining samples into a final zero-padded hop if needed
-                if self._tail_raw is None:
-                    padded_tail = np.pad(
-                        self._pending_raw,
-                        (0, max(0, STREAM_FRAME_TAIL - self._pending_raw.size)),
+                if self._raw_hop_encoder is not None:
+                    assert self._enc_state is not None
+                    tail_msq = (
+                        float(np.mean(np.square(self._pending_raw, dtype=np.float64)))
+                        if self._pending_raw.size > 0
+                        else 0.0
                     )
-                    self._tail_raw = padded_tail[:STREAM_FRAME_TAIL].copy()
-                    self._pending_raw = self._pending_raw[STREAM_FRAME_TAIL:]
-                if not self._frames or self._pending_raw.size >= STREAM_FRAME_RF:
-                    pad_len = max(0, self._hop_samples - self._pending_raw.size)
-                    tail_hop = np.pad(self._pending_raw, (0, pad_len))[: self._hop_samples]
-                    hop_start_s = self._hops_processed * (
-                        self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
+                    tail_dbfs = (
+                        -120.0 if tail_msq <= 0.0 else 20.0 * math.log10(math.sqrt(tail_msq))
                     )
-                    hop_ok = self._run_one_hop(
-                        tail_hop,
-                        hop_start_s=hop_start_s,
-                        hop_end_s=elapsed_s,
-                        force_run=not self._frames,
-                    )
+                    try:
+                        t0 = time.monotonic_ns()
+                        tail_h, self._enc_state = self._raw_hop_encoder.flush_raw_tail(
+                            self._pending_raw,
+                            cast("NemotronStreamState", self._enc_state),
+                            force_run=not self._frames,
+                        )
+                        self._features_ns += time.monotonic_ns() - t0
+                    except BaseException:
+                        self._mark_broken("failed")
+                        if self._analyzer._closed:
+                            raise StreamClosedError(
+                                "StreamingAnalyzer was closed while flushing tail."
+                            ) from None
+                        raise
                     self._pending_raw = np.empty(0, dtype=np.float32)
+                    if tail_h is not None and tail_h.shape[0] > 0:
+                        self._all_stats.update_batch(tail_h)
+                        if tail_dbfs >= self._config.silence_rms_dbfs or not self._frames:
+                            self._active_stats.update_batch(tail_h)
+                        h64 = tail_h.astype(np.float64)
+                        hop_pooled = np.concatenate([h64.mean(axis=0), h64.std(axis=0)], axis=0)[
+                            None, :
+                        ]
+                        hop_probs, hop_dims = self._score_pooled(hop_pooled)
+                        if hop_probs is None:
+                            hop_ok = False
+                        else:
+                            hop_start_s = self._hops_processed * (
+                                self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
+                            )
+                            self._frames.append(
+                                {
+                                    "start_s": 0.0 if not self._frames else hop_start_s,
+                                    "end_s": elapsed_s,
+                                    "labels": hop_probs,
+                                    "dimensions": hop_dims,
+                                }
+                            )
+                            self._hops_processed += 1
+                else:
+                    # Flush remaining samples into a final zero-padded hop if needed
+                    if self._tail_raw is None:
+                        padded_tail = np.pad(
+                            self._pending_raw,
+                            (0, max(0, STREAM_FRAME_TAIL - self._pending_raw.size)),
+                        )
+                        self._tail_raw = padded_tail[:STREAM_FRAME_TAIL].copy()
+                        self._pending_raw = self._pending_raw[STREAM_FRAME_TAIL:]
+                    if not self._frames or self._pending_raw.size >= STREAM_FRAME_RF:
+                        pad_len = max(0, self._hop_samples - self._pending_raw.size)
+                        tail_hop = np.pad(self._pending_raw, (0, pad_len))[: self._hop_samples]
+                        hop_start_s = self._hops_processed * (
+                            self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
+                        )
+                        hop_ok = self._run_one_hop(
+                            tail_hop,
+                            hop_start_s=hop_start_s,
+                            hop_end_s=elapsed_s,
+                            force_run=not self._frames,
+                        )
+                        self._pending_raw = np.empty(0, dtype=np.float32)
 
                 if not hop_ok or not self._frames:
                     status = "model_error"
@@ -765,7 +838,7 @@ class _LoadedStreamSession:
 
     manifest: ModelManifest
     classifier: SafeClassifier
-    encoder: StatefulStreamEncoder
+    encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend
     config: StreamConfig
 
 
@@ -819,7 +892,7 @@ class StreamingAnalyzer:
         cls,
         *,
         model_path: str | os.PathLike[str],
-        encoder: StatefulStreamEncoder,
+        encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend,
         expected_sha256: str | None = None,
         config: StreamConfig | None = None,
     ) -> Self:
@@ -871,16 +944,28 @@ class StreamingAnalyzer:
             step_onnx_path=step_onnx_path,
             settings=resolved_settings,
         )
-        from ser._internal.repr.onnx_stream_xlsr import OnnxStreamXLSRBackend
         from ser._internal.repr.onnx_xlsr import OnnxGraphDigestMismatch
 
+        encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend
         try:
-            encoder = OnnxStreamXLSRBackend(
-                frontend_path=fe_path,
-                step_path=st_path,
-                runtime=runtime,
-                max_threads=cfg.max_threads,
-            )
+            if runtime.kind == "onnx-stream-fastconformer-int8":
+                from ser._internal.repr.onnx_stream_nemotron import OnnxStreamNemotronBackend
+
+                encoder = OnnxStreamNemotronBackend(
+                    frontend_path=fe_path,
+                    step_path=st_path,
+                    runtime=runtime,
+                    max_threads=cfg.max_threads,
+                )
+            else:
+                from ser._internal.repr.onnx_stream_xlsr import OnnxStreamXLSRBackend
+
+                encoder = OnnxStreamXLSRBackend(
+                    frontend_path=fe_path,
+                    step_path=st_path,
+                    runtime=runtime,
+                    max_threads=cfg.max_threads,
+                )
         except OnnxGraphDigestMismatch:
             raise AnalysisModelLoadError(
                 "Streaming ONNX graph digest does not match the model manifest pin."
