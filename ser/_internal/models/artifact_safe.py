@@ -233,6 +233,7 @@ class ResidualHeadWeights:
     projection: NormLinearLayer
     blocks: tuple[ResidualBlockWeights, ...]
     output: _Layer
+    input_norm: LayerNormParams | None = None
 
 
 @dataclass(frozen=True)
@@ -241,6 +242,7 @@ class DecoupledVadTrunkWeights:
 
     layers: tuple[NormLinearLayer, ...]
     output: _Layer
+    input_norm: LayerNormParams | None = None
 
 
 @dataclass(frozen=True)
@@ -377,6 +379,50 @@ def _read_norm_linear(
     return NormLinearLayer(coefs=coefs, bias=bias, norm=LayerNormParams(ln_w, ln_b, eps))
 
 
+def _encode_layer_norm(
+    norm: LayerNormParams,
+    *,
+    expected_dim: int,
+    part: str,
+) -> dict[str, object]:
+    if not isinstance(norm, LayerNormParams):
+        raise _invalid(part)
+    eps = _validate_positive_eps(norm.eps, f"{part} eps")
+    ln_w, ln_b = norm.weight, norm.bias
+    if (
+        not isinstance(ln_w, np.ndarray)
+        or not isinstance(ln_b, np.ndarray)
+        or ln_w.dtype.name not in {"float32", "float64"}
+        or ln_b.dtype != ln_w.dtype
+        or ln_w.shape != (expected_dim,)
+        or ln_b.shape != (expected_dim,)
+        or not (np.all(np.isfinite(ln_w)) and np.all(np.isfinite(ln_b)))
+    ):
+        raise _invalid(f"{part} parameters")
+    return {
+        "weight": _array_json(ln_w),
+        "bias": _array_json(ln_b),
+        "eps": eps,
+    }
+
+
+def _read_layer_norm(
+    raw: object,
+    *,
+    expected_dim: int,
+    part: str,
+) -> LayerNormParams:
+    raw_norm = _obj(raw, part)
+    if raw_norm.keys() != {"weight", "bias", "eps"}:
+        raise _invalid(part)
+    ln_w = _array(raw_norm.get("weight"), 1)
+    ln_b = _array(raw_norm.get("bias"), 1)
+    eps = _validate_positive_eps(raw_norm.get("eps"), f"{part} eps")
+    if ln_w.shape != (expected_dim,) or ln_b.shape != (expected_dim,) or ln_w.dtype != ln_b.dtype:
+        raise _invalid(f"{part} dimensions or dtypes")
+    return LayerNormParams(ln_w, ln_b, eps)
+
+
 def _encode_residual_head(
     head: ResidualHeadWeights,
     *,
@@ -425,17 +471,21 @@ def _encode_residual_head(
         expected_out=expected_out,
         part="residual head output",
     )
-    return (
-        {
-            "projection": proj_json,
-            "blocks": blocks_json,
-            "output": {
-                "coefs": _array_json(out_coefs),
-                "bias": _array_json(out_bias),
-            },
+    encoded: dict[str, object] = {
+        "projection": proj_json,
+        "blocks": blocks_json,
+        "output": {
+            "coefs": _array_json(out_coefs),
+            "bias": _array_json(out_bias),
         },
-        dimension,
-    )
+    }
+    if head.input_norm is not None:
+        encoded["input_norm"] = _encode_layer_norm(
+            head.input_norm,
+            expected_dim=dimension,
+            part="residual head input_norm",
+        )
+    return encoded, dimension
 
 
 def _read_residual_head(
@@ -445,8 +495,20 @@ def _read_residual_head(
     expected_out: int,
 ) -> ResidualHeadWeights:
     entry = _obj(raw, "residual head")
-    if entry.keys() != {"projection", "blocks", "output"}:
+    if entry.keys() not in (
+        {"projection", "blocks", "output"},
+        {"projection", "blocks", "output", "input_norm"},
+    ):
         raise _invalid("residual head")
+    input_norm = (
+        _read_layer_norm(
+            entry["input_norm"],
+            expected_dim=dimension,
+            part="residual head input_norm",
+        )
+        if "input_norm" in entry
+        else None
+    )
     projection = _read_norm_linear(
         entry.get("projection"),
         expected_in=dimension,
@@ -490,6 +552,7 @@ def _read_residual_head(
         projection=projection,
         blocks=tuple(blocks),
         output=(out_coefs, out_bias),
+        input_norm=input_norm,
     )
 
 
@@ -519,19 +582,35 @@ def _encode_vad_trunk(
         expected_out=3,
         part="vad trunk output",
     )
-    return {
+    encoded: dict[str, object] = {
         "layers": layers_json,
         "output": {
             "coefs": _array_json(out_coefs),
             "bias": _array_json(out_bias),
         },
     }
+    if trunk.input_norm is not None:
+        encoded["input_norm"] = _encode_layer_norm(
+            trunk.input_norm,
+            expected_dim=dimension,
+            part="vad trunk input_norm",
+        )
+    return encoded
 
 
 def _read_vad_trunk(raw: object, *, dimension: int) -> DecoupledVadTrunkWeights:
     entry = _obj(raw, "vad trunk")
-    if entry.keys() != {"layers", "output"}:
+    if entry.keys() not in ({"layers", "output"}, {"layers", "output", "input_norm"}):
         raise _invalid("vad trunk")
+    input_norm = (
+        _read_layer_norm(
+            entry["input_norm"],
+            expected_dim=dimension,
+            part="vad trunk input_norm",
+        )
+        if "input_norm" in entry
+        else None
+    )
     raw_layers = _items(entry.get("layers"), "vad trunk layers")
     if not raw_layers:
         raise _invalid("vad trunk layers")
@@ -553,7 +632,11 @@ def _read_vad_trunk(raw: object, *, dimension: int) -> DecoupledVadTrunkWeights:
     out_bias = _array(raw_out.get("bias"), 1)
     if out_coefs.shape != (width, 3) or out_bias.shape != (3,) or out_coefs.dtype != out_bias.dtype:
         raise _invalid("vad trunk output dimensions or dtypes")
-    return DecoupledVadTrunkWeights(layers=tuple(layers), output=(out_coefs, out_bias))
+    return DecoupledVadTrunkWeights(
+        layers=tuple(layers),
+        output=(out_coefs, out_bias),
+        input_norm=input_norm,
+    )
 
 
 def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _Weights:
@@ -740,6 +823,8 @@ class SafeClassifier:
         assert self._weights.residual_head is not None
         head = self._weights.residual_head
         values = np.asarray(self._scale_features(features), dtype=np.float64)
+        if head.input_norm is not None:
+            values = _layer_norm(values, head.input_norm)
         hidden = _gelu(_apply_norm_linear(values, head.projection))
         for block in head.blocks:
             res = _gelu(_apply_norm_linear(hidden, block.first))
@@ -771,6 +856,8 @@ class SafeClassifier:
         if self._weights.vad_trunk is not None:
             trunk = self._weights.vad_trunk
             hidden = np.asarray(self._scale_features(features), dtype=np.float64)
+            if trunk.input_norm is not None:
+                hidden = _layer_norm(hidden, trunk.input_norm)
             for layer in trunk.layers:
                 hidden = _gelu(_apply_norm_linear(hidden, layer))
             out_coefs, out_bias = trunk.output

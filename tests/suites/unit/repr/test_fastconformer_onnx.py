@@ -553,3 +553,100 @@ def test_fastconformer_manifest_rejects_missing_conv_left_or_wrong_sources() -> 
             created_at="2026-12-15T12:00:00Z",
         )
     assert onnx_xlsr.ONNX_MAX_CHUNK_SECONDS == 10
+
+
+def test_optional_input_norm_round_trip_and_scoring_parity() -> None:
+    rng = np.random.default_rng(99)
+    dim = 16
+    in_norm_cat = LayerNormParams(
+        weight=rng.uniform(0.5, 1.5, size=(dim,)).astype(np.float32),
+        bias=rng.normal(scale=0.1, size=(dim,)).astype(np.float32),
+        eps=1e-5,
+    )
+    in_norm_vad = LayerNormParams(
+        weight=rng.uniform(0.5, 1.5, size=(dim,)).astype(np.float32),
+        bias=rng.normal(scale=0.1, size=(dim,)).astype(np.float32),
+        eps=1e-5,
+    )
+    base_head = _make_head(dim=dim, hidden=12)
+    head_with_norm = ScaledResidualHead(
+        classes=base_head.classes,
+        residual_head=ResidualHeadWeights(
+            projection=base_head.residual_head.projection,
+            blocks=base_head.residual_head.blocks,
+            output=base_head.residual_head.output,
+            input_norm=in_norm_cat,
+        ),
+        mean=rng.normal(scale=0.3, size=(dim,)).astype(np.float64),
+        scale=rng.uniform(0.5, 2.0, size=(dim,)).astype(np.float64),
+    )
+    base_vad = _make_vad(dim=dim, hidden=10)
+    vad_with_norm = DecoupledVadTrunkWeights(
+        layers=base_vad.layers,
+        output=base_vad.output,
+        input_norm=in_norm_vad,
+    )
+
+    raw = encode_model(
+        head_with_norm,
+        vad_trunk=vad_with_norm,
+        model_id="v17-test-input-norm",
+        profile="medium",
+        encoder_model_id=_PK_MODEL_ID,
+        encoder_runtime=EncoderRuntime(
+            onnx_sha256="a" * 64,
+            onnx_size_bytes=512,
+            source_sha256=dict(
+                onnx_fastconformer.PINNED_FASTCONFORMER_SOURCE_SHA256[(_PK_REPO, _PK_REV)]
+            ),
+            kind="onnx-fastconformer-int8",
+        ),
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("test", "cc-by-4.0", "open", "https://example.org"),),
+        feature_version=1,
+        pooling_strategy="mean_std",
+        created_at="2026-12-15T12:00:00Z",
+    )
+    art = verify_artifact(raw)
+    assert art._weights.residual_head is not None
+    assert art._weights.residual_head.input_norm is not None
+    assert art._weights.vad_trunk is not None
+    assert art._weights.vad_trunk.input_norm is not None
+
+    x = rng.normal(scale=2.0, size=(4, dim)).astype(np.float64)
+    clf = art.classifier
+    probs = clf.predict_proba(x)
+    vad = clf.predict_bounded_vad(x)
+    assert probs.shape == (4, 4)
+    assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
+    assert vad is not None and vad.shape == (4, 3)
+    assert float(np.max(np.abs(vad))) <= 1.0
+
+    # Verify input_norm actually transforms the logits vs the un-normalized head
+    raw_plain = encode_model(
+        ScaledResidualHead(
+            classes=base_head.classes,
+            residual_head=base_head.residual_head,
+            mean=head_with_norm.mean,
+            scale=head_with_norm.scale,
+        ),
+        vad_trunk=base_vad,
+        model_id="v17-test-no-input-norm",
+        profile="medium",
+        encoder_model_id=_PK_MODEL_ID,
+        encoder_runtime=EncoderRuntime(
+            onnx_sha256="a" * 64,
+            onnx_size_bytes=512,
+            source_sha256=dict(
+                onnx_fastconformer.PINNED_FASTCONFORMER_SOURCE_SHA256[(_PK_REPO, _PK_REV)]
+            ),
+            kind="onnx-fastconformer-int8",
+        ),
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("test", "cc-by-4.0", "open", "https://example.org"),),
+        feature_version=1,
+        pooling_strategy="mean_std",
+        created_at="2026-12-15T12:00:00Z",
+    )
+    plain_art = verify_artifact(raw_plain)
+    assert not np.allclose(clf.logits(x), plain_art.classifier.logits(x))
