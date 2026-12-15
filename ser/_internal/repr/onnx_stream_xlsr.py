@@ -142,6 +142,7 @@ class OnnxStreamXLSRBackend:
             expected_sha256=runtime.frontend_onnx_sha256,
             expected_size_bytes=runtime.frontend_onnx_size_bytes,
             staging_dir=root,
+            staged_filename="frontend.onnx",
         ) as staged_fe:
             self._fe: Any = _create_onnx_session(staged_fe, max_threads=max_threads)
         try:
@@ -150,6 +151,7 @@ class OnnxStreamXLSRBackend:
                 expected_sha256=runtime.step_onnx_sha256,
                 expected_size_bytes=runtime.step_onnx_size_bytes,
                 staging_dir=root,
+                staged_filename="step_dyn_int8.onnx",
             ) as staged_step:
                 self._step: Any = _create_onnx_session(staged_step, max_threads=max_threads)
         except BaseException:

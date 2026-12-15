@@ -36,6 +36,7 @@ ONNX_INPUT_NAME: Final[str] = "input_values"
 ONNX_OUTPUT_NAME: Final[str] = "last_hidden_state"
 _READ_CHUNK_BYTES: Final[int] = 4 * 1024 * 1024
 _DIGEST: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
+_STAGED_FILENAME: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.onnx")
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,7 @@ def _staged_verified_onnx_path(
     expected_sha256: str,
     expected_size_bytes: int,
     staging_dir: str,
+    staged_filename: str = "model.onnx",
 ) -> Iterator[Path]:
     """Reads a regular ONNX file once into a private verified temp file and removes it on exit.
 
@@ -198,6 +200,8 @@ def _staged_verified_onnx_path(
     computing SHA-256, avoiding a full-graph Python bytes buffer during ORT session creation
     and preventing TOCTOU swaps between verification and session loading.
     """
+    if _STAGED_FILENAME.fullmatch(staged_filename) is None:
+        raise ValueError(f"Invalid ONNX staging filename {staged_filename!r}.")
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     descriptor = os.open(path, flags)
     try:
@@ -220,7 +224,7 @@ def _staged_verified_onnx_path(
                 tempfile.TemporaryDirectory(prefix="ser-onnx-", dir=staging_dir)
             )
             os.chmod(tmpdir, 0o700)
-            staged_path = Path(tmpdir) / "model.onnx"
+            staged_path = Path(tmpdir) / staged_filename
             staged_flags = (
                 os.O_WRONLY
                 | os.O_CREAT

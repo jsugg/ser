@@ -72,6 +72,12 @@ _BACKEND_POLICIES: dict[str, BackendLicensePolicy] = {
         restricted=False,
         source_url="https://huggingface.co/facebook/wav2vec2-xls-r-300m",
     ),
+    "onnx_fastconformer": BackendLicensePolicy(
+        backend_id="onnx_fastconformer",
+        license_id="cc-by-4.0",
+        restricted=False,
+        source_url="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+    ),
     "hf_whisper": BackendLicensePolicy(
         backend_id="hf_whisper",
         license_id="MIT",

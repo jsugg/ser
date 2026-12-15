@@ -33,6 +33,10 @@ _UTC_TIMESTAMP = re.compile(
     r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)\Z"
 )
 _ENCODER_BACKENDS = {"medium": "hf_xlsr", "accurate": "hf_whisper"}
+_ALLOWED_ENCODER_BACKENDS: dict[str, frozenset[str]] = {
+    "medium": frozenset({"hf_xlsr", "onnx_fastconformer"}),
+    "accurate": frozenset({"hf_whisper"}),
+}
 _POOLING_FEATURE_MULTIPLIERS: dict[str, int] = {
     "mean_std": 2,
     "mean_std_q10_q90": 4,
@@ -56,6 +60,14 @@ _ENCODER_RUNTIME_SOURCE_FILES = (
     "config.json",
     "model.safetensors",
     "preprocessor_config.json",
+)
+_FASTCONFORMER_RUNTIME_SOURCE_FILES = (
+    "config.json",
+    "model.safetensors",
+    "processor_config.json",
+)
+_FASTCONFORMER_RUNTIME_KINDS = frozenset(
+    {"onnx-fastconformer-int8", "onnx-stream-fastconformer-int8"}
 )
 
 type _Float = np.float32 | np.float64
@@ -221,6 +233,7 @@ class ResidualHeadWeights:
     projection: NormLinearLayer
     blocks: tuple[ResidualBlockWeights, ...]
     output: _Layer
+    input_norm: LayerNormParams | None = None
 
 
 @dataclass(frozen=True)
@@ -229,6 +242,7 @@ class DecoupledVadTrunkWeights:
 
     layers: tuple[NormLinearLayer, ...]
     output: _Layer
+    input_norm: LayerNormParams | None = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +379,50 @@ def _read_norm_linear(
     return NormLinearLayer(coefs=coefs, bias=bias, norm=LayerNormParams(ln_w, ln_b, eps))
 
 
+def _encode_layer_norm(
+    norm: LayerNormParams,
+    *,
+    expected_dim: int,
+    part: str,
+) -> dict[str, object]:
+    if not isinstance(norm, LayerNormParams):
+        raise _invalid(part)
+    eps = _validate_positive_eps(norm.eps, f"{part} eps")
+    ln_w, ln_b = norm.weight, norm.bias
+    if (
+        not isinstance(ln_w, np.ndarray)
+        or not isinstance(ln_b, np.ndarray)
+        or ln_w.dtype.name not in {"float32", "float64"}
+        or ln_b.dtype != ln_w.dtype
+        or ln_w.shape != (expected_dim,)
+        or ln_b.shape != (expected_dim,)
+        or not (np.all(np.isfinite(ln_w)) and np.all(np.isfinite(ln_b)))
+    ):
+        raise _invalid(f"{part} parameters")
+    return {
+        "weight": _array_json(ln_w),
+        "bias": _array_json(ln_b),
+        "eps": eps,
+    }
+
+
+def _read_layer_norm(
+    raw: object,
+    *,
+    expected_dim: int,
+    part: str,
+) -> LayerNormParams:
+    raw_norm = _obj(raw, part)
+    if raw_norm.keys() != {"weight", "bias", "eps"}:
+        raise _invalid(part)
+    ln_w = _array(raw_norm.get("weight"), 1)
+    ln_b = _array(raw_norm.get("bias"), 1)
+    eps = _validate_positive_eps(raw_norm.get("eps"), f"{part} eps")
+    if ln_w.shape != (expected_dim,) or ln_b.shape != (expected_dim,) or ln_w.dtype != ln_b.dtype:
+        raise _invalid(f"{part} dimensions or dtypes")
+    return LayerNormParams(ln_w, ln_b, eps)
+
+
 def _encode_residual_head(
     head: ResidualHeadWeights,
     *,
@@ -413,17 +471,21 @@ def _encode_residual_head(
         expected_out=expected_out,
         part="residual head output",
     )
-    return (
-        {
-            "projection": proj_json,
-            "blocks": blocks_json,
-            "output": {
-                "coefs": _array_json(out_coefs),
-                "bias": _array_json(out_bias),
-            },
+    encoded: dict[str, object] = {
+        "projection": proj_json,
+        "blocks": blocks_json,
+        "output": {
+            "coefs": _array_json(out_coefs),
+            "bias": _array_json(out_bias),
         },
-        dimension,
-    )
+    }
+    if head.input_norm is not None:
+        encoded["input_norm"] = _encode_layer_norm(
+            head.input_norm,
+            expected_dim=dimension,
+            part="residual head input_norm",
+        )
+    return encoded, dimension
 
 
 def _read_residual_head(
@@ -433,8 +495,20 @@ def _read_residual_head(
     expected_out: int,
 ) -> ResidualHeadWeights:
     entry = _obj(raw, "residual head")
-    if entry.keys() != {"projection", "blocks", "output"}:
+    if entry.keys() not in (
+        {"projection", "blocks", "output"},
+        {"projection", "blocks", "output", "input_norm"},
+    ):
         raise _invalid("residual head")
+    input_norm = (
+        _read_layer_norm(
+            entry["input_norm"],
+            expected_dim=dimension,
+            part="residual head input_norm",
+        )
+        if "input_norm" in entry
+        else None
+    )
     projection = _read_norm_linear(
         entry.get("projection"),
         expected_in=dimension,
@@ -478,6 +552,7 @@ def _read_residual_head(
         projection=projection,
         blocks=tuple(blocks),
         output=(out_coefs, out_bias),
+        input_norm=input_norm,
     )
 
 
@@ -507,19 +582,35 @@ def _encode_vad_trunk(
         expected_out=3,
         part="vad trunk output",
     )
-    return {
+    encoded: dict[str, object] = {
         "layers": layers_json,
         "output": {
             "coefs": _array_json(out_coefs),
             "bias": _array_json(out_bias),
         },
     }
+    if trunk.input_norm is not None:
+        encoded["input_norm"] = _encode_layer_norm(
+            trunk.input_norm,
+            expected_dim=dimension,
+            part="vad trunk input_norm",
+        )
+    return encoded
 
 
 def _read_vad_trunk(raw: object, *, dimension: int) -> DecoupledVadTrunkWeights:
     entry = _obj(raw, "vad trunk")
-    if entry.keys() != {"layers", "output"}:
+    if entry.keys() not in ({"layers", "output"}, {"layers", "output", "input_norm"}):
         raise _invalid("vad trunk")
+    input_norm = (
+        _read_layer_norm(
+            entry["input_norm"],
+            expected_dim=dimension,
+            part="vad trunk input_norm",
+        )
+        if "input_norm" in entry
+        else None
+    )
     raw_layers = _items(entry.get("layers"), "vad trunk layers")
     if not raw_layers:
         raise _invalid("vad trunk layers")
@@ -541,7 +632,11 @@ def _read_vad_trunk(raw: object, *, dimension: int) -> DecoupledVadTrunkWeights:
     out_bias = _array(raw_out.get("bias"), 1)
     if out_coefs.shape != (width, 3) or out_bias.shape != (3,) or out_coefs.dtype != out_bias.dtype:
         raise _invalid("vad trunk output dimensions or dtypes")
-    return DecoupledVadTrunkWeights(layers=tuple(layers), output=(out_coefs, out_bias))
+    return DecoupledVadTrunkWeights(
+        layers=tuple(layers),
+        output=(out_coefs, out_bias),
+        input_norm=input_norm,
+    )
 
 
 def _read_weights(data: bytes, *, dimension: int, labels: tuple[str, ...]) -> _Weights:
@@ -728,6 +823,8 @@ class SafeClassifier:
         assert self._weights.residual_head is not None
         head = self._weights.residual_head
         values = np.asarray(self._scale_features(features), dtype=np.float64)
+        if head.input_norm is not None:
+            values = _layer_norm(values, head.input_norm)
         hidden = _gelu(_apply_norm_linear(values, head.projection))
         for block in head.blocks:
             res = _gelu(_apply_norm_linear(hidden, block.first))
@@ -759,6 +856,8 @@ class SafeClassifier:
         if self._weights.vad_trunk is not None:
             trunk = self._weights.vad_trunk
             hidden = np.asarray(self._scale_features(features), dtype=np.float64)
+            if trunk.input_norm is not None:
+                hidden = _layer_norm(hidden, trunk.input_norm)
             for layer in trunk.layers:
                 hidden = _gelu(_apply_norm_linear(hidden, layer))
             out_coefs, out_bias = trunk.output
@@ -847,7 +946,7 @@ class EncoderRuntime:
     onnx_sha256: str
     onnx_size_bytes: int
     source_sha256: dict[str, str]
-    kind: Literal["onnx-int8"] = "onnx-int8"
+    kind: Literal["onnx-int8", "onnx-fastconformer-int8"] = "onnx-int8"
     max_chunk_seconds: Literal[10] = 10
 
 
@@ -863,7 +962,8 @@ class StreamEncoderRuntime:
     layer: int = 18
     chunk_frames: int = 16
     left_frames: int = 100
-    kind: Literal["onnx-stream-int8"] = "onnx-stream-int8"
+    kind: Literal["onnx-stream-int8", "onnx-stream-fastconformer-int8"] = "onnx-stream-int8"
+    conv_left_frames: int | None = None
 
 
 @dataclass(frozen=True)
@@ -875,6 +975,7 @@ class EncoderSpec:
     layer_policy: str = "last"
     pooling_strategy: str = "mean_std"
     silence_gate_dbfs: float | None = None
+    backend_id: str = "hf_xlsr"
 
 
 @dataclass(frozen=True)
@@ -996,26 +1097,37 @@ def _encoder_runtime(
 ) -> EncoderRuntime | StreamEncoderRuntime:
     block = _obj(value, "encoder runtime")
     kind = block.get("kind")
+    is_fastconformer = isinstance(kind, str) and kind in _FASTCONFORMER_RUNTIME_KINDS
 
     def _validate_sources(raw_sources: object) -> dict[str, str]:
         sources = _obj(raw_sources, "encoder runtime source_sha256")
-        if sources.keys() != set(_ENCODER_RUNTIME_SOURCE_FILES):
+        expected_files = (
+            _FASTCONFORMER_RUNTIME_SOURCE_FILES
+            if is_fastconformer
+            else _ENCODER_RUNTIME_SOURCE_FILES
+        )
+        if sources.keys() != set(expected_files):
             raise _invalid("encoder runtime source_sha256")
         validated_sources: dict[str, str] = {}
-        for filename in _ENCODER_RUNTIME_SOURCE_FILES:
+        for filename in expected_files:
             digest = sources[filename]
             if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
                 raise _invalid("encoder runtime source_sha256")
             validated_sources[filename] = digest
-        from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
-
         repo_id, _, revision = encoder_model_id.rpartition("@")
-        pinned = PINNED_FILE_SHA256.get((repo_id, revision))
-        if pinned is not None and validated_sources != pinned:
+        if is_fastconformer:
+            from ser._internal.repr.onnx_fastconformer import PINNED_FASTCONFORMER_SOURCE_SHA256
+
+            pinned = PINNED_FASTCONFORMER_SOURCE_SHA256.get((repo_id, revision))
+        else:
+            from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+
+            pinned = PINNED_FILE_SHA256.get((repo_id, revision))
+        if pinned is not None and validated_sources != dict(pinned):
             raise _invalid("encoder runtime source_sha256")
         return validated_sources
 
-    if kind == "onnx-stream-int8":
+    if kind in ("onnx-stream-int8", "onnx-stream-fastconformer-int8"):
         expected_stream_keys = {
             "kind",
             "frontend_onnx_sha256",
@@ -1027,6 +1139,8 @@ def _encoder_runtime(
             "chunk_frames",
             "left_frames",
         }
+        if kind == "onnx-stream-fastconformer-int8":
+            expected_stream_keys.add("conv_left_frames")
         if block.keys() != expected_stream_keys:
             raise _invalid("stream encoder runtime")
         fe_sha = block["frontend_onnx_sha256"]
@@ -1038,6 +1152,16 @@ def _encoder_runtime(
             or _DIGEST.fullmatch(st_sha) is None
         ):
             raise _invalid("stream encoder runtime sha256")
+        conv_left = (
+            _positive(block["conv_left_frames"], "stream encoder runtime conv_left_frames")
+            if kind == "onnx-stream-fastconformer-int8"
+            else None
+        )
+        stream_kind: Literal["onnx-stream-int8", "onnx-stream-fastconformer-int8"] = (
+            "onnx-stream-fastconformer-int8"
+            if kind == "onnx-stream-fastconformer-int8"
+            else "onnx-stream-int8"
+        )
         return StreamEncoderRuntime(
             frontend_onnx_sha256=fe_sha,
             frontend_onnx_size_bytes=_positive(
@@ -1051,13 +1175,17 @@ def _encoder_runtime(
             layer=_positive(block["layer"], "stream encoder runtime layer"),
             chunk_frames=_positive(block["chunk_frames"], "stream encoder runtime chunk_frames"),
             left_frames=_positive(block["left_frames"], "stream encoder runtime left_frames"),
+            kind=stream_kind,
+            conv_left_frames=conv_left,
         )
 
-    if (
-        block.keys()
-        != {"kind", "onnx_sha256", "onnx_size_bytes", "source_sha256", "max_chunk_seconds"}
-        or kind != "onnx-int8"
-    ):
+    if block.keys() != {
+        "kind",
+        "onnx_sha256",
+        "onnx_size_bytes",
+        "source_sha256",
+        "max_chunk_seconds",
+    } or kind not in ("onnx-int8", "onnx-fastconformer-int8"):
         raise _invalid("encoder runtime")
     onnx_sha256 = block["onnx_sha256"]
     if not isinstance(onnx_sha256, str) or _DIGEST.fullmatch(onnx_sha256) is None:
@@ -1066,10 +1194,14 @@ def _encoder_runtime(
     max_chunk_seconds = block["max_chunk_seconds"]
     if type(max_chunk_seconds) is not int or max_chunk_seconds != 10:
         raise _invalid("encoder runtime max_chunk_seconds")
+    offline_kind: Literal["onnx-int8", "onnx-fastconformer-int8"] = (
+        "onnx-fastconformer-int8" if kind == "onnx-fastconformer-int8" else "onnx-int8"
+    )
     return EncoderRuntime(
         onnx_sha256=onnx_sha256,
         onnx_size_bytes=onnx_size_bytes,
         source_sha256=_validate_sources(block["source_sha256"]),
+        kind=offline_kind,
     )
 
 
@@ -1172,8 +1304,10 @@ def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
     if not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?@[0-9a-f]{40}", identifier, re.ASCII):
         raise _invalid("pinned encoder model id")
     pooling_strategy = features.get("pooling_strategy")
+    backend_id = features.get("backend_id")
     if (
-        features.get("backend_id") != _ENCODER_BACKENDS[profile]
+        not isinstance(backend_id, str)
+        or backend_id not in _ALLOWED_ENCODER_BACKENDS[profile]
         or not isinstance(pooling_strategy, str)
         or pooling_strategy not in _POOLING_FEATURE_MULTIPLIERS
     ):
@@ -1207,6 +1341,7 @@ def _encoder_spec(features: dict[str, object], profile: str) -> EncoderSpec:
             if "silence_gate_dbfs" in features
             else None
         ),
+        backend_id=backend_id,
     )
 
 
@@ -1275,10 +1410,16 @@ def verify_artifact(data: bytes) -> VerifiedArtifact:
             manifest["encoder_runtime"],
             encoder_model_id=encoder_spec.model_id,
         )
+        runtime_is_fc = parsed_runtime.kind in _FASTCONFORMER_RUNTIME_KINDS
+        spec_is_fc = encoder_spec.backend_id == "onnx_fastconformer"
+        if runtime_is_fc != spec_is_fc:
+            raise _invalid("encoder runtime backend mismatch")
         if isinstance(parsed_runtime, StreamEncoderRuntime):
             stream_encoder_runtime = parsed_runtime
         else:
             encoder_runtime = parsed_runtime
+    elif encoder_spec is not None and encoder_spec.backend_id == "onnx_fastconformer":
+        raise _invalid("fastconformer encoder runtime required")
     if "encoder_layer_policy" in manifest:
         if encoder_spec is None:
             raise _invalid("encoder layer policy profile")
@@ -1579,7 +1720,9 @@ def encode_model(
     if encoder_runtime is not None:
         if profile != "medium":
             raise _invalid("encoder runtime profile")
-        extensions["encoder_runtime"] = asdict(encoder_runtime)
+        extensions["encoder_runtime"] = {
+            k: v for k, v in asdict(encoder_runtime).items() if v is not None
+        }
     if encoder_layer_policy is not None and encoder_layer_policy != "last":
         if profile == "fast":
             raise _invalid("fast encoder layer policy")
@@ -1597,8 +1740,17 @@ def encode_model(
     else:
         if encoder_model_id is None:
             raise _invalid("pinned encoder model id")
+        resolved_backend_id = (
+            "onnx_fastconformer"
+            if (
+                profile == "medium"
+                and encoder_runtime is not None
+                and encoder_runtime.kind in _FASTCONFORMER_RUNTIME_KINDS
+            )
+            else _ENCODER_BACKENDS[profile]
+        )
         features.update(
-            backend_id=_ENCODER_BACKENDS[profile],
+            backend_id=resolved_backend_id,
             model_id=encoder_model_id,
             expected_feature_dim=dimension,
         )
@@ -1607,11 +1759,19 @@ def encode_model(
             from ser._internal.config.schema import default_profile_model_id
             from ser._internal.license_check import get_backend_policy
 
-            policy = get_backend_policy(_ENCODER_BACKENDS[profile])
             repo = encoder_model_id.split("@")[0]
-            if policy is None or repo != default_profile_model_id(profile).partition("@")[0]:
-                raise _invalid("encoder licence")
-            encoder_licence = LicenceRecord(repo, policy.license_id, "open", policy.source_url)
+            if resolved_backend_id == "onnx_fastconformer":
+                from ser._internal.repr.onnx_fastconformer import PINNED_FASTCONFORMER_LICENCES
+
+                resolved_licence = PINNED_FASTCONFORMER_LICENCES.get(repo)
+                if resolved_licence is None:
+                    raise _invalid("encoder licence")
+                encoder_licence = resolved_licence
+            else:
+                policy = get_backend_policy(resolved_backend_id)
+                if policy is None or repo != default_profile_model_id(profile).partition("@")[0]:
+                    raise _invalid("encoder licence")
+                encoder_licence = LicenceRecord(repo, policy.license_id, "open", policy.source_url)
     resolved_created_at = (
         created_at
         if created_at is not None

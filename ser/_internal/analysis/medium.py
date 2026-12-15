@@ -19,6 +19,11 @@ from ser._internal.analysis.errors import AnalysisModelNotConformingError, _Medi
 from ser._internal.analysis.medium_head import DEFAULT_MEDIUM_MAX_CHUNK_S, load_medium_head
 from ser._internal.pool import pooled_feature_multiplier
 from ser._internal.repr.hf_xlsr import XLSRBackend, load_verified_encoder
+from ser._internal.repr.onnx_fastconformer import (
+    OnnxFastConformerBackend,
+    load_verified_fastconformer_onnx_encoder,
+    require_pinned_fastconformer_onnx_graph,
+)
 from ser._internal.repr.onnx_xlsr import (
     ONNX_MAX_CHUNK_SECONDS,
     OnnxGraphDigestMismatch,
@@ -127,7 +132,11 @@ class MediumBackend(encoder_backend.EncoderBackend):
 
 class _OnnxMediumBackend(MediumBackend):
     def __init__(
-        self, *, encoder: OnnxXLSRBackend, head: encoder_backend.EncoderHead, worker: bool
+        self,
+        *,
+        encoder: OnnxXLSRBackend | OnnxFastConformerBackend,
+        head: encoder_backend.EncoderHead,
+        worker: bool,
     ) -> None:
         super().__init__(encoder=encoder, head=head, worker=worker)
         self._onnx_encoder = encoder
@@ -172,7 +181,12 @@ def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph:
     runtime = request.encoder_runtime
     assert spec is not None and runtime is not None
     try:
-        pin = require_pinned_onnx_graph(spec.model_id, layer_policy=spec.layer_policy)
+        if runtime.kind == "onnx-fastconformer-int8":
+            pin = require_pinned_fastconformer_onnx_graph(
+                spec.model_id, layer_policy=spec.layer_policy
+            )
+        else:
+            pin = require_pinned_onnx_graph(spec.model_id, layer_policy=spec.layer_policy)
     except OnnxGraphNotPinned:
         raise _MediumOnnxRefused(
             f"No pinned Int8 ONNX graph exists for encoder layer policy {spec.layer_policy!r}."
@@ -186,11 +200,13 @@ def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph:
     return pin
 
 
-def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
+def _load_onnx_encoder(
+    request: BackendLoadRequest,
+) -> OnnxXLSRBackend | OnnxFastConformerBackend:
     runtime = request.encoder_runtime
     assert runtime is not None
     if (
-        runtime.kind != "onnx-int8"
+        runtime.kind not in ("onnx-int8", "onnx-fastconformer-int8")
         or runtime.max_chunk_seconds != ONNX_MAX_CHUNK_SECONDS
         or request.encoder_spec is None
     ):
@@ -200,8 +216,13 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
         raise _MediumOnnxRefused("The medium ONNX encoder graph was not located.")
     if importlib.util.find_spec("onnxruntime") is None:
         raise _MediumOnnxRefused("Install `ser[medium-onnx]` to use this medium model.")
+    loader = (
+        load_verified_fastconformer_onnx_encoder
+        if runtime.kind == "onnx-fastconformer-int8"
+        else load_verified_onnx_encoder
+    )
     try:
-        return load_verified_onnx_encoder(
+        return loader(
             request.onnx_path,
             expected_sha256=pin.sha256,
             expected_size_bytes=pin.size_bytes,
@@ -226,8 +247,9 @@ def _load_onnx_encoder(request: BackendLoadRequest) -> OnnxXLSRBackend:
             "The medium ONNX encoder graph size does not match the model's pin."
         ) from None
     except RuntimeError:
+        label = "FastConformer" if runtime.kind == "onnx-fastconformer-int8" else "XLS-R"
         raise _MediumOnnxRefused(
-            "The medium ONNX encoder graph is not a compatible XLS-R graph."
+            f"The medium ONNX encoder graph is not a compatible {label} graph."
         ) from None
 
 
