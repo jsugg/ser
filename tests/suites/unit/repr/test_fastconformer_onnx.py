@@ -423,7 +423,10 @@ def test_nemotron_streaming_end_to_end_and_isolation(
     fake_fe = _FakeNemotronFrontendSession(hidden_size=16)
     fake_st = _FakeNemotronStepSession(layer=12, chunk_frames=4, left_frames=56, hidden=16)
 
+    seen_staged_names: list[str] = []
+
     def _fake_create(path: Path, *, max_threads: int) -> Any:
+        seen_staged_names.append(path.name)
         data = path.read_bytes()
         return fake_fe if data == fe_bytes else fake_st
 
@@ -522,8 +525,9 @@ def test_nemotron_streaming_end_to_end_and_isolation(
         s2.close()
         assert analyzer.active_streams == 0
 
-    # Ensure valid_past_len stepped by chunk_frames=4 (0, 4, 8, ...)
+    # Ensure valid_past_len stepped by chunk_frames=4 (0, 4, 8, ...) and staged filenames stay distinct
     assert 0 in fake_st.past_lens and 4 in fake_st.past_lens
+    assert "frontend.onnx" in seen_staged_names and "step_dyn_int8.onnx" in seen_staged_names
 
 
 def test_fastconformer_manifest_rejects_missing_conv_left_or_wrong_sources() -> None:
