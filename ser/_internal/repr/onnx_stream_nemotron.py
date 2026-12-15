@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from numpy.typing import NDArray
 
 from ser._internal.models.artifact_safe import StreamEncoderRuntime
 from ser._internal.repr.mel_frontend import (
+    FASTCONFORMER_LOG_GUARD,
     FASTCONFORMER_MEL_BINS,
     StreamingCausalMelFrontend,
 )
@@ -26,6 +28,7 @@ NEMOTRON_SUBSAMPLING_FACTOR: Final[int] = 8
 NEMOTRON_HOP_MEL_FRAMES: Final[int] = 32  # 320 ms -> 4 subsampled 12.5 Hz frames
 NEMOTRON_INIT_MEL_FRAMES: Final[int] = 25  # 1 + 8 * 3 -> exact 4 subsampled frames on Hop 0
 NEMOTRON_HOP_SAMPLES: Final[int] = 5_120  # 320 ms @ 16 kHz (matches ser.stream/v1 hop cadence)
+_MEL_LOG_FLOOR: Final[float] = float(math.log(FASTCONFORMER_LOG_GUARD))  # digital silence floor
 _SUB0_FREQ_DIM: Final[int] = 131  # 128 + freq_pad(2, 1)
 _SUB1_FREQ_DIM: Final[int] = 68  # 65 + freq_pad(2, 1)
 _SUB2_FREQ_DIM: Final[int] = 36  # 33 + freq_pad(2, 1)
@@ -152,9 +155,11 @@ class OnnxStreamNemotronBackend:
         mel_chunk: NDArray[np.float32],
         state: NemotronStreamState,
     ) -> NDArray[np.float32]:
-        if self._fe is None or self._step is None:
+        fe = self._fe
+        step = self._step
+        if fe is None or step is None:
             raise RuntimeError("FastConformer streaming ONNX encoder is closed.")
-        embeds, sub0_out, sub1_out, sub2_out = self._fe.run(
+        embeds, sub0_out, sub1_out, sub2_out = fe.run(
             ["embeds", "sub0_out", "sub1_out", "sub2_out"],
             {
                 "mel": np.ascontiguousarray(mel_chunk[None, :, :], dtype=np.float32),
@@ -163,7 +168,7 @@ class OnnxStreamNemotronBackend:
                 "sub2_in": state.sub2,
             },
         )
-        hidden, kv_out, conv_out = self._step.run(
+        hidden, kv_out, conv_out = step.run(
             ["hidden", "kv_cache_out", "conv_cache_out"],
             {
                 "embeds": embeds,
@@ -196,7 +201,12 @@ class OnnxStreamNemotronBackend:
         need = self._init_mel_frames if state.is_first_hop else self._hop_mel_frames
         if state.mel_buf.shape[0] < need:
             pad_rows = need - int(state.mel_buf.shape[0])
-            mel_chunk = np.pad(state.mel_buf, ((0, pad_rows), (0, 0)), mode="constant")
+            mel_chunk = np.pad(
+                state.mel_buf,
+                ((0, pad_rows), (0, 0)),
+                mode="constant",
+                constant_values=_MEL_LOG_FLOOR,
+            )
             state.mel_buf = np.zeros((0, FASTCONFORMER_MEL_BINS), dtype=np.float32)
         else:
             mel_chunk = state.mel_buf[:need]
@@ -238,7 +248,12 @@ class OnnxStreamNemotronBackend:
             need = self._init_mel_frames if state.is_first_hop else self._hop_mel_frames
             was_first = state.is_first_hop
             pad_rows = need - rem
-            chunk = np.pad(state.mel_buf, ((0, pad_rows), (0, 0)), mode="constant")
+            chunk = np.pad(
+                state.mel_buf,
+                ((0, pad_rows), (0, 0)),
+                mode="constant",
+                constant_values=_MEL_LOG_FLOOR,
+            )
             state.mel_buf = np.zeros((0, FASTCONFORMER_MEL_BINS), dtype=np.float32)
             full_h = self._step_mel_chunk(chunk, state)
             valid_frames = (
@@ -247,10 +262,6 @@ class OnnxStreamNemotronBackend:
                 else max(1, rem // NEMOTRON_SUBSAMPLING_FACTOR)
             )
             collected.append(full_h[: min(valid_frames, self.chunk_frames)])
-        elif not collected and force_run:
-            need = self._init_mel_frames if state.is_first_hop else self._hop_mel_frames
-            chunk = np.zeros((need, FASTCONFORMER_MEL_BINS), dtype=np.float32)
-            collected.append(self._step_mel_chunk(chunk, state)[:1])
 
         if not collected:
             return None, state

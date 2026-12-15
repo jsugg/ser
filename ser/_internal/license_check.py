@@ -74,7 +74,7 @@ _BACKEND_POLICIES: dict[str, BackendLicensePolicy] = {
     ),
     "onnx_fastconformer": BackendLicensePolicy(
         backend_id="onnx_fastconformer",
-        license_id="Apache-2.0",
+        license_id="cc-by-4.0",
         restricted=False,
         source_url="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
     ),

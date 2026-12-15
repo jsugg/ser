@@ -637,6 +637,18 @@ class StreamSession:
                             force_run=not self._frames,
                         )
                         self._features_ns += time.monotonic_ns() - t0
+                        self._pending_raw = np.empty(0, dtype=np.float32)
+                        hop_probs: dict[str, float] | None = None
+                        hop_dims: UtteranceDimensions | None = None
+                        if tail_h is not None and tail_h.shape[0] > 0:
+                            self._all_stats.update_batch(tail_h)
+                            if tail_dbfs >= self._config.silence_rms_dbfs or not self._frames:
+                                self._active_stats.update_batch(tail_h)
+                            h64 = tail_h.astype(np.float64)
+                            hop_pooled = np.concatenate(
+                                [h64.mean(axis=0), h64.std(axis=0)], axis=0
+                            )[None, :]
+                            hop_probs, hop_dims = self._score_pooled(hop_pooled)
                     except BaseException:
                         self._mark_broken("failed")
                         if self._analyzer._closed:
@@ -644,17 +656,9 @@ class StreamSession:
                                 "StreamingAnalyzer was closed while flushing tail."
                             ) from None
                         raise
-                    self._pending_raw = np.empty(0, dtype=np.float32)
                     if tail_h is not None and tail_h.shape[0] > 0:
-                        self._all_stats.update_batch(tail_h)
-                        if tail_dbfs >= self._config.silence_rms_dbfs or not self._frames:
-                            self._active_stats.update_batch(tail_h)
-                        h64 = tail_h.astype(np.float64)
-                        hop_pooled = np.concatenate([h64.mean(axis=0), h64.std(axis=0)], axis=0)[
-                            None, :
-                        ]
-                        hop_probs, hop_dims = self._score_pooled(hop_pooled)
                         if hop_probs is None:
+                            self._mark_broken("failed")
                             hop_ok = False
                         else:
                             hop_start_s = self._hops_processed * (

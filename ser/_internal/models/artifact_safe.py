@@ -1759,14 +1759,19 @@ def encode_model(
             from ser._internal.config.schema import default_profile_model_id
             from ser._internal.license_check import get_backend_policy
 
-            policy = get_backend_policy(resolved_backend_id)
             repo = encoder_model_id.split("@")[0]
-            if policy is None or (
-                resolved_backend_id != "onnx_fastconformer"
-                and repo != default_profile_model_id(profile).partition("@")[0]
-            ):
-                raise _invalid("encoder licence")
-            encoder_licence = LicenceRecord(repo, policy.license_id, "open", policy.source_url)
+            if resolved_backend_id == "onnx_fastconformer":
+                from ser._internal.repr.onnx_fastconformer import PINNED_FASTCONFORMER_LICENCES
+
+                resolved_licence = PINNED_FASTCONFORMER_LICENCES.get(repo)
+                if resolved_licence is None:
+                    raise _invalid("encoder licence")
+                encoder_licence = resolved_licence
+            else:
+                policy = get_backend_policy(resolved_backend_id)
+                if policy is None or repo != default_profile_model_id(profile).partition("@")[0]:
+                    raise _invalid("encoder licence")
+                encoder_licence = LicenceRecord(repo, policy.license_id, "open", policy.source_url)
     resolved_created_at = (
         created_at
         if created_at is not None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
@@ -654,3 +655,203 @@ def test_optional_input_norm_round_trip_and_scoring_parity() -> None:
     )
     plain_art = verify_artifact(raw_plain)
     assert not np.allclose(clf.logits(x), plain_art.classifier.logits(x))
+
+
+def test_fastconformer_per_repo_licence_and_unknown_repo_refusal() -> None:
+    pk_raw = encode_model(
+        _make_head(dim=32),
+        model_id="v17-lic-parakeet",
+        profile="medium",
+        encoder_model_id=_PK_MODEL_ID,
+        encoder_runtime=EncoderRuntime(
+            onnx_sha256="a" * 64,
+            onnx_size_bytes=128,
+            source_sha256=dict(
+                onnx_fastconformer.PINNED_FASTCONFORMER_SOURCE_SHA256[(_PK_REPO, _PK_REV)]
+            ),
+            kind="onnx-fastconformer-int8",
+        ),
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("test", "cc-by-4.0", "open", "https://example.org"),),
+        feature_version=1,
+        pooling_strategy="mean_std",
+        created_at="2026-12-15T12:00:00Z",
+    )
+    pk_art = verify_artifact(pk_raw)
+    assert isinstance(pk_art.encoder, LicenceRecord)
+    assert pk_art.encoder.name == _PK_REPO
+    assert pk_art.encoder.licence == "cc-by-4.0"
+    assert pk_art.encoder.source == f"https://huggingface.co/{_PK_REPO}"
+
+    nm_raw = encode_model(
+        _make_head(dim=32),
+        model_id="v17-lic-nemotron",
+        profile="medium",
+        encoder_model_id=_NM_MODEL_ID,
+        encoder_runtime=StreamEncoderRuntime(
+            frontend_onnx_sha256="a" * 64,
+            frontend_onnx_size_bytes=128,
+            step_onnx_sha256="b" * 64,
+            step_onnx_size_bytes=256,
+            source_sha256=dict(
+                onnx_fastconformer.PINNED_FASTCONFORMER_SOURCE_SHA256[(_NM_REPO, _NM_REV)]
+            ),
+            layer=12,
+            chunk_frames=4,
+            left_frames=56,
+            kind="onnx-stream-fastconformer-int8",
+            conv_left_frames=8,
+        ),
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("test", "cc-by-4.0", "open", "https://example.org"),),
+        feature_version=1,
+        pooling_strategy="mean_std",
+        created_at="2026-12-15T12:00:00Z",
+    )
+    nm_art = verify_artifact(nm_raw)
+    assert isinstance(nm_art.encoder, LicenceRecord)
+    assert nm_art.encoder.name == _NM_REPO
+    assert nm_art.encoder.licence == "openmdw-1.1"
+    assert nm_art.encoder.source == f"https://huggingface.co/{_NM_REPO}"
+
+    with pytest.raises(InvalidModelDataError, match="encoder licence"):
+        encode_model(
+            _make_head(dim=32),
+            model_id="v17-lic-unknown",
+            profile="medium",
+            encoder_model_id=f"unknown/custom-conformer@{'9' * 40}",
+            encoder_runtime=EncoderRuntime(
+                onnx_sha256="a" * 64,
+                onnx_size_bytes=128,
+                source_sha256=dict(_DUMMY_FC_SOURCES),
+                kind="onnx-fastconformer-int8",
+            ),
+            training_audio=TrainingAudioForm(16_000, 1, True),
+            datasets=(LicenceRecord("test", "cc-by-4.0", "open", "https://example.org"),),
+            feature_version=1,
+            pooling_strategy="mean_std",
+            created_at="2026-12-15T12:00:00Z",
+        )
+
+
+def test_nemotron_log_floor_padding_short_click_close_race_and_finalize_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fe_bytes = b"fake-nemotron-frontend-edge"
+    st_bytes = b"fake-nemotron-step-edge"
+    fe_path = tmp_path / "frontend.onnx"
+    st_path = tmp_path / "step_dyn_int8.onnx"
+    fe_path.write_bytes(fe_bytes)
+    st_path.write_bytes(st_bytes)
+    fe_sha = hashlib.sha256(fe_bytes).hexdigest()
+    st_sha = hashlib.sha256(st_bytes).hexdigest()
+
+    seen_mels: list[NDArray[np.float32]] = []
+    close_target: list[onnx_stream_nemotron.OnnxStreamNemotronBackend] = []
+
+    class _CapturingFrontend(_FakeNemotronFrontendSession):
+        def run(
+            self, _out: list[str] | None, feed: dict[str, NDArray[np.float32]]
+        ) -> list[NDArray[np.float32]]:
+            seen_mels.append(feed["mel"].copy())
+            if close_target:
+                close_target.pop().close()
+            return super().run(_out, feed)
+
+    fake_fe = _CapturingFrontend(hidden_size=16)
+    fake_st = _FakeNemotronStepSession(layer=12, chunk_frames=4, left_frames=56, hidden=16)
+    monkeypatch.setattr(
+        onnx_stream_nemotron,
+        "_create_onnx_session",
+        lambda path, *, max_threads: fake_fe if path.read_bytes() == fe_bytes else fake_st,
+    )
+    monkeypatch.setattr(
+        onnx_fastconformer,
+        "PINNED_FASTCONFORMER_SOURCE_SHA256",
+        MappingProxyType({(_NM_REPO, _NM_REV): MappingProxyType(_DUMMY_FC_SOURCES)}),
+    )
+
+    rt = StreamEncoderRuntime(
+        frontend_onnx_sha256=fe_sha,
+        frontend_onnx_size_bytes=len(fe_bytes),
+        step_onnx_sha256=st_sha,
+        step_onnx_size_bytes=len(st_bytes),
+        source_sha256=dict(_DUMMY_FC_SOURCES),
+        layer=12,
+        chunk_frames=4,
+        left_frames=56,
+        kind="onnx-stream-fastconformer-int8",
+        conv_left_frames=8,
+    )
+    raw = encode_model(
+        _make_head(dim=32),
+        vad_trunk=_make_vad(dim=32),
+        model_id="v17-edge-nemotron",
+        profile="medium",
+        encoder_model_id=_NM_MODEL_ID,
+        encoder_runtime=rt,
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        datasets=(LicenceRecord("test", "cc-by-4.0", "open", "https://example.org"),),
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=0.32,
+        frame_stride_seconds=0.32,
+        created_at="2026-12-15T12:00:00Z",
+    )
+    model_path = tmp_path / "nemotron_edge.ser"
+    model_path.write_bytes(raw)
+
+    # 1. All-silent hops + <160-sample loud click tail must NOT fabricate an ok reading
+    with StreamingAnalyzer.load(
+        model_path=model_path,
+        frontend_onnx_path=fe_path,
+        step_onnx_path=st_path,
+        config=StreamConfig(max_concurrent_streams=2, max_threads=2, min_duration_s=0.3),
+    ) as analyzer:
+        s_click = analyzer.open_stream()
+        # 5120 silent samples (skipped hop) + 80 loud click samples (<160 samples -> 0 mel frames)
+        click_pcm = np.concatenate(
+            [np.zeros(5_120, dtype=np.float32), np.full(80, 0.5, dtype=np.float32)]
+        )
+        s_click.push_pcm(click_pcm, sample_rate_hz=16_000)
+        fin_click = s_click.finalize()
+        assert fin_click["record"]["status"] == "model_error"
+        assert len(seen_mels) == 0
+        s_click.close()
+
+        # 2. Short real tail (>=160 samples) pads remaining mel frames with log(2**-24), not 0.0
+        s_short = analyzer.open_stream()
+        short_pcm = np.concatenate(
+            [np.zeros(5_120, dtype=np.float32), _tone(0.05, freq_hz=300.0)]  # 800 samples = 5 mel
+        )
+        s_short.push_pcm(short_pcm, sample_rate_hz=16_000)
+        fin_short = s_short.finalize()
+        assert fin_short["record"]["status"] == "ok"
+        assert len(seen_mels) == 1
+        expected_floor = float(math.log(2.0**-24))
+        assert np.allclose(seen_mels[0][0, 5:, :], expected_floor, atol=1e-4)
+        s_short.close()
+
+        # 3. Classifier exception during finalize tail scoring marks session broken
+        s_err = analyzer.open_stream()
+        s_err.push_pcm(short_pcm, sample_rate_hz=16_000)
+
+        def _boom(_x: Any) -> Any:
+            raise RuntimeError("classifier failure")
+
+        monkeypatch.setattr(s_err._classifier, "predict_proba", _boom)
+        with pytest.raises(RuntimeError, match="classifier failure"):
+            s_err.finalize()
+        assert s_err._state_mode == "failed"
+        s_err.close()
+
+    # 4. Concurrent close() between fe.run and step.run uses local session handles cleanly
+    backend = onnx_stream_nemotron.OnnxStreamNemotronBackend(
+        frontend_path=fe_path, step_path=st_path, runtime=rt, max_threads=2
+    )
+    st = backend.init_state()
+    close_target.append(backend)
+    hidden, _ = backend.run_raw_hop(_tone(0.32), st)
+    assert hidden.shape == (4, 16)
+    with pytest.raises(RuntimeError, match="closed"):
+        backend.run_raw_hop(_tone(0.32), st)

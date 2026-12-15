@@ -32,11 +32,30 @@ from ser._internal.repr.onnx_xlsr import (
     staging_root,
 )
 from ser._internal.utils.audio_utils import CANONICAL_SAMPLE_RATE
+from ser.runtime.contracts import LicenceRecord
 
 FASTCONFORMER_ONNX_INPUT_NAME: Final[str] = "input_features"
 FASTCONFORMER_ONNX_OUTPUT_NAME: Final[str] = "last_hidden_state"
 FASTCONFORMER_MIN_SAMPLES: Final[int] = 800  # >= 5 mel frames -> >= 1 8x-subsampled frame
 FASTCONFORMER_HIDDEN_SIZE: Final[int] = 1024
+
+# Explicit per-repo licence provenance for supported FastConformer checkpoints.
+PINNED_FASTCONFORMER_LICENCES: Final[Mapping[str, LicenceRecord]] = MappingProxyType(
+    {
+        "nvidia/parakeet-tdt-0.6b-v3": LicenceRecord(
+            name="nvidia/parakeet-tdt-0.6b-v3",
+            licence="cc-by-4.0",
+            licence_class="open",
+            source="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+        ),
+        "nvidia/nemotron-3.5-asr-streaming-0.6b": LicenceRecord(
+            name="nvidia/nemotron-3.5-asr-streaming-0.6b",
+            licence="openmdw-1.1",
+            licence_class="open",
+            source="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
+        ),
+    }
+)
 
 # Pinned HF source file digests (config.json, model.safetensors, processor_config.json).
 PINNED_FASTCONFORMER_SOURCE_SHA256: Final[Mapping[tuple[str, str], Mapping[str, str]]] = (
@@ -370,6 +389,7 @@ __all__ = [
     "FASTCONFORMER_ONNX_INPUT_NAME",
     "FASTCONFORMER_ONNX_OUTPUT_NAME",
     "OnnxFastConformerBackend",
+    "PINNED_FASTCONFORMER_LICENCES",
     "PINNED_FASTCONFORMER_ONNX_GRAPHS",
     "PINNED_FASTCONFORMER_SOURCE_SHA256",
     "load_verified_fastconformer_onnx_encoder",
