@@ -2052,10 +2052,16 @@
                     "default": "True",
                     "kind": "keyword-only",
                     "name": "reset"
+                  },
+                  {
+                    "annotation": "LanguageHint | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "language"
                   }
                 ],
                 "returns": "StreamFinalEvent",
-                "signature": "(self, *, reset: bool = True) -> StreamFinalEvent"
+                "signature": "(self, *, reset: bool = True, language: LanguageHint | None = None) -> StreamFinalEvent"
               },
               "push_pcm": {
                 "kind": "function",
