@@ -328,12 +328,15 @@ class StreamSession:
             self._predict_ns += time.monotonic_ns() - t0
 
     def _apply_policy(
-        self, scores: Mapping[str, float]
+        self,
+        scores: Mapping[str, float],
+        *,
+        language: LanguageHint | None,
     ) -> tuple[Literal["ok", "low_confidence", "language_unproven"], str, float]:
         best_label, best_score = top_label(scores)
         if (
             self._manifest.proven_languages is not None
-            and self._language not in self._manifest.proven_languages
+            and language not in self._manifest.proven_languages
         ):
             return "language_unproven", best_label, best_score
         if (
@@ -438,7 +441,9 @@ class StreamSession:
                 self._mark_broken("failed")
                 status = "model_error"
             else:
-                policy_status, best_label, best_score = self._apply_policy(scores)
+                policy_status, best_label, best_score = self._apply_policy(
+                    scores, language=self._language
+                )
                 status = policy_status
                 if policy_status == "ok":
                     labels, best_name, confidence = scores, best_label, best_score
@@ -548,9 +553,23 @@ class StreamSession:
 
         return partials
 
-    def finalize(self, *, reset: bool = True) -> StreamFinalEvent:
-        """Flush any remaining tail and emit the terminal ``StreamFinalEvent`` with nested v3 record."""
+    def finalize(
+        self,
+        *,
+        reset: bool = True,
+        language: LanguageHint | None = None,
+    ) -> StreamFinalEvent:
+        """Flush any remaining tail and emit the terminal ``StreamFinalEvent`` with nested v3 record.
+
+        When ``language`` is supplied, it overrides the opening ``language`` hint for
+        terminal policy evaluation (supporting live STT workflows that discover verified
+        utterance language after audio ingestion begins) without mutating the session's
+        configured opening hint if ``reset=True``.
+        """
         self._require_finalizable()
+        effective_language = (
+            _validate_language(language) if language is not None else self._language
+        )
         elapsed_s = self._total_samples / float(STREAM_SAMPLE_RATE_HZ)
         identity = self._manifest.identity
 
@@ -608,7 +627,9 @@ class StreamSession:
                     if scores is None:
                         status = "model_error"
                     else:
-                        policy_status, best_label, best_score = self._apply_policy(scores)
+                        policy_status, best_label, best_score = self._apply_policy(
+                            scores, language=effective_language
+                        )
                         status = policy_status
                         if policy_status == "ok":
                             labels, best_name, confidence = scores, best_label, best_score
@@ -630,7 +651,7 @@ class StreamSession:
                             unaccepted = UnacceptedModelOutputV3(
                                 scores=scores,
                                 confidence=best_score,
-                                language=self._language,
+                                language=effective_language,
                                 dimensions=vad_dims,
                             )
 

@@ -1,0 +1,1 @@
+- Add optional terminal `language` override to `StreamSession.finalize()` so live streaming callers (such as TheraPy's `IngestHub` subscriber) can open a stream with `language=None` and supply the STT-verified language at utterance end without a redundant offline pass.

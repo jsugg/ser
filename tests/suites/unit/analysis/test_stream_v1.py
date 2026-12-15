@@ -1210,3 +1210,59 @@ def test_api_import_still_leaves_torch_scipy_ort_unloaded_after_stream_v1() -> N
         ],
         check=True,
     )
+
+
+def test_streaming_finalize_language_override_resolves_late_stt_hint(tmp_path: Path) -> None:
+    """Opening with language=None and passing verified language at finalize() emits a native ok v3 record."""
+    stream_path, stream_sha = _write_streaming_artifact(
+        tmp_path / "late_lang.ser",
+        dim=16,
+        with_vad_trunk=True,
+        proven_languages=("en", "es"),
+    )
+    schema_stream = stream_event_json_schema("ser.stream/v1")
+    schema_v3 = utterance_record_json_schema("ser.utterance/v3")
+    wav = _tone(2.0, freq_hz=310.0)
+    enc = _SyntheticStatefulEncoder(hidden_size=8)
+
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(isolation="inline", emit_interval_hops=2, min_emit_hops=2),
+    ) as analyzer:
+        with analyzer.open_stream(language=None) as stream:
+            partials = stream.push_pcm(wav, sample_rate_hz=16_000)
+            assert partials, "expected provisional partials before finalize"
+            # Partials reflect opening hint (None -> language_unproven)
+            assert partials[-1]["status"] == "language_unproven"
+            # Late verified hint at finalize() resolves terminal policy cleanly
+            final_ok = stream.finalize(reset=True, language="en")
+            assert validate(final_ok, schema_stream) == []
+            assert validate(final_ok["record"], schema_v3) == []
+            assert final_ok["record"]["status"] == "ok"
+            assert final_ok["record"]["top_label"] is not None
+            assert final_ok["record"]["dimensions"] is not None
+
+            # Reset session preserves original opening hint (None), NOT the one-shot override
+            stream.push_pcm(wav, sample_rate_hz=16_000)
+            final_default = stream.finalize(reset=True)
+            assert final_default["record"]["status"] == "language_unproven"
+            unacc_default = final_default["record"].get("unaccepted_model_output")
+            assert unacc_default is not None
+            assert unacc_default["language"] is None
+
+            # Passing an unproven valid LanguageHint ("pt" not in ("en", "es")) records it in unaccepted output
+            stream.push_pcm(wav, sample_rate_hz=16_000)
+            final_unproven = stream.finalize(reset=False, language="pt")
+            assert final_unproven["record"]["status"] == "language_unproven"
+            unacc_unproven = final_unproven["record"].get("unaccepted_model_output")
+            assert unacc_unproven is not None
+            assert unacc_unproven["language"] == "pt"
+
+        # Invalid language raises AnalysisUsageError without corrupting analyzer slot count
+        with analyzer.open_stream(language=None) as stream2:
+            stream2.push_pcm(wav, sample_rate_hz=16_000)
+            with pytest.raises(AnalysisUsageError):
+                stream2.finalize(language="invalid-lang-999")  # type: ignore[arg-type]
+        assert analyzer.active_streams == 0
