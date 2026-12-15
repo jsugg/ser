@@ -1,0 +1,1 @@
+- Harden `ser.stream/v1` against leading-silence gain overshoot and KV-cache noise pollution by adding a `-50 dBFS` (`1e-5`) variance floor to `StreamingCausalNorm` and skipping encoder/normalizer updates on pre-speech silent hops in `StreamSession`.

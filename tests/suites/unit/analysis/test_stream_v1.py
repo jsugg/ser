@@ -1115,6 +1115,89 @@ def test_streaming_load_closes_encoder_if_classifier_load_fails(
     assert closed is True
 
 
+def test_causal_norm_var_floor_prevents_silence_to_speech_gain_overshoot() -> None:
+    rng = np.random.default_rng(7)
+    sil = (rng.standard_normal(16_000) * (10.0 ** (-65.0 / 20.0))).astype(np.float32)
+    speech = _tone(0.5, freq_hz=300.0)
+    wav = np.concatenate([sil, speech])
+
+    unfloored = StreamingCausalNorm(var_floor=0.0).push(wav)
+    floored = StreamingCausalNorm().push(wav)
+    # Without a variance floor, -65 dBFS silence gets blown up to unit variance and causes
+    # larger onset overshoot; the default -50 dBFS floor (1e-5) keeps silence quiet and damps onset.
+    assert float(np.std(unfloored[:16_000])) > 0.8
+    assert float(np.std(floored[:16_000])) < 0.25
+    assert float(np.max(np.abs(floored[16_000 : 16_000 + 800]))) < float(
+        np.max(np.abs(unfloored[16_000 : 16_000 + 800]))
+    )
+
+    with pytest.raises(ValueError, match="var_floor"):
+        StreamingCausalNorm(var_floor=-1e-5)
+    with pytest.raises(ValueError, match="var_floor"):
+        StreamingCausalNorm(var_floor=float("nan"))
+
+
+def test_stream_session_skips_leading_silence_hops_and_preserves_frame_coverage(
+    tmp_path: Path,
+) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(
+        tmp_path / "sil_guard.ser", dim=16, with_vad_trunk=True
+    )
+    enc = _SyntheticStatefulEncoder(hidden_size=8)
+    schema_stream = load_stream_event_schema("ser.stream/v1")
+
+    rng = np.random.default_rng(11)
+    leading_sil = (rng.standard_normal(4 * STREAM_HOP_SAMPLES) * (10.0 ** (-65.0 / 20.0))).astype(
+        np.float32
+    )
+    speech = _tone(1.6, freq_hz=440.0)
+
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, enc),
+        config=StreamConfig(
+            min_duration_s=0.3, min_emit_hops=2, emit_interval_hops=1, isolation="inline"
+        ),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as s:
+            partials_sil = s.push_pcm(leading_sil, sample_rate_hz=16_000)
+            # Leading silent hops must not invoke the encoder or pollute its KV cache.
+            assert enc.hop_calls == 0
+            assert partials_sil and all(p["status"] == "silent" for p in partials_sil)
+            s.push_pcm(speech, sample_rate_hz=16_000)
+            assert enc.hop_calls > 0
+            final_with_sil = s.finalize()
+            assert final_with_sil["record"]["status"] == "ok"
+            assert validate(final_with_sil, schema_stream) == []
+            assert (
+                validate(final_with_sil["record"], utterance_record_json_schema("ser.utterance/v3"))
+                == []
+            )
+            assert record_type_errors(final_with_sil["record"], UtteranceRecordV3) == []
+            frames = final_with_sil["record"]["frames"]
+            assert frames is not None and frames[0]["start_s"] == 0.0
+            assert frames[-1]["end_s"] == pytest.approx(
+                final_with_sil["record"]["audio"]["duration_s"], abs=1e-3
+            )
+            covered_to = 0.0
+            for frame in frames:
+                assert frame["start_s"] <= covered_to + 1e-9
+                covered_to = max(covered_to, frame["end_s"])
+
+        with analyzer.open_stream(language="en") as s_clean:
+            s_clean.push_pcm(speech, sample_rate_hz=16_000)
+            final_clean = s_clean.finalize()
+            assert final_clean["record"]["status"] == "ok"
+            assert final_with_sil["record"]["labels"] is not None
+            assert final_clean["record"]["labels"] is not None
+            max_dp = max(
+                abs(final_with_sil["record"]["labels"][k] - final_clean["record"]["labels"][k])
+                for k in final_clean["record"]["labels"]
+            )
+            assert max_dp < 0.05
+
+
 def test_api_import_still_leaves_torch_scipy_ort_unloaded_after_stream_v1() -> None:
     subprocess.run(
         [

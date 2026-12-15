@@ -275,6 +275,7 @@ class StreamSession:
         self._enc_state = self._encoder.init_state()
         self._active_stats.reset()
         self._all_stats.reset()
+        self._tail_raw: NDArray[np.float32] | None = None
         self._tail_norm: NDArray[np.float32] | None = None
         self._pending_raw = np.empty(0, dtype=np.float32)
         self._total_samples = 0
@@ -343,19 +344,38 @@ class StreamSession:
         return "ok", best_label, best_score
 
     def _run_one_hop(
-        self, raw_hop: NDArray[np.float32], *, hop_start_s: float, hop_end_s: float
+        self,
+        raw_hop: NDArray[np.float32],
+        *,
+        hop_start_s: float,
+        hop_end_s: float,
+        force_run: bool = False,
     ) -> bool:
-        assert self._tail_norm is not None and self._enc_state is not None
+        assert self._tail_raw is not None and self._enc_state is not None
+        hop_msq = float(np.mean(np.square(raw_hop, dtype=np.float64)))
+        hop_dbfs = -120.0 if hop_msq <= 0.0 else 20.0 * math.log10(math.sqrt(hop_msq))
+
+        # Skip leading pre-speech silent hops so silent room noise neither pollutes
+        # the causal normalizer's running variance nor fills the encoder KV cache.
+        if (
+            not force_run
+            and self._active_stats.count == 0
+            and hop_dbfs < self._config.silence_rms_dbfs
+        ):
+            self._tail_raw = raw_hop[-STREAM_FRAME_TAIL:].copy()
+            self._hops_processed += 1
+            return True
+
         try:
             t0 = time.monotonic_ns()
+            if self._tail_norm is None:
+                self._tail_norm = self._norm.push(self._tail_raw)
             norm_new = self._norm.push(raw_hop)
             window = np.concatenate([self._tail_norm, norm_new])[None, :]
             self._tail_norm = window[0, -STREAM_FRAME_TAIL:].copy()
             hidden, self._enc_state = self._encoder.run_hop(window, self._enc_state)
             self._features_ns += time.monotonic_ns() - t0
 
-            hop_msq = float(np.mean(np.square(raw_hop, dtype=np.float64)))
-            hop_dbfs = -120.0 if hop_msq <= 0.0 else 20.0 * math.log10(math.sqrt(hop_msq))
             self._all_stats.update_batch(hidden)
             if hop_dbfs >= self._config.silence_rms_dbfs:
                 self._active_stats.update_batch(hidden)
@@ -376,9 +396,10 @@ class StreamSession:
             self._mark_broken("failed")
             return False
 
+        frame_start_s = 0.0 if not self._frames else hop_start_s
         self._frames.append(
             {
-                "start_s": hop_start_s,
+                "start_s": frame_start_s,
                 "end_s": hop_end_s,
                 "labels": hop_probs,
                 "dimensions": hop_dims,
@@ -500,10 +521,10 @@ class StreamSession:
         )
         partials: list[StreamPartialEvent] = []
 
-        if self._tail_norm is None:
+        if self._tail_raw is None:
             if self._pending_raw.size < STREAM_FRAME_TAIL:
                 return partials
-            self._tail_norm = self._norm.push(self._pending_raw[:STREAM_FRAME_TAIL])
+            self._tail_raw = self._pending_raw[:STREAM_FRAME_TAIL].copy()
             self._pending_raw = self._pending_raw[STREAM_FRAME_TAIL:]
 
         while self._pending_raw.size >= self._hop_samples:
@@ -558,21 +579,24 @@ class StreamSession:
             else:
                 hop_ok = True
                 # Flush remaining samples into a final zero-padded hop if needed
-                if self._tail_norm is None:
+                if self._tail_raw is None:
                     padded_tail = np.pad(
                         self._pending_raw,
                         (0, max(0, STREAM_FRAME_TAIL - self._pending_raw.size)),
                     )
-                    self._tail_norm = self._norm.push(padded_tail[:STREAM_FRAME_TAIL])
+                    self._tail_raw = padded_tail[:STREAM_FRAME_TAIL].copy()
                     self._pending_raw = self._pending_raw[STREAM_FRAME_TAIL:]
-                if self._hops_processed == 0 or self._pending_raw.size >= STREAM_FRAME_RF:
+                if not self._frames or self._pending_raw.size >= STREAM_FRAME_RF:
                     pad_len = max(0, self._hop_samples - self._pending_raw.size)
                     tail_hop = np.pad(self._pending_raw, (0, pad_len))[: self._hop_samples]
                     hop_start_s = self._hops_processed * (
                         self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
                     )
                     hop_ok = self._run_one_hop(
-                        tail_hop, hop_start_s=hop_start_s, hop_end_s=elapsed_s
+                        tail_hop,
+                        hop_start_s=hop_start_s,
+                        hop_end_s=elapsed_s,
+                        force_run=not self._frames,
                     )
                     self._pending_raw = np.empty(0, dtype=np.float32)
 
