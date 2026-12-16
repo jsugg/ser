@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 from tests.suites.contract._audio import noise, write_wav
 from tests.suites.contract._safe_model import FixturePolicy, known_scores
-from tests.suites.contract._support import schema_errors, sha256_of
+from tests.suites.contract._support import (
+    assert_scored_record,
+    proven_language,
+    schema_errors,
+    sha256_of,
+)
 from tests.suites.contract.conftest import ContractModel, Models, ModelWriter, Served
 
 from ser.api import AnalysisConfig, UtteranceAnalyzer, UtteranceRecord
@@ -103,15 +108,18 @@ def test_fast_and_medium_records_on_one_turn_coexist_and_both_parse(
     tmp_path: Path,
 ) -> None:
     wav = write_wav(tmp_path / "turn.wav", noise(2.0, seed=7))
+    medium_manifest = medium_served.analyzer.model_manifest
+    medium_language = proven_language(medium_manifest)
     first = inline_analyzers[0].analyze(wav)
-    second = medium_served.analyzer.analyze(wav)
+    second = medium_served.analyzer.analyze(wav, language=medium_language)
     store = tmp_path / "store.jsonl"
     store.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n", encoding="utf-8")
     parsed = [json.loads(line) for line in store.read_text(encoding="utf-8").splitlines()]
 
     assert parsed == [first, second]
     assert [schema_errors(record) for record in parsed] == [[], []]
-    assert [record["status"] for record in parsed] == ["ok", "ok"]
+    assert parsed[0]["status"] == "ok"
+    assert_scored_record(parsed[1], medium_manifest, language=medium_language)
     assert [record["model_sha256"] for record in parsed] == [
         models.primary.sha256,
         medium_model.artifact.sha256,

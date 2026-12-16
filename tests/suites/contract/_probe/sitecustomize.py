@@ -186,7 +186,15 @@ def _install_onnx_observation() -> None:
             sys.audit("ser.contract.onnx_session")
 
         def run(self, output_names: Any, input_feed: Any, *args: Any, **kwargs: Any) -> Any:
-            if _ONNX_OBSERVATION == "block" and input_feed["input_values"].shape[-1] >= 64_000:
+            is_long_clip = isinstance(input_feed, dict) and (
+                ("input_values" in input_feed and input_feed["input_values"].shape[-1] >= 64_000)
+                or (
+                    "input_features" in input_feed
+                    and len(input_feed["input_features"].shape) >= 2
+                    and input_feed["input_features"].shape[1] >= 400
+                )
+            )
+            if _ONNX_OBSERVATION == "block" and is_long_clip:
                 sys.audit("ser.contract.scoring")
                 threading.Event().wait(60)
             return super().run(output_names, input_feed, *args, **kwargs)

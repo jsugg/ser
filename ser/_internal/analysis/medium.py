@@ -262,6 +262,11 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
             # Warm the scorer's SciPy import while the worker is still small.
             import_numerical("scipy.special")
         onnx_encoder = _load_onnx_encoder(request)
+        if worker:
+            trim = _glibc_heap_trimmer()
+            if trim is not None:
+                with suppress(Exception):
+                    trim()
         if head.expected_feature_size != onnx_encoder.feature_dim * pooled_feature_multiplier(
             head.pooling_strategy
         ):

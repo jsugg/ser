@@ -40,7 +40,9 @@ from tests.suites.contract._support import (
     outside_compile_cache,
     probe_environment,
     probe_lines,
+    proven_language,
     samples_of,
+    scored_statuses,
     writes,
 )
 from tests.suites.contract.conftest import ContractModel, Served
@@ -58,6 +60,8 @@ def test_analysis_prints_writes_and_connects_nothing(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     served = contract_served
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
     wav = write_wav(tmp_path / "clip.wav", samples_of(1.0))
     empty = tmp_path / "empty.wav"
     empty.touch()
@@ -71,19 +75,24 @@ def test_analysis_prints_writes_and_connects_nothing(
         warnings.simplefilter("always")
         statuses = [
             [
-                analyzer.analyze(wav)["status"],
-                analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000)["status"],
-                analyzer.analyze(np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000)[
+                analyzer.analyze(wav, language=language)["status"],
+                analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000, language=language)[
                     "status"
                 ],
-                analyzer.analyze(empty)["status"],
+                analyzer.analyze(
+                    np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000, language=language
+                )["status"],
+                analyzer.analyze(empty, language=language)["status"],
             ]
             for analyzer in (served.analyzer, contract_inline)
         ]
 
     worker_output, probe = served.watch.since(mark)
     caller_output = capfd.readouterr()
-    assert statuses == [["ok", "ok", "silent", "unreadable"]] * 2
+    assert statuses[0] == statuses[1]
+    assert statuses[0][0] in scored_statuses(manifest)
+    assert statuses[0][1] in scored_statuses(manifest)
+    assert statuses[0][2:] == ["silent", "unreadable"]
     assert probe_lines(probe, "LOG", served.worker_pid), "the worker probe recorded nothing"
     assert (caller_output.out, caller_output.err, worker_output) == ("", "", "")
     assert found == []
@@ -137,7 +146,9 @@ with UtteranceAnalyzer.load(profile=sys.argv[2], model_path=sys.argv[1], config=
     if len(sys.argv) > 3:
         with open(sys.argv[3], "rb"):
             pass
-    print(analyzer.analyze(clip, sample_rate_hz=16_000)["status"])
+    proven = analyzer.model_manifest.proven_languages
+    language = proven[0] if proven else None
+    print(analyzer.analyze(clip, sample_rate_hz=16_000, language=language)["status"])
 """
 
 
@@ -183,7 +194,8 @@ def test_the_process_tree_writes_only_for_startup(
         timeout_s=600,
         load_marker=load_marker,
     )
-    assert (result.returncode, result.stdout) == (0, "ok\n"), result.stderr
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() in contract_model.scored_statuses, (result.stdout, result.stderr)
     if load_marker is None:
         assert len(found.workers) == 1, found.workers
         assert set(found.ready) == found.workers, "no ready message from the worker was seen"
@@ -245,7 +257,13 @@ config = AnalysisConfig(isolation="inline", timeout_floor_s=120.0)
 analyzer = UtteranceAnalyzer.load(profile=sys.argv[2], model_path=sys.argv[1], config=config)
 loaded = time.monotonic_ns()
 t = np.arange(16_000) / 16_000
-record = analyzer.analyze((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sample_rate_hz=16_000)
+proven = analyzer.model_manifest.proven_languages
+language = proven[0] if proven else None
+record = analyzer.analyze(
+    (0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32),
+    sample_rate_hz=16_000,
+    language=language,
+)
 print(loaded, time.monotonic_ns(), record["status"])
 """
 
@@ -280,7 +298,7 @@ def test_a_first_inline_analysis_writes_nothing(
     pid = int(probe_lines(probe.read_text(), "START")[0].split()[1])
     during = [w for w in writes(probe.read_text(), pid) if int(loaded) <= w.ns <= int(analysed)]
     print(f"U5 first inline analysis: {len(during)} writes")
-    assert status == "ok"
+    assert status in contract_model.scored_statuses
     assert outside_compile_cache(during, tmp_path) == []
     if during:
         raise CompileCacheWrittenDuringAnalysis(f"{len(during)} compile cache writes")

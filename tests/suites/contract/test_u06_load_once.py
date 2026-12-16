@@ -31,10 +31,12 @@ import pytest
 from tests.suites.contract import _fs_trace
 from tests.suites.contract._safe_model import write_safe_model
 from tests.suites.contract._support import (
+    assert_scored_record,
     clean_environment,
     peak_and_current_rss_bytes,
     probe_lines,
     probe_onnx_sessions,
+    proven_language,
     samples_of,
     without_timing,
 )
@@ -136,19 +138,23 @@ def test_one_hundred_analyses_load_once_and_hold_memory(
     def in_worker() -> int:
         return len(probe_lines(served.watch.probe.read_text(), "DECODE", served.worker_pid))
 
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
     in_caller = served.caller.payloads
     records = [
-        served.analyzer.analyze(samples, sample_rate_hz=16_000) for _ in range(WARM_UP_CALLS)
+        served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language)
+        for _ in range(WARM_UP_CALLS)
     ]
     warm = footprint()
     records += [
-        served.analyzer.analyze(samples, sample_rate_hz=16_000)
+        served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language)
         for _ in range(CALLS - WARM_UP_CALLS)
     ]
     grown = footprint()
 
     print(f"U6 footprint after {WARM_UP_CALLS} calls {warm} B, after {CALLS} calls {grown} B")
-    assert {r["status"] for r in records} == {"ok"}
+    assert_scored_record(records[0], manifest, language=language)
+    assert {r["status"] for r in records} == {records[0]["status"]}
     assert all(without_timing(r) == without_timing(records[0]) for r in records)
     assert (served.caller_payloads_at_load, served.worker_payloads_at_ready) == (1, 1)
     assert (served.caller.payloads - in_caller, in_worker()) == (0, 1)

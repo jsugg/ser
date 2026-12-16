@@ -47,6 +47,8 @@ from ser.api import (
     AnalysisConfig,
     AppConfig,
     FeatureFlags,
+    LanguageHint,
+    ModelManifest,
     UtteranceAnalyzer,
     UtteranceRecord,
     reload_settings,
@@ -95,18 +97,97 @@ def without_timing(record: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in record.items() if key != "timing_ms"}
 
 
-def assert_different_scores(first: UtteranceRecord, second: UtteranceRecord) -> None:
-    assert first["status"] == second["status"] == "ok"
-    assert first["labels"] != second["labels"]
+def proven_language(manifest: ModelManifest) -> LanguageHint | None:
+    """First proven language hint declared by ``manifest``, or ``None`` if unrestricted."""
+    return manifest.proven_languages[0] if manifest.proven_languages else None
 
 
-def expected_frames(duration_s: float) -> list[tuple[float, float]]:
-    """The ``fast`` windows (ADR 0001, ADR 0004): 3 s long, 1 s apart, the last one
-    ending at the source duration, which they cover without a gap."""
+def scored_statuses(manifest: ModelManifest) -> frozenset[str]:
+    """Statuses a valid clip with a proven language can produce under ``manifest``'s policy.
+
+    A model without a confidence floor must return ``"ok"``. A model declaring a
+    ``confidence_floor`` may legitimately withhold a reading on synthetic test audio
+    (tones or white noise) with ``"low_confidence"`` after running full inference.
+    """
+    if manifest.confidence_floor is not None:
+        return frozenset({"ok", "low_confidence"})
+    return frozenset({"ok"})
+
+
+def record_scores(record: UtteranceRecord) -> Mapping[str, float]:
+    """Class probability mapping produced by a scored record, accepted or withheld."""
+    if record["status"] == "ok":
+        labels = record["labels"]
+        assert labels is not None
+        return labels
+    withheld = record.get("unaccepted_model_output")
+    assert withheld is not None, record
+    return withheld["scores"]
+
+
+def record_top_label(record: UtteranceRecord) -> str:
+    """Highest-scoring label of a scored record (using tie-break by label name)."""
+    if record["status"] == "ok":
+        top = record["top_label"]
+        assert top is not None
+        return top
+    scores = record_scores(record)
+    return min(scores, key=lambda name: (-scores[name], name))
+
+
+def assert_scored_record(
+    record: UtteranceRecord,
+    manifest: ModelManifest,
+    *,
+    language: LanguageHint | None = None,
+) -> None:
+    """Asserts ``record`` completed scoring consistently with ``manifest``'s policy."""
+    allowed = scored_statuses(manifest)
+    assert record["status"] in allowed, record
+    if record["status"] == "ok":
+        assert "unaccepted_model_output" not in record
+        assert record["labels"] is not None
+        assert record["top_label"] is not None
+        assert record["confidence"] is not None
+        assert record["frames"] is not None
+        if manifest.confidence_floor is not None:
+            assert record["confidence"] >= manifest.confidence_floor
+    else:
+        assert record["status"] == "low_confidence"
+        assert manifest.confidence_floor is not None
+        assert (record["labels"], record["top_label"], record["confidence"], record["frames"]) == (
+            None,
+        ) * 4
+        withheld = record.get("unaccepted_model_output")
+        assert withheld is not None
+        assert withheld["language"] == language
+        assert withheld["confidence"] < manifest.confidence_floor
+
+
+def assert_different_scores(
+    first: UtteranceRecord,
+    second: UtteranceRecord,
+    manifest: ModelManifest | None = None,
+) -> None:
+    allowed = frozenset({"ok"}) if manifest is None else scored_statuses(manifest)
+    assert first["status"] in allowed and second["status"] in allowed
+    assert record_scores(first) != record_scores(second)
+
+
+def expected_frames(
+    duration_s: float,
+    *,
+    frame_size_s: float = FRAME_S,
+    frame_stride_s: float = STRIDE_S,
+) -> list[tuple[float, float]]:
+    """The pooling windows covering ``[0.0, duration_s]`` without a gap.
+
+    Defaults to the ``fast`` windows (ADR 0001, ADR 0004: 3 s long, 1 s apart).
+    """
     spans: list[tuple[float, float]] = []
     while not spans or spans[-1][1] != duration_s:
-        start = len(spans) * STRIDE_S
-        spans.append((start, min(start + FRAME_S, duration_s)))
+        start = len(spans) * frame_stride_s
+        spans.append((start, min(start + frame_size_s, duration_s)))
     return spans
 
 

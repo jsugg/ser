@@ -29,11 +29,13 @@ from tests.suites.contract._blocking import SCORING_AUDIT_EVENT
 from tests.suites.contract._support import (
     MARKER,
     CallerWrites,
+    assert_scored_record,
     call_bounded,
     can_read,
     kill_workers,
     path_digest,
     probe_lines,
+    proven_language,
     samples_of,
     truncated_header_wav,
     wait_until,
@@ -166,8 +168,13 @@ def test_bad_input_gives_its_documented_status(
 
 
 def test_audio_at_the_shortest_accepted_length_is_scored(contract_served: Served) -> None:
-    record = contract_served.analyzer.analyze(samples_of(0.3), sample_rate_hz=16_000)
-    assert (record["status"], record["audio"]["duration_s"]) == ("ok", 0.3)
+    manifest = contract_served.analyzer.model_manifest
+    language = proven_language(manifest)
+    record = contract_served.analyzer.analyze(
+        samples_of(0.3), sample_rate_hz=16_000, language=language
+    )
+    assert_scored_record(record, manifest, language=language)
+    assert record["audio"]["duration_s"] == 0.3
 
 
 def test_misuse_and_a_missing_model_raise_the_documented_family(
@@ -248,8 +255,9 @@ def test_a_call_past_its_deadline_returns_timeout_in_time_and_leaks_nothing(
             warnings.catch_warnings(record=True) as caught,
         ):
             warnings.simplefilter("always")
+            language = proven_language(analyzer.model_manifest)
             record, elapsed = call_bounded(
-                lambda: analyzer.analyze(path),
+                lambda: analyzer.analyze(path, language=language),
                 limit_s=WATCHDOG_S,
                 on_expiry=lambda: kill_workers({worker_pid}),
             )
