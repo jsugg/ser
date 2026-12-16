@@ -597,3 +597,104 @@ def test_invalid_onnx_override_is_a_load_error(
     monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", INVALID_OVERRIDE)
     with pytest.raises(AnalysisModelLoadError, match="path is invalid"):
         UtteranceAnalyzer.load(profile="medium", model_path=onnx_head, config=INLINE)
+
+
+def test_worker_glibc_allocator_pins_mmap_trim_and_arena_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ser._internal.analysis import worker as worker_module
+
+    calls: list[tuple[int, int]] = []
+
+    def fake_mallopt(param: int, value: int) -> int:
+        calls.append((param, value))
+        return 1
+
+    monkeypatch.setattr(worker_module.sys, "platform", "linux")
+    monkeypatch.setattr(worker_module.os, "confstr", lambda name: "glibc 2.39", raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace(mallopt=fake_mallopt))
+    worker_module._configure_linux_glibc_allocator()
+    assert calls == [(-3, 131_072), (-1, 131_072), (-8, 2)]
+
+    calls.clear()
+    monkeypatch.setattr(worker_module.sys, "platform", "darwin")
+    worker_module._configure_linux_glibc_allocator()
+    assert calls == []
+
+    monkeypatch.setattr(worker_module.sys, "platform", "linux")
+    monkeypatch.setattr(worker_module.os, "confstr", lambda name: "musl 1.2", raising=False)
+    worker_module._configure_linux_glibc_allocator()
+    assert calls == []
+
+    monkeypatch.setattr(worker_module.os, "confstr", lambda name: "glibc 2.39", raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace())
+    worker_module._configure_linux_glibc_allocator()
+
+
+@pytest.mark.parametrize("worker", [True, False], ids=["worker", "inline"])
+def test_load_medium_trims_heap_after_onnx_load_in_worker_only(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
+    events: list[str] = []
+    real_load_encoder = medium_module._load_onnx_encoder
+
+    def recording_load_encoder(request: BackendLoadRequest) -> Any:
+        events.append("load_onnx")
+        return real_load_encoder(request)
+
+    def fake_trim() -> None:
+        events.append("trim")
+
+    monkeypatch.setattr(medium_module, "_load_onnx_encoder", recording_load_encoder)
+    monkeypatch.setattr(medium_module, "_glibc_heap_trimmer", lambda: fake_trim)
+    request = replace(_request(onnx_head, _runtime()), max_threads=2 if worker else None)
+    backend = medium_module.load_medium(request)
+    try:
+        assert events == (["load_onnx", "trim"] if worker else ["load_onnx"])
+    finally:
+        backend.close()
+
+
+def test_inline_load_never_configures_worker_glibc_allocator(
+    onnx_head: Path, fake_ort: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ser._internal.analysis import worker as worker_module
+
+    called = False
+
+    def fail_allocator() -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(worker_module, "_configure_linux_glibc_allocator", fail_allocator)
+    assert _analyze(onnx_head, INLINE, 2.0)["status"] == "ok"
+    assert called is False
+
+
+def test_medium_import_does_not_eagerly_import_sklearn() -> None:
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "import ser._internal.analysis.medium\n"
+        "import ser._internal.analysis.medium_head\n"
+        "import ser._internal.heads as heads\n"
+        "assert 'sklearn' not in sys.modules, sorted(m for m in sys.modules if m.startswith('sklearn'))\n"
+        "from ser._internal.heads import build_torch_mlp_head\n"
+        "assert callable(build_torch_mlp_head)\n"
+        "assert 'sklearn' not in sys.modules\n"
+        "try:\n"
+        "    getattr(heads, 'nonexistent_export')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('expected AttributeError')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout

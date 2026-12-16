@@ -21,8 +21,10 @@ import soundfile as sf
 from tests.suites.contract._support import (
     MARKER,
     MODEL_MARKER,
+    assert_scored_record,
     can_read,
     probe_lines,
+    proven_language,
     samples_of,
     truncated_header_wav,
 )
@@ -81,6 +83,8 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     served = contract_served
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
     inputs, statuses = _marked_inputs(tmp_path)
     assert MARKER.encode() in inputs[0].read_bytes()
     corrupt_model = tmp_path / f"{MODEL_MARKER}-corrupt.pkl"
@@ -93,7 +97,9 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        records = [analyzer.analyze(path) for analyzer in analyzers for path in inputs]
+        records = [
+            analyzer.analyze(path, language=language) for analyzer in analyzers for path in inputs
+        ]
         for analyzer in analyzers:
             analyze_any: Any = analyzer.analyze
             with pytest.raises(AnalysisError) as raised:
@@ -119,7 +125,11 @@ def test_no_path_or_content_reaches_records_errors_or_logs(
 
     worker_output, probe = served.watch.since(mark)
     caller_output = capfd.readouterr()
-    assert [r["status"] for r in records] == statuses * 2
+    for record, expected_status in zip(records, statuses * 2, strict=True):
+        if expected_status == "ok":
+            assert_scored_record(record, manifest, language=language)
+        else:
+            assert record["status"] == expected_status
     assert len(errors) == 6
     assert probe_lines(probe, "LOG", served.worker_pid), "the worker probe recorded nothing"
     assert any(r.name.startswith("ser.") for r in caplog.records), "no SER log was captured"

@@ -67,7 +67,9 @@ _, before = peak_and_current_rss_bytes(os.getpid())
 analyzer = UtteranceAnalyzer.load(
     profile=sys.argv[2], model_path=sys.argv[1], expected_sha256=sys.argv[3]
 )
-status = analyzer.analyze(samples_of(6.0), sample_rate_hz=16_000)["status"]
+proven = analyzer.model_manifest.proven_languages
+language = proven[0] if proven else None
+status = analyzer.analyze(samples_of(6.0), sample_rate_hz=16_000, language=language)["status"]
 descendants = {
     child.pid: peak_and_current_rss_bytes(child.pid)[0]
     for child in psutil.Process().children(recursive=True)
@@ -128,7 +130,7 @@ def test_the_process_tree_from_before_load_peaks_within_the_limit(
     measured = json.loads(result.stdout.splitlines()[-1])
     total = measured["caller"] + sum(measured["descendants"].values())
     print(f"U8 tree from before load {measured} = {total} B (limit {PEAK_MEMORY_LIMIT_BYTES} B)")
-    assert measured["status"] == "ok"
+    assert measured["status"] in model.scored_statuses
     assert measured["descendants"], "no worker was measured"
     assert total <= PEAK_MEMORY_LIMIT_BYTES
 

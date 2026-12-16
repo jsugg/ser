@@ -41,6 +41,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Harden `ser.stream/v1` against leading-silence gain overshoot and KV-cache noise pollution by adding a `-50 dBFS` (`1e-5`) variance floor to `StreamingCausalNorm` and skipping encoder/normalizer updates on pre-speech silent hops in `StreamSession`.
+- Reduce Linux/glibc analysis worker peak RSS and startup latency for medium ONNX models by pinning worker-only `mallopt` thresholds (`M_MMAP_THRESHOLD=128 KiB`, `M_TRIM_THRESHOLD=128 KiB`, `M_ARENA_MAX=2`), calling `malloc_trim(0)` immediately after worker ONNX encoder load, and lazily importing `ser._internal.heads` so safe medium ONNX workers do not eagerly import `scikit-learn`.
+- Make the consumer contract suite respect model-declared reading policies (`proven_languages`, `confidence_floor`), variable medium pooling windows, and decoupled `residual_head` / `vad_trunk` safe payloads in `ser models show` weight-leakage checks.
 
 ## [1.6.1] - 2026-12-14
 

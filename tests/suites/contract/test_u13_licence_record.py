@@ -137,16 +137,31 @@ def _run_all(commands: dict[str, list[str]]) -> dict[str, subprocess.CompletedPr
     return done
 
 
+def _payload_tensor_data(node: object) -> list[str]:
+    """Collects every base64-encoded weight tensor string from a safe model payload."""
+    if isinstance(node, dict):
+        data = node.get("data")
+        if isinstance(data, str) and "shape" in node and "dtype" in node:
+            return [data]
+        found: list[str] = []
+        for value in node.values():
+            found.extend(_payload_tensor_data(value))
+        return found
+    if isinstance(node, list):
+        found = []
+        for item in node:
+            found.extend(_payload_tensor_data(item))
+        return found
+    return []
+
+
 def _check_shown(model: Path, shown: subprocess.CompletedProcess[str]) -> dict[str, object]:
     """What ``ser models show`` printed, checked against the file read independently: the
     verified manifest on stdout, and no part of the model payload in either stream."""
     assert shown.returncode == 0, shown.stderr[-500:]
     manifest, payload = read_safe_model(model.read_bytes())
-    tensors = [
-        tensor["data"]
-        for layer in json.loads(payload)["layers"]
-        for tensor in (layer["coefs"], layer["bias"])
-    ]
+    tensors = _payload_tensor_data(json.loads(payload))
+    assert tensors, "expected at least one weight tensor in the safe model payload"
     for stream in (shown.stdout, shown.stderr):
         assert payload.hex()[:64] not in stream
         assert base64.b64encode(payload).decode()[:64] not in stream
@@ -362,3 +377,50 @@ def test_unknown_class_is_refused(tmp_path: Path) -> None:
     shown = _run_all({"unknown": ["models", "show", str(model.path)]})
     assert shown["unknown"].returncode == 2
     assert "dataset licence class" in shown["unknown"].stderr
+
+
+def test_payload_tensor_extractor_covers_mlp_and_residual_head_payloads() -> None:
+    mlp = {
+        "layers": [
+            {
+                "coefs": {"dtype": "float32", "shape": [2, 2], "data": "mlp-w"},
+                "bias": {"dtype": "float32", "shape": [2], "data": "mlp-b"},
+            }
+        ]
+    }
+    residual = {
+        "residual_head": {
+            "projection": {
+                "coefs": {"dtype": "float32", "shape": [2, 4], "data": "proj-w"},
+                "bias": {"dtype": "float32", "shape": [4], "data": "proj-b"},
+                "norm": {
+                    "weight": {"dtype": "float32", "shape": [4], "data": "proj-ln-w"},
+                    "bias": {"dtype": "float32", "shape": [4], "data": "proj-ln-b"},
+                    "eps": 1e-5,
+                },
+            },
+            "blocks": [],
+            "output": {
+                "coefs": {"dtype": "float32", "shape": [4, 8], "data": "out-w"},
+                "bias": {"dtype": "float32", "shape": [8], "data": "out-b"},
+            },
+        },
+        "vad_trunk": {
+            "layers": [],
+            "output": {
+                "coefs": {"dtype": "float32", "shape": [4, 3], "data": "vad-w"},
+                "bias": {"dtype": "float32", "shape": [3], "data": "vad-b"},
+            },
+        },
+    }
+    assert _payload_tensor_data(mlp) == ["mlp-w", "mlp-b"]
+    assert _payload_tensor_data(residual) == [
+        "proj-w",
+        "proj-b",
+        "proj-ln-w",
+        "proj-ln-b",
+        "out-w",
+        "out-b",
+        "vad-w",
+        "vad-b",
+    ]

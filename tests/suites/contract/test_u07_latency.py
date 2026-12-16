@@ -20,6 +20,11 @@ import pytest
 from tests.suites.contract._audio import noise
 from tests.suites.contract._release_checks import check_release_verdict
 from tests.suites.contract._release_gate import in_release_gate
+from tests.suites.contract._support import (
+    assert_scored_record,
+    proven_language,
+    scored_statuses,
+)
 from tests.suites.contract.conftest import ContractModel, Served
 
 from ser.api import AnalysisConfig
@@ -42,9 +47,10 @@ CLIP_LENGTHS_S = (
 
 def test_the_first_call_after_start_returns_a_record(contract_served: Served) -> None:
     served = contract_served
+    manifest = served.analyzer.model_manifest
     print(f"U7 load and first call {served.cold_start_s:.2f} s")
-    assert served.first_record["status"] == "ok"
-    assert served.first_record["model_id"] == served.analyzer.model_manifest.identity.model_id
+    assert_scored_record(served.first_record, manifest, language=proven_language(manifest))
+    assert served.first_record["model_id"] == manifest.identity.model_id
 
 
 @pytest.mark.release_pending
@@ -57,10 +63,13 @@ def test_the_first_call_after_start_returns_within_twenty_seconds_on_reserved_co
     samples = noise(2.0)
     started = time.monotonic()
     with model.load(AnalysisConfig(max_threads=2)) as analyzer:
-        record = analyzer.analyze(samples, sample_rate_hz=16_000)
+        manifest = analyzer.model_manifest
+        language = proven_language(manifest)
+        record = analyzer.analyze(samples, sample_rate_hz=16_000, language=language)
         elapsed = time.monotonic() - started
     print(f"U7 load and first call {elapsed:.2f} s (limit {FIRST_CALL_LIMIT_S} s)")
-    assert (record["status"], record["model_sha256"]) == ("ok", model.artifact.sha256)
+    assert_scored_record(record, manifest, language=language)
+    assert record["model_sha256"] == model.artifact.sha256
     assert elapsed <= FIRST_CALL_LIMIT_S
 
 
@@ -69,13 +78,16 @@ def test_clips_of_two_to_thirty_seconds_take_at_most_half_their_length(
 ) -> None:
     served = contract_served
     served.settle()
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
+    allowed = scored_statuses(manifest)
     factors: dict[float, float] = {}
     for seconds in CLIP_LENGTHS_S:
         samples = noise(seconds, seed=int(seconds))
         started = time.monotonic()
-        record = served.analyzer.analyze(samples, sample_rate_hz=16_000)
+        record = served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language)
         factors[seconds] = (time.monotonic() - started) / seconds
-        assert record["status"] == "ok", seconds
+        assert record["status"] in allowed, (seconds, record["status"])
     print("U7 processing time / audio length", {s: round(f, 3) for s, f in factors.items()})
     assert {s: f for s, f in factors.items() if f > REAL_TIME_FACTOR_LIMIT} == {}
 

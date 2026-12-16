@@ -16,12 +16,15 @@ import math
 from pathlib import Path
 
 import numpy as np
+from tests.suites.contract._audio import noise
 from tests.suites.contract._support import (
     POLICY_FIELDS,
     SCHEMA_V1,
     SCHEMA_V2,
+    assert_scored_record,
     expected_frames,
     frame_spans,
+    proven_language,
     samples_of,
     schema_errors,
 )
@@ -53,12 +56,15 @@ def _records(contract_served: Served, tmp_path: Path) -> list[UtteranceRecord]:
     empty = tmp_path / "empty.wav"
     empty.touch()
     analyzer = contract_served.analyzer
+    language = proven_language(analyzer.model_manifest)
     return [
         contract_served.first_record,
-        analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000),
-        analyzer.analyze(np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000),
-        analyzer.analyze(samples_of(0.1), sample_rate_hz=16_000),
-        analyzer.analyze(empty),
+        analyzer.analyze(samples_of(1.0), sample_rate_hz=16_000, language=language),
+        analyzer.analyze(
+            np.zeros(16_000, dtype=np.float32), sample_rate_hz=16_000, language=language
+        ),
+        analyzer.analyze(samples_of(0.1), sample_rate_hz=16_000, language=language),
+        analyzer.analyze(empty, language=language),
     ]
 
 
@@ -99,8 +105,9 @@ def test_the_v1_schema_refuses_every_v2_record_and_accepts_its_v1_form(
         assert "$.schema_version: expected 'ser.utterance/v1'" in errors, errors
         for field in POLICY_FIELDS:
             assert f"$: unexpected property {field!r}" in errors, errors
-        v1_form = {key: value for key, value in record.items() if key not in POLICY_FIELDS}
-        assert schema_errors({**v1_form, "schema_version": SCHEMA_V1}, SCHEMA_V1) == []
+        if record["status"] in V1_STATUSES:
+            v1_form = {key: value for key, value in record.items() if key not in POLICY_FIELDS}
+            assert schema_errors({**v1_form, "schema_version": SCHEMA_V1}, SCHEMA_V1) == []
 
 
 def test_every_record_validates_and_names_its_versions_and_model(
@@ -111,9 +118,13 @@ def test_every_record_validates_and_names_its_versions_and_model(
     inspected = UtteranceAnalyzer.inspect_model(
         profile=contract_model.profile, model_path=contract_model.artifact.path
     )
+    language = proven_language(inspected)
 
-    assert [r["status"] for r in records] == ["ok", "ok", "silent", "too_short", "unreadable"]
+    for scored in records[:2]:
+        assert_scored_record(scored, inspected, language=language)
+    assert [r["status"] for r in records[2:]] == ["silent", "too_short", "unreadable"]
     assert inspected.identity == identity
+    expected_policy = (inspected.confidence_floor, inspected.proven_language_set_id)
     for record in records:
         assert schema_errors(record) == []
         assert json.loads(json.dumps(record, allow_nan=False)) == record
@@ -123,22 +134,44 @@ def test_every_record_validates_and_names_its_versions_and_model(
         assert record["model_sha256"] == contract_model.artifact.sha256
         assert record["model_id"] == identity.model_id != ""
         assert record["label_set_id"] == identity.label_set_id != ""
-        assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, None)
-        assert "unaccepted_model_output" not in record
-    assert (inspected.confidence_floor, inspected.proven_language_set_id) == (None, None)
-    assert inspected.proven_languages is None
+        assert (record["confidence_floor"], record["proven_language_set_id"]) == expected_policy
+        if record["status"] in {"low_confidence", "language_unproven"}:
+            assert "unaccepted_model_output" in record
+        else:
+            assert "unaccepted_model_output" not in record
+    assert (inspected.confidence_floor, inspected.proven_language_set_id) == (
+        contract_model.confidence_floor,
+        contract_model.proven_language_set_id,
+    )
+    assert inspected.proven_languages == contract_model.proven_languages
 
 
 def test_ok_probabilities_sum_to_one_and_failures_carry_none(
-    contract_served: Served, tmp_path: Path
+    contract_served: Served, contract_model: ContractModel, tmp_path: Path
 ) -> None:
-    labels_of_model = set(contract_served.analyzer.model_manifest.identity.labels)
+    manifest = contract_served.analyzer.model_manifest
+    labels_of_model = set(manifest.identity.labels)
+    language = proven_language(manifest)
+    frame_size_s, frame_stride_s = contract_model.frame_window
     records = _records(contract_served, tmp_path)
     assert [r["audio"]["duration_s"] for r in records[:2]] == [0.5, 1.0]
-    for record in records:
+    checked = [
+        *records,
+        contract_served.analyzer.analyze(
+            noise(2.0, seed=7), sample_rate_hz=16_000, language=language
+        ),
+    ]
+    for record in checked:
         if record["status"] != "ok":
             assert (record["labels"], record["top_label"], record["confidence"]) == (None,) * 3
             assert record["frames"] is None
+            if record["status"] in {"low_confidence", "language_unproven"}:
+                withheld = record.get("unaccepted_model_output")
+                assert withheld is not None
+                scores = withheld["scores"]
+                assert set(scores) == labels_of_model
+                assert math.isclose(math.fsum(scores.values()), 1.0, abs_tol=SUM_TOLERANCE)
+                assert withheld["confidence"] == max(scores.values())
             continue
         labels, frames, top = record["labels"], record["frames"], record["top_label"]
         assert labels is not None and frames is not None and top is not None
@@ -148,7 +181,9 @@ def test_ok_probabilities_sum_to_one_and_failures_carry_none(
         assert top == min(scores, key=lambda name: (-scores[name], name))
         assert record["confidence"] == scores[top]
         duration_s = record["audio"]["duration_s"]
-        assert duration_s is not None and frame_spans(record) == expected_frames(duration_s)
+        assert duration_s is not None and frame_spans(record) == expected_frames(
+            duration_s, frame_size_s=frame_size_s, frame_stride_s=frame_stride_s
+        )
         for frame in frames:
             assert set(frame["labels"]) == labels_of_model
             assert math.isclose(math.fsum(frame["labels"].values()), 1.0, abs_tol=SUM_TOLERANCE)

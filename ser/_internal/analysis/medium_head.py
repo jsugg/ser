@@ -15,7 +15,6 @@ from ser._internal.analysis.backend import BackendLoadRequest
 from ser._internal.analysis.encoder_backend import EncoderHead as LoadedMediumHead
 from ser._internal.analysis.encoder_backend import load_safe_encoder_head
 from ser._internal.config.schema import default_profile_model_id
-from ser._internal.heads.torch_head import build_torch_mlp_head, forward_torch_head
 from ser._internal.utils.numerical import import_numerical
 
 if TYPE_CHECKING:
@@ -42,6 +41,8 @@ class _TorchMlpScorer:
         self._head = head
 
     def predict_proba(self, features: NDArray[np.float64]) -> NDArray[np.float64]:
+        from ser._internal.heads.torch_head import forward_torch_head
+
         logits = forward_torch_head(self._head, features)
         shifted = logits - np.max(logits, axis=1, keepdims=True)
         exponentials = np.exp(shifted)
@@ -147,6 +148,8 @@ def _load_torch_mlp_payload(payload: bytes) -> LoadedMediumHead:
     labels = tuple(raw_labels)
     hidden_dims = tuple(raw_hidden_dims)
     torch_module = import_numerical("torch")
+    from ser._internal.heads.torch_head import build_torch_mlp_head
+
     head = build_torch_mlp_head(
         input_dim=input_dim,
         hidden_dims=hidden_dims,

@@ -20,8 +20,10 @@ from tests.suites.contract._audio import noise, silence, write_wav
 from tests.suites.contract._safe_model import FixturePolicy
 from tests.suites.contract._support import (
     assert_different_scores,
+    assert_scored_record,
     batch_rows,
     clean_environment,
+    proven_language,
     samples_of,
     truncated_header_wav,
     write_manifest,
@@ -60,11 +62,19 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
     manifest = write_manifest(
         tmp_path / "in.jsonl", [{"id": key, "path": str(path)} for key, path in paths.items()]
     )
+    model_manifest = contract_inline.model_manifest
+    language = proven_language(model_manifest)
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
 
     result = subprocess.run(
-        batch_command(manifest, out, contract_model.artifact.path, profile=contract_model.profile),
+        batch_command(
+            manifest,
+            out,
+            contract_model.artifact.path,
+            profile=contract_model.profile,
+            language=language,
+        ),
         env=contract_model.environment(clean_environment()),
         capture_output=True,
         timeout=BATCH_WAIT_S,
@@ -73,31 +83,46 @@ def test_an_archive_with_bad_rows_gives_one_row_per_turn(
     assert result.returncode == 0, result.stderr[-500:]
     rows = batch_rows(out, profile=contract_model.profile)
     assert [key for key, _ in rows] == list(paths)
-    assert {key: (record["status"], record["audio"]["duration_s"]) for key, record in rows} == {  # type: ignore[index]
-        "turn-1": ("ok", 1.0),
-        "turn-2": ("ok", 1.3),
-        "turn-3": ("unreadable", None),
-        "turn-4": ("ok", 0.7),
-        "turn-5": ("unreadable", None),
-        "turn-6": ("ok", 1.0),
+    expected_durations: dict[str, float | None] = {
+        "turn-1": 1.0,
+        "turn-2": 1.3,
+        "turn-3": None,
+        "turn-4": 0.7,
+        "turn-5": None,
+        "turn-6": 1.0,
     }
+    for key, row in rows:
+        record = cast(UtteranceRecord, row)
+        assert record["audio"]["duration_s"] == expected_durations[key], key
+        if key in {"turn-3", "turn-5"}:
+            assert record["status"] == "unreadable", key
+        else:
+            assert_scored_record(record, model_manifest, language=language)
     by_id = dict(rows)
     assert_different_scores(
-        cast(UtteranceRecord, by_id["turn-1"]), cast(UtteranceRecord, by_id["turn-6"])
+        cast(UtteranceRecord, by_id["turn-1"]),
+        cast(UtteranceRecord, by_id["turn-6"]),
+        model_manifest,
     )
+    expected_policy = (model_manifest.confidence_floor, model_manifest.proven_language_set_id)
     for key, row in rows:
         record = cast(UtteranceRecord, row)
         assert record["model_sha256"] == contract_model.artifact.sha256
-        assert (record["confidence_floor"], record["proven_language_set_id"]) == (None, None)
-        assert "unaccepted_model_output" not in record
-        if record["status"] != "ok":
+        assert (record["confidence_floor"], record["proven_language_set_id"]) == expected_policy
+        if record["status"] not in contract_model.scored_statuses:
+            assert "unaccepted_model_output" not in record
             continue
-        direct = contract_inline.analyze(paths[key])
-        assert (key, record["top_label"], _spans(record)) == (
-            key,
-            direct["top_label"],
-            _spans(direct),
-        )
+        direct = contract_inline.analyze(paths[key], language=language)
+        assert record["status"] == direct["status"], key
+        if record["status"] == "ok":
+            assert "unaccepted_model_output" not in record
+            assert (key, record["top_label"], _spans(record)) == (
+                key,
+                direct["top_label"],
+                _spans(direct),
+            )
+        else:
+            assert "unaccepted_model_output" in record
         assert _scores(record) == pytest.approx(_scores(direct), abs=SCORE_TOLERANCE), key
 
 

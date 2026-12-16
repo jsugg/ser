@@ -32,12 +32,12 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import pytest
 from tests.suites.contract._audio import tone
@@ -55,9 +55,11 @@ from tests.suites.contract._safe_model import (
     write_safe_model,
 )
 from tests.suites.contract._support import (
+    FRAME_S,
     MODEL_MARKER,
     PROBE_DIR,
     SPAWN_WAIT_S,
+    STRIDE_S,
     CallerDeserialisations,
     PendingLoad,
     WorkerWatch,
@@ -67,12 +69,20 @@ from tests.suites.contract._support import (
     observed_spawns,
     probe_lines,
     probe_onnx_sessions,
+    proven_language,
     read_only_directory,
     start_load,
     worker_pids,
 )
 
-from ser.api import AnalysisConfig, AppConfig, UtteranceAnalyzer, UtteranceRecord, reload_settings
+from ser.api import (
+    AnalysisConfig,
+    AppConfig,
+    LanguageHint,
+    UtteranceAnalyzer,
+    UtteranceRecord,
+    reload_settings,
+)
 
 _CONTRACT_DIR = Path(__file__).parent
 DEADLINE_CONFIG = AnalysisConfig(timeout_floor_s=1.0, timeout_per_audio_second=0.001)
@@ -171,6 +181,46 @@ class ContractModel:
     @property
     def profile(self) -> Literal["fast", "medium"]:
         return "medium" if self.graph is not None else "fast"
+
+    @property
+    def confidence_floor(self) -> float | None:
+        raw = self.artifact.manifest.get("confidence_floor")
+        return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else None
+
+    @property
+    def proven_language_set_id(self) -> str | None:
+        raw = self.artifact.manifest.get("proven_language_set")
+        if isinstance(raw, Mapping) and isinstance(raw.get("id"), str):
+            return cast(str, raw["id"])
+        return None
+
+    @property
+    def proven_languages(self) -> tuple[LanguageHint, ...] | None:
+        raw = self.artifact.manifest.get("proven_language_set")
+        if isinstance(raw, Mapping) and isinstance(raw.get("languages"), Sequence):
+            return tuple(cast(Sequence[LanguageHint], raw["languages"]))
+        return None
+
+    @property
+    def proven_language(self) -> LanguageHint | None:
+        languages = self.proven_languages
+        return languages[0] if languages else None
+
+    @property
+    def scored_statuses(self) -> frozenset[str]:
+        if self.confidence_floor is not None:
+            return frozenset({"ok", "low_confidence"})
+        return frozenset({"ok"})
+
+    @property
+    def frame_window(self) -> tuple[float, float]:
+        features = self.artifact.manifest.get("features")
+        if isinstance(features, Mapping):
+            size = features.get("frame_size_seconds")
+            stride = features.get("frame_stride_seconds")
+            if isinstance(size, (int, float)) and isinstance(stride, (int, float)):
+                return (float(size), float(stride))
+        return (FRAME_S, STRIDE_S)
 
     @property
     def settings(self) -> AppConfig | None:
@@ -408,7 +458,11 @@ def medium_served(
         )
         worker_sessions_at_ready = probe_onnx_sessions(watch, pending.worker_pid)
         caller_payloads_at_load = caller.payloads
-        first = analyzer.analyze(tone(0.5), sample_rate_hz=16_000)
+        first = analyzer.analyze(
+            tone(0.5),
+            sample_rate_hz=16_000,
+            language=proven_language(analyzer.model_manifest),
+        )
         starters: dict[str, Callable[[], PendingLoad]] = {
             "blocking-read": partial(start, DEADLINE_CONFIG),
             "blocked-scoring": partial(start, SCORING_CONFIG, "block"),

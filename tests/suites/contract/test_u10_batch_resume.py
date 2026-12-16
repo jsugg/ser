@@ -44,8 +44,15 @@ SCORED_EVERY = 100
 BATCH_WAIT_S = 120.0
 
 
-def batch_command(manifest: Path, out: Path, model: Path, *, profile: str = "fast") -> list[str]:
-    return ser_command(
+def batch_command(
+    manifest: Path,
+    out: Path,
+    model: Path,
+    *,
+    profile: str = "fast",
+    language: str | None = None,
+) -> list[str]:
+    args = [
         "analyze",
         "--profile",
         profile,
@@ -55,7 +62,10 @@ def batch_command(manifest: Path, out: Path, model: Path, *, profile: str = "fas
         str(out),
         "--model",
         str(model),
-    )
+    ]
+    if language is not None:
+        args += ["--language", language]
+    return ser_command(*args)
 
 
 def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
@@ -78,7 +88,11 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
     command = batch_command(
-        manifest, out, contract_model.artifact.path, profile=contract_model.profile
+        manifest,
+        out,
+        contract_model.artifact.path,
+        profile=contract_model.profile,
+        language=contract_model.proven_language,
     )
 
     process = subprocess.Popen(
@@ -116,7 +130,12 @@ def test_a_killed_batch_resumes_without_duplicate_or_missing_rows(
     assert out.read_bytes().startswith(prefix)
     result = batch_rows(out, profile=contract_model.profile)
     assert [row_id for row_id, _ in result] == [row["id"] for row in rows]
-    assert [record["status"] for _, record in result] == expected
+    allowed_scored = contract_model.scored_statuses
+    for (_, record), expected_status in zip(result, expected, strict=True):
+        if expected_status == "ok":
+            assert record["status"] in allowed_scored, record
+        else:
+            assert record["status"] == expected_status, record
     assert {record["model_sha256"] for _, record in result} == {contract_model.artifact.sha256}
     read = {line.split()[-1] for line in probe_lines(probe.read_text(), "READ")}
     digests = [path_digest(row["path"]) for row in rows]
@@ -146,6 +165,17 @@ def _as_v1(line: bytes) -> bytes:
     """The row as an earlier SER wrote it: the record without the policy fields, as v1."""
     row = json.loads(line)
     record = {key: value for key, value in row["record"].items() if key not in POLICY_FIELDS}
+    withheld = record.pop("unaccepted_model_output", None)
+    if withheld is not None:
+        scores = withheld["scores"]
+        top_label = min(scores, key=lambda name: (-scores[name], name))
+        record["status"] = "ok"
+        record["labels"] = scores
+        record["top_label"] = top_label
+        record["confidence"] = withheld["confidence"]
+        record["frames"] = [
+            {"start_s": 0.0, "end_s": record["audio"]["duration_s"], "labels": scores}
+        ]
     record["schema_version"] = SCHEMA_V1
     assert schema_errors(record, SCHEMA_V1) == [], record
     return (json.dumps({**row, "record": record}) + "\n").encode()
@@ -162,7 +192,11 @@ def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
     out = tmp_path / "out" / "out.jsonl"
     out.parent.mkdir()
     command = batch_command(
-        manifest, out, contract_model.artifact.path, profile=contract_model.profile
+        manifest,
+        out,
+        contract_model.artifact.path,
+        profile=contract_model.profile,
+        language=contract_model.proven_language,
     )
     first = subprocess.run(
         command,
@@ -173,7 +207,8 @@ def test_an_output_of_the_other_record_version_is_refused_and_left_unchanged(
     assert first.returncode == 0, first.stderr[-500:]
     current = out.read_bytes().splitlines(keepends=True)
     completed = batch_rows(out, profile=contract_model.profile)
-    assert [record["status"] for _, record in completed] == ["ok", "silent"]
+    assert completed[0][1]["status"] in contract_model.scored_statuses
+    assert completed[1][1]["status"] == "silent"
 
     for kept in (len(current), 1):
         written = b"".join(_as_v1(line) for line in current[:kept])

@@ -52,6 +52,12 @@ from ser.runtime.contracts import MAX_WORKER_START_TIMEOUT_S, AnalysisConfig
 _LOGGER = logging.getLogger(__name__)
 _JOB_ALARM_GRACE_S = 1
 _MAX_JOB_ALARM_S = 2**31 - 1  # signal.alarm takes a signed C int.
+_GLIBC_M_TRIM_THRESHOLD = -1
+_GLIBC_M_MMAP_THRESHOLD = -3
+_GLIBC_M_ARENA_MAX = -8
+_WORKER_GLIBC_MMAP_THRESHOLD_BYTES = 131_072
+_WORKER_GLIBC_TRIM_THRESHOLD_BYTES = 131_072
+_WORKER_GLIBC_ARENA_MAX = 2
 
 type WorkerState = Literal["starting", "ready", "busy", "restarting", "failed", "closing", "closed"]
 
@@ -114,6 +120,32 @@ def _arm_linux_parent_death(expected_parent_pid: int) -> None:
         os._exit(1)
 
 
+def _configure_linux_glibc_allocator() -> None:
+    """Pins glibc worker malloc thresholds so large transient buffers use mmap/munmap.
+
+    Runs strictly inside the spawned worker child process before model or ONNX session
+    loading (never inline), preventing glibc's dynamic mmap-threshold escalation from
+    trapping large transient startup allocations on the brk heap.
+    """
+    if sys.platform != "linux":
+        return
+    try:
+        libc_version = os.confstr("CS_GNU_LIBC_VERSION")
+        if not libc_version or not libc_version.startswith("glibc "):
+            return
+        import ctypes
+
+        mallopt = ctypes.CDLL(None).mallopt
+        if hasattr(mallopt, "argtypes"):
+            mallopt.argtypes = (ctypes.c_int, ctypes.c_int)
+            mallopt.restype = ctypes.c_int
+        mallopt(_GLIBC_M_MMAP_THRESHOLD, _WORKER_GLIBC_MMAP_THRESHOLD_BYTES)
+        mallopt(_GLIBC_M_TRIM_THRESHOLD, _WORKER_GLIBC_TRIM_THRESHOLD_BYTES)
+        mallopt(_GLIBC_M_ARENA_MAX, _WORKER_GLIBC_ARENA_MAX)
+    except (AttributeError, OSError, ValueError):
+        return
+
+
 def _worker_main(
     connection: Connection,
     request: BackendLoadRequest,
@@ -130,6 +162,7 @@ def _worker_main(
             Thread(target=_exit_on_parent_death, args=(parent.sentinel,), daemon=True).start()
             if sys.platform == "linux" and parent.pid is not None:
                 _arm_linux_parent_death(parent.pid)
+        _configure_linux_glibc_allocator()
         threads = str(settings.max_threads)
         for key in (
             "OMP_NUM_THREADS",

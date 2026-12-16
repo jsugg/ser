@@ -20,7 +20,14 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 from tests.suites.contract._audio import mix, noise, tone, voiced, write_wav
-from tests.suites.contract._support import assert_different_scores, without_timing
+from tests.suites.contract._support import (
+    assert_different_scores,
+    assert_scored_record,
+    proven_language,
+    record_scores,
+    record_top_label,
+    without_timing,
+)
 from tests.suites.contract.conftest import Served
 
 from ser.api import UtteranceRecord
@@ -43,22 +50,37 @@ def near_tie() -> NDArray[np.float32]:
 
 
 def _scores(record: UtteranceRecord) -> dict[str, float]:
-    labels, frames = record["labels"], record["frames"]
-    assert labels is not None and frames is not None and record["confidence"] is not None
-    scores = {f"labels.{name}": value for name, value in labels.items()}
-    scores["confidence"] = record["confidence"]
-    for index, frame in enumerate(frames):
-        scores |= {f"frames[{index}].{name}": value for name, value in frame["labels"].items()}
+    if record["status"] == "ok":
+        labels, frames = record["labels"], record["frames"]
+        assert labels is not None and frames is not None and record["confidence"] is not None
+        scores = {f"labels.{name}": value for name, value in labels.items()}
+        scores["confidence"] = record["confidence"]
+        for index, frame in enumerate(frames):
+            scores |= {f"frames[{index}].{name}": value for name, value in frame["labels"].items()}
+        return scores
+    withheld = record.get("unaccepted_model_output")
+    assert withheld is not None, record
+    scores = {f"labels.{name}": value for name, value in withheld["scores"].items()}
+    scores["confidence"] = withheld["confidence"]
     return scores
 
 
 def _without_scores(record: UtteranceRecord) -> dict[str, object]:
     """Everything but ``timing_ms``, ``top_label`` and the score values; label names stay."""
     rest = without_timing(record)
-    labels, frames = record["labels"], record["frames"]
-    assert labels is not None and frames is not None
-    rest.update(labels=sorted(labels), confidence=None, top_label=None)
-    rest["frames"] = [{**frame, "labels": sorted(frame["labels"])} for frame in frames]
+    if record["status"] == "ok":
+        labels, frames = record["labels"], record["frames"]
+        assert labels is not None and frames is not None
+        rest.update(labels=sorted(labels), confidence=None, top_label=None)
+        rest["frames"] = [{**frame, "labels": sorted(frame["labels"])} for frame in frames]
+        return rest
+    withheld = record.get("unaccepted_model_output")
+    assert withheld is not None, record
+    rest["unaccepted_model_output"] = {
+        **withheld,
+        "scores": sorted(withheld["scores"]),
+        "confidence": None,
+    }
     return rest
 
 
@@ -72,14 +94,17 @@ def _lead(labels: Mapping[str, float]) -> float:
 
 
 def _records_by_thread_count(served: Served, wav: Path) -> dict[int, UtteranceRecord]:
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
     records: dict[int, UtteranceRecord] = {}
     for threads, analyzer in (
         (1, served.background("one-thread")[0]),
         (2, served.analyzer),
         (4, served.background("four-threads")[0]),
     ):
-        first, again = analyzer.analyze(wav), analyzer.analyze(wav)
-        assert first["status"] == "ok", threads
+        first = analyzer.analyze(wav, language=language)
+        again = analyzer.analyze(wav, language=language)
+        assert_scored_record(first, manifest, language=language)
         assert without_timing(first) == without_timing(again), threads
         records[threads] = first
     return records
@@ -88,8 +113,9 @@ def _records_by_thread_count(served: Served, wav: Path) -> dict[int, UtteranceRe
 def _assert_agree_across_thread_counts(records: dict[int, UtteranceRecord]) -> None:
     for threads, record in records.items():
         assert _without_scores(record) == _without_scores(records[1]), threads
-        labels = record["labels"]
-        assert labels is not None and record["top_label"] == _highest(labels), threads
+        if record["status"] == "ok":
+            labels = record["labels"]
+            assert labels is not None and record["top_label"] == _highest(labels), threads
     for (one, first), (other, second) in itertools.combinations(records.items(), 2):
         scores, others = _scores(first), _scores(second)
         assert scores.keys() == others.keys(), (one, other)
@@ -100,53 +126,60 @@ def _assert_agree_across_thread_counts(records: dict[int, UtteranceRecord]) -> N
 
 def test_the_same_file_twice_gives_the_same_record(contract_served: Served, tmp_path: Path) -> None:
     served = contract_served
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
     samples = noise(2.0, seed=4)
     wav = write_wav(tmp_path / "noise.wav", samples)
 
-    first, second = served.analyzer.analyze(wav), served.analyzer.analyze(wav)
-    third = served.analyzer.analyze(samples, sample_rate_hz=16_000)
+    first = served.analyzer.analyze(wav, language=language)
+    second = served.analyzer.analyze(wav, language=language)
+    third = served.analyzer.analyze(samples, sample_rate_hz=16_000, language=language)
 
-    assert first["status"] == "ok"
+    assert_scored_record(first, manifest, language=language)
     assert without_timing(first) == without_timing(second) == without_timing(third)
-    different = served.analyzer.analyze(write_wav(wav, tone(2.0)))
-    assert_different_scores(first, different)
+    different = served.analyzer.analyze(write_wav(wav, tone(2.0)), language=language)
+    assert_different_scores(first, different, manifest)
 
 
 def test_another_worker_with_the_same_configuration_gives_the_same_record(
     contract_served: Served, tmp_path: Path
 ) -> None:
     served = contract_served
+    manifest = served.analyzer.model_manifest
+    language = proven_language(manifest)
     wav = write_wav(tmp_path / "noise.wav", noise(2.0, seed=5))
 
-    first = served.analyzer.analyze(wav)
+    first = served.analyzer.analyze(wav, language=language)
     other = served.background("two-threads")[0]
-    second = other.analyze(wav)
+    second = other.analyze(wav, language=language)
 
-    assert first["status"] == "ok"
+    assert_scored_record(first, manifest, language=language)
     assert without_timing(first) == without_timing(second)
     wav = write_wav(tmp_path / "tone.wav", tone(2.0))
-    different = served.analyzer.analyze(wav)
-    assert without_timing(different) == without_timing(other.analyze(wav))
-    assert_different_scores(first, different)
+    different = served.analyzer.analyze(wav, language=language)
+    assert without_timing(different) == without_timing(other.analyze(wav, language=language))
+    assert_different_scores(first, different, manifest)
 
 
 def test_a_clear_winner_is_the_same_at_one_two_and_four_threads(
     contract_served: Served, tmp_path: Path
 ) -> None:
+    manifest = contract_served.analyzer.model_manifest
     records = _records_by_thread_count(
         contract_served, write_wav(tmp_path / "clear.wav", noise(2.0, seed=5))
     )
 
-    reference_labels = records[1]["labels"]
-    assert reference_labels is not None
+    reference_labels = record_scores(records[1])
     assert _lead(reference_labels) > WINNER_MARGIN, "this input must have a clear winner"
     _assert_agree_across_thread_counts(records)
-    assert {record["top_label"] for record in records.values()} == {records[1]["top_label"]}
+    assert {record_top_label(record) for record in records.values()} == {
+        record_top_label(records[1])
+    }
     different = _records_by_thread_count(
         contract_served, write_wav(tmp_path / "tone.wav", tone(2.0))
     )
     _assert_agree_across_thread_counts(different)
-    assert_different_scores(records[1], different[1])
+    assert_different_scores(records[1], different[1], manifest)
 
 
 def test_inside_the_tie_band_each_record_names_its_own_highest_score(
