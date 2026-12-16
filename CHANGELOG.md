@@ -7,6 +7,41 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-16
+
+### Added
+
+- Add backward-compatible safe `.ser` artifact support, pure-NumPy `SafeClassifier` inference,
+  residual bias folding, and deterministic PyTorch training for decoupled ResNet (`LN+GELU`)
+  categorical heads (`head_architecture: "res_ln_gelu"`) and standalone `LN+GELU -> tanh`
+  continuous VAD trunks (`vad_trunk: "ln_gelu_tanh"`), gated by fail-closed `required` manifest
+  extensions while keeping default MLP `.ser` artifacts byte-identical.
+- Add digest-pinned FastConformer ONNX Runtime backends for offline (`onnx-fastconformer-int8`,
+  Parakeet-TDT-v3) and strictly causal streaming (`onnx-stream-fastconformer-int8`,
+  Nemotron-3.5-Streaming) emotion recognition backed by a pure-NumPy 128-mel frontend.
+- Add optional terminal `language` override to `StreamSession.finalize()` so live streaming callers (such as TheraPy's `IngestHub` subscriber) can open a stream with `language=None` and supply the STT-verified language at utterance end without a redundant offline pass.
+- Add opt-in `ser.stream/v1` stateful O(1) incremental utterance streaming (`StreamingAnalyzer`,
+  `StreamSession`, `StreamConfig`, `StreamPartialEvent`, `StreamFinalEvent`, `StreamCapacityError`,
+  `StreamClosedError`, and `stream_event_json_schema`) backed by digest-pinned `onnx-stream-int8`
+  ONNX graphs, strict chunk-size invariance, multiplexed bounded concurrency, and nested unmodified
+  `ser.utterance/v3` terminal records (`ser/schemas/stream.v1.schema.json`, ADR 0010).
+- Add opt-in `ser.utterance/v3` analysis records (`AnalysisConfig(schema_version="ser.utterance/v3")`
+  and `UtteranceAnalyzer.analyze_v3(...)`) with packaged JSON Schema (`ser/schemas/utterance.v3.schema.json`),
+  continuous bounded `[-1.0, 1.0]` valence/arousal/dominance `dimensions` populated exclusively from
+  standalone `vad_trunk` heads (coverage-weighted identically to `labels`), and natural-log `uncertainty`
+  (`entropy`, `normalized_entropy`, `top2_margin`), while keeping default `ser.utterance/v2` records unchanged.
+
+### Changed
+
+- Pin the Static `A16W8` QDQ (opset 21) `Parakeet-TDT-0.6b-v3` (`wide_10_22`) ONNX graph for
+  offline FastConformer `medium` analysis to clear the 420-clip perturbation invariance gate, and
+  teach the release-gate graph verifier to check `onnx-fastconformer-int8` heads against
+  `PINNED_FASTCONFORMER_ONNX_GRAPHS`.
+
+### Fixed
+
+- Harden `ser.stream/v1` against leading-silence gain overshoot and KV-cache noise pollution by adding a `-50 dBFS` (`1e-5`) variance floor to `StreamingCausalNorm` and skipping encoder/normalizer updates on pre-speech silent hops in `StreamSession`.
+
 ## [1.6.1] - 2026-12-14
 
 ### Changed
@@ -651,7 +686,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/jsugg/ser/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/jsugg/ser/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/jsugg/ser/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/jsugg/ser/compare/v1.5.0...v1.5.1
