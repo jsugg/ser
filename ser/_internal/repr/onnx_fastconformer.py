@@ -98,6 +98,8 @@ PINNED_FASTCONFORMER_SOURCE_SHA256: Final[Mapping[tuple[str, str], Mapping[str, 
 )
 
 # Approved FastConformer Int8 ONNX graphs keyed by (repo_id, revision, layer_policy).
+# Static A16W8 QDQ (opset 21, QUInt16 activations + QInt8 weights, per_channel=False) passes the
+# 420-clip perturbation invariance gate (gain p95=0.0002, pcm16 p95=0.0012, 0/236 margin flips).
 PINNED_FASTCONFORMER_ONNX_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnxGraph]] = (
     MappingProxyType(
         {
@@ -106,13 +108,22 @@ PINNED_FASTCONFORMER_ONNX_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnx
                 "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
                 "layers:10,11,12,13,14,15,16,17,18,19,20,21",
             ): PinnedOnnxGraph(
-                sha256="f49d0e000461df49228f6f19ac92b547c4dab6f554680cc54eb71b21bab31873",
-                size_bytes=536_069_941,
-                opset_version=17,
+                sha256="3d720deb430c8976a41e01410f1449e1a23f4aad2b44d4a92b584568cafc03cb",
+                size_bytes=536_312_230,
+                opset_version=21,
                 quantization_options=(
+                    ("activation_type", "QUInt16"),
+                    ("calibration_clip_count", 48),
+                    (
+                        "calibration_digest",
+                        "1514c37d191ce37107ad248f3225482fb0e25294e3e6a4065fa48493f2cfbf51",
+                    ),
+                    ("calibration_method", "minmax"),
                     ("op_types_to_quantize", ("MatMul", "Gemm")),
                     ("per_channel", False),
                     ("pointwise_conv1d_folded_to_linear", True),
+                    ("quant_format", "QDQ"),
+                    ("quantization_mode", "static"),
                     ("reduce_range", False),
                     ("use_external_data_format", False),
                     ("weight_type", "QInt8"),
@@ -122,6 +133,19 @@ PINNED_FASTCONFORMER_ONNX_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnx
         }
     )
 )
+
+
+def pinned_fastconformer_onnx_graph(
+    repo_id: str,
+    revision: str,
+    *,
+    layer_policy: str = "last",
+) -> PinnedOnnxGraph | None:
+    """Returns the approved FastConformer Int8 graph for one checkpoint and layer policy, if any."""
+    graph = PINNED_FASTCONFORMER_ONNX_GRAPHS.get((repo_id, revision, layer_policy))
+    if graph is None or graph.layer_policy != layer_policy:
+        return None
+    return graph
 
 
 def require_pinned_fastconformer_onnx_graph(
@@ -135,7 +159,7 @@ def require_pinned_fastconformer_onnx_graph(
         raise OnnxGraphNotPinned(
             f"ONNX FastConformer encoder requires a revision-pinned model_id, got {model_id!r}."
         )
-    graph = PINNED_FASTCONFORMER_ONNX_GRAPHS.get((repo_id, revision, layer_policy))
+    graph = pinned_fastconformer_onnx_graph(repo_id, revision, layer_policy=layer_policy)
     if graph is None:
         raise OnnxGraphNotPinned(
             f"No pinned Int8 FastConformer ONNX graph exists for {model_id!r} "
@@ -393,5 +417,6 @@ __all__ = [
     "PINNED_FASTCONFORMER_ONNX_GRAPHS",
     "PINNED_FASTCONFORMER_SOURCE_SHA256",
     "load_verified_fastconformer_onnx_encoder",
+    "pinned_fastconformer_onnx_graph",
     "require_pinned_fastconformer_onnx_graph",
 ]
