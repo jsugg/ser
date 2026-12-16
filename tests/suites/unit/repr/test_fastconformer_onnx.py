@@ -855,3 +855,21 @@ def test_nemotron_log_floor_padding_short_click_close_race_and_finalize_error(
     assert hidden.shape == (4, 16)
     with pytest.raises(RuntimeError, match="closed"):
         backend.run_raw_hop(_tone(0.32), st)
+
+
+def test_pinned_parakeet_a16w8_graph_metadata() -> None:
+    graph = onnx_fastconformer.require_pinned_fastconformer_onnx_graph(
+        _PK_MODEL_ID,
+        layer_policy="layers:10,11,12,13,14,15,16,17,18,19,20,21",
+    )
+    assert graph.sha256 == "3d720deb430c8976a41e01410f1449e1a23f4aad2b44d4a92b584568cafc03cb"
+    assert graph.size_bytes == 536_312_230
+    assert graph.opset_version == 21
+    opts = dict(graph.quantization_options)
+    assert opts["quantization_mode"] == "static"
+    assert opts["quant_format"] == "QDQ"
+    assert opts["activation_type"] == "QUInt16"
+    assert opts["weight_type"] == "QInt8"
+    assert opts["per_channel"] is False
+    assert opts["pointwise_conv1d_folded_to_linear"] is True
+    assert opts["calibration_clip_count"] == 48
