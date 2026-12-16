@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 from sklearn.neural_network import MLPClassifier
 from tests.suites.contract._onnx_graph import OnnxGraph
@@ -67,14 +68,22 @@ def write_medium_model(
     known: bool = False,
     policy: FixturePolicy = _DEFAULT_POLICY,
     encoder_layer_policy: str | None = None,
+    encoder_model_id: str | None = None,
+    runtime_kind: Literal["onnx-int8", "onnx-fastconformer-int8"] = "onnx-int8",
 ) -> SafeModel:
     """Pin the generated graph in the head, as the ONNX backend unit tests do."""
     from ser._internal.config.schema import default_profile_model_id
     from ser._internal.models.artifact_safe import EncoderRuntime, ReadingPolicy, encode_model
     from ser._internal.repr.hf_xlsr import PINNED_FILE_SHA256
+    from ser._internal.repr.onnx_fastconformer import PINNED_FASTCONFORMER_SOURCE_SHA256
 
-    encoder = default_profile_model_id("medium")
+    encoder = encoder_model_id or default_profile_model_id("medium")
     repo, _, revision = encoder.partition("@")
+    source_table = (
+        PINNED_FASTCONFORMER_SOURCE_SHA256
+        if runtime_kind == "onnx-fastconformer-int8"
+        else PINNED_FILE_SHA256
+    )
     classifier = fit_classifier(2048, seed=0, hidden=8, known=known)
     if not known:
         # The first pooled column is the mean absolute change between adjacent samples.
@@ -106,7 +115,8 @@ def write_medium_model(
         encoder_runtime=EncoderRuntime(
             onnx_sha256=graph.sha256,
             onnx_size_bytes=graph.size_bytes,
-            source_sha256=dict(PINNED_FILE_SHA256[(repo, revision)]),
+            source_sha256=dict(source_table[(repo, revision)]),
+            kind=runtime_kind,
         ),
         encoder_layer_policy=encoder_layer_policy,
     )

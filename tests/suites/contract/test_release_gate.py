@@ -812,6 +812,77 @@ def test_the_release_record_checks_layer_policy_pins(
         release_record()
 
 
+def test_the_release_record_checks_fastconformer_pins(
+    fastconformer_medium_writer: Callable[[Path, str, str], ContractModel],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ser._internal.repr.onnx_fastconformer import PINNED_FASTCONFORMER_ONNX_GRAPHS
+    from ser._internal.repr.onnx_xlsr import PINNED_ONNX_LAYER_GRAPHS
+
+    repo = "nvidia/parakeet-tdt-0.6b-v3"
+    revision = "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
+    encoder_model_id = f"{repo}@{revision}"
+    policy = "layers:10,11,12,13,14,15,16,17,18,19,20,21"
+    model = fastconformer_medium_writer(tmp_path / "head-parakeet.ser", encoder_model_id, policy)
+    graph = model.graph
+    assert graph is not None
+    source_pin = PINNED_FASTCONFORMER_ONNX_GRAPHS[(repo, revision, policy)]
+
+    record_path = tmp_path / "record-parakeet.json"
+    record_path.write_text(json.dumps(_recorded_medium(model)), encoding="utf-8")
+    monkeypatch.setenv(RECORD_ENV, str(record_path))
+
+    # Synthetic graph does not match the real Static A16W8 source pin -> refused.
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
+        release_record()
+
+    # An entry in the XLS-R pin table must NOT satisfy a FastConformer runtime head.
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_xlsr.PINNED_ONNX_LAYER_GRAPHS",
+        MappingProxyType(
+            {
+                **PINNED_ONNX_LAYER_GRAPHS,
+                (repo, revision, policy): replace(
+                    source_pin, sha256=graph.sha256, size_bytes=graph.size_bytes
+                ),
+            }
+        ),
+    )
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
+        release_record()
+
+    # Matching the FastConformer source pin is accepted.
+    approved_pin = replace(source_pin, sha256=graph.sha256, size_bytes=graph.size_bytes)
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_fastconformer.PINNED_FASTCONFORMER_ONNX_GRAPHS",
+        MappingProxyType(
+            {**PINNED_FASTCONFORMER_ONNX_GRAPHS, (repo, revision, policy): approved_pin}
+        ),
+    )
+    parsed = release_record()
+    assert parsed.onnx_graph == graph
+
+    # A record naming another graph file is refused against the head's own pin.
+    mismatch_record = _recorded_medium(model)
+    mismatch_record["onnx_graph"] = _graph_record(record_path)
+    mismatch_path = tmp_path / "record-mismatch.json"
+    mismatch_path.write_text(json.dumps(mismatch_record), encoding="utf-8")
+    monkeypatch.setenv(RECORD_ENV, str(mismatch_path))
+    with pytest.raises(pytest.fail.Exception, match="head's pin"):
+        release_record()
+
+    # An unpinned FastConformer layer policy is refused.
+    unpinned = fastconformer_medium_writer(
+        tmp_path / "head-parakeet-unpinned.ser", encoder_model_id, "layers:10,11"
+    )
+    unpinned_path = tmp_path / "record-parakeet-unpinned.json"
+    unpinned_path.write_text(json.dumps(_recorded_medium(unpinned)), encoding="utf-8")
+    monkeypatch.setenv(RECORD_ENV, str(unpinned_path))
+    with pytest.raises(pytest.fail.Exception, match="project's pin"):
+        release_record()
+
+
 def test_generated_medium_does_not_clobber_source_pinned_release_model(
     generated_medium: ContractModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

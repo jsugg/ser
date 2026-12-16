@@ -135,6 +135,19 @@ PINNED_FASTCONFORMER_ONNX_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnx
 )
 
 
+def pinned_fastconformer_onnx_graph(
+    repo_id: str,
+    revision: str,
+    *,
+    layer_policy: str = "last",
+) -> PinnedOnnxGraph | None:
+    """Returns the approved FastConformer Int8 graph for one checkpoint and layer policy, if any."""
+    graph = PINNED_FASTCONFORMER_ONNX_GRAPHS.get((repo_id, revision, layer_policy))
+    if graph is None or graph.layer_policy != layer_policy:
+        return None
+    return graph
+
+
 def require_pinned_fastconformer_onnx_graph(
     model_id: str,
     *,
@@ -146,7 +159,7 @@ def require_pinned_fastconformer_onnx_graph(
         raise OnnxGraphNotPinned(
             f"ONNX FastConformer encoder requires a revision-pinned model_id, got {model_id!r}."
         )
-    graph = PINNED_FASTCONFORMER_ONNX_GRAPHS.get((repo_id, revision, layer_policy))
+    graph = pinned_fastconformer_onnx_graph(repo_id, revision, layer_policy=layer_policy)
     if graph is None:
         raise OnnxGraphNotPinned(
             f"No pinned Int8 FastConformer ONNX graph exists for {model_id!r} "
@@ -404,5 +417,6 @@ __all__ = [
     "PINNED_FASTCONFORMER_ONNX_GRAPHS",
     "PINNED_FASTCONFORMER_SOURCE_SHA256",
     "load_verified_fastconformer_onnx_encoder",
+    "pinned_fastconformer_onnx_graph",
     "require_pinned_fastconformer_onnx_graph",
 ]

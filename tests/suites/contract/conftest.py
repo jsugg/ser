@@ -248,6 +248,30 @@ def medium_layer_policy_writer(
 
 
 @pytest.fixture(scope="package")
+def fastconformer_medium_writer(
+    generated_medium: ContractModel,
+) -> Callable[[Path, str, str], ContractModel]:
+    from tests.suites.contract._model_files import write_medium_model
+
+    graph = generated_medium.graph
+    assert graph is not None
+
+    def write(path: Path, encoder_model_id: str, layer_policy: str) -> ContractModel:
+        return ContractModel(
+            write_medium_model(
+                path,
+                graph,
+                encoder_layer_policy=layer_policy,
+                encoder_model_id=encoder_model_id,
+                runtime_kind="onnx-fastconformer-int8",
+            ),
+            graph,
+        )
+
+    return write
+
+
+@pytest.fixture(scope="package")
 def release_model() -> ContractModel:
     record = release_record()
     manifest, payload = read_safe_model(record.model_path.read_bytes())
