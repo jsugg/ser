@@ -5,6 +5,9 @@
   "else": {
     "else": {
       "properties": {
+        "dimensions": {
+          "type": "null"
+        },
         "unaccepted_model_output": false
       }
     },
@@ -20,9 +23,6 @@
     },
     "properties": {
       "confidence": {
-        "type": "null"
-      },
-      "dimensions": {
         "type": "null"
       },
       "frames": {
@@ -41,6 +41,9 @@
     "then": {
       "else": {
         "properties": {
+          "dimensions": {
+            "type": "null"
+          },
           "proven_language_set_id": {
             "pattern": "^\\S+$",
             "type": "string"

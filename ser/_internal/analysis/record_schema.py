@@ -155,8 +155,10 @@ _UNCERTAINTY_NULLABLE: dict[str, object] = {
     "type": ["object", "null"],
 }
 _NULL_VERDICT_V3 = {
-    key: {"type": "null"}
-    for key in ("labels", "top_label", "confidence", "frames", "dimensions", "uncertainty")
+    key: {"type": "null"} for key in ("labels", "top_label", "confidence", "frames", "uncertainty")
+}
+_FORBID_UNACCEPTED_AND_DIMS = {
+    "properties": {"unaccepted_model_output": False, "dimensions": {"type": "null"}}
 }
 _OK_PROPERTIES_V3: dict[str, object] = {
     **_OK_PROPERTIES,
@@ -229,9 +231,14 @@ _V3_SCHEMA: dict[str, object] = {
             "required": ["unaccepted_model_output"],
             "if": {"properties": {"status": {"const": "low_confidence"}}},
             "then": {"properties": {"confidence_floor": _PROBABILITY}},
-            "else": {"properties": {"proven_language_set_id": _IDENTIFIER}},
+            "else": {
+                "properties": {
+                    "proven_language_set_id": _IDENTIFIER,
+                    "dimensions": {"type": "null"},
+                }
+            },
         },
-        "else": _FORBID_UNACCEPTED,
+        "else": _FORBID_UNACCEPTED_AND_DIMS,
     },
 }
 
@@ -250,10 +257,15 @@ _STREAM_NULL_VERDICT = {
         "labels",
         "top_label",
         "confidence",
-        "dimensions",
         "uncertainty",
-        "ema_dimensions",
     )
+}
+_STREAM_FORBID_UNACCEPTED_AND_DIMS = {
+    "properties": {
+        "unaccepted_model_output": False,
+        "dimensions": {"type": "null"},
+        "ema_dimensions": {"type": "null"},
+    }
 }
 _STREAM_PARTIAL_PROPERTIES: dict[str, object] = {
     "schema_version": {"const": STREAM_SCHEMA_VERSION},
@@ -298,9 +310,15 @@ _STREAM_PARTIAL_SCHEMA: dict[str, object] = {
             "required": ["unaccepted_model_output"],
             "if": {"properties": {"status": {"const": "low_confidence"}}},
             "then": {"properties": {"confidence_floor": _PROBABILITY}},
-            "else": {"properties": {"proven_language_set_id": _IDENTIFIER}},
+            "else": {
+                "properties": {
+                    "proven_language_set_id": _IDENTIFIER,
+                    "dimensions": {"type": "null"},
+                    "ema_dimensions": {"type": "null"},
+                }
+            },
         },
-        "else": _FORBID_UNACCEPTED,
+        "else": _STREAM_FORBID_UNACCEPTED_AND_DIMS,
     },
 }
 _STREAM_FINAL_PROPERTIES: dict[str, object] = {

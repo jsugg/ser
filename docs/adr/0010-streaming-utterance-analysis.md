@@ -54,10 +54,15 @@ emitting `ser.stream/v1` events whose terminal event embeds an unmodified `ser.u
    - `oneOf` discriminates `StreamPartialEvent` (`kind: "partial"`, `is_final: false`) and
      `StreamFinalEvent` (`kind: "final"`, `is_final: true`).
    - `StreamFinalEvent.record` is an unmodified `ser.utterance/v3` record.
-   - On every non-`"ok"` partial status, `labels`, `top_label`, `confidence`, `dimensions`,
-     `uncertainty`, and `ema_dimensions` are `null`; `unaccepted_model_output` appears strictly on
-     `"low_confidence"` and `"language_unproven"`.
-   - `ema_dimensions` is `null` until the first `"ok"` hop with bounded `vad_trunk` dimensions,
-     updates via `alpha * dim_t + (1 - alpha) * ema_{t-1}` on `"ok"` hops, preserves its internal
-     accumulator across non-`"ok"` hops (while emitting `null` on non-`"ok"` events), and resets
+   - On `status == "low_confidence"` (proven language, valid duration, active speech), categorical
+     `labels`, `top_label`, `confidence`, and `uncertainty` (and `frames` on final `v3` records) are
+     `null`, while decoupled continuous `dimensions` (and `ema_dimensions` on partials) are emitted
+     when available so continuous VAD is not discarded by the categorical confidence floor. On
+     `"language_unproven"` and all failure statuses, `dimensions` and `ema_dimensions` are also
+     `null`. `unaccepted_model_output` appears strictly on `"low_confidence"` and
+     `"language_unproven"`.
+   - `ema_dimensions` is `null` until the first `"ok"` or `"low_confidence"` hop with bounded
+     `vad_trunk` dimensions, updates via `alpha * dim_t + (1 - alpha) * ema_{t-1}` on those hops,
+     preserves its internal accumulator across `"language_unproven"` / failure hops (while emitting
+     `null`), and resets
      to `None` on `reset()`.
