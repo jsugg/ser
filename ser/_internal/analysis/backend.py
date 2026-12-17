@@ -85,7 +85,8 @@ class BackendLoadRequest:
     payload: bytes
     manifest: ModelManifest
     max_threads: int | None
-    device: Literal["cpu"] = "cpu"
+    device: Literal["cpu", "cuda", "mps", "auto"] = "cpu"
+    dtype: str = "float32"
     feature_flags: FeatureFlags = field(default_factory=FeatureFlags)
     enabled_features: tuple[str, ...] | None = None
     feature_version: int = LEGACY_FEATURE_VERSION

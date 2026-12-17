@@ -6,7 +6,11 @@ import hashlib
 import math
 import random
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
+
+ClassWeighting = Literal["uniform", "tempered_sqrt", "inverse_sqrt"]
 
 
 @dataclass(frozen=True)
@@ -39,12 +43,56 @@ class SamplingProbability:
     probability: float
 
 
+def _apply_corpus_caps(
+    shares: dict[str, float],
+    caps: Mapping[str, float],
+) -> dict[str, float]:
+    """Clamps corpus shares to ``caps`` and redistributes surplus proportionally."""
+    for corpus, cap in caps.items():
+        if not math.isfinite(cap) or cap < 0.0:
+            raise ValueError(f"Corpus cap for {corpus!r} must be finite and non-negative.")
+    adjusted = dict(shares)
+    for _ in range(len(adjusted) + 1):
+        excess = 0.0
+        capped: set[str] = set()
+        for corpus, share in list(adjusted.items()):
+            cap_limit = caps.get(corpus)
+            if cap_limit is not None and share >= cap_limit - 1e-15:
+                excess += max(0.0, share - cap_limit)
+                adjusted[corpus] = cap_limit
+                capped.add(corpus)
+        if excess <= 1e-15:
+            break
+        free = {c: s for c, s in adjusted.items() if c not in capped and s > 0.0}
+        free_sum = sum(free.values())
+        if free_sum <= 0.0:
+            raise ValueError("Corpus max_share caps sum to less than 1.0.")
+        for corpus, share in free.items():
+            adjusted[corpus] = share + excess * (share / free_sum)
+    total = sum(adjusted.values())
+    if total <= 0.0:
+        raise ValueError("Corpus max_share caps eliminated all sampling mass.")
+    return {corpus: share / total for corpus, share in adjusted.items()}
+
+
 def utterance_sampling_distribution(
     items: list[UtteranceSamplingItem],
+    *,
+    class_weighting: ClassWeighting = "uniform",
+    corpus_max_share: Mapping[str, float] | None = None,
 ) -> tuple[SamplingProbability, ...]:
-    """Computes ``sqrt(corpus)`` and inverse-``sqrt(class)`` sampling probabilities."""
+    """Computes ``sqrt(corpus)`` utterance sampling probabilities with configurable class weighting.
+
+    - ``"uniform"`` (default): instance-uniform within each corpus (class share ``∝ n_k``,
+      item weight ``∝ 1``). Use together with logit-adjusted CE rather than resampling.
+    - ``"tempered_sqrt"``: tempered class share ``∝ sqrt(n_k)`` (item weight ``∝ n_k^{-1/2}``).
+    - ``"inverse_sqrt"``: legacy inverted class share ``∝ 1 / sqrt(n_k)`` (item weight
+      ``∝ n_k^{-3/2}``), kept only for reproducing pre-v1.8 artifacts.
+    """
     if not items:
         raise ValueError("Cannot build a sampling distribution for an empty dataset.")
+    if class_weighting not in ("uniform", "tempered_sqrt", "inverse_sqrt"):
+        raise ValueError(f"Unsupported class_weighting {class_weighting!r}.")
     sample_ids: set[str] = set()
     corpus_counts: Counter[str] = Counter()
     class_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -57,15 +105,28 @@ def utterance_sampling_distribution(
         class_counts[item.corpus][item.label] += 1
 
     corpus_normalizer = sum(math.sqrt(count) for count in corpus_counts.values())
+    corpus_shares = {
+        corpus: math.sqrt(count) / corpus_normalizer for corpus, count in corpus_counts.items()
+    }
+    if corpus_max_share:
+        corpus_shares = _apply_corpus_caps(corpus_shares, corpus_max_share)
+
+    def _raw_class_mass(count: int) -> float:
+        if class_weighting == "uniform":
+            return float(count)
+        if class_weighting == "tempered_sqrt":
+            return math.sqrt(count)
+        return 1.0 / math.sqrt(count)
+
     class_normalizers = {
-        corpus: sum(1.0 / math.sqrt(count) for count in counts.values())
+        corpus: sum(_raw_class_mass(count) for count in counts.values())
         for corpus, counts in class_counts.items()
     }
     probabilities = []
     for item in items:
-        corpus_probability = math.sqrt(corpus_counts[item.corpus]) / corpus_normalizer
+        corpus_probability = corpus_shares[item.corpus]
         label_count = class_counts[item.corpus][item.label]
-        class_probability = (1.0 / math.sqrt(label_count)) / class_normalizers[item.corpus]
+        class_probability = _raw_class_mass(label_count) / class_normalizers[item.corpus]
         item_probability = corpus_probability * class_probability / label_count
         probabilities.append(
             SamplingProbability(item.sample_id, item.corpus, item.label, item_probability)
@@ -100,10 +161,15 @@ def select_training_windows(
 
 def sampling_contributions(
     items: list[UtteranceSamplingItem],
+    *,
+    class_weighting: ClassWeighting = "uniform",
+    corpus_max_share: Mapping[str, float] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Reports expected sample and duration contributions by corpus and class."""
     item_by_id = {item.sample_id: item for item in items}
-    probabilities = utterance_sampling_distribution(items)
+    probabilities = utterance_sampling_distribution(
+        items, class_weighting=class_weighting, corpus_max_share=corpus_max_share
+    )
     corpus: defaultdict[str, float] = defaultdict(float)
     classes: defaultdict[str, float] = defaultdict(float)
     duration: defaultdict[str, float] = defaultdict(float)
@@ -125,11 +191,13 @@ def window_sample_weights(
     sample_ids: list[str],
     corpora: list[str],
     labels: list[str],
+    class_weighting: ClassWeighting = "uniform",
+    corpus_max_share: Mapping[str, float] | None = None,
 ) -> list[float]:
     """Computes hierarchical corpus × class × ``1 / windows`` weights per training window.
 
-    Uses :func:`utterance_sampling_distribution` (``sqrt(corpus)`` × ``inv-sqrt(class)``)
-    so no single large corpus, majority class, or long utterance dominates gradient updates.
+    Uses :func:`utterance_sampling_distribution` (default ``sqrt(corpus)`` × instance-uniform
+    within corpus) so no single large corpus or long utterance dominates gradient updates.
     Returns weights normalized to mean ``1.0`` across all windows.
     """
     n_rows = len(sample_ids)
@@ -152,7 +220,12 @@ def window_sample_weights(
             )
         )
 
-    probs = {row.sample_id: row.probability for row in utterance_sampling_distribution(items)}
+    probs = {
+        row.sample_id: row.probability
+        for row in utterance_sampling_distribution(
+            items, class_weighting=class_weighting, corpus_max_share=corpus_max_share
+        )
+    }
     raw = [probs[sid] / window_counts[sid] for sid in sample_ids]
     mean_weight = sum(raw) / n_rows
     if mean_weight <= 0.0:

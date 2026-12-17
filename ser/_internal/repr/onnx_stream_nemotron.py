@@ -244,7 +244,7 @@ class OnnxStreamNemotronBackend:
             collected.append(self._step_mel_chunk(chunk, state))
 
         rem = int(state.mel_buf.shape[0])
-        if rem > 0 and (force_run or (not collected and rem >= NEMOTRON_SUBSAMPLING_FACTOR)):
+        if rem > 0 and (rem >= NEMOTRON_SUBSAMPLING_FACTOR or (state.is_first_hop and force_run)):
             need = self._init_mel_frames if state.is_first_hop else self._hop_mel_frames
             was_first = state.is_first_hop
             pad_rows = need - rem
@@ -256,10 +256,12 @@ class OnnxStreamNemotronBackend:
             )
             state.mel_buf = np.zeros((0, FASTCONFORMER_MEL_BINS), dtype=np.float32)
             full_h = self._step_mel_chunk(chunk, state)
+            # Matches exact 8x stride-2 subsampling count 1 + (T - 1) // 8 across hops
+            # (Hop 0 consumes 25 mel frames -> 4 frames; each subsequent 8 mel frames -> 1).
             valid_frames = (
                 1 + max(0, rem - 1) // NEMOTRON_SUBSAMPLING_FACTOR
                 if was_first
-                else max(1, rem // NEMOTRON_SUBSAMPLING_FACTOR)
+                else rem // NEMOTRON_SUBSAMPLING_FACTOR
             )
             collected.append(full_h[: min(valid_frames, self.chunk_frames)])
 

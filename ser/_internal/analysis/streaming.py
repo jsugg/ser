@@ -174,6 +174,7 @@ class _RunningStats:
     def __init__(self, dim: int, *, decay_tau_s: float | None = None, hop_s: float = 0.32) -> None:
         self._dim = dim
         self._decay = None if decay_tau_s is None else math.exp(-hop_s / decay_tau_s)
+        self._ref_frames: int | None = None
         self.count = 0
         self.weight_sum = 0.0
         self.mean = np.zeros(dim, dtype=np.float64)
@@ -182,6 +183,7 @@ class _RunningStats:
         self._ema_m2 = np.zeros(dim, dtype=np.float64)
 
     def reset(self) -> None:
+        self._ref_frames = None
         self.count = 0
         self.weight_sum = 0.0
         self.mean.fill(0.0)
@@ -197,10 +199,12 @@ class _RunningStats:
         mean_b = x.mean(axis=0)
         m2_b = np.sum((x - mean_b[None, :]) ** 2, axis=0)
         if self._decay is not None:
-            e2_b = np.mean(x**2, axis=0)
-            self.weight_sum = self._decay * self.weight_sum + 1.0
-            self._ema_m1 = self._decay * self._ema_m1 + mean_b
-            self._ema_m2 = self._decay * self._ema_m2 + e2_b
+            if self._ref_frames is None:
+                self._ref_frames = n_b
+            decay_b = self._decay ** (float(n_b) / float(self._ref_frames))
+            self.weight_sum = decay_b * self.weight_sum + float(n_b)
+            self._ema_m1 = decay_b * self._ema_m1 + x.sum(axis=0)
+            self._ema_m2 = decay_b * self._ema_m2 + np.sum(x**2, axis=0)
         if self.count == 0:
             self.count = n_b
             self.mean = mean_b
@@ -700,7 +704,9 @@ class StreamSession:
                     status = "model_error"
                 else:
                     stats = self._active_stats if self._active_stats.count > 0 else self._all_stats
-                    scores, vad_dims = self._score_pooled(stats.pooled_mean_std())
+                    # Terminal record always scores the full-utterance accumulated stats
+                    # (rolling_decay_tau_s applies strictly to incremental partials).
+                    scores, vad_dims = self._score_pooled(stats.pooled_mean_std(use_rolling=False))
                     if scores is None:
                         status = "model_error"
                     else:

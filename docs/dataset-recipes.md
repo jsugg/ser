@@ -97,6 +97,8 @@ inference schema is unchanged.
 
 Frozen-encoder experiments can use the sampling primitives in
 `ser._internal.models.utterance_sampling`: corpora receive mass proportional to the square root of
-their utterance count, classes receive inverse-square-root mass within corpus, and long utterances
+their utterance count (with optional `corpus_max_share` caps), utterances are instance-uniform
+within each corpus by default (`class_weighting="uniform"`, pairing with logit-adjusted CE; optional
+`"tempered_sqrt"` or legacy `"inverse_sqrt"` are also available), and long utterances
 use a bounded seeded window subset per epoch. Evaluation should continue aggregating all windows to
 one utterance prediction.

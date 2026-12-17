@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
+import math
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -431,6 +432,24 @@ class WhisperBackend:
 
             chunk_start_seconds = float(start_index) / float(sample_rate)
             chunk_duration_seconds = float(end_index - start_index) / float(sample_rate)
+            padded_duration_seconds = self._resolve_padded_chunk_duration_seconds(sample_rate)
+            if (
+                padded_duration_seconds is not None
+                and padded_duration_seconds > chunk_duration_seconds
+            ):
+                active_frames = max(
+                    1,
+                    min(
+                        int(embeddings.shape[0]),
+                        int(
+                            math.ceil(
+                                float(embeddings.shape[0])
+                                * (chunk_duration_seconds / padded_duration_seconds)
+                            )
+                        ),
+                    ),
+                )
+                embeddings = np.ascontiguousarray(embeddings[:active_frames], dtype=np.float32)
             starts, ends = self._build_chunk_timestamps(
                 chunk_start_seconds=chunk_start_seconds,
                 chunk_duration_seconds=chunk_duration_seconds,
@@ -641,6 +660,24 @@ class WhisperBackend:
         if embeddings.shape[0] <= 0:
             raise RuntimeError("Whisper backend produced zero frame embeddings.")
         return np.ascontiguousarray(embeddings, dtype=np.float32)
+
+    def _resolve_padded_chunk_duration_seconds(self, sample_rate: int) -> float | None:
+        """Returns the fixed max-length duration emitted when ``padding='max_length'``."""
+        feature_extractor = self._feature_extractor
+        if feature_extractor is None:
+            return None
+        chunk_length = getattr(feature_extractor, "chunk_length", None)
+        if (
+            isinstance(chunk_length, int | float)
+            and not isinstance(chunk_length, bool)
+            and math.isfinite(float(chunk_length))
+            and float(chunk_length) > 0.0
+        ):
+            return float(chunk_length)
+        n_samples = getattr(feature_extractor, "n_samples", None)
+        if isinstance(n_samples, int) and not isinstance(n_samples, bool) and n_samples > 0:
+            return float(n_samples) / float(sample_rate)
+        return None
 
     def _build_chunk_timestamps(
         self,

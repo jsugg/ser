@@ -29,8 +29,8 @@ def load_accurate(request: BackendLoadRequest) -> EncoderBackend:
                 max_chunk_seconds=head.max_chunk_seconds,
                 cache_dir=default_encoder_cache_dir(),
                 local_files_only=True,
-                device="cpu",
-                dtype="float32",
+                device=request.device,
+                dtype=request.dtype,
                 layer_policy=head.layer_policy,
             )
         else:
@@ -39,8 +39,8 @@ def load_accurate(request: BackendLoadRequest) -> EncoderBackend:
                 max_chunk_seconds=head.max_chunk_seconds,
                 cache_dir=default_encoder_cache_dir(),
                 local_files_only=True,
-                device="cpu",
-                dtype="float32",
+                device=request.device,
+                dtype=request.dtype,
             )
         encoder.prepare_runtime()
         pooled_dim = encoder.feature_dim * pooled_feature_multiplier(head.pooling_strategy)

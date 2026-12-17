@@ -592,3 +592,55 @@ def test_whisper_refuses_non_string_dtype_with_digest_error(
 
     with pytest.raises(RuntimeError, match="SHA-256 does not match"):
         backend.prepare_runtime()
+
+
+def test_whisper_backend_trims_max_length_padding_frames() -> None:
+    """Short clips padded to Whisper's 30 s window must slice to active frames before timestamps."""
+
+    class _PaddedWhisperFE:
+        chunk_length = 30
+        n_samples = 480_000
+        nb_max_frames = 3000
+        hop_length = 160
+
+        def __call__(
+            self,
+            audio: NDArray[np.float32],
+            *,
+            sampling_rate: int,
+            return_tensors: str,
+            padding: str | bool,
+        ) -> dict[str, object]:
+            del audio, sampling_rate, return_tensors
+            assert padding == "max_length"
+            return {"input_features": np.zeros((1, 80, 3000), dtype=np.float32)}
+
+    class _PaddedWhisperModel:
+        def __init__(self) -> None:
+            self.config = _FakeModelConfig(d_model=4)
+            self.model = self
+            self.encoder = self._encode
+
+        def _encode(self, **kwargs: object) -> _FakeEncoderOutput:
+            del kwargs
+            out = np.ones((1, 1500, 4), dtype=np.float32)
+            out[:, 150:, :] = 999.0
+            return _FakeEncoderOutput(last_hidden_state=out)
+
+        def eval(self) -> None:
+            pass
+
+    backend = WhisperBackend(
+        max_chunk_seconds=30.0,
+        feature_extractor=_PaddedWhisperFE(),
+        model=_PaddedWhisperModel(),
+    )
+    encoded = backend.encode_sequence(np.zeros(48_000, dtype=np.float32), sample_rate=16_000)
+
+    assert encoded.embeddings.shape == (150, 4)
+    assert float(encoded.embeddings.max()) == pytest.approx(1.0)
+    assert float(encoded.frame_start_seconds[0]) == pytest.approx(0.0)
+    assert float(encoded.frame_end_seconds[-1]) == pytest.approx(3.0)
+    assert float(encoded.frame_end_seconds[0] - encoded.frame_start_seconds[0]) == pytest.approx(
+        0.02
+    )

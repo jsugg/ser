@@ -63,6 +63,8 @@ def build_offline_xlsr_encoder(
     max_chunk_seconds: float = DEFAULT_MEDIUM_MAX_CHUNK_S,
     cache_dir: Path | None = None,
     layer_policy: str = "last",
+    device: str = "cpu",
+    dtype: str = "float32",
 ) -> XLSRBackend:
     """Adapts the shared verified encoder to the analyser's CPU and framing rules."""
     _require_medium_dependencies()
@@ -95,8 +97,8 @@ def build_offline_xlsr_encoder(
     return XLSRBackend(
         model_id=f"{verified.model_id}@{verified.revision}",
         max_chunk_seconds=max_chunk_seconds,
-        device="cpu",
-        dtype="float32",
+        device=device,
+        dtype=dtype,
         feature_extractor=extract_features,
         model=verified.model,
         layer_policy=layer_policy,
@@ -280,7 +282,15 @@ def load_medium(request: BackendLoadRequest) -> MediumBackend:
         if request.max_threads is not None:
             _configure_worker_runtime(request.max_threads)
         head = load_medium_head(request)
-        if head.layer_policy != "last":
+        if request.device != "cpu" or request.dtype != "float32":
+            encoder = build_offline_xlsr_encoder(
+                head.encoder_model_id,
+                max_chunk_seconds=head.max_chunk_seconds,
+                layer_policy=head.layer_policy,
+                device=request.device,
+                dtype=request.dtype,
+            )
+        elif head.layer_policy != "last":
             encoder = build_offline_xlsr_encoder(
                 head.encoder_model_id,
                 max_chunk_seconds=head.max_chunk_seconds,
