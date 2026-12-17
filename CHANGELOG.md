@@ -7,6 +7,28 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-17
+
+### Changed
+
+- Emit continuous VAD `dimensions` (and streaming `ema_dimensions`) on eligible
+  `low_confidence` `ser.utterance/v3` and `ser.stream/v1` outputs (proven language,
+  valid duration, active speech) when a decoupled `vad_trunk` is present, while
+  keeping categorical `labels`, `top_label`, `confidence`, `frames`, and
+  `uncertainty` `null`.
+
+### Fixed
+
+- Trim `WhisperBackend` padded 30 s `max_length` encoder outputs to the active
+  chunk frames before building timestamps, normalize multi-chunk FastConformer
+  log-mel features with streaming utterance-wide statistics, emit exact tail
+  frame counts in `OnnxStreamNemotronBackend.flush_raw_tail`, weight rolling
+  streaming EMA updates by frame count, default `utterance_sampling` to
+  instance-uniform within-corpus weighting (with optional `corpus_max_share`),
+  support single-letter codes, `Test1`/`Test2`/`Test3` splits, and optional
+  VAD-only rows in the MSP-Podcast adapter, and allow explicit `device`/`dtype`
+  selection on `BackendLoadRequest` (keeping worker GPU hiding when `cpu`).
+
 ## [1.7.0] - 2026-12-16
 
 ### Added
@@ -688,7 +710,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import lint path collection now works on shells without `mapfile`, such as the
   Bash 3.2 that ships with macOS.
 
-[Unreleased]: https://github.com/jsugg/ser/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/jsugg/ser/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/jsugg/ser/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/jsugg/ser/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/jsugg/ser/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/jsugg/ser/compare/v1.5.1...v1.6.0
