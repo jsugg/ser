@@ -82,7 +82,7 @@ medium-onnx = [
 ]
 full = [
   "ser[transcript,medium]",
-  "pyarrow>=25.0.0,<26.0.0",
+  "pyarrow>=26.0.1,<27.0.0",
   "funasr>=1.4.29,<2.0.0",
   "modelscope>=1.40.3,<2.0.0",
 ]
