@@ -873,3 +873,85 @@ def test_pinned_parakeet_a16w8_graph_metadata() -> None:
     assert opts["per_channel"] is False
     assert opts["pointwise_conv1d_folded_to_linear"] is True
     assert opts["calibration_clip_count"] == 48
+
+
+def test_fastconformer_multi_chunk_uses_utterance_global_norm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-chunk clips (>10 s) must normalize short tails with global stats, not self-norm."""
+
+    class _CapturingSession(_FakeFastConformerOfflineSession):
+        def __init__(self) -> None:
+            super().__init__(hidden_size=16)
+            self.captured_mels: list[NDArray[np.float32]] = []
+
+        def run(
+            self, output_names: list[str] | None, feed: dict[str, NDArray[np.float32]]
+        ) -> list[NDArray[np.float32]]:
+            self.captured_mels.append(feed[FASTCONFORMER_ONNX_INPUT_NAME].copy())
+            return super().run(output_names, feed)
+
+    sess = _CapturingSession()
+    graph_path = tmp_path / "pk.onnx"
+    graph_bytes = b"fake-pk-global-norm"
+    graph_path.write_bytes(graph_bytes)
+    monkeypatch.setattr(onnx_fastconformer, "_create_onnx_session", lambda *a, **k: sess)
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    enc = load_verified_fastconformer_onnx_encoder(
+        graph_path,
+        expected_sha256=hashlib.sha256(graph_bytes).hexdigest(),
+        expected_size_bytes=len(graph_bytes),
+        max_threads=1,
+        staging_dir=stage_dir,
+    )
+    # 10.0 s loud tone + 0.08 s very quiet tail
+    loud = (_tone(10.0, freq_hz=440.0) * 0.5).astype(np.float32)
+    quiet_tail = np.full(1_280, 1e-6, dtype=np.float32)
+    enc.encode_sequence(np.concatenate([loud, quiet_tail]), 16_000)
+    enc.close()
+    assert len(sess.captured_mels) == 2
+    # Under global normalization the quiet tail sits far below the loud utterance mean (< -1.0),
+    # whereas per-chunk self-normalization would center it near 0.0.
+    assert float(sess.captured_mels[1].mean()) < -1.0
+
+
+def test_nemotron_flush_raw_tail_exact_frame_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """flush_raw_tail(force_run=True) must emit 1 + (T - 1) // 8 frames (4 for 4,800 samples)."""
+    fe_bytes, st_bytes = b"fe-tail", b"st-tail"
+    fe_path, st_path = tmp_path / "fe.onnx", tmp_path / "st.onnx"
+    fe_path.write_bytes(fe_bytes)
+    st_path.write_bytes(st_bytes)
+    fake_fe = _FakeNemotronFrontendSession(hidden_size=16)
+    fake_st = _FakeNemotronStepSession(layer=12, chunk_frames=4, left_frames=56, hidden=16)
+    monkeypatch.setattr(
+        onnx_stream_nemotron,
+        "_create_onnx_session",
+        lambda p, *, max_threads: fake_fe if Path(p).read_bytes() == fe_bytes else fake_st,
+    )
+    rt = StreamEncoderRuntime(
+        frontend_onnx_sha256=hashlib.sha256(fe_bytes).hexdigest(),
+        frontend_onnx_size_bytes=len(fe_bytes),
+        step_onnx_sha256=hashlib.sha256(st_bytes).hexdigest(),
+        step_onnx_size_bytes=len(st_bytes),
+        source_sha256=dict(_DUMMY_FC_SOURCES),
+        layer=12,
+        chunk_frames=4,
+        left_frames=56,
+        kind="onnx-stream-fastconformer-int8",
+        conv_left_frames=8,
+    )
+    stage = tmp_path / "stage_nm"
+    stage.mkdir()
+    backend = onnx_stream_nemotron.OnnxStreamNemotronBackend(
+        frontend_path=fe_path, step_path=st_path, runtime=rt, max_threads=1, staging_dir=str(stage)
+    )
+    try:
+        for n_samples, expected_frames in ((4_800, 4), (5_280, 5), (1_000, 1)):
+            st = backend.init_state()
+            h, _ = backend.flush_raw_tail(np.zeros(n_samples, dtype=np.float32), st, force_run=True)
+            assert h is not None and h.shape == (expected_frames, 16)
+    finally:
+        backend.close()

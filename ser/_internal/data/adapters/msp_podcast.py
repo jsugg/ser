@@ -21,7 +21,7 @@ MSP_PODCAST_SOURCE_URL = "https://lab-msp.com/MSP/MSP-Podcast.html"
 
 
 _EMO_CLASS_MAP: dict[str, str] = {
-    # Categorical mapping used by MSP-Podcast challenge baselines.
+    # Categorical mapping used by MSP-Podcast challenge baselines and official single-letter codes.
     "0": "angry",
     "1": "sad",
     "2": "happy",
@@ -30,6 +30,16 @@ _EMO_CLASS_MAP: dict[str, str] = {
     "5": "disgust",
     "6": "contempt",
     "7": "neutral",
+    "A": "angry",
+    "S": "sad",
+    "H": "happy",
+    "U": "surprised",
+    "F": "fearful",
+    "D": "disgust",
+    "C": "contempt",
+    "N": "neutral",
+    "O": "other",
+    "X": "no_agreement",
 }
 
 
@@ -43,9 +53,8 @@ def _normalize_split(value: str | None) -> SplitName | None:
         return "train"
     if normalized in {"dev", "valid", "validation", "development"}:
         return "dev"
-    if normalized in {"test", "evaluation", "eval"}:
+    if normalized in {"test", "test1", "test2", "test3", "evaluation", "eval"}:
         return "test"
-    # Some MSP-Podcast releases use Train/Development/Test1...; keep unknown as None.
     return None
 
 
@@ -115,6 +124,7 @@ def build_msp_podcast_utterances(
     ontology: LabelOntology,
     default_language: str,
     max_failed_file_ratio: float,
+    include_vad_only: bool = False,
 ) -> list[Utterance] | None:
     """Builds utterances from MSP-Podcast categorical label CSV.
 
@@ -152,13 +162,17 @@ def build_msp_podcast_utterances(
                 parse_errors.append(f"Row {index}: missing EmoClass for {file_name}")
                 continue
             mapped_raw = _EMO_CLASS_MAP.get(raw_class, raw_class)
+            if mapped_raw == raw_class and len(raw_class) == 1:
+                mapped_raw = _EMO_CLASS_MAP.get(raw_class.upper(), raw_class)
             mapped_label = remap_label(
                 raw_label=mapped_raw,
                 mapping={
                     "anger": "angry",
                     "angry": "angry",
                     "sad": "sad",
+                    "sadness": "sad",
                     "happy": "happy",
+                    "happiness": "happy",
                     "surprise": "surprised",
                     "surprised": "surprised",
                     "fear": "fearful",
@@ -169,7 +183,8 @@ def build_msp_podcast_utterances(
                 },
                 ontology=ontology,
             )
-            if mapped_label is None:
+            vad = _parse_msp_vad(row)
+            if mapped_label is None and not (include_vad_only and vad is not None):
                 continue
 
             split = _normalize_split(row.get("Split_Set") or row.get("split"))
@@ -214,7 +229,7 @@ def build_msp_podcast_utterances(
             )
             utterances.append(
                 Utterance(
-                    schema_version=1,
+                    schema_version=2 if mapped_label is None else 1,
                     sample_id=sample_id,
                     corpus=MSP_PODCAST_CORPUS_ID,
                     audio_path=audio_path,
@@ -228,7 +243,7 @@ def build_msp_podcast_utterances(
                     dataset_policy_id=MSP_PODCAST_DATASET_POLICY_ID,
                     dataset_license_id=MSP_PODCAST_DATASET_LICENSE_ID,
                     source_url=MSP_PODCAST_SOURCE_URL,
-                    vad=_parse_msp_vad(row),
+                    vad=vad,
                 )
             )
 
@@ -254,8 +269,10 @@ def build_msp_podcast_utterances(
     if not utterances:
         logger.warning("No labeled audio samples matched configured emotions.")
         return None
-    labels = [utterance.label for utterance in utterances]
-    if len(set(labels)) < 2:
+    labels = [utterance.label for utterance in utterances if utterance.label is not None]
+    if len(set(labels)) < 2 and not (
+        include_vad_only and any(u.vad is not None for u in utterances)
+    ):
         logger.warning("At least two emotion classes are required to train the model.")
         return None
     return utterances
@@ -270,6 +287,7 @@ def build_msp_podcast_manifest_jsonl(
     default_language: str,
     max_failed_file_ratio: float,
     output_path: Path,
+    include_vad_only: bool = False,
 ) -> list[Utterance] | None:
     """Builds utterances and persists an MSP-Podcast JSONL manifest."""
 
@@ -280,6 +298,7 @@ def build_msp_podcast_manifest_jsonl(
         ontology=ontology,
         default_language=default_language,
         max_failed_file_ratio=max_failed_file_ratio,
+        include_vad_only=include_vad_only,
     )
     if utterances is None:
         return None

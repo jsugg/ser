@@ -1266,3 +1266,18 @@ def test_streaming_finalize_language_override_resolves_late_stt_hint(tmp_path: P
             with pytest.raises(AnalysisUsageError):
                 stream2.finalize(language="invalid-lang-999")  # type: ignore[arg-type]
         assert analyzer.active_streams == 0
+
+
+def test_running_stats_weights_rolling_ema_by_frame_count() -> None:
+    """A 1-frame tail must carry 1/4 the rolling EMA weight of a 4-frame hop."""
+    import math as _math
+
+    from ser._internal.analysis.streaming import _RunningStats
+
+    stats = _RunningStats(dim=2, decay_tau_s=1.0, hop_s=0.32)
+    stats.update_batch(np.zeros((4, 2), dtype=np.float32))
+    stats.update_batch(np.ones((1, 2), dtype=np.float32) * 10.0)
+    pooled = stats.pooled_mean_std(use_rolling=True)
+    decay_tail = _math.exp(-0.08 / 1.0)
+    expected_mean = 10.0 / (4.0 * decay_tail + 1.0)
+    assert float(pooled[0, 0]) == pytest.approx(expected_mean, rel=1e-6)

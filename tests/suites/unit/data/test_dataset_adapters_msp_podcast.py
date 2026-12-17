@@ -115,3 +115,36 @@ def test_build_msp_podcast_utterances_without_vad_columns_has_no_vad(tmp_path: P
     utterances = _build_from_csv(tmp_path, "FileName,EmoClass\na.wav,2\nb.wav,1\n")
 
     assert all(item.vad is None for item in utterances)
+
+
+def test_build_msp_podcast_utterances_single_letter_test_splits_and_vad_only(
+    tmp_path: Path,
+) -> None:
+    """Adapter maps single-letter EmoClass, Test1/2/3 splits, and optional O/X VAD-only rows."""
+    labels_csv = tmp_path / "labels.csv"
+    labels_csv.write_text(
+        "FileName,EmoClass,Split_Set,EmoVal,EmoAct,EmoDom\n"
+        "a.wav,H,Test1,7.0,4.0,4.0\n"
+        "b.wav,S,Test2,1.0,4.0,4.0\n"
+        "c.wav,O,Test3,4.0,5.5,2.5\n"
+        "d.wav,X,Train,5.5,4.0,4.0\n"
+        "e.wav,X,Train,,,\n",
+        encoding="utf-8",
+    )
+    utterances = build_msp_podcast_utterances(
+        dataset_root=tmp_path,
+        labels_csv_path=labels_csv,
+        audio_base_dir=tmp_path,
+        ontology=_ontology(),
+        default_language="en",
+        max_failed_file_ratio=0.5,
+        include_vad_only=True,
+    )
+    assert utterances is not None
+    assert len(utterances) == 4
+    by_name = {u.audio_path.name: u for u in utterances}
+    assert by_name["a.wav"].label == "happy" and by_name["a.wav"].split == "test"
+    assert by_name["b.wav"].label == "sad" and by_name["b.wav"].split == "test"
+    assert by_name["c.wav"].label is None and by_name["c.wav"].schema_version == 2
+    assert by_name["c.wav"].raw_label == "other" and by_name["c.wav"].split == "test"
+    assert by_name["d.wav"].label is None and by_name["d.wav"].raw_label == "no_agreement"

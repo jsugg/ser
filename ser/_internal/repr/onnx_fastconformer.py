@@ -20,6 +20,7 @@ from ser._internal.repr.backend import (
 )
 from ser._internal.repr.mel_frontend import (
     FASTCONFORMER_MEL_BINS,
+    FASTCONFORMER_NORM_EPS,
     extract_fastconformer_log_mel,
 )
 from ser._internal.repr.onnx_xlsr import (
@@ -275,6 +276,40 @@ class OnnxFastConformerBackend:
 
         normalized_audio = np.asarray(audio, dtype=np.float32)
         chunk_size_samples = self._max_chunk_seconds * sample_rate
+        multi_chunk = int(normalized_audio.size) > chunk_size_samples
+        global_norm: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
+        if multi_chunk and self._normalize_mel_per_feature:
+            # Compute streaming utterance-wide per-feature mean/std so short trailing
+            # chunks (e.g. 0.05 s past 10 s) are not amplified by self-normalization.
+            count = 0
+            mean = np.zeros((1, FASTCONFORMER_MEL_BINS), dtype=np.float64)
+            m2 = np.zeros((1, FASTCONFORMER_MEL_BINS), dtype=np.float64)
+            for start_index in range(0, int(normalized_audio.size), chunk_size_samples):
+                end_index = min(start_index + chunk_size_samples, int(normalized_audio.size))
+                seg = normalized_audio[start_index:end_index]
+                if seg.size == 0:
+                    continue
+                if seg.size < FASTCONFORMER_MIN_SAMPLES:
+                    seg = np.pad(seg, (0, FASTCONFORMER_MIN_SAMPLES - seg.size))
+                raw_mel = extract_fastconformer_log_mel(seg, normalize_per_feature=False).astype(
+                    np.float64, copy=False
+                )
+                n_b = int(raw_mel.shape[0])
+                if n_b == 0:
+                    continue
+                mean_b = raw_mel.mean(axis=0, keepdims=True)
+                m2_b = ((raw_mel - mean_b) ** 2).sum(axis=0, keepdims=True)
+                if count == 0:
+                    mean, m2, count = mean_b, m2_b, n_b
+                else:
+                    total = count + n_b
+                    delta = mean_b - mean
+                    mean = mean + delta * (float(n_b) / float(total))
+                    m2 = m2 + m2_b + (delta**2) * (float(count * n_b) / float(total))
+                    count = total
+            if count > 1:
+                denom = np.sqrt(m2 / float(count - 1)) + FASTCONFORMER_NORM_EPS
+                global_norm = (mean, denom)
 
         chunk_embeddings: list[NDArray[np.float32]] = []
         chunk_starts: list[NDArray[np.float64]] = []
@@ -290,9 +325,17 @@ class OnnxFastConformerBackend:
             if audio_chunk.size < FASTCONFORMER_MIN_SAMPLES:
                 audio_chunk = np.pad(audio_chunk, (0, FASTCONFORMER_MIN_SAMPLES - audio_chunk.size))
 
-            mel = extract_fastconformer_log_mel(
-                audio_chunk, normalize_per_feature=self._normalize_mel_per_feature
-            )
+            if global_norm is not None:
+                chunk_mel = extract_fastconformer_log_mel(audio_chunk, normalize_per_feature=False)
+                g_mean, g_denom = global_norm
+                mel = np.ascontiguousarray(
+                    (chunk_mel.astype(np.float64, copy=False) - g_mean) / g_denom,
+                    dtype=np.float32,
+                )
+            else:
+                mel = extract_fastconformer_log_mel(
+                    audio_chunk, normalize_per_feature=self._normalize_mel_per_feature
+                )
             input_features = np.ascontiguousarray(mel[None, :, :], dtype=np.float32)
             raw_outputs = self._session.run(
                 [FASTCONFORMER_ONNX_OUTPUT_NAME],

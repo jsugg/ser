@@ -174,14 +174,15 @@ def _worker_main(
             "NUMBA_NUM_THREADS",
         ):
             os.environ[key] = threads
-        for key in (
-            "CUDA_VISIBLE_DEVICES",
-            "HIP_VISIBLE_DEVICES",
-            "ROCR_VISIBLE_DEVICES",
-            "GPU_DEVICE_ORDINAL",
-            "ZE_AFFINITY_MASK",
-        ):
-            os.environ[key] = ""
+        if request.device == "cpu":
+            for key in (
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+                "GPU_DEVICE_ORDINAL",
+                "ZE_AFFINITY_MASK",
+            ):
+                os.environ[key] = ""
         if hasattr(os, "nice"):
             current_nice = os.nice(0)
             os.nice(max(0, settings.nice - current_nice))
