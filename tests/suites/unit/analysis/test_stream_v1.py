@@ -443,10 +443,18 @@ def test_streaming_partials_ema_dimensions_policy_and_nested_v3_final(tmp_path: 
             final_lc = s_en.finalize()
         assert partials_lc
         assert all(
-            p["status"] == "low_confidence" and validate(p, schema_stream) == []
+            p["status"] == "low_confidence"
+            and p["labels"] is None
+            and p["uncertainty"] is None
+            and p["dimensions"] is not None
+            and p["ema_dimensions"] is not None
+            and validate(p, schema_stream) == []
             for p in partials_lc
         )
         assert final_lc["record"]["status"] == "low_confidence"
+        assert final_lc["record"]["labels"] is None
+        assert final_lc["record"]["frames"] is None
+        assert final_lc["record"]["dimensions"] is not None
         assert validate(final_lc, schema_stream) == []
 
     # 3) Accepted ok stream verifies exact EMA dimensions update

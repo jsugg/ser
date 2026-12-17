@@ -385,6 +385,10 @@ def _record_v3(
                 for frame in outcome.scores.frames
             ]
         else:
+            # Decouple continuous VAD from categorical confidence_floor on eligible
+            # proven-language speech (language_unproven keeps top-level dimensions None).
+            if status == "low_confidence":
+                dimensions = vad_dims
             unaccepted = {
                 "scores": scores,
                 "confidence": best_score,

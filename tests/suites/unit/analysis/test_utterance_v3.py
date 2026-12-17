@@ -420,7 +420,11 @@ def test_v3_policy_rejections_and_failures_enforce_null_verdict_and_unaccepted_d
         assert rec["top_label"] is None
         assert rec["confidence"] is None
         assert rec["frames"] is None
-        assert rec["dimensions"] is None
+        if status == "low_confidence":
+            assert rec["dimensions"] is not None
+            assert set(rec["dimensions"]) == {"valence", "arousal", "dominance"}
+        else:
+            assert rec["dimensions"] is None
         assert rec["uncertainty"] is None
         assert "unaccepted_model_output" in rec
         unacc = rec["unaccepted_model_output"]
@@ -770,7 +774,11 @@ def test_v3_worker_mode_non_ok_statuses_and_thread_determinism(tmp_path: Path) -
         ("too_short", too_short),
     ):
         assert rec["status"] == expected
-        assert rec["dimensions"] is None
+        if expected == "low_confidence":
+            assert rec["dimensions"] is not None
+            assert set(rec["dimensions"]) == {"valence", "arousal", "dominance"}
+        else:
+            assert rec["dimensions"] is None
         assert rec["uncertainty"] is None
         assert validate(rec, schema_v3) == []
         assert record_type_errors(rec, UtteranceRecordV3) == []

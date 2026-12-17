@@ -471,10 +471,8 @@ class StreamSession:
                     scores, language=self._language
                 )
                 status = policy_status
-                if policy_status == "ok":
-                    labels, best_name, confidence = scores, best_label, best_score
+                if policy_status in ("ok", "low_confidence"):
                     dimensions = vad_dims
-                    uncertainty = compute_uncertainty(scores)
                     if vad_dims is not None:
                         alpha = float(self._config.ema_dimensions_alpha)
                         if self._ema_dimensions is None:
@@ -497,6 +495,9 @@ class StreamSession:
                             "arousal": self._ema_dimensions["arousal"],
                             "dominance": self._ema_dimensions["dominance"],
                         }
+                if policy_status == "ok":
+                    labels, best_name, confidence = scores, best_label, best_score
+                    uncertainty = compute_uncertainty(scores)
                 else:
                     unaccepted = UnacceptedModelOutputV3(
                         scores=scores,
@@ -731,6 +732,8 @@ class StreamSession:
                                         f["dimensions"] = dict(dimensions)
                             frames = cast(list[UtteranceFrameV3], final_frames)
                         else:
+                            if policy_status == "low_confidence":
+                                dimensions = vad_dims
                             unaccepted = UnacceptedModelOutputV3(
                                 scores=scores,
                                 confidence=best_score,
