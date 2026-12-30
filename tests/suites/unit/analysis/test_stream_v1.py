@@ -18,6 +18,7 @@ from tests.suites.unit.analysis._contract import record_type_errors
 from tests.suites.unit.analysis._json_schema_subset import unsupported_keywords, validate
 
 from ser._internal.analysis.record_json_schema import load_stream_event_schema
+from ser._internal.analysis.streaming import validate_stream_config
 from ser._internal.models.artifact_safe import (
     DecoupledVadTrunkWeights,
     EncoderRuntime,
@@ -214,6 +215,24 @@ class _SyntheticStatefulEncoder:
 
     def close(self) -> None:
         return None
+
+
+class _SyntheticRawHopEncoder(_SyntheticStatefulEncoder):
+    hop_samples = STREAM_HOP_SAMPLES
+
+    def run_raw_hop(
+        self, raw_hop: np.ndarray, state: StreamState
+    ) -> tuple[np.ndarray, StreamState]:
+        return self.run_hop(np.pad(raw_hop, (STREAM_FRAME_TAIL, 0))[None, :], state)
+
+    def flush_raw_tail(
+        self, pending_raw: np.ndarray, state: StreamState, *, force_run: bool
+    ) -> tuple[np.ndarray | None, StreamState]:
+        if pending_raw.size == 0:
+            return None, state
+        return self.run_raw_hop(
+            np.pad(pending_raw, (0, self.hop_samples - pending_raw.size)), state
+        )
 
 
 def _node(schema: object, *path: str) -> dict[str, object]:
@@ -566,8 +585,6 @@ def test_multiplexed_streams_capacity_cancel_reset_and_state_machine(tmp_path: P
 def test_duration_bounds_and_invalid_pcm_fail_closed(tmp_path: Path) -> None:
     stream_path, stream_sha = _write_streaming_artifact(tmp_path / "bounds.ser", dim=16)
     schema_stream = stream_event_json_schema("ser.stream/v1")
-
-    from ser._internal.analysis.streaming import validate_stream_config
 
     with pytest.raises(AnalysisUsageError):
         validate_stream_config(StreamConfig(max_concurrent_streams=0))
@@ -1145,8 +1162,10 @@ def test_causal_norm_var_floor_prevents_silence_to_speech_gain_overshoot() -> No
         StreamingCausalNorm(var_floor=float("nan"))
 
 
+@pytest.mark.parametrize("frame_config", [{}, {"frame_mode": "hop"}], ids=["default", "explicit"])
 def test_stream_session_skips_leading_silence_hops_and_preserves_frame_coverage(
     tmp_path: Path,
+    frame_config: dict[str, Any],
 ) -> None:
     stream_path, stream_sha = _write_streaming_artifact(
         tmp_path / "sil_guard.ser", dim=16, with_vad_trunk=True
@@ -1165,7 +1184,11 @@ def test_stream_session_skips_leading_silence_hops_and_preserves_frame_coverage(
         expected_sha256=stream_sha,
         encoder=cast(StatefulStreamEncoder, enc),
         config=StreamConfig(
-            min_duration_s=0.3, min_emit_hops=2, emit_interval_hops=1, isolation="inline"
+            min_duration_s=0.3,
+            min_emit_hops=2,
+            emit_interval_hops=1,
+            isolation="inline",
+            **frame_config,
         ),
     ) as analyzer:
         with analyzer.open_stream(language="en") as s:
@@ -1185,6 +1208,7 @@ def test_stream_session_skips_leading_silence_hops_and_preserves_frame_coverage(
             assert record_type_errors(final_with_sil["record"], UtteranceRecordV3) == []
             frames = final_with_sil["record"]["frames"]
             assert frames is not None and frames[0]["start_s"] == 0.0
+            assert len(frames) == enc.hop_calls == 6
             assert frames[-1]["end_s"] == pytest.approx(
                 final_with_sil["record"]["audio"]["duration_s"], abs=1e-3
             )
@@ -1204,6 +1228,144 @@ def test_stream_session_skips_leading_silence_hops_and_preserves_frame_coverage(
                 for k in final_clean["record"]["labels"]
             )
             assert max_dp < 0.05
+
+
+@pytest.mark.parametrize("frame_mode", ["hop", "phrase"])
+def test_stream_config_accepts_frame_modes(frame_mode: typing.Literal["hop", "phrase"]) -> None:
+    validate_stream_config(StreamConfig(frame_mode=frame_mode))
+    validate_stream_config(
+        StreamConfig(
+            frame_mode=frame_mode, phrase_pause_hops=1, phrase_min_active_hops=1, phrase_max_hops=1
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"frame_mode": "unknown"},
+        {"frame_mode": None},
+        {"phrase_pause_hops": True},
+        {"phrase_pause_hops": 0},
+        {"phrase_pause_hops": 2.0},
+        {"phrase_min_active_hops": True},
+        {"phrase_min_active_hops": 0},
+        {"phrase_max_hops": True},
+        {"phrase_max_hops": 0},
+        {"phrase_max_hops": 3},
+    ],
+)
+def test_stream_config_rejects_invalid_phrase_fields(fields: dict[str, Any]) -> None:
+    with pytest.raises(AnalysisUsageError, match="Invalid stream configuration"):
+        validate_stream_config(StreamConfig(**fields))
+
+
+@pytest.mark.parametrize("raw_hops", [False, True], ids=["xlsr", "raw"])
+def test_phrase_frames_exclude_leading_pauses_and_trailing_silence(
+    tmp_path: Path, raw_hops: bool
+) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "phrases.ser")
+    encoder = _SyntheticRawHopEncoder() if raw_hops else _SyntheticStatefulEncoder()
+    prefix = 0 if raw_hops else STREAM_FRAME_TAIL
+    wav = np.concatenate(
+        (
+            np.zeros(prefix + STREAM_HOP_SAMPLES, dtype=np.float32),
+            _tone(1.28, freq_hz=330.0),
+            np.zeros(2 * STREAM_HOP_SAMPLES, dtype=np.float32),
+            _tone(1.28, freq_hz=540.0),
+            np.zeros(STREAM_HOP_SAMPLES // 2, dtype=np.float32),
+        )
+    )
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, encoder),
+        config=StreamConfig(frame_mode="phrase"),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as stream:
+            stream.push_pcm(wav)
+            final = stream.finalize()
+
+    record = final["record"]
+    assert record["status"] == "ok"
+    assert validate(final, stream_event_json_schema("ser.stream/v1")) == []
+    assert validate(record, utterance_record_json_schema("ser.utterance/v3")) == []
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 2
+    offset_s = prefix / 16_000
+    assert [frame["start_s"] for frame in frames] == pytest.approx(
+        [0.32 + offset_s, 2.24 + offset_s]
+    )
+    assert [frame["end_s"] for frame in frames] == pytest.approx([1.6 + offset_s, 3.52 + offset_s])
+    assert frames[-1]["end_s"] < final["elapsed_s"]
+    assert frames[0]["labels"] != frames[1]["labels"]
+    assert record["dimensions"] is not None
+    assert all(frame["dimensions"] is not None for frame in frames)
+    assert frames[0]["dimensions"] != frames[1]["dimensions"]
+
+
+@pytest.mark.parametrize("raw_hops", [False, True], ids=["xlsr", "raw"])
+def test_phrase_frames_cap_active_hops_keep_short_tail_and_reset(
+    tmp_path: Path, raw_hops: bool
+) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(
+        tmp_path / "phrases.ser", with_vad_trunk=False
+    )
+    encoder = _SyntheticRawHopEncoder() if raw_hops else _SyntheticStatefulEncoder()
+    offset_s = 0.0 if raw_hops else STREAM_FRAME_TAIL / 16_000
+
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, encoder),
+        config=StreamConfig(frame_mode="phrase", phrase_max_hops=4),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as stream:
+            stream.push_pcm(_tone(1.6 + offset_s, freq_hz=540.0))
+            stream.reset()
+            stream.push_pcm(_tone(2.72 + offset_s))
+            final = stream.finalize(reset=False)
+
+    record = final["record"]
+    assert record["status"] == "ok"
+    assert validate(record, utterance_record_json_schema("ser.utterance/v3")) == []
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 3
+    assert [frame["start_s"] for frame in frames] == pytest.approx(
+        [offset_s, 1.28 + offset_s, 2.56 + offset_s]
+    )
+    assert [frame["end_s"] for frame in frames] == pytest.approx(
+        [1.28 + offset_s, 2.56 + offset_s, final["elapsed_s"]]
+    )
+    assert frames[-1]["end_s"] <= final["elapsed_s"]
+    assert record["dimensions"] is None
+    assert all(frame["dimensions"] is None for frame in frames)
+
+
+def test_phrase_mode_falls_back_when_no_hops_are_active(tmp_path: Path) -> None:
+    stream_path, stream_sha = _write_streaming_artifact(tmp_path / "fallback.ser")
+    # The priming samples pass the whole-turn RMS gate, but the scored hop is silent.
+    wav = np.zeros(STREAM_FRAME_TAIL + STREAM_HOP_SAMPLES, dtype=np.float32)
+    wav[:STREAM_FRAME_TAIL] = 0.25
+    with StreamingAnalyzer._from_encoder(
+        model_path=stream_path,
+        expected_sha256=stream_sha,
+        encoder=cast(StatefulStreamEncoder, _SyntheticStatefulEncoder()),
+        config=StreamConfig(frame_mode="phrase"),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as stream:
+            stream.push_pcm(wav)
+            final = stream.finalize()
+    record = final["record"]
+    assert record["status"] == "ok"
+    assert record["frames"] == [
+        {
+            "start_s": 0.0,
+            "end_s": final["elapsed_s"],
+            "labels": record["labels"],
+            "dimensions": record["dimensions"],
+        }
+    ]
 
 
 def test_api_import_still_leaves_torch_scipy_ort_unloaded_after_stream_v1() -> None:

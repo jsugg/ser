@@ -111,6 +111,10 @@ class StreamConfig:
     invalid values. ``isolation="inline"`` runs ORT inside the caller's process using
     ``max_threads`` intra-op threads and 1 inter-op thread on CPU only (zero double-IPC
     for already-isolated hosts such as ``ser_child.py``).
+
+    In ``frame_mode="phrase"``, ``phrase_pause_hops`` consecutive silent hops close a
+    phrase once it has at least ``phrase_min_active_hops`` active hops. A phrase also
+    closes at ``phrase_max_hops`` active hops or at the end of the turn.
     """
 
     min_duration_s: float = 0.3
@@ -123,6 +127,10 @@ class StreamConfig:
     max_concurrent_streams: int = 4
     isolation: Literal["inline"] = "inline"
     max_threads: int = 2
+    frame_mode: Literal["hop", "phrase"] = "hop"
+    phrase_pause_hops: int = 2
+    phrase_min_active_hops: int = 4
+    phrase_max_hops: int = 20
 
 
 @dataclass(frozen=True)

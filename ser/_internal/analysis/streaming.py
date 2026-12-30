@@ -73,6 +73,11 @@ def _finite_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _rms_dbfs(samples: NDArray[np.float32]) -> float:
+    mean_sq = float(np.mean(np.square(samples, dtype=np.float64))) if samples.size else 0.0
+    return -120.0 if mean_sq <= 0.0 else 20.0 * math.log10(math.sqrt(mean_sq))
+
+
 def validate_stream_config(config: StreamConfig) -> None:
     """Validate ``StreamConfig`` fields; raise ``AnalysisUsageError`` on invalid values."""
     if not isinstance(config, StreamConfig):
@@ -101,6 +106,14 @@ def validate_stream_config(config: StreamConfig) -> None:
         or config.isolation != "inline"
         or type(config.max_threads) is not int
         or config.max_threads < 1
+        or not isinstance(config.frame_mode, str)
+        or config.frame_mode not in ("hop", "phrase")
+        or type(config.phrase_pause_hops) is not int
+        or config.phrase_pause_hops < 1
+        or type(config.phrase_min_active_hops) is not int
+        or config.phrase_min_active_hops < 1
+        or type(config.phrase_max_hops) is not int
+        or config.phrase_max_hops < config.phrase_min_active_hops
     ):
         raise AnalysisUsageError("Invalid stream configuration.") from None
 
@@ -283,6 +296,9 @@ class StreamSession:
             decay_tau_s=self._config.rolling_decay_tau_s,
             hop_s=self._hop_samples / float(STREAM_SAMPLE_RATE_HZ),
         )
+        self._phrase_stats = _RunningStats(self._encoder.hidden_size)
+        self._frames: list[UtteranceFrameV3]
+        self._phrase_frames: list[UtteranceFrameV3]
         self._slot_released: list[bool] = [False]
         self._finalizer = weakref.finalize(self, _release_slot_once, analyzer, self._slot_released)
         self._reset_buffers()
@@ -301,15 +317,27 @@ class StreamSession:
         self._last_emit_hop = 0
         self._seq = 0
         self._ema_dimensions: dict[str, float] | None = None
-        self._frames: list[UtteranceFrameV3] = []
+        self._clear_frames()
         self._features_ns = 0
         self._predict_ns = 0
+
+    def _reset_phrase(self) -> None:
+        self._phrase_stats.reset()
+        self._phrase_start_s = 0.0
+        self._phrase_end_s = 0.0
+        self._phrase_active_hops = 0
+        self._phrase_silent_run = 0
+
+    def _clear_frames(self) -> None:
+        self._frames = []
+        self._phrase_frames = []
+        self._reset_phrase()
 
     def _mark_broken(self, mode: Literal["too_long", "failed"]) -> None:
         self._state_mode = mode
         self._enc_state = None
         self._pending_raw = np.empty(0, dtype=np.float32)
-        self._frames = []
+        self._clear_frames()
 
     def _require_pushable(self) -> None:
         if self._state_mode != "open" or self._analyzer._closed:
@@ -363,6 +391,67 @@ class StreamSession:
             return "low_confidence", best_label, best_score
         return "ok", best_label, best_score
 
+    def _flush_phrase(self) -> bool:
+        if self._phrase_end_s <= self._phrase_start_s:
+            return True
+        probs, dims = self._score_pooled(self._phrase_stats.pooled_mean_std(use_rolling=False))
+        if probs is None:
+            return False
+        self._phrase_frames.append(
+            {
+                "start_s": self._phrase_start_s,
+                "end_s": self._phrase_end_s,
+                "labels": probs,
+                "dimensions": dims,
+            }
+        )
+        self._reset_phrase()
+        return True
+
+    def _record_hop_frame(
+        self,
+        hidden: NDArray[np.float32],
+        *,
+        active: bool,
+        start_s: float,
+        end_s: float,
+    ) -> bool:
+        if self._config.frame_mode == "phrase":
+            if end_s <= start_s:
+                return True
+            if active:
+                self._phrase_silent_run = 0
+                if self._phrase_active_hops == 0:
+                    self._phrase_start_s = start_s
+                self._phrase_stats.update_batch(hidden)
+                self._phrase_active_hops += 1
+                self._phrase_end_s = end_s
+                if self._phrase_active_hops >= self._config.phrase_max_hops:
+                    return self._flush_phrase()
+            elif self._phrase_active_hops > 0:
+                self._phrase_silent_run += 1
+                if (
+                    self._phrase_silent_run >= self._config.phrase_pause_hops
+                    and self._phrase_active_hops >= self._config.phrase_min_active_hops
+                ):
+                    return self._flush_phrase()
+            return True
+
+        h64 = hidden.astype(np.float64)
+        hop_pooled = np.concatenate([h64.mean(axis=0), h64.std(axis=0)], axis=0)[None, :]
+        probs, dims = self._score_pooled(hop_pooled)
+        if probs is None:
+            return False
+        self._frames.append(
+            {
+                "start_s": 0.0 if not self._frames else start_s,
+                "end_s": end_s,
+                "labels": probs,
+                "dimensions": dims,
+            }
+        )
+        return True
+
     def _run_one_hop(
         self,
         raw_hop: NDArray[np.float32],
@@ -372,16 +461,11 @@ class StreamSession:
         force_run: bool = False,
     ) -> bool:
         assert self._enc_state is not None
-        hop_msq = float(np.mean(np.square(raw_hop, dtype=np.float64)))
-        hop_dbfs = -120.0 if hop_msq <= 0.0 else 20.0 * math.log10(math.sqrt(hop_msq))
+        active = _rms_dbfs(raw_hop) >= self._config.silence_rms_dbfs
 
         # Skip leading pre-speech silent hops so silent room noise neither pollutes
         # the causal normalizer's running variance nor fills the encoder KV cache.
-        if (
-            not force_run
-            and self._active_stats.count == 0
-            and hop_dbfs < self._config.silence_rms_dbfs
-        ):
+        if not force_run and self._active_stats.count == 0 and not active:
             if self._raw_hop_encoder is None:
                 self._tail_raw = raw_hop[-STREAM_FRAME_TAIL:].copy()
             self._hops_processed += 1
@@ -397,6 +481,8 @@ class StreamSession:
                 assert self._tail_raw is not None
                 if self._tail_norm is None:
                     self._tail_norm = self._norm.push(self._tail_raw)
+                if raw_hop.size < self._hop_samples:
+                    raw_hop = np.pad(raw_hop, (0, self._hop_samples - raw_hop.size))
                 norm_new = self._norm.push(raw_hop)
                 window = np.concatenate([self._tail_norm, norm_new])[None, :]
                 self._tail_norm = window[0, -STREAM_FRAME_TAIL:].copy()
@@ -406,13 +492,20 @@ class StreamSession:
             self._features_ns += time.monotonic_ns() - t0
 
             self._all_stats.update_batch(hidden)
-            if hop_dbfs >= self._config.silence_rms_dbfs:
+            if active:
                 self._active_stats.update_batch(hidden)
-
-            # Compute per-hop frame scores for final UtteranceRecordV3 frame timeline
-            h64 = hidden.astype(np.float64)
-            hop_pooled = np.concatenate([h64.mean(axis=0), h64.std(axis=0)], axis=0)[None, :]
-            hop_probs, hop_dims = self._score_pooled(hop_pooled)
+            if self._config.frame_mode == "phrase":
+                start_sample = self._hops_processed * self._hop_samples
+                if self._raw_hop_encoder is None:
+                    # XLS-R consumes an initial priming prefix outside the RMS hop.
+                    start_sample += STREAM_FRAME_TAIL
+                hop_start_s = start_sample / STREAM_SAMPLE_RATE_HZ
+                hop_end_s = min(start_sample + self._hop_samples, self._total_samples) / (
+                    STREAM_SAMPLE_RATE_HZ
+                )
+            frame_ok = self._record_hop_frame(
+                hidden, active=active, start_s=hop_start_s, end_s=hop_end_s
+            )
         except BaseException:
             self._mark_broken("failed")
             if self._analyzer._closed:
@@ -421,19 +514,10 @@ class StreamSession:
                 ) from None
             raise
 
-        if hop_probs is None:
+        if not frame_ok:
             self._mark_broken("failed")
             return False
 
-        frame_start_s = 0.0 if not self._frames else hop_start_s
-        self._frames.append(
-            {
-                "start_s": frame_start_s,
-                "end_s": hop_end_s,
-                "labels": hop_probs,
-                "dimensions": hop_dims,
-            }
-        )
         self._hops_processed += 1
         return True
 
@@ -624,36 +708,38 @@ class StreamSession:
                 status = "silent"
             else:
                 hop_ok = True
+                phrase_mode = self._config.frame_mode == "phrase"
+                force_tail = self._all_stats.count == 0 if phrase_mode else not self._frames
                 if self._raw_hop_encoder is not None:
                     assert self._enc_state is not None
-                    tail_msq = (
-                        float(np.mean(np.square(self._pending_raw, dtype=np.float64)))
-                        if self._pending_raw.size > 0
-                        else 0.0
-                    )
-                    tail_dbfs = (
-                        -120.0 if tail_msq <= 0.0 else 20.0 * math.log10(math.sqrt(tail_msq))
-                    )
+                    active = _rms_dbfs(self._pending_raw) >= self._config.silence_rms_dbfs
                     try:
                         t0 = time.monotonic_ns()
                         tail_h, self._enc_state = self._raw_hop_encoder.flush_raw_tail(
                             self._pending_raw,
                             cast("NemotronStreamState", self._enc_state),
-                            force_run=not self._frames,
+                            force_run=force_tail,
                         )
                         self._features_ns += time.monotonic_ns() - t0
                         self._pending_raw = np.empty(0, dtype=np.float32)
-                        hop_probs: dict[str, float] | None = None
-                        hop_dims: UtteranceDimensions | None = None
                         if tail_h is not None and tail_h.shape[0] > 0:
                             self._all_stats.update_batch(tail_h)
-                            if tail_dbfs >= self._config.silence_rms_dbfs or not self._frames:
+                            if active or force_tail:
                                 self._active_stats.update_batch(tail_h)
-                            h64 = tail_h.astype(np.float64)
-                            hop_pooled = np.concatenate(
-                                [h64.mean(axis=0), h64.std(axis=0)], axis=0
-                            )[None, :]
-                            hop_probs, hop_dims = self._score_pooled(hop_pooled)
+                            hop_start_s = self._hops_processed * (
+                                self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
+                            )
+                            if phrase_mode:
+                                hop_start_s = (
+                                    self._hops_processed * self._hop_samples / STREAM_SAMPLE_RATE_HZ
+                                )
+                            hop_ok = self._record_hop_frame(
+                                tail_h, active=active, start_s=hop_start_s, end_s=elapsed_s
+                            )
+                            if hop_ok:
+                                self._hops_processed += 1
+                            else:
+                                self._mark_broken("failed")
                     except BaseException:
                         self._mark_broken("failed")
                         if self._analyzer._closed:
@@ -661,23 +747,6 @@ class StreamSession:
                                 "StreamingAnalyzer was closed while flushing tail."
                             ) from None
                         raise
-                    if tail_h is not None and tail_h.shape[0] > 0:
-                        if hop_probs is None:
-                            self._mark_broken("failed")
-                            hop_ok = False
-                        else:
-                            hop_start_s = self._hops_processed * (
-                                self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
-                            )
-                            self._frames.append(
-                                {
-                                    "start_s": 0.0 if not self._frames else hop_start_s,
-                                    "end_s": elapsed_s,
-                                    "labels": hop_probs,
-                                    "dimensions": hop_dims,
-                                }
-                            )
-                            self._hops_processed += 1
                 else:
                     # Flush remaining samples into a final zero-padded hop if needed
                     if self._tail_raw is None:
@@ -687,9 +756,11 @@ class StreamSession:
                         )
                         self._tail_raw = padded_tail[:STREAM_FRAME_TAIL].copy()
                         self._pending_raw = self._pending_raw[STREAM_FRAME_TAIL:]
-                    if not self._frames or self._pending_raw.size >= STREAM_FRAME_RF:
-                        pad_len = max(0, self._hop_samples - self._pending_raw.size)
-                        tail_hop = np.pad(self._pending_raw, (0, pad_len))[: self._hop_samples]
+                    if force_tail or self._pending_raw.size >= STREAM_FRAME_RF:
+                        tail_hop = self._pending_raw
+                        if not phrase_mode:
+                            pad_len = max(0, self._hop_samples - tail_hop.size)
+                            tail_hop = np.pad(tail_hop, (0, pad_len))[: self._hop_samples]
                         hop_start_s = self._hops_processed * (
                             self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
                         )
@@ -697,11 +768,12 @@ class StreamSession:
                             tail_hop,
                             hop_start_s=hop_start_s,
                             hop_end_s=elapsed_s,
-                            force_run=not self._frames,
+                            force_run=force_tail,
                         )
                         self._pending_raw = np.empty(0, dtype=np.float32)
 
-                if not hop_ok or not self._frames:
+                has_features = self._all_stats.count > 0 if phrase_mode else bool(self._frames)
+                if not hop_ok or not has_features:
                     status = "model_error"
                 else:
                     stats = self._active_stats if self._active_stats.count > 0 else self._all_stats
@@ -715,22 +787,39 @@ class StreamSession:
                             scores, language=effective_language
                         )
                         status = policy_status
-                        if policy_status == "ok":
+                        if policy_status == "ok" and phrase_mode and not self._flush_phrase():
+                            status = "model_error"
+                        elif policy_status == "ok":
                             labels, best_name, confidence = scores, best_label, best_score
                             dimensions = vad_dims
                             uncertainty = compute_uncertainty(scores)
-                            # Align last frame's end_s to exact elapsed_s so coverage is gap-free
-                            final_frames = [dict(frame) for frame in self._frames]
-                            final_frames[-1]["end_s"] = elapsed_s
-                            # Enforce all-or-nothing frame dimensions consistency with top-level
-                            if dimensions is None:
-                                for f in final_frames:
-                                    f["dimensions"] = None
-                            elif any(f["dimensions"] is None for f in final_frames):
-                                for f in final_frames:
-                                    if f["dimensions"] is None:
-                                        f["dimensions"] = dict(dimensions)
-                            frames = cast(list[UtteranceFrameV3], final_frames)
+                            if phrase_mode:
+                                frames = self._phrase_frames or [
+                                    {
+                                        "start_s": 0.0,
+                                        "end_s": elapsed_s,
+                                        "labels": scores,
+                                        "dimensions": vad_dims,
+                                    }
+                                ]
+                                if dimensions is None or any(
+                                    f["dimensions"] is None for f in frames
+                                ):
+                                    dimensions = None
+                                    for phrase_frame in frames:
+                                        phrase_frame["dimensions"] = None
+                            else:
+                                # Align last frame to elapsed_s so coverage is gap-free.
+                                final_frames = [dict(frame) for frame in self._frames]
+                                final_frames[-1]["end_s"] = elapsed_s
+                                if dimensions is None:
+                                    for f in final_frames:
+                                        f["dimensions"] = None
+                                elif any(f["dimensions"] is None for f in final_frames):
+                                    for f in final_frames:
+                                        if f["dimensions"] is None:
+                                            f["dimensions"] = dict(dimensions)
+                                frames = cast(list[UtteranceFrameV3], final_frames)
                         else:
                             if policy_status == "low_confidence":
                                 dimensions = vad_dims
@@ -786,7 +875,7 @@ class StreamSession:
             self._state_mode = "finalized"
             self._enc_state = None
             self._pending_raw = np.empty(0, dtype=np.float32)
-            self._frames = []
+            self._clear_frames()
         return event
 
     def reset(self) -> None:
@@ -807,7 +896,7 @@ class StreamSession:
         self._state_mode = "closed"
         self._enc_state = None
         self._pending_raw = np.empty(0, dtype=np.float32)
-        self._frames = []
+        self._clear_frames()
         self._finalizer.detach()
         _release_slot_once(self._analyzer, self._slot_released)
 
