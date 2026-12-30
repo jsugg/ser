@@ -6,7 +6,7 @@ import math
 import os
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -179,6 +179,43 @@ def _normalize_vad(raw: NDArray[np.floating[Any]] | None) -> UtteranceDimensions
             return None
         vals.append(min(max(float(val), -1.0), 1.0))
     return {"valence": vals[0], "arousal": vals[1], "dominance": vals[2]}
+
+
+def _aggregate_phrase_frames(
+    frames: Sequence[UtteranceFrameV3], label_names: tuple[str, ...]
+) -> tuple[dict[str, float] | None, UtteranceDimensions | None]:
+    if not frames:
+        return None, None
+
+    weights = [max(f["end_s"] - f["start_s"], 0.0) for f in frames]
+    if not any(weights):
+        weights = [1.0] * len(frames)
+
+    expected_labels = set(label_names)
+    probabilities = []
+    dimensions = []
+    for frame in frames:
+        labels = frame["labels"]
+        if labels.keys() != expected_labels:
+            return None, None
+        row = np.asarray([labels[name] for name in label_names])
+        if _normalize_probs(row, label_names) is None:
+            return None, None
+        probabilities.append(row)
+        dims = frame["dimensions"]
+        if dims is not None:
+            dimensions.append([dims["valence"], dims["arousal"], dims["dominance"]])
+
+    if len(frames) == 1:
+        vad = frames[0]["dimensions"]
+        if dimensions and _normalize_vad(np.asarray(dimensions[0])) is None:
+            vad = None
+        return frames[0]["labels"], vad
+
+    scores = _normalize_probs(np.average(probabilities, axis=0, weights=weights), label_names)
+    if scores is None or len(dimensions) != len(frames):
+        return scores, None
+    return scores, _normalize_vad(np.average(dimensions, axis=0, weights=weights))
 
 
 class _RunningStats:
@@ -392,7 +429,12 @@ class StreamSession:
         return "ok", best_label, best_score
 
     def _flush_phrase(self) -> bool:
-        if self._phrase_end_s <= self._phrase_start_s:
+        if (
+            self._phrase_active_hops == 0
+            or self._phrase_stats.count == 0
+            or self._phrase_end_s <= self._phrase_start_s
+        ):
+            self._reset_phrase()
             return True
         probs, dims = self._score_pooled(self._phrase_stats.pooled_mean_std(use_rolling=False))
         if probs is None:
@@ -773,13 +815,20 @@ class StreamSession:
                         self._pending_raw = np.empty(0, dtype=np.float32)
 
                 has_features = self._all_stats.count > 0 if phrase_mode else bool(self._frames)
-                if not hop_ok or not has_features:
+                if not hop_ok or not has_features or (phrase_mode and not self._flush_phrase()):
                     status = "model_error"
                 else:
-                    stats = self._active_stats if self._active_stats.count > 0 else self._all_stats
-                    # Terminal record always scores the full-utterance accumulated stats
-                    # (rolling_decay_tau_s applies strictly to incremental partials).
-                    scores, vad_dims = self._score_pooled(stats.pooled_mean_std(use_rolling=False))
+                    if phrase_mode and self._phrase_frames:
+                        scores, vad_dims = _aggregate_phrase_frames(
+                            self._phrase_frames, identity.labels
+                        )
+                    else:
+                        stats = (
+                            self._active_stats if self._active_stats.count > 0 else self._all_stats
+                        )
+                        scores, vad_dims = self._score_pooled(
+                            stats.pooled_mean_std(use_rolling=False)
+                        )
                     if scores is None:
                         status = "model_error"
                     else:
@@ -787,14 +836,14 @@ class StreamSession:
                             scores, language=effective_language
                         )
                         status = policy_status
-                        if policy_status == "ok" and phrase_mode and not self._flush_phrase():
-                            status = "model_error"
-                        elif policy_status == "ok":
+                        if policy_status == "ok":
                             labels, best_name, confidence = scores, best_label, best_score
                             dimensions = vad_dims
                             uncertainty = compute_uncertainty(scores)
                             if phrase_mode:
-                                frames = self._phrase_frames or [
+                                frames = [
+                                    cast(UtteranceFrameV3, dict(f)) for f in self._phrase_frames
+                                ] or [
                                     {
                                         "start_s": 0.0,
                                         "end_s": elapsed_s,
@@ -802,10 +851,7 @@ class StreamSession:
                                         "dimensions": vad_dims,
                                     }
                                 ]
-                                if dimensions is None or any(
-                                    f["dimensions"] is None for f in frames
-                                ):
-                                    dimensions = None
+                                if dimensions is None:
                                     for phrase_frame in frames:
                                         phrase_frame["dimensions"] = None
                             else:

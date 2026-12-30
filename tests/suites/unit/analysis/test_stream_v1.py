@@ -46,6 +46,7 @@ from ser.api import (
     AnalysisConfig,
     AnalysisModelLoadError,
     AnalysisUsageError,
+    LanguageHint,
     LicenceRecord,
     StreamCapacityError,
     StreamClosedError,
@@ -56,6 +57,7 @@ from ser.api import (
     StreamSession,
     TrainingAudioForm,
     UtteranceAnalyzer,
+    UtteranceFrameV3,
     UtteranceRecordV3,
     stream_event_json_schema,
     utterance_record_json_schema,
@@ -1340,6 +1342,200 @@ def test_phrase_frames_cap_active_hops_keep_short_tail_and_reset(
     assert frames[-1]["end_s"] <= final["elapsed_s"]
     assert record["dimensions"] is None
     assert all(frame["dimensions"] is None for frame in frames)
+
+
+def _phrase_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    raw_hops: bool = False,
+    single: bool = False,
+    floor: float | None = None,
+    language: LanguageHint = "en",
+    missing_vad: bool = False,
+    invalid_tail: bool = False,
+) -> UtteranceRecordV3:
+    from ser._internal.models.artifact_safe import SafeClassifier
+
+    def run_hop(
+        self: _SyntheticStatefulEncoder, audio_window: np.ndarray, state: StreamState
+    ) -> tuple[np.ndarray, StreamState]:
+        self.hop_calls += 1
+        mean = -1.0 if self.hop_calls <= 4 else 1.0
+        return np.full((self.chunk_frames, self.hidden_size), mean, dtype=np.float32), state
+
+    def proba(self: SafeClassifier, pooled: np.ndarray) -> np.ndarray:
+        # Between-phrase variance flips the pooled prediction even though each phrase is calm.
+        if pooled[0, 8] > 0.5:
+            return np.array([[0.2, 0.2, 0.2, 0.4]])
+        if pooled[0, 0] < 0:
+            return np.array([[0.05, 0.85, 0.05, 0.05]])
+        return np.array([[0.05, np.nan if invalid_tail else 0.70, 0.15, 0.10]])
+
+    def vad(self: SafeClassifier, pooled: np.ndarray) -> np.ndarray | None:
+        if pooled[0, 0] < 0:
+            return np.array([[-0.6, 0.6, 0.3]])
+        return None if missing_vad else np.array([[0.6, -0.3, 0.0]])
+
+    monkeypatch.setattr(_SyntheticStatefulEncoder, "run_hop", run_hop)
+    monkeypatch.setattr(SafeClassifier, "predict_proba", proba)
+    monkeypatch.setattr(SafeClassifier, "predict_bounded_vad", vad)
+    path, sha = _write_streaming_artifact(
+        tmp_path / "turn.ser", confidence_floor=floor, proven_languages=("en",)
+    )
+    encoder = _SyntheticRawHopEncoder() if raw_hops else _SyntheticStatefulEncoder()
+    parts = [np.zeros(0 if raw_hops else STREAM_FRAME_TAIL, dtype=np.float32), _tone(1.28)]
+    if not single:
+        parts.extend([np.zeros(2 * STREAM_HOP_SAMPLES, dtype=np.float32), _tone(2.56)])
+    with StreamingAnalyzer._from_encoder(
+        model_path=path,
+        expected_sha256=sha,
+        encoder=cast(StatefulStreamEncoder, encoder),
+        config=StreamConfig(frame_mode="phrase"),
+    ) as analyzer:
+        with analyzer.open_stream(language="en") as stream:
+            partials = stream.push_pcm(np.concatenate(parts))
+            if not single:
+                if floor is None:
+                    assert partials[-1]["top_label"] == "sad"
+                else:
+                    assert partials[-1]["status"] == "low_confidence"
+            cached = stream._phrase_frames
+            final = stream.finalize(language=language)
+            if missing_vad:
+                assert cached[0]["dimensions"] is not None
+
+    record = final["record"]
+    assert validate(final, stream_event_json_schema("ser.stream/v1")) == []
+    assert validate(record, utterance_record_json_schema("ser.utterance/v3")) == []
+    assert record_type_errors(record, UtteranceRecordV3) == []
+    return record
+
+
+@pytest.mark.parametrize("raw_hops", [False, True], ids=["xlsr", "raw"])
+def test_phrase_turn_weights_labels_and_dimensions_by_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_hops: bool
+) -> None:
+    record = _phrase_turn(tmp_path, monkeypatch, raw_hops=raw_hops)
+    assert record["status"] == "ok"
+    assert record["top_label"] == "calm"
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 2
+    assert [f["end_s"] - f["start_s"] for f in frames] == pytest.approx([1.28, 2.56])
+    first, second = frames
+    assert [f["labels"]["calm"] for f in frames] == pytest.approx([0.85, 0.70])
+    assert record["labels"] == pytest.approx(
+        {k: (v + 2 * second["labels"][k]) / 3 for k, v in first["labels"].items()}
+    )
+    a, b = first["dimensions"], second["dimensions"]
+    assert a is not None and b is not None and a != b
+    assert record["dimensions"] == pytest.approx(
+        {
+            "valence": (a["valence"] + 2 * b["valence"]) / 3,
+            "arousal": (a["arousal"] + 2 * b["arousal"]) / 3,
+            "dominance": (a["dominance"] + 2 * b["dominance"]) / 3,
+        }
+    )
+
+
+@pytest.mark.parametrize("raw_hops", [False, True], ids=["xlsr", "raw"])
+def test_single_phrase_matches_frame_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_hops: bool
+) -> None:
+    record = _phrase_turn(tmp_path, monkeypatch, raw_hops=raw_hops, single=True)
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 1
+    assert record["labels"] == frames[0]["labels"]
+    assert record["dimensions"] == frames[0]["dimensions"]
+
+
+def test_phrase_policy_accepts_confident_phrases_despite_pooled_variance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _phrase_turn(tmp_path, monkeypatch, floor=0.65)
+    assert record["status"] == "ok"
+    assert record["confidence"] == pytest.approx(0.75)
+    assert record["frames"] is not None and len(record["frames"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("language", "status"), [("en", "low_confidence"), ("pt", "language_unproven")]
+)
+def test_phrase_policy_withholds_weighted_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, language: LanguageHint, status: str
+) -> None:
+    record = _phrase_turn(tmp_path, monkeypatch, floor=0.76, language=language)
+    assert record["status"] == status
+    assert record["frames"] is None
+    assert record["labels"] is None
+    assert record["top_label"] is None
+    assert record["confidence"] is None
+    assert record["uncertainty"] is None
+    dims = pytest.approx({"valence": 0.2, "arousal": 0.0, "dominance": 0.1})
+    assert record["dimensions"] == (dims if status == "low_confidence" else None)
+    output = record.get("unaccepted_model_output")
+    assert output is not None
+    assert output["scores"] == pytest.approx(
+        {"angry": 0.05, "calm": 0.75, "happy": 0.35 / 3, "sad": 0.25 / 3}
+    )
+    assert output["confidence"] == pytest.approx(0.75)
+    assert output["language"] == language
+    assert output["dimensions"] == dims
+
+
+def test_phrase_missing_vad_clears_only_emitted_dimensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _phrase_turn(tmp_path, monkeypatch, missing_vad=True)
+    assert record["status"] == "ok"
+    assert record["dimensions"] is None
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 2
+    assert all(f["dimensions"] is None for f in frames)
+
+
+def test_phrase_invalid_tail_precedes_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _phrase_turn(tmp_path, monkeypatch, invalid_tail=True, floor=0.65)
+    assert record["status"] == "model_error"
+    assert record["frames"] is None
+    assert record["labels"] is None
+    assert record["dimensions"] is None
+    assert "unaccepted_model_output" not in record
+
+
+def test_aggregate_phrase_frames_empty_single_and_zero_duration() -> None:
+    from ser._internal.analysis.streaming import _aggregate_phrase_frames
+
+    names = ("calm", "sad")
+    first: UtteranceFrameV3 = {
+        "start_s": 0.0,
+        "end_s": 0.0,
+        "labels": {"calm": 0.7, "sad": 0.2999999999999999},
+        "dimensions": {"valence": 0.2, "arousal": 0.3, "dominance": -0.4},
+    }
+    second: UtteranceFrameV3 = {
+        "start_s": 1.0,
+        "end_s": 1.0,
+        "labels": {"calm": 0.1, "sad": 0.9},
+        "dimensions": {"valence": 0.4, "arousal": 0.1, "dominance": 0.2},
+    }
+    assert _aggregate_phrase_frames([], names) == (None, None)
+    assert _aggregate_phrase_frames([first], names) == (first["labels"], first["dimensions"])
+    scores, dims = _aggregate_phrase_frames([first, second], names)
+    assert scores == pytest.approx({"calm": 0.4, "sad": 0.6})
+    assert dims == pytest.approx({"valence": 0.3, "arousal": 0.2, "dominance": -0.1})
+
+
+@pytest.mark.parametrize(
+    "labels", [{"calm": math.nan, "sad": 0.2}, {"calm": 1.0}, {"calm": 0.1, "sad": 0.2}]
+)
+def test_aggregate_phrase_frames_rejects_invalid_scores(labels: dict[str, float]) -> None:
+    from ser._internal.analysis.streaming import _aggregate_phrase_frames
+
+    frame: UtteranceFrameV3 = {"start_s": 0.0, "end_s": 1.0, "labels": labels, "dimensions": None}
+    assert _aggregate_phrase_frames([frame], ("calm", "sad")) == (None, None)
 
 
 def test_phrase_mode_falls_back_when_no_hops_are_active(tmp_path: Path) -> None:

@@ -114,7 +114,9 @@ class StreamConfig:
 
     In ``frame_mode="phrase"``, ``phrase_pause_hops`` consecutive silent hops close a
     phrase once it has at least ``phrase_min_active_hops`` active hops. A phrase also
-    closes at ``phrase_max_hops`` active hops or at the end of the turn.
+    closes at ``phrase_max_hops`` active hops or at the end of the turn. The final
+    verdict weights phrase probabilities and dimensions by phrase duration before
+    applying the reading policy. Partial events keep using pooled features.
     """
 
     min_duration_s: float = 0.3
