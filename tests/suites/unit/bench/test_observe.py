@@ -122,10 +122,22 @@ def test_load_gets_the_cards_artifact_digest_and_the_runs_settings(
     assert isinstance(config, AnalysisConfig)
     assert config.targets == AnalysisConfig().targets
     assert config.schema_version == "ser.utterance/v2"
+    assert config.frame_mode == "window"
+    assert config.phrase_pause_hops == 2
+    assert config.phrase_min_active_hops == 4
+    assert config.phrase_max_hops == 20
     assert {
         k: v
         for k, v in dataclasses.asdict(config).items()
-        if k not in {"targets", "schema_version"}
+        if k
+        not in {
+            "targets",
+            "schema_version",
+            "frame_mode",
+            "phrase_pause_hops",
+            "phrase_min_active_hops",
+            "phrase_max_hops",
+        }
     } == synth.ANALYSIS_CONFIG
 
 

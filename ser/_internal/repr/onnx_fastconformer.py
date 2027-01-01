@@ -136,23 +136,68 @@ PINNED_FASTCONFORMER_ONNX_GRAPHS: Final[Mapping[tuple[str, str, str], PinnedOnnx
 )
 
 
+# Additional approved FastConformer Int8 ONNX graphs keyed by (repo_id, revision, layer_policy).
+# Dynamic QInt8 (opset 17, folded 1x1 convs) matches Static A16W8 (~0.999 cosine, 100% CREMA-D 42
+# top-1 agreement) at ~5.8x faster CPU phrase latency (~46-96 ms for 2-6.4 s phrases on Zen 5 2T).
+PINNED_FASTCONFORMER_ONNX_ALTERNATES: Final[
+    Mapping[tuple[str, str, str], tuple[PinnedOnnxGraph, ...]]
+] = MappingProxyType(
+    {
+        (
+            "nvidia/parakeet-tdt-0.6b-v3",
+            "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
+            "layers:10,11,12,13,14,15,16,17,18,19,20,21",
+        ): (
+            PinnedOnnxGraph(
+                sha256="4e20e4f7d6f038672a797f7e900189bc6fe7cbc91d2d52d87b8b80d56eceb741",
+                size_bytes=535_817_845,
+                opset_version=17,
+                quantization_options=(
+                    ("op_types_to_quantize", ("MatMul", "Gemm")),
+                    ("per_channel", False),
+                    ("pointwise_conv1d_folded_to_linear", True),
+                    ("quantization_mode", "dynamic"),
+                    ("reduce_range", False),
+                    ("use_external_data_format", False),
+                    ("weight_type", "QInt8"),
+                ),
+                layer_policy="layers:10,11,12,13,14,15,16,17,18,19,20,21",
+            ),
+        ),
+    }
+)
+
+
 def pinned_fastconformer_onnx_graph(
     repo_id: str,
     revision: str,
     *,
     layer_policy: str = "last",
+    onnx_sha256: str | None = None,
 ) -> PinnedOnnxGraph | None:
-    """Returns the approved FastConformer Int8 graph for one checkpoint and layer policy, if any."""
-    graph = PINNED_FASTCONFORMER_ONNX_GRAPHS.get((repo_id, revision, layer_policy))
-    if graph is None or graph.layer_policy != layer_policy:
-        return None
-    return graph
+    """Returns the approved FastConformer Int8 graph for one checkpoint and layer policy, if any.
+
+    When ``onnx_sha256`` is supplied, matches the primary pin or any approved alternate pin for
+    the same ``(repo_id, revision, layer_policy)`` tuple.
+    """
+    key = (repo_id, revision, layer_policy)
+    primary = PINNED_FASTCONFORMER_ONNX_GRAPHS.get(key)
+    if primary is not None and primary.layer_policy != layer_policy:
+        primary = None
+    if onnx_sha256 is not None:
+        if primary is not None and primary.sha256 == onnx_sha256:
+            return primary
+        for alternate in PINNED_FASTCONFORMER_ONNX_ALTERNATES.get(key, ()):
+            if alternate.layer_policy == layer_policy and alternate.sha256 == onnx_sha256:
+                return alternate
+    return primary
 
 
 def require_pinned_fastconformer_onnx_graph(
     model_id: str,
     *,
     layer_policy: str = "last",
+    onnx_sha256: str | None = None,
 ) -> PinnedOnnxGraph:
     """Returns the source-pinned FastConformer Int8 ONNX graph for ``model_id`` and ``layer_policy``."""
     repo_id, separator, revision = model_id.rpartition("@")
@@ -160,7 +205,9 @@ def require_pinned_fastconformer_onnx_graph(
         raise OnnxGraphNotPinned(
             f"ONNX FastConformer encoder requires a revision-pinned model_id, got {model_id!r}."
         )
-    graph = pinned_fastconformer_onnx_graph(repo_id, revision, layer_policy=layer_policy)
+    graph = pinned_fastconformer_onnx_graph(
+        repo_id, revision, layer_policy=layer_policy, onnx_sha256=onnx_sha256
+    )
     if graph is None:
         raise OnnxGraphNotPinned(
             f"No pinned Int8 FastConformer ONNX graph exists for {model_id!r} "
@@ -457,6 +504,7 @@ __all__ = [
     "FASTCONFORMER_ONNX_OUTPUT_NAME",
     "OnnxFastConformerBackend",
     "PINNED_FASTCONFORMER_LICENCES",
+    "PINNED_FASTCONFORMER_ONNX_ALTERNATES",
     "PINNED_FASTCONFORMER_ONNX_GRAPHS",
     "PINNED_FASTCONFORMER_SOURCE_SHA256",
     "load_verified_fastconformer_onnx_encoder",

@@ -88,6 +88,11 @@ class AnalysisConfig:
     isolate SER themselves. Inline never changes process-wide settings (priority,
     thread pools, environment): the caller owns its process, so ``max_threads`` and
     ``worker_nice`` apply in the worker only.
+    In ``frame_mode="phrase"``, ``phrase_pause_hops`` consecutive silent 0.32 s hops close
+    a phrase once it has at least ``phrase_min_active_hops`` active hops (or at
+    ``phrase_max_hops`` active hops / utterance end). Each phrase is encoded and scored
+    independently, and utterance probabilities and dimensions weight phrase frames by phrase
+    duration before applying the reading policy.
     """
 
     min_duration_s: float = 0.3
@@ -101,6 +106,10 @@ class AnalysisConfig:
     worker_start_timeout_s: float = 60.0
     targets: AnalysisTargets = field(default_factory=AnalysisTargets)
     schema_version: UtteranceSchemaVersion = "ser.utterance/v2"
+    frame_mode: Literal["window", "phrase"] = "window"
+    phrase_pause_hops: int = 2
+    phrase_min_active_hops: int = 4
+    phrase_max_hops: int = 20
 
 
 @dataclass(frozen=True)

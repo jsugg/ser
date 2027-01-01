@@ -83,7 +83,9 @@ def _check_release_graph(model: bytes, graph: OnnxGraph) -> None:
         _fail("the record's graph does not match the head's pin")
     repo, _, revision = spec.model_id.partition("@")
     if runtime.kind == "onnx-fastconformer-int8":
-        pin = pinned_fastconformer_onnx_graph(repo, revision, layer_policy=spec.layer_policy)
+        pin = pinned_fastconformer_onnx_graph(
+            repo, revision, layer_policy=spec.layer_policy, onnx_sha256=runtime.onnx_sha256
+        )
     else:
         pin = pinned_onnx_graph(repo, revision, layer_policy=spec.layer_policy)
     if pin is None or (graph.sha256, graph.size_bytes) != (pin.sha256, pin.size_bytes):

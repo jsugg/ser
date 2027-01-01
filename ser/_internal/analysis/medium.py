@@ -185,7 +185,9 @@ def _pinned_onnx_graph_for_head(request: BackendLoadRequest) -> PinnedOnnxGraph:
     try:
         if runtime.kind == "onnx-fastconformer-int8":
             pin = require_pinned_fastconformer_onnx_graph(
-                spec.model_id, layer_policy=spec.layer_policy
+                spec.model_id,
+                layer_policy=spec.layer_policy,
+                onnx_sha256=runtime.onnx_sha256,
             )
         else:
             pin = require_pinned_onnx_graph(spec.model_id, layer_policy=spec.layer_policy)

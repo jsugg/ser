@@ -875,6 +875,31 @@ def test_pinned_parakeet_a16w8_graph_metadata() -> None:
     assert opts["calibration_clip_count"] == 48
 
 
+def test_pinned_parakeet_dyn_int8_alternate_graph_metadata() -> None:
+    dyn_sha = "4e20e4f7d6f038672a797f7e900189bc6fe7cbc91d2d52d87b8b80d56eceb741"
+    graph = onnx_fastconformer.require_pinned_fastconformer_onnx_graph(
+        _PK_MODEL_ID,
+        layer_policy="layers:10,11,12,13,14,15,16,17,18,19,20,21",
+        onnx_sha256=dyn_sha,
+    )
+    assert graph.sha256 == dyn_sha
+    assert graph.size_bytes == 535_817_845
+    assert graph.opset_version == 17
+    opts = dict(graph.quantization_options)
+    assert opts["quantization_mode"] == "dynamic"
+    assert opts["weight_type"] == "QInt8"
+    assert opts["per_channel"] is False
+    assert opts["pointwise_conv1d_folded_to_linear"] is True
+
+    # Unknown digest still resolves to primary so callers emit the standard mismatch refusal.
+    primary = onnx_fastconformer.require_pinned_fastconformer_onnx_graph(
+        _PK_MODEL_ID,
+        layer_policy="layers:10,11,12,13,14,15,16,17,18,19,20,21",
+        onnx_sha256="0" * 64,
+    )
+    assert primary.sha256 == "3d720deb430c8976a41e01410f1449e1a23f4aad2b44d4a92b584568cafc03cb"
+
+
 def test_fastconformer_multi_chunk_uses_utterance_global_norm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

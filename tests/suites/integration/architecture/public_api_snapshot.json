@@ -237,6 +237,11 @@
             "bases": [],
             "kind": "class",
             "members": {
+              "frame_mode": {
+                "annotation": "Literal['window', 'phrase']",
+                "kind": "attribute",
+                "value": "'window'"
+              },
               "isolation": {
                 "annotation": "AnalysisIsolation",
                 "kind": "attribute",
@@ -256,6 +261,21 @@
                 "annotation": "float",
                 "kind": "attribute",
                 "value": "0.3"
+              },
+              "phrase_max_hops": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "20"
+              },
+              "phrase_min_active_hops": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "4"
+              },
+              "phrase_pause_hops": {
+                "annotation": "int",
+                "kind": "attribute",
+                "value": "2"
               },
               "schema_version": {
                 "annotation": "UtteranceSchemaVersion",
