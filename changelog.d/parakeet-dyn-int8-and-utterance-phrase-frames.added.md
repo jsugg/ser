@@ -1,0 +1,1 @@
+- Pin the Dynamic QInt8 Parakeet-TDT-v3 (layers 10..21) ONNX encoder graph alongside Static A16W8 in `onnx_fastconformer`, and add opt-in pause-bounded `frame_mode="phrase"` segmentation with duration-weighted utterance aggregation to `AnalysisConfig` / `UtteranceAnalyzer`.

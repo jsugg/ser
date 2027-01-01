@@ -99,6 +99,14 @@ def _validate_config(config: AnalysisConfig) -> None:
         or type(targets.steady_memory_bytes) is not int
         or targets.steady_memory_bytes < 1
         or config.schema_version not in (UTTERANCE_SCHEMA_VERSION, UTTERANCE_SCHEMA_VERSION_V3)
+        or not isinstance(config.frame_mode, str)
+        or config.frame_mode not in ("window", "phrase")
+        or type(config.phrase_pause_hops) is not int
+        or config.phrase_pause_hops < 1
+        or type(config.phrase_min_active_hops) is not int
+        or config.phrase_min_active_hops < 1
+        or type(config.phrase_max_hops) is not int
+        or config.phrase_max_hops < config.phrase_min_active_hops
     ):
         raise AnalysisUsageError("Invalid analysis configuration.") from None
 

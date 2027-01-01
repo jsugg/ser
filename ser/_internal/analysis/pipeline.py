@@ -19,12 +19,14 @@ from ser._internal.analysis.backend import (
     BackendScores,
     OptionalDimensionsBackend,
 )
+from ser._internal.utils.audio_utils import CanonicalAudio
 from ser._internal.utils.feature_version import LEGACY_FEATURE_VERSION
 from ser.runtime.contracts import AnalysisConfig, LanguageHint
 from ser.runtime.schema import UtteranceStatus, UtteranceUncertainty
 
 _LOGGER = logging.getLogger(__name__)
 _DIMENSION_KEY_SET = frozenset(VAD_DIMENSION_KEYS)
+_PHRASE_HOP_SECONDS = 0.32
 
 # ``coverage_weighted_mean`` sums about three rounded terms per second of audio and
 # divides once, so a pooled score leaves [0, 1] by at most about (terms + 2) * 2**-53:
@@ -64,6 +66,111 @@ def analysis_deadline_s(config: AnalysisConfig, duration_s: float | None) -> flo
     path learns it while decoding, and the deadline is then extended once.
     """
     return max(config.timeout_floor_s, config.timeout_per_audio_second * (duration_s or 0.0))
+
+
+def segment_active_phrases(
+    samples: NDArray[np.float32] | NDArray[np.float64],
+    sample_rate_hz: int,
+    *,
+    silence_rms_dbfs: float,
+    phrase_pause_hops: int,
+    phrase_min_active_hops: int,
+    phrase_max_hops: int,
+) -> tuple[tuple[int, int], ...]:
+    """Segments canonical mono samples into pause-bounded active phrase ``(start, end)`` indices.
+
+    Matches ``StreamSession``'s 0.32 s hop RMS state machine: leading/trailing silence and
+    inter-phrase pauses of at least ``phrase_pause_hops`` silent hops are excluded once a phrase
+    has accumulated ``phrase_min_active_hops`` active hops, and phrases cap at
+    ``phrase_max_hops`` active hops.
+    """
+    total = int(samples.size)
+    if total <= 0 or sample_rate_hz <= 0:
+        return ()
+    hop_samples = max(1, int(round(_PHRASE_HOP_SECONDS * float(sample_rate_hz))))
+    spans: list[tuple[int, int]] = []
+    phrase_start = 0
+    phrase_end = 0
+    active_hops = 0
+    silent_run = 0
+
+    for start_sample in range(0, total, hop_samples):
+        end_sample = min(start_sample + hop_samples, total)
+        hop = samples[start_sample:end_sample]
+        mean_sq = float(np.mean(np.square(hop, dtype=np.float64)))
+        active = mean_sq > 0.0 and (20.0 * math.log10(math.sqrt(mean_sq)) >= silence_rms_dbfs)
+        if active:
+            silent_run = 0
+            if active_hops == 0:
+                phrase_start = start_sample
+            active_hops += 1
+            phrase_end = end_sample
+            if active_hops >= phrase_max_hops:
+                spans.append((phrase_start, phrase_end))
+                active_hops = 0
+                silent_run = 0
+        elif active_hops > 0:
+            silent_run += 1
+            if silent_run >= phrase_pause_hops and active_hops >= phrase_min_active_hops:
+                spans.append((phrase_start, phrase_end))
+                active_hops = 0
+                silent_run = 0
+
+    if active_hops > 0 and phrase_end > phrase_start:
+        spans.append((phrase_start, phrase_end))
+    return tuple(spans)
+
+
+def _aggregate_phrase_backend_scores(
+    phrase_frames: list[BackendFrame], labels: tuple[str, ...]
+) -> BackendScores:
+    """Duration-weighted utterance aggregation over independently scored phrase frames."""
+    weights = [max(frame.end_s - frame.start_s, 0.0) for frame in phrase_frames]
+    total_w = math.fsum(weights)
+    if total_w <= 0.0:
+        weights = [1.0] * len(phrase_frames)
+        total_w = float(len(phrase_frames))
+
+    agg_labels = {
+        label: math.fsum(
+            w * float(frame.labels[label]) for w, frame in zip(weights, phrase_frames, strict=True)
+        )
+        / total_w
+        for label in labels
+    }
+    all_have_dims = all(frame.dimensions is not None for frame in phrase_frames)
+    agg_dims: dict[str, float] | None = None
+    final_frames: list[BackendFrame] = phrase_frames
+    if all_have_dims:
+        agg_dims = {
+            key: math.fsum(
+                w * float(frame.dimensions[key])
+                for w, frame in zip(weights, phrase_frames, strict=True)
+                if frame.dimensions is not None
+            )
+            / total_w
+            for key in VAD_DIMENSION_KEYS
+        }
+    elif any(frame.dimensions is not None for frame in phrase_frames):
+        final_frames = [
+            BackendFrame(frame.start_s, frame.end_s, frame.labels, dimensions=None)
+            for frame in phrase_frames
+        ]
+    return BackendScores(agg_labels, tuple(final_frames), dimensions=agg_dims)
+
+
+def _score_backend(
+    backend: AnalysisBackend,
+    features: object,
+    job: AnalysisJob,
+    *,
+    deadline_monotonic_s: float,
+) -> BackendScores:
+    if not job.include_dimensions and isinstance(backend, OptionalDimensionsBackend):
+        return backend.score_without_dimensions(
+            features, language=job.language, deadline_monotonic_s=deadline_monotonic_s
+        )
+    return backend.score(features, language=job.language, deadline_monotonic_s=deadline_monotonic_s)
 
 
 def run_pipeline(
@@ -153,22 +260,80 @@ def run_pipeline(
     if time.monotonic() >= deadline_monotonic_s():
         return finish("timeout")
     try:
-        features = backend.extract(canonical, deadline_monotonic_s=deadline_monotonic_s())
-        if time.monotonic() >= deadline_monotonic_s():
-            return finish("timeout")
-        predict_ns = time.monotonic_ns()
-        features_ms = (predict_ns - started_ns) // 1_000_000
-        if report_features is not None:
-            report_features(features_ms, predict_ns)
-        if not job.include_dimensions and isinstance(backend, OptionalDimensionsBackend):
-            raw_scores = backend.score_without_dimensions(
-                features, language=job.language, deadline_monotonic_s=deadline_monotonic_s()
+        phrase_spans: tuple[tuple[int, int], ...] = ()
+        if config.frame_mode == "phrase":
+            phrase_spans = segment_active_phrases(
+                canonical.samples,
+                canonical.sample_rate,
+                silence_rms_dbfs=config.silence_rms_dbfs,
+                phrase_pause_hops=config.phrase_pause_hops,
+                phrase_min_active_hops=config.phrase_min_active_hops,
+                phrase_max_hops=config.phrase_max_hops,
             )
+
+        if phrase_spans:
+            phrase_frames: list[BackendFrame] = []
+            extract_ns_total = 0
+            predict_ns_total = 0
+            sr = float(canonical.sample_rate)
+            for start_sample, end_sample in phrase_spans:
+                if time.monotonic() >= deadline_monotonic_s():
+                    return finish("timeout")
+                phrase_dur_s = float(end_sample - start_sample) / sr
+                phrase_audio = CanonicalAudio(
+                    samples=canonical.samples[start_sample:end_sample],
+                    sample_rate=canonical.sample_rate,
+                    original_sample_rate=canonical.original_sample_rate,
+                    duration_seconds=phrase_dur_s,
+                )
+                t_ext = time.monotonic_ns()
+                phrase_features = backend.extract(
+                    phrase_audio, deadline_monotonic_s=deadline_monotonic_s()
+                )
+                t_pred = time.monotonic_ns()
+                extract_ns_total += t_pred - t_ext
+                if time.monotonic() >= deadline_monotonic_s():
+                    return finish("timeout")
+                phrase_raw = _score_backend(
+                    backend, phrase_features, job, deadline_monotonic_s=deadline_monotonic_s()
+                )
+                predict_ns_total += time.monotonic_ns() - t_pred
+                phrase_valid = validated_scores(phrase_raw, labels, phrase_dur_s)
+                if phrase_valid is None:
+                    return finish("model_error")
+                start_s = float(start_sample) / sr
+                end_s = min(float(end_sample) / sr, duration)
+                if end_s <= start_s:
+                    continue
+                phrase_frames.append(
+                    BackendFrame(
+                        start_s,
+                        end_s,
+                        phrase_valid.labels,
+                        dimensions=phrase_valid.dimensions,
+                    )
+                )
+            if not phrase_frames:
+                return finish("model_error")
+            now_ns = time.monotonic_ns()
+            features_ms = max(0, (now_ns - started_ns - predict_ns_total) // 1_000_000)
+            predict_ns = now_ns - predict_ns_total
+            if report_features is not None:
+                report_features(features_ms, predict_ns)
+            raw_scores = _aggregate_phrase_backend_scores(phrase_frames, labels)
+            scores = validated_scores(raw_scores, labels, duration, allow_frame_gaps=True)
         else:
-            raw_scores = backend.score(
-                features, language=job.language, deadline_monotonic_s=deadline_monotonic_s()
+            features = backend.extract(canonical, deadline_monotonic_s=deadline_monotonic_s())
+            if time.monotonic() >= deadline_monotonic_s():
+                return finish("timeout")
+            predict_ns = time.monotonic_ns()
+            features_ms = (predict_ns - started_ns) // 1_000_000
+            if report_features is not None:
+                report_features(features_ms, predict_ns)
+            raw_scores = _score_backend(
+                backend, features, job, deadline_monotonic_s=deadline_monotonic_s()
             )
-        scores = validated_scores(raw_scores, labels, duration)
+            scores = validated_scores(raw_scores, labels, duration)
     except MemoryError:
         raise
     except Exception:
@@ -177,7 +342,11 @@ def run_pipeline(
 
 
 def validated_scores(
-    scores: BackendScores, labels: tuple[str, ...], duration_s: float
+    scores: BackendScores,
+    labels: tuple[str, ...],
+    duration_s: float,
+    *,
+    allow_frame_gaps: bool = False,
 ) -> BackendScores | None:
     """Backend output as the record carries it, or ``None`` for ``model_error``.
 
@@ -230,10 +399,14 @@ def validated_scores(
     frames: list[BackendFrame] = []
     covered_to = previous_start = 0.0
     for frame in scores.frames:
-        if not previous_start <= frame.start_s <= covered_to:
-            return None
-        if not frame.start_s < frame.end_s <= duration_s:
-            return None
+        if allow_frame_gaps:
+            if not covered_to <= frame.start_s < frame.end_s <= duration_s:
+                return None
+        else:
+            if not previous_start <= frame.start_s <= covered_to:
+                return None
+            if not frame.start_s < frame.end_s <= duration_s:
+                return None
         normalized = normalize(frame.labels)
         if normalized is None:
             return None
@@ -256,7 +429,7 @@ def validated_scores(
         )
         previous_start = frame.start_s
         covered_to = max(covered_to, frame.end_s)
-    if not frames or covered_to != duration_s:
+    if not frames or (not allow_frame_gaps and covered_to != duration_s):
         return None
     return BackendScores(utterance, tuple(frames), dimensions=utterance_dimensions)
 
@@ -298,6 +471,7 @@ __all__ = [
     "analysis_deadline_s",
     "compute_uncertainty",
     "run_pipeline",
+    "segment_active_phrases",
     "top_label",
     "validated_scores",
 ]
