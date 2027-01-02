@@ -1647,3 +1647,204 @@ def test_running_stats_weights_rolling_ema_by_frame_count() -> None:
     decay_tail = _math.exp(-0.08 / 1.0)
     expected_mean = 10.0 / (4.0 * decay_tail + 1.0)
     assert float(pooled[0, 0]) == pytest.approx(expected_mean, rel=1e-6)
+
+
+class _SyntheticFastConformerEncoder:
+    """Deterministic sequence encoder recording every phrase call for parity tests."""
+
+    def __init__(self, hidden_size: int = 8) -> None:
+        self._hidden_size = hidden_size
+        self.calls: list[int] = []
+        self.closed = False
+
+    @property
+    def backend_id(self) -> str:
+        return "onnx_fastconformer"
+
+    @property
+    def feature_dim(self) -> int:
+        return self._hidden_size
+
+    def encode_sequence(self, audio: Any, sample_rate: int) -> Any:
+        from ser._internal.repr.backend import EncodedSequence
+
+        assert sample_rate == 16_000
+        self.calls.append(int(audio.size))
+        n_frames = max(1, int(round(audio.size / 1280)))
+        dur = float(audio.size) / float(sample_rate)
+        step = dur / float(n_frames)
+        starts = np.arange(n_frames, dtype=np.float64) * step
+        ends = starts + step
+        ends[-1] = dur
+        energy = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+        zc = float(np.mean(audio[1:] * audio[:-1] < 0.0)) if audio.size > 1 else 0.0
+        base = np.linspace(-1.0, 1.0, self._hidden_size, dtype=np.float32)
+        frames = np.stack(
+            [
+                (base * (0.5 + energy * 4.0) + zc * 2.0 + 0.01 * idx).astype(np.float32)
+                for idx in range(n_frames)
+            ],
+            axis=0,
+        )
+        return EncodedSequence(
+            embeddings=frames,
+            frame_start_seconds=starts,
+            frame_end_seconds=ends,
+            backend_id=self.backend_id,
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _write_fastconformer_batch_artifact(
+    path: Path,
+    *,
+    dim: int = 16,
+    with_vad_trunk: bool = True,
+) -> tuple[Path, str]:
+    from ser._internal.repr.onnx_fastconformer import (
+        PINNED_FASTCONFORMER_ONNX_ALTERNATES,
+        PINNED_FASTCONFORMER_SOURCE_SHA256,
+    )
+
+    (repo_id, revision, layer_policy), graphs = next(
+        iter(PINNED_FASTCONFORMER_ONNX_ALTERNATES.items())
+    )
+    pin = graphs[0]
+    source_sha = PINNED_FASTCONFORMER_SOURCE_SHA256[(repo_id, revision)]
+    policy = ReadingPolicy(
+        confidence_floor=0.30,
+        proven_language_set_id="stream-test/v1",
+        proven_languages=("en", "es", "pt"),
+    )
+    raw = encode_model(
+        _make_stream_head(dim=dim),
+        model_id="fastconformer-phrase-fixture",
+        profile="medium",
+        encoder_model_id=f"{repo_id}@{revision}",
+        encoder_layer_policy=layer_policy,
+        feature_version=1,
+        pooling_strategy="mean_std",
+        frame_size_seconds=10.0,
+        frame_stride_seconds=10.0,
+        datasets=(LicenceRecord("fixture", "cc-by-4.0", "open", "https://example.org"),),
+        training_audio=TrainingAudioForm(16_000, 1, True),
+        reading_policy=policy,
+        encoder_runtime=EncoderRuntime(
+            kind="onnx-fastconformer-int8",
+            onnx_sha256=pin.sha256,
+            onnx_size_bytes=pin.size_bytes,
+            source_sha256=dict(source_sha),
+        ),
+        vad_trunk=_make_vad_trunk(dim=dim) if with_vad_trunk else None,
+        created_at="2027-01-01T00:00:00Z",
+    )
+    path.write_bytes(raw)
+    return path, hashlib.sha256(raw).hexdigest()
+
+
+def test_fastconformer_phrase_streaming_encodes_incrementally_and_matches_batch_spans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_path, model_sha = _write_fastconformer_batch_artifact(tmp_path / "parakeet.ser")
+
+    # 1. Default hop mode MUST still refuse non-streaming FastConformer artifacts fail-closed.
+    with pytest.raises(AnalysisModelLoadError, match="requires a streaming model artifact"):
+        StreamingAnalyzer.load(
+            profile="medium",
+            model_path=model_path,
+            expected_sha256=model_sha,
+            config=StreamConfig(frame_mode="hop"),
+        )
+
+    # 2. Phrase mode loads via StreamingAnalyzer.load with pinned FastConformer ONNX loader.
+    synth = _SyntheticFastConformerEncoder(hidden_size=8)
+    fake_graph = tmp_path / "parakeet.onnx"
+    fake_graph.write_bytes(b"fake")
+    loaded_args: dict[str, object] = {}
+
+    def fake_loader(
+        onnx_path: Path | str,
+        *,
+        expected_sha256: str,
+        expected_size_bytes: int,
+        max_threads: int,
+        **_kwargs: object,
+    ) -> _SyntheticFastConformerEncoder:
+        loaded_args.update(
+            onnx_path=Path(onnx_path),
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+            max_threads=max_threads,
+        )
+        return synth
+
+    monkeypatch.setattr(
+        "ser._internal.repr.onnx_fastconformer.load_verified_fastconformer_onnx_encoder",
+        fake_loader,
+    )
+
+    cfg = StreamConfig(
+        frame_mode="phrase",
+        silence_rms_dbfs=-45.0,
+        phrase_pause_hops=2,
+        phrase_min_active_hops=4,
+        phrase_max_hops=6,
+        emit_interval_hops=2,
+        min_emit_hops=2,
+    )
+    # 0.32s lead sil + 1.28s speech (4 hops) + 0.64s pause (2 hops -> flush 1!)
+    # + 2.56s speech (8 hops -> max_hops=6 flush 2 + 2 hops left) + 0.16s active tail (flush 3 in finalize!)
+    wav = np.concatenate(
+        (
+            np.zeros(STREAM_HOP_SAMPLES, dtype=np.float32),
+            _tone(1.28, freq_hz=280.0),
+            np.zeros(2 * STREAM_HOP_SAMPLES, dtype=np.float32),
+            _tone(2.56, freq_hz=520.0),
+            _tone(0.16, freq_hz=520.0),
+        )
+    )
+    with StreamingAnalyzer.load(
+        profile="medium",
+        model_path=model_path,
+        expected_sha256=model_sha,
+        onnx_path=fake_graph,
+        config=cfg,
+    ) as analyzer:
+        assert loaded_args["onnx_path"] == fake_graph.resolve()
+        with analyzer.open_stream(language=None) as stream:
+            partials: list[StreamPartialEvent] = []
+            for off in range(0, wav.size, STREAM_HOP_SAMPLES):
+                partials.extend(stream.push_pcm(wav[off : off + STREAM_HOP_SAMPLES]))
+            # Phrases 1 and 2 must already have been encoded DURING push_pcm (before finalize)!
+            assert len(synth.calls) == 2
+            assert synth.calls == [4 * STREAM_HOP_SAMPLES, 6 * STREAM_HOP_SAMPLES]
+            # Partials after phrase 1 closed carry scored results without extra encoder calls.
+            assert any(p["status"] == "language_unproven" for p in partials)
+            assert len(synth.calls) == 2
+
+            final = stream.finalize(reset=False, language="en")
+            # Finalize encodes ONLY the final short phrase (2 hops + 0.16s tail).
+            assert len(synth.calls) == 3
+            assert synth.calls[-1] == 2 * STREAM_HOP_SAMPLES + int(round(0.16 * 16_000))
+
+    assert synth.closed
+    record = final["record"]
+    assert record["status"] == "ok"
+    assert validate(final, stream_event_json_schema("ser.stream/v1")) == []
+    assert validate(record, utterance_record_json_schema("ser.utterance/v3")) == []
+    frames = record["frames"]
+    assert frames is not None and len(frames) == 3
+    from ser._internal.analysis.pipeline import segment_active_phrases
+
+    expected_spans = segment_active_phrases(
+        wav,
+        16_000,
+        silence_rms_dbfs=cfg.silence_rms_dbfs,
+        phrase_pause_hops=cfg.phrase_pause_hops,
+        phrase_min_active_hops=cfg.phrase_min_active_hops,
+        phrase_max_hops=cfg.phrase_max_hops,
+    )
+    assert [f["start_s"] for f in frames] == pytest.approx([s / 16_000 for s, _ in expected_spans])
+    assert [f["end_s"] for f in frames] == pytest.approx([e / 16_000 for _, e in expected_spans])

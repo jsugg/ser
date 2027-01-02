@@ -18,6 +18,13 @@ from numpy.typing import NDArray
 
 from ser import __version__
 from ser._internal.analysis import artifact
+from ser._internal.analysis.backend import (
+    VAD_DIMENSION_KEYS,
+    BackendFrame,
+    coverage_weighted_dimensions,
+    coverage_weighted_mean,
+)
+from ser._internal.analysis.encoder_backend import clamp_window_spans
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
@@ -27,9 +34,16 @@ from ser._internal.analysis.errors import (
 )
 from ser._internal.analysis.pipeline import compute_uncertainty, top_label
 from ser._internal.models.artifact_safe import (
+    EncoderSpec,
     SafeClassifier,
     StreamEncoderRuntime,
     load_classifier_payload,
+)
+from ser._internal.pool import (
+    pool_encoded_sequence,
+    pooled_feature_multiplier,
+    speech_active_frame_mask,
+    temporal_pooling_windows,
 )
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
@@ -53,6 +67,7 @@ from ser.runtime.schema import (
 )
 
 if TYPE_CHECKING:
+    from ser._internal.repr.onnx_fastconformer import OnnxFastConformerBackend
     from ser._internal.repr.onnx_stream_nemotron import (
         NemotronStreamState,
         OnnxStreamNemotronBackend,
@@ -67,6 +82,7 @@ _ROUNDING_TOLERANCE: Final[float] = 1e-9
 STREAM_SAMPLE_RATE_HZ: Final[int] = 16_000
 STREAM_FRAME_RF: Final[int] = 400
 STREAM_FRAME_TAIL: Final[int] = 80
+_PHRASE_HOP_SAMPLES: Final[int] = 5_120  # 0.32 s @ 16 kHz (matches pipeline.segment_active_phrases)
 
 
 def _finite_number(value: object) -> bool:
@@ -308,41 +324,75 @@ class StreamSession:
         self._manifest = analyzer._manifest
         self._classifier = analyzer._classifier
         self._encoder = analyzer._encoder
+        self._encoder_spec: EncoderSpec | None = analyzer._encoder_spec
+        self._phrase_encoder: OnnxFastConformerBackend | None = (
+            cast("OnnxFastConformerBackend", self._encoder)
+            if hasattr(self._encoder, "encode_sequence")
+            else None
+        )
         self._raw_hop_encoder: OnnxStreamNemotronBackend | None = (
             cast("OnnxStreamNemotronBackend", self._encoder)
-            if hasattr(self._encoder, "run_raw_hop")
+            if self._phrase_encoder is None and hasattr(self._encoder, "run_raw_hop")
             else None
         )
         self._hop_samples = (
-            self._raw_hop_encoder.hop_samples
-            if self._raw_hop_encoder is not None
-            else self._encoder.chunk_frames * 320
+            _PHRASE_HOP_SAMPLES
+            if self._phrase_encoder is not None
+            else (
+                self._raw_hop_encoder.hop_samples
+                if self._raw_hop_encoder is not None
+                else cast("StatefulStreamEncoder", self._encoder).chunk_frames * 320
+            )
         )
         self._state_mode: Literal["open", "too_long", "failed", "finalized", "closed"] = "open"
         from ser._internal.repr.onnx_stream_xlsr import StreamingCausalNorm as _CausalNorm
 
         self._norm: StreamingCausalNorm = _CausalNorm(sample_rate_hz=STREAM_SAMPLE_RATE_HZ)
-        self._enc_state: StreamState | NemotronStreamState | None = self._encoder.init_state()
+        self._enc_state: StreamState | NemotronStreamState | None = (
+            None
+            if self._phrase_encoder is not None
+            else cast(
+                "StatefulStreamEncoder | OnnxStreamNemotronBackend", self._encoder
+            ).init_state()
+        )
+        hidden_dim = (
+            self._phrase_encoder.feature_dim
+            if self._phrase_encoder is not None
+            else cast(
+                "StatefulStreamEncoder | OnnxStreamNemotronBackend", self._encoder
+            ).hidden_size
+        )
         self._active_stats = _RunningStats(
-            self._encoder.hidden_size,
+            hidden_dim,
             decay_tau_s=self._config.rolling_decay_tau_s,
             hop_s=self._hop_samples / float(STREAM_SAMPLE_RATE_HZ),
         )
         self._all_stats = _RunningStats(
-            self._encoder.hidden_size,
+            hidden_dim,
             decay_tau_s=self._config.rolling_decay_tau_s,
             hop_s=self._hop_samples / float(STREAM_SAMPLE_RATE_HZ),
         )
-        self._phrase_stats = _RunningStats(self._encoder.hidden_size)
+        self._phrase_stats = _RunningStats(hidden_dim)
         self._frames: list[UtteranceFrameV3]
         self._phrase_frames: list[UtteranceFrameV3]
+        self._phrase_pcm: list[NDArray[np.float32]] = []
+        self._phrase_pending_silent: list[NDArray[np.float32]] = []
+        self._phrase_start_sample = 0
+        self._phrase_end_sample = 0
+        self._had_active_hop = False
         self._slot_released: list[bool] = [False]
         self._finalizer = weakref.finalize(self, _release_slot_once, analyzer, self._slot_released)
         self._reset_buffers()
 
     def _reset_buffers(self) -> None:
         self._norm.reset()
-        self._enc_state = self._encoder.init_state()
+        self._enc_state = (
+            None
+            if self._phrase_encoder is not None
+            else cast(
+                "StatefulStreamEncoder | OnnxStreamNemotronBackend", self._encoder
+            ).init_state()
+        )
         self._active_stats.reset()
         self._all_stats.reset()
         self._tail_raw: NDArray[np.float32] | None = None
@@ -353,6 +403,7 @@ class StreamSession:
         self._hops_processed = 0
         self._last_emit_hop = 0
         self._seq = 0
+        self._had_active_hop = False
         self._ema_dimensions: dict[str, float] | None = None
         self._clear_frames()
         self._features_ns = 0
@@ -364,6 +415,10 @@ class StreamSession:
         self._phrase_end_s = 0.0
         self._phrase_active_hops = 0
         self._phrase_silent_run = 0
+        self._phrase_pcm = []
+        self._phrase_pending_silent = []
+        self._phrase_start_sample = 0
+        self._phrase_end_sample = 0
 
     def _clear_frames(self) -> None:
         self._frames = []
@@ -427,6 +482,171 @@ class StreamSession:
         ):
             return "low_confidence", best_label, best_score
         return "ok", best_label, best_score
+
+    def _flush_phrase_pcm(self) -> bool:
+        """Encode and score one completed raw-PCM phrase incrementally (FastConformer)."""
+        assert self._phrase_encoder is not None
+        assert self._encoder_spec is not None
+        if (
+            self._phrase_active_hops == 0
+            or not self._phrase_pcm
+            or self._phrase_end_sample <= self._phrase_start_sample
+        ):
+            self._reset_phrase()
+            return True
+        phrase_samples = (
+            self._phrase_pcm[0] if len(self._phrase_pcm) == 1 else np.concatenate(self._phrase_pcm)
+        )
+        start_s = float(self._phrase_start_sample) / float(STREAM_SAMPLE_RATE_HZ)
+        elapsed_s = float(self._total_samples) / float(STREAM_SAMPLE_RATE_HZ)
+        end_s = min(float(self._phrase_end_sample) / float(STREAM_SAMPLE_RATE_HZ), elapsed_s)
+        phrase_dur_s = float(phrase_samples.size) / float(STREAM_SAMPLE_RATE_HZ)
+        if end_s <= start_s or phrase_samples.size == 0:
+            self._reset_phrase()
+            return True
+        spec = self._encoder_spec
+        labels = self._manifest.identity.labels
+        try:
+            t0 = time.monotonic_ns()
+            encoded = self._phrase_encoder.encode_sequence(phrase_samples, STREAM_SAMPLE_RATE_HZ)
+            windows = temporal_pooling_windows(
+                encoded,
+                window_size_seconds=spec.frame_size_seconds,
+                window_stride_seconds=spec.frame_stride_seconds,
+            )
+            gate_dbfs = spec.silence_gate_dbfs
+            if gate_dbfs is None:
+                vectors = pool_encoded_sequence(encoded, windows, strategy=spec.pooling_strategy)
+            else:
+                frame_mask = speech_active_frame_mask(
+                    phrase_samples,
+                    STREAM_SAMPLE_RATE_HZ,
+                    encoded,
+                    threshold_dbfs=gate_dbfs,
+                )
+                vectors = pool_encoded_sequence(
+                    encoded,
+                    windows,
+                    strategy=spec.pooling_strategy,
+                    frame_active_mask=frame_mask,
+                )
+            spans = clamp_window_spans(
+                [(window.start_seconds, window.end_seconds) for window in windows],
+                phrase_dur_s,
+            )
+            if len(spans) != int(vectors.shape[0]):
+                vectors = vectors[: len(spans)]
+            t1 = time.monotonic_ns()
+            self._features_ns += t1 - t0
+
+            values = np.asarray(self._classifier.predict_proba(vectors), dtype=np.float64)
+            if values.shape != (len(spans), len(labels)):
+                self._mark_broken("failed")
+                return False
+            raw_vad = self._classifier.predict_bounded_vad(vectors)
+            vad_values: NDArray[np.float64] | None = None
+            if raw_vad is not None:
+                vad_values = np.asarray(raw_vad, dtype=np.float64)
+                if vad_values.shape != (len(spans), len(VAD_DIMENSION_KEYS)):
+                    self._mark_broken("failed")
+                    return False
+            self._predict_ns += time.monotonic_ns() - t1
+
+            if len(spans) == 1:
+                probs = _normalize_probs(values[0], labels)
+                dims = _normalize_vad(vad_values[0]) if vad_values is not None else None
+                if probs is None or (vad_values is not None and dims is None):
+                    self._mark_broken("failed")
+                    return False
+            else:
+                sub_frames = tuple(
+                    BackendFrame(
+                        sub_start,
+                        sub_end,
+                        dict(zip(labels, map(float, row), strict=True)),
+                        dimensions=(
+                            dict(zip(VAD_DIMENSION_KEYS, map(float, vad_values[idx]), strict=True))
+                            if vad_values is not None
+                            else None
+                        ),
+                    )
+                    for idx, ((sub_start, sub_end), row) in enumerate(
+                        zip(spans, values, strict=True)
+                    )
+                )
+                mean_scores = coverage_weighted_mean(sub_frames, phrase_dur_s)
+                probs = _normalize_probs(
+                    np.asarray([mean_scores[name] for name in labels], dtype=np.float64),
+                    labels,
+                )
+                mean_dims = coverage_weighted_dimensions(sub_frames, phrase_dur_s)
+                dims = (
+                    _normalize_vad(
+                        np.asarray([mean_dims[k] for k in VAD_DIMENSION_KEYS], dtype=np.float64)
+                    )
+                    if mean_dims is not None
+                    else None
+                )
+                if probs is None or (mean_dims is not None and dims is None):
+                    self._mark_broken("failed")
+                    return False
+        except BaseException:
+            self._mark_broken("failed")
+            if self._analyzer._closed:
+                raise StreamClosedError(
+                    "StreamingAnalyzer was closed while encoding a phrase."
+                ) from None
+            raise
+
+        self._phrase_frames.append(
+            {
+                "start_s": start_s,
+                "end_s": end_s,
+                "labels": probs,
+                "dimensions": dims,
+            }
+        )
+        self._reset_phrase()
+        return True
+
+    def _ingest_phrase_hop(
+        self,
+        raw_hop: NDArray[np.float32],
+        *,
+        start_sample: int,
+        end_sample: int,
+    ) -> bool:
+        """Advance the pause-bounded phrase segmenter by one 0.32 s hop (or final partial tail)."""
+        active = _rms_dbfs(raw_hop) >= self._config.silence_rms_dbfs
+        if active:
+            self._had_active_hop = True
+            self._phrase_silent_run = 0
+            if self._phrase_active_hops == 0:
+                self._phrase_start_sample = start_sample
+                self._phrase_pcm = [raw_hop]
+                self._phrase_pending_silent = []
+            else:
+                if self._phrase_pending_silent:
+                    self._phrase_pcm.extend(self._phrase_pending_silent)
+                    self._phrase_pending_silent = []
+                self._phrase_pcm.append(raw_hop)
+            self._phrase_active_hops += 1
+            self._phrase_end_sample = end_sample
+            if self._phrase_active_hops >= self._config.phrase_max_hops:
+                if not self._flush_phrase_pcm():
+                    return False
+        elif self._phrase_active_hops > 0:
+            self._phrase_silent_run += 1
+            if (
+                self._phrase_silent_run >= self._config.phrase_pause_hops
+                and self._phrase_active_hops >= self._config.phrase_min_active_hops
+            ):
+                if not self._flush_phrase_pcm():
+                    return False
+            else:
+                self._phrase_pending_silent.append(raw_hop)
+        self._hops_processed += 1
+        return True
 
     def _flush_phrase(self) -> bool:
         if (
@@ -582,6 +802,55 @@ class StreamSession:
             status = forced_status
         elif elapsed_s < self._config.min_duration_s:
             status = "too_short"
+        elif self._phrase_encoder is not None:
+            if not self._had_active_hop:
+                status = "silent"
+            elif not self._phrase_frames:
+                status = "too_short"
+            else:
+                scores, vad_dims = _aggregate_phrase_frames(self._phrase_frames, identity.labels)
+                if scores is None:
+                    self._mark_broken("failed")
+                    status = "model_error"
+                else:
+                    policy_status, best_label, best_score = self._apply_policy(
+                        scores, language=self._language
+                    )
+                    status = policy_status
+                    if policy_status in ("ok", "low_confidence"):
+                        dimensions = vad_dims
+                        if vad_dims is not None:
+                            alpha = float(self._config.ema_dimensions_alpha)
+                            if self._ema_dimensions is None:
+                                self._ema_dimensions = {
+                                    "valence": vad_dims["valence"],
+                                    "arousal": vad_dims["arousal"],
+                                    "dominance": vad_dims["dominance"],
+                                }
+                            else:
+                                self._ema_dimensions = {
+                                    "valence": alpha * vad_dims["valence"]
+                                    + (1.0 - alpha) * self._ema_dimensions["valence"],
+                                    "arousal": alpha * vad_dims["arousal"]
+                                    + (1.0 - alpha) * self._ema_dimensions["arousal"],
+                                    "dominance": alpha * vad_dims["dominance"]
+                                    + (1.0 - alpha) * self._ema_dimensions["dominance"],
+                                }
+                            ema_dims = {
+                                "valence": self._ema_dimensions["valence"],
+                                "arousal": self._ema_dimensions["arousal"],
+                                "dominance": self._ema_dimensions["dominance"],
+                            }
+                    if policy_status == "ok":
+                        labels, best_name, confidence = scores, best_label, best_score
+                        uncertainty = compute_uncertainty(scores)
+                    else:
+                        unaccepted = UnacceptedModelOutputV3(
+                            scores=scores,
+                            confidence=best_score,
+                            language=self._language,
+                            dimensions=vad_dims,
+                        )
         elif self._active_stats.count == 0:
             status = "silent"
         else:
@@ -679,7 +948,11 @@ class StreamSession:
         )
         partials: list[StreamPartialEvent] = []
 
-        if self._raw_hop_encoder is None and self._tail_raw is None:
+        if (
+            self._phrase_encoder is None
+            and self._raw_hop_encoder is None
+            and self._tail_raw is None
+        ):
             if self._pending_raw.size < STREAM_FRAME_TAIL:
                 return partials
             self._tail_raw = self._pending_raw[:STREAM_FRAME_TAIL].copy()
@@ -688,13 +961,24 @@ class StreamSession:
         while self._pending_raw.size >= self._hop_samples:
             hop_raw = self._pending_raw[: self._hop_samples]
             self._pending_raw = self._pending_raw[self._hop_samples :]
-            hop_start_s = self._hops_processed * (self._hop_samples / float(STREAM_SAMPLE_RATE_HZ))
-            hop_end_s = (self._hops_processed + 1) * (
-                self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
-            )
-            if not self._run_one_hop(hop_raw, hop_start_s=hop_start_s, hop_end_s=hop_end_s):
-                partials.append(self._build_partial(forced_status="model_error"))
-                break
+            if self._phrase_encoder is not None:
+                hop_start_sample = self._hops_processed * self._hop_samples
+                hop_end_sample = hop_start_sample + self._hop_samples
+                if not self._ingest_phrase_hop(
+                    hop_raw, start_sample=hop_start_sample, end_sample=hop_end_sample
+                ):
+                    partials.append(self._build_partial(forced_status="model_error"))
+                    break
+            else:
+                hop_start_s = self._hops_processed * (
+                    self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
+                )
+                hop_end_s = (self._hops_processed + 1) * (
+                    self._hop_samples / float(STREAM_SAMPLE_RATE_HZ)
+                )
+                if not self._run_one_hop(hop_raw, hop_start_s=hop_start_s, hop_end_s=hop_end_s):
+                    partials.append(self._build_partial(forced_status="model_error"))
+                    break
             if self._hops_processed >= self._config.min_emit_hops and (
                 self._last_emit_hop == 0
                 or (self._hops_processed - self._last_emit_hop) >= self._config.emit_interval_hops
@@ -752,7 +1036,18 @@ class StreamSession:
                 hop_ok = True
                 phrase_mode = self._config.frame_mode == "phrase"
                 force_tail = self._all_stats.count == 0 if phrase_mode else not self._frames
-                if self._raw_hop_encoder is not None:
+                if self._phrase_encoder is not None:
+                    if self._pending_raw.size > 0:
+                        tail = self._pending_raw
+                        self._pending_raw = np.empty(0, dtype=np.float32)
+                        hop_start_sample = self._hops_processed * self._hop_samples
+                        hop_end_sample = hop_start_sample + int(tail.size)
+                        hop_ok = self._ingest_phrase_hop(
+                            tail, start_sample=hop_start_sample, end_sample=hop_end_sample
+                        )
+                    if hop_ok:
+                        hop_ok = self._flush_phrase_pcm()
+                elif self._raw_hop_encoder is not None:
                     assert self._enc_state is not None
                     active = _rms_dbfs(self._pending_raw) >= self._config.silence_rms_dbfs
                     try:
@@ -814,8 +1109,13 @@ class StreamSession:
                         )
                         self._pending_raw = np.empty(0, dtype=np.float32)
 
-                has_features = self._all_stats.count > 0 if phrase_mode else bool(self._frames)
-                if not hop_ok or not has_features or (phrase_mode and not self._flush_phrase()):
+                if self._phrase_encoder is not None:
+                    has_features = bool(self._phrase_frames)
+                    flush_ok = True
+                else:
+                    has_features = self._all_stats.count > 0 if phrase_mode else bool(self._frames)
+                    flush_ok = not phrase_mode or self._flush_phrase()
+                if not hop_ok or not has_features or not flush_ok:
                     status = "model_error"
                 else:
                     if phrase_mode and self._phrase_frames:
@@ -980,14 +1280,33 @@ def _resolve_stream_onnx_paths(
     return fe, st
 
 
+def _resolve_medium_onnx_path(
+    *,
+    onnx_path: str | os.PathLike[str] | None,
+    settings: AppConfig,
+) -> Path:
+    if onnx_path is not None:
+        return Path(os.path.abspath(Path(onnx_path).expanduser()))
+    models = settings.models
+    override = os.environ.get("SER_MEDIUM_ONNX_PATH", "").strip()
+    if models.medium_onnx_path is not None:
+        path = models.medium_onnx_path
+    elif override:
+        path = Path(override).expanduser()
+    else:
+        path = models.model_cache_dir / "onnx" / "medium-xlsr-int8.onnx"
+    return Path(os.path.abspath(path))
+
+
 @dataclass(frozen=True)
 class _LoadedStreamSession:
     """Private loaded streaming model state (not part of the public interface)."""
 
     manifest: ModelManifest
     classifier: SafeClassifier
-    encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend
+    encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend | OnnxFastConformerBackend
     config: StreamConfig
+    encoder_spec: EncoderSpec | None = None
 
 
 class StreamingAnalyzer:
@@ -995,7 +1314,8 @@ class StreamingAnalyzer:
 
     Create instances with ``StreamingAnalyzer.load``. Thread-safe for opening/closing
     streams and querying ``active_streams``; each returned ``StreamSession`` holds
-    independent O(1) KV-cache state and should be driven by one caller thread at a time.
+    independent O(1) KV-cache state (or bounded phrase PCM buffer in FastConformer
+    ``frame_mode="phrase"``) and should be driven by one caller thread at a time.
     """
 
     def __init__(self, session: _LoadedStreamSession, /) -> None:
@@ -1003,6 +1323,7 @@ class StreamingAnalyzer:
         self._manifest = session.manifest
         self._classifier = session.classifier
         self._encoder = session.encoder
+        self._encoder_spec = session.encoder_spec
         self._config = session.config
         self._lock = Lock()
         self._active_streams = 0
@@ -1015,7 +1336,8 @@ class StreamingAnalyzer:
         profile: ProfileName,
         model_path: str | os.PathLike[str],
         expected_sha256: str | None,
-    ) -> tuple[ModelManifest, artifact.OpenedArtifact, StreamEncoderRuntime]:
+        allow_phrase_fastconformer: bool = False,
+    ) -> tuple[ModelManifest, artifact.OpenedArtifact, StreamEncoderRuntime | None]:
         if profile != "medium":
             raise AnalysisUsageError(
                 "StreamingAnalyzer currently supports only profile='medium'."
@@ -1029,10 +1351,17 @@ class StreamingAnalyzer:
         )
         runtime = opened.metadata.stream_encoder_runtime
         if runtime is None:
-            raise AnalysisModelLoadError(
-                "StreamingAnalyzer requires a streaming model artifact "
-                "(encoder_runtime.kind='onnx-stream-int8')."
-            ) from None
+            enc_runtime = opened.metadata.encoder_runtime
+            is_phrase_fc = (
+                allow_phrase_fastconformer
+                and enc_runtime is not None
+                and enc_runtime.kind == "onnx-fastconformer-int8"
+            )
+            if not is_phrase_fc:
+                raise AnalysisModelLoadError(
+                    "StreamingAnalyzer requires a streaming model artifact "
+                    "(encoder_runtime.kind='onnx-stream-int8')."
+                ) from None
         return manifest, opened, runtime
 
     @classmethod
@@ -1040,14 +1369,18 @@ class StreamingAnalyzer:
         cls,
         *,
         model_path: str | os.PathLike[str],
-        encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend,
+        encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend | OnnxFastConformerBackend,
         expected_sha256: str | None = None,
         config: StreamConfig | None = None,
     ) -> Self:
         cfg = config if config is not None else StreamConfig()
         validate_stream_config(cfg)
+        allow_phrase_fc = cfg.frame_mode == "phrase" and hasattr(encoder, "encode_sequence")
         manifest, opened, _ = cls._open_streaming_artifact(
-            profile="medium", model_path=model_path, expected_sha256=expected_sha256
+            profile="medium",
+            model_path=model_path,
+            expected_sha256=expected_sha256,
+            allow_phrase_fastconformer=allow_phrase_fc,
         )
         spec = opened.metadata.encoder_spec
         if spec is None:
@@ -1061,7 +1394,7 @@ class StreamingAnalyzer:
             encoder_spec=spec,
             temperature=opened.metadata.temperature,
         )
-        return cls(_LoadedStreamSession(manifest, classifier, encoder, cfg))
+        return cls(_LoadedStreamSession(manifest, classifier, encoder, cfg, encoder_spec=spec))
 
     @classmethod
     def load(
@@ -1072,29 +1405,130 @@ class StreamingAnalyzer:
         expected_sha256: str | None = None,
         frontend_onnx_path: str | os.PathLike[str] | None = None,
         step_onnx_path: str | os.PathLike[str] | None = None,
+        onnx_path: str | os.PathLike[str] | None = None,
         config: StreamConfig | None = None,
         settings: AppConfig | None = None,
     ) -> Self:
-        """Verify ``.ser`` manifest and digest-pinned ONNX streaming graphs, then load once."""
+        """Verify ``.ser`` manifest and digest-pinned ONNX graphs, then load once.
+
+        Supports native causal streaming artifacts (``onnx-stream-int8`` and
+        ``onnx-stream-fastconformer-int8``) in both ``"hop"`` and ``"phrase"``
+        modes, as well as phrase-incremental streaming of offline FastConformer
+        artifacts (``onnx-fastconformer-int8``) when ``config.frame_mode == "phrase"``.
+        """
         cfg = config if config is not None else StreamConfig()
         validate_stream_config(cfg)
         resolved_settings = settings if settings is not None else reload_settings()
         manifest, opened, runtime = cls._open_streaming_artifact(
-            profile=profile, model_path=model_path, expected_sha256=expected_sha256
+            profile=profile,
+            model_path=model_path,
+            expected_sha256=expected_sha256,
+            allow_phrase_fastconformer=cfg.frame_mode == "phrase",
         )
         spec = opened.metadata.encoder_spec
         if spec is None:
             raise AnalysisModelLoadError(
                 "Streaming model artifact is missing encoder metadata."
             ) from None
+        from ser._internal.repr.onnx_xlsr import (
+            ONNX_MAX_CHUNK_SECONDS,
+            OnnxGraphDigestMismatch,
+            OnnxGraphNotPinned,
+        )
+
+        encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend | OnnxFastConformerBackend
+        if runtime is None:
+            enc_runtime = opened.metadata.encoder_runtime
+            assert enc_runtime is not None
+            if enc_runtime.max_chunk_seconds != ONNX_MAX_CHUNK_SECONDS:
+                raise AnalysisModelLoadError(
+                    "The model declares an unsupported encoder runtime."
+                ) from None
+            from ser._internal.repr.layer_selection import (
+                LAYER_POLICY_ENV,
+                resolve_layer_selection_policy,
+            )
+
+            explicit_policy = os.environ.get(LAYER_POLICY_ENV, "").strip()
+            if explicit_policy:
+                active_policy = resolve_layer_selection_policy().policy_id
+                if active_policy != spec.layer_policy:
+                    raise AnalysisModelLoadError(
+                        f"Model was trained with encoder layer policy {spec.layer_policy!r}, "
+                        f"but runtime {LAYER_POLICY_ENV} is {active_policy!r}."
+                    ) from None
+            from ser._internal.repr.onnx_fastconformer import (
+                load_verified_fastconformer_onnx_encoder,
+                require_pinned_fastconformer_onnx_graph,
+            )
+
+            try:
+                pin = require_pinned_fastconformer_onnx_graph(
+                    spec.model_id,
+                    layer_policy=spec.layer_policy,
+                    onnx_sha256=enc_runtime.onnx_sha256,
+                )
+            except OnnxGraphNotPinned:
+                raise AnalysisModelLoadError(
+                    f"No pinned Int8 ONNX graph exists for encoder layer policy {spec.layer_policy!r}."
+                ) from None
+            if (enc_runtime.onnx_sha256, enc_runtime.onnx_size_bytes) != (
+                pin.sha256,
+                pin.size_bytes,
+            ):
+                raise AnalysisModelLoadError(
+                    "The model's ONNX graph does not match the pinned Int8 FastConformer graph."
+                ) from None
+            try:
+                graph_path = _resolve_medium_onnx_path(
+                    onnx_path=onnx_path, settings=resolved_settings
+                )
+            except (OSError, RuntimeError, TypeError, ValueError):
+                raise AnalysisModelLoadError(
+                    "The medium ONNX encoder graph path is invalid."
+                ) from None
+            try:
+                encoder = load_verified_fastconformer_onnx_encoder(
+                    graph_path,
+                    expected_sha256=pin.sha256,
+                    expected_size_bytes=pin.size_bytes,
+                    max_threads=cfg.max_threads,
+                )
+            except OnnxGraphDigestMismatch:
+                raise AnalysisModelLoadError(
+                    "The medium ONNX encoder graph digest does not match the model's pin."
+                ) from None
+            except FileNotFoundError:
+                raise AnalysisModelLoadError(
+                    "The medium ONNX encoder graph is missing; provision it at SER_MEDIUM_ONNX_PATH."
+                ) from None
+            except (OSError, ValueError, RuntimeError) as err:
+                raise AnalysisModelLoadError(
+                    f"Could not load FastConformer ONNX graph: {err}"
+                ) from None
+            expected_dim = encoder.feature_dim * pooled_feature_multiplier(spec.pooling_strategy)
+            try:
+                if spec.expected_feature_dim != expected_dim:
+                    raise AnalysisModelLoadError(
+                        "Phrase streaming head input dimension does not match encoder pooled width."
+                    ) from None
+                classifier = load_classifier_payload(
+                    opened.payload,
+                    labels=manifest.identity.labels,
+                    dimension=spec.expected_feature_dim,
+                    encoder_spec=spec,
+                    temperature=opened.metadata.temperature,
+                )
+            except BaseException:
+                encoder.close()
+                raise
+            return cls(_LoadedStreamSession(manifest, classifier, encoder, cfg, encoder_spec=spec))
+
         fe_path, st_path = _resolve_stream_onnx_paths(
             frontend_onnx_path=frontend_onnx_path,
             step_onnx_path=step_onnx_path,
             settings=resolved_settings,
         )
-        from ser._internal.repr.onnx_xlsr import OnnxGraphDigestMismatch
-
-        encoder: StatefulStreamEncoder | OnnxStreamNemotronBackend
         try:
             if runtime.kind == "onnx-stream-fastconformer-int8":
                 from ser._internal.repr.onnx_stream_nemotron import OnnxStreamNemotronBackend
@@ -1141,7 +1575,7 @@ class StreamingAnalyzer:
         except BaseException:
             encoder.close()
             raise
-        return cls(_LoadedStreamSession(manifest, classifier, encoder, cfg))
+        return cls(_LoadedStreamSession(manifest, classifier, encoder, cfg, encoder_spec=spec))
 
     @property
     def model_manifest(self) -> ModelManifest:
