@@ -24,7 +24,6 @@ from ser._internal.analysis.backend import (
     coverage_weighted_dimensions,
     coverage_weighted_mean,
 )
-from ser._internal.analysis.encoder_backend import clamp_window_spans
 from ser._internal.analysis.errors import (
     AnalysisClosedError,
     AnalysisModelLoadError,
@@ -38,12 +37,6 @@ from ser._internal.models.artifact_safe import (
     SafeClassifier,
     StreamEncoderRuntime,
     load_classifier_payload,
-)
-from ser._internal.pool import (
-    pool_encoded_sequence,
-    pooled_feature_multiplier,
-    speech_active_frame_mask,
-    temporal_pooling_windows,
 )
 from ser.config import AppConfig, reload_settings
 from ser.profiles import ProfileName
@@ -506,6 +499,13 @@ class StreamSession:
             return True
         spec = self._encoder_spec
         labels = self._manifest.identity.labels
+        from ser._internal.analysis.encoder_backend import clamp_window_spans
+        from ser._internal.pool import (
+            pool_encoded_sequence,
+            speech_active_frame_mask,
+            temporal_pooling_windows,
+        )
+
         try:
             t0 = time.monotonic_ns()
             encoded = self._phrase_encoder.encode_sequence(phrase_samples, STREAM_SAMPLE_RATE_HZ)
@@ -1506,6 +1506,8 @@ class StreamingAnalyzer:
                 raise AnalysisModelLoadError(
                     f"Could not load FastConformer ONNX graph: {err}"
                 ) from None
+            from ser._internal.pool import pooled_feature_multiplier
+
             expected_dim = encoder.feature_dim * pooled_feature_multiplier(spec.pooling_strategy)
             try:
                 if spec.expected_feature_dim != expected_dim:

@@ -2208,6 +2208,12 @@
                     "name": "step_onnx_path"
                   },
                   {
+                    "annotation": "str | os.PathLike[str] | None",
+                    "default": "None",
+                    "kind": "keyword-only",
+                    "name": "onnx_path"
+                  },
+                  {
                     "annotation": "StreamConfig | None",
                     "default": "None",
                     "kind": "keyword-only",
@@ -2221,7 +2227,7 @@
                   }
                 ],
                 "returns": "Self",
-                "signature": "(cls, *, profile: ProfileName = 'medium', model_path: str | os.PathLike[str], expected_sha256: str | None = None, frontend_onnx_path: str | os.PathLike[str] | None = None, step_onnx_path: str | os.PathLike[str] | None = None, config: StreamConfig | None = None, settings: AppConfig | None = None) -> Self"
+                "signature": "(cls, *, profile: ProfileName = 'medium', model_path: str | os.PathLike[str], expected_sha256: str | None = None, frontend_onnx_path: str | os.PathLike[str] | None = None, step_onnx_path: str | os.PathLike[str] | None = None, onnx_path: str | os.PathLike[str] | None = None, config: StreamConfig | None = None, settings: AppConfig | None = None) -> Self"
               },
               "model_manifest": {
                 "annotation": "ModelManifest",
